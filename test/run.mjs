@@ -466,11 +466,14 @@ test('role 的资源变了，up 会拒绝并让人先 init', () => {
   try {
     const home = path.join(root, '.yam');
     const repo = path.join(root, 'proj');
+    const repo2 = path.join(root, 'proj2');
     makeRepo(repo);
+    makeRepo(repo2);
 
     writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
     init({ home, role: 'r', as: 'w1' });
 
+    // 多一个资源
     writeRole(home, 'r', [
       'resources:',
       '  - id: proj',
@@ -481,6 +484,26 @@ test('role 的资源变了，up 会拒绝并让人先 init', () => {
       '    when: 任何',
     ]);
     assert.throws(() => up({ home, instance: 'w1' }), /先跑 `yam init r w1` 再 up/);
+
+    // 同一个 id、不同 root 也算变了：AGENTS.md 会指向旧路径
+    writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo2}`, '    when: 任何']);
+    assert.throws(() => up({ home, instance: 'w1' }), /先跑 `yam init r w1` 再 up/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('同一个 id 不能换 role', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-role-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+
+    writeRole(home, 'dev', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
+    writeRole(home, 'ops', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
+    init({ home, role: 'dev', as: 'w1' });
+    assert.throws(() => init({ home, role: 'ops', as: 'w1' }), /是 role "dev" 的/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

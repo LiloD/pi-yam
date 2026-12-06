@@ -21,7 +21,7 @@ Pi 之上的角色与资源层。
 
 - Node >= 22
 - git >= 2.5（要 `git worktree`）
-- 装好并登录 `pi`（`pi --version`、`pi auth`）
+- 装好并登录 `pi`（`pi --version`、`pi auth check`）
 
 ## 安装
 

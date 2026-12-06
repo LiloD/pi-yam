@@ -39,10 +39,14 @@ export function init({ home, role, as, force }) {
   const wsDir = p.workspace(instance);
 
   const existed = fs.existsSync(wsDir);
-  if (existed && !force) {
-    const hasMeta = fs.existsSync(path.join(wsDir, META));
-    const foreign = fs.readdirSync(wsDir).some((n) => n !== META);
-    if (!hasMeta && foreign) throw new Error(`目录已存在且不是 yam 实例: ${wsDir}\n确认要覆盖请加 --force`);
+  if (existed) {
+    const meta = readJson(path.join(wsDir, META));
+    if (meta && meta.role !== role) {
+      throw new Error(`这个 workspace 是 role "${meta.role}" 的，不是 "${role}"；要换 role 先 yam rm`);
+    }
+    if (!force && !meta && fs.readdirSync(wsDir).some((n) => n !== META)) {
+      throw new Error(`目录已存在且不是 yam workspace: ${wsDir}\n确认要接管就加 --force（rm 时会整个目录删掉）`);
+    }
   }
   fs.mkdirSync(wsDir, { recursive: true });
 
@@ -173,8 +177,8 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
   // 用最新的 role 重新渲染。role 没了就沿用旧 AGENTS.md；资源列表变了就必须重跑 init。
   if (meta.roleFile && fs.existsSync(meta.roleFile)) {
     const profile = loadProfile(meta.roleFile);
-    if (!sameIds(profile.resources, meta.resources)) {
-      throw new Error(`role 的资源列表变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
+    if (!sameResources(profile.resources, meta.resources)) {
+      throw new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
     }
     for (const r of profile.resources) {
       const m = meta.resources.find((x) => x.id === r.id);
@@ -304,10 +308,13 @@ function readJson(file) {
   }
 }
 
-function sameIds(a, b) {
-  if (a.length !== b.length) return false;
-  const ids = new Set(b.map((x) => x.id));
-  return a.every((x) => ids.has(x.id));
+// meta 是上次 init 的结果：id、root、worktree 任何一项变了，AGENTS.md 和工作区都可能对不上。
+function sameResources(config, meta) {
+  if (config.length !== meta.length) return false;
+  return config.every((r) => {
+    const m = meta.find((x) => x.id === r.id);
+    return m !== undefined && r.worktree === m.worktree && samePath(r.root, m.root);
+  });
 }
 
 export function samePath(a, b) {
