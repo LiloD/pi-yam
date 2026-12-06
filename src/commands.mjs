@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
@@ -6,6 +7,11 @@ import { renderAgentsMd } from './render.mjs';
 import { addWorktree, removeWorktree, repoTop, isDirty } from './git.mjs';
 
 export const META = '.yam.json';
+
+// home 固定在用户目录，不跟 cwd 走：role 在项目之间复用，实例也该在一处。
+export function defaultHome() {
+  return path.join(os.homedir(), '.yam');
+}
 
 export function paths(home) {
   const base = path.resolve(home);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { init, list, remove, up } from '../src/commands.mjs';
+import { init, list, remove, up, defaultHome } from '../src/commands.mjs';
 
 const USAGE = `yam — Pi 之上的角色与资源层
 
@@ -12,7 +12,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam rm <id>                             删实例（worktree 有改动会拒绝）
 
 全局:
-  --home <dir>   指定 .yam 目录（默认 ./，可用 YAM_HOME）
+  --home <dir>   指定 yam home（默认 ~/.yam，可用 YAM_HOME）
   --pi <path>    指定 pi 可执行文件
 `;
 
@@ -34,7 +34,7 @@ function main(argv) {
 
   if (values.help) return process.stdout.write(USAGE);
 
-  const home = path.resolve(values.home ?? process.env.YAM_HOME ?? path.join(process.cwd(), '.yam'));
+  const home = path.resolve(values.home ?? process.env.YAM_HOME ?? defaultHome());
   const [cmd, arg] = positionals;
 
   try {

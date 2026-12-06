@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
-import { init, list, remove, prepareInitArg } from '../src/commands.mjs';
+import { init, list, remove, prepareInitArg, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -174,6 +174,10 @@ test('只读的 git 资源同样用 worktree', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('默认 home 在用户目录下', () => {
+  assert.equal(defaultHome(), path.join(os.homedir(), '.yam'));
 });
 
 test('init message 落成文件，argv 里只有 @file', () => {

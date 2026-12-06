@@ -3,7 +3,7 @@
 Pi 之上的角色与资源层。只做三件事：读 role、建实例、渲染 `AGENTS.md`，然后把终端交给 `pi`。
 
 ```
-.yam/
+~/.yam/
 ├── roles/<role>/profile.yaml
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成，每次 init/up 重写
@@ -20,7 +20,7 @@ node bin/yam.mjs ls
 node bin/yam.mjs rm <id>
 ```
 
-`--home` 指定 `.yam` 目录，默认 `./.yam`，也可用 `YAM_HOME`。
+`--home` 指定 yam home，默认 `~/.yam`（跟用户走，不跟 cwd 走），也可用 `YAM_HOME`。
 
 `init` 只碰文件系统，不花 token；`up` 才会起 `pi`。要求 Node >= 22。
 
