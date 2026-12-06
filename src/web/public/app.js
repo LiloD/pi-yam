@@ -123,6 +123,18 @@ function init() {
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
+  setInterval(tickLive, 1_000);
+}
+
+// 跑着的那一轮，每秒只改摘要里的秒数，不动 DOM 结构。
+function tickLive() {
+  if (!S.streaming) return;
+  const el = document.getElementById('live-summary');
+  if (!el) return;
+  const start = Number(el.dataset.start || 0);
+  if (!start) return;
+  const secs = Math.max(0, Math.round((Date.now() - start) / 1000));
+  el.textContent = `${el.dataset.label || ''} · ${secs}s`;
 }
 
 function build() {
@@ -860,42 +872,53 @@ function buildTurns(messages, live) {
   // 一轮里的思考和工具调用全部收进一个默认折叠的组，屏幕上只留正文。
   const out = [];
   let turn = null;
+  let userAt = 0;
   const flushTurn = () => {
     if (!turn) return;
     const who = turn.who ? '<div class="who">assistant</div>' : '';
-    out.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts)}</div>`);
+    out.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts, turn)}</div>`);
     turn = null;
   };
   for (const m of all) {
     if (!m || m.role === 'system') continue;
     if (m.role === 'user') {
       flushTurn();
+      userAt = m.timestamp || Date.now();
       out.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
       continue;
     }
-    if (!turn) turn = { parts: [], who: false };
+    if (!turn) turn = { parts: [], who: false, start: userAt || m.timestamp || Date.now(), end: 0, running: false };
+    const at = (m.timestamp || 0) + (m.durationMs || 0);
+    if (at > turn.end) turn.end = at;
     if (m.role === 'assistant') {
       turn.who = true;
+      if (m === live) turn.running = true;
       turn.parts.push(...assistantParts(m, ctx, m === live));
     } else {
-      turn.parts.push({ kind: 'action', sub: 'tool', html: renderToolResult(m, ctx) });
+      turn.parts.push({ kind: 'action', sub: 'tool', label: toolLabel(m, ctx), html: renderToolResult(m, ctx) });
     }
   }
   flushTurn();
   return out;
 }
 
-// 把一轮里的 action 收成一个 <details>，正文留在外面；顺序保持"第一次出现的位置"。
-function renderTurn(parts) {
+function toolLabel(m, ctx) {
+  const call = ctx.calls.get(m.toolCallId);
+  const name = m.toolName || call?.name || 'tool';
+  return call?.brief ? `${name} ${call.brief}` : name;
+}
+
+// 一轮里的 action 收成一个 <details>：跑着显示最新动作 + 用时，跑完显示"已完成，用时 N 秒"。
+function renderTurn(parts, turn = {}) {
   const out = [];
   let actions = [];
   const flush = () => {
     if (!actions.length) return;
-    const tools = actions.filter((a) => a.sub === 'tool').length;
-    const thinks = actions.filter((a) => a.sub === 'think').length;
-    const label = [thinks ? '思考' : '', tools ? `${tools} 个动作` : ''].filter(Boolean).join(' + ') || '动作';
+    const last = actions[actions.length - 1];
+    const latest = last.sub === 'think' ? '思考中' : last.label || '动作';
+    const summary = summaryText(turn, latest);
     out.push(
-      `<details class="actions"><summary>${esc(label)}</summary><div class="actions-body">${actions
+      `<details class="actions"><summary${summary.attrs}>${esc(summary.text)}</summary><div class="actions-body">${actions
         .map((a) => a.html)
         .join('')}</div></details>`,
     );
@@ -910,6 +933,20 @@ function renderTurn(parts) {
   }
   flush();
   return out.join('');
+}
+
+function summaryText(turn, latest) {
+  const start = turn.start || 0;
+  if (turn.running) {
+    const secs = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+    return {
+      text: `${latest} · ${secs}s`,
+      attrs: ` id="live-summary" data-start="${start}" data-label="${esc(latest)}"`,
+    };
+  }
+  const end = turn.end || start;
+  const secs = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
+  return { text: `已完成，用时 ${secs} 秒`, attrs: '' };
 }
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
@@ -960,6 +997,7 @@ function assistantParts(m, ctx, live = false) {
       out.push({
         kind: 'action',
         sub: 'think',
+        label: '思考',
         html: `<details class="tool think"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
       });
       return;
@@ -973,6 +1011,7 @@ function assistantParts(m, ctx, live = false) {
       out.push({
         kind: 'action',
         sub: 'tool',
+        label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
         html: `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
       });
     }
