@@ -26,7 +26,7 @@ Pi 之上的角色与资源层。
 ## 安装
 
 ```bash
-git clone <这个仓库> ~/src/yam
+git clone https://github.com/LiloD/pi-yam.git ~/src/yam
 cd ~/src/yam
 npm link
 ```
