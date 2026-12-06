@@ -173,7 +173,10 @@ button.danger {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 46vw;
+  max-width: 28vw;
+}
+.head .actions {
+  flex: none;
 }
 .head .spacer {
   flex: 1;

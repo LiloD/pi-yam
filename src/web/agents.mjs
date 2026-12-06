@@ -83,11 +83,14 @@ export class AgentHub {
     rpc.onExit((info) => {
       // 只有当前这个进程才清表：restart 时旧进程的 exit 可能晚到。
       if (this.agents.get(id)?.rpc === rpc) this.agents.delete(id);
+      // 主动停（切会话、空闲收工、按停止）不是崩溃，别让用户看见红色的"退出了"。
+      const stopped = agent.stopping === true;
       this.onEvent({
         ws: id,
-        type: 'agent_exit',
+        type: stopped ? 'agent_stopped' : 'agent_exit',
         code: info.code,
         signal: info.signal,
+        startedAt: agent.startedAt,
         error: info.error ? String(info.error.message || info.error) : null,
         stderr: (info.stderr || '').slice(-2000),
       });
@@ -124,6 +127,7 @@ export class AgentHub {
         messages: msgs.success ? msgs.data.messages : [],
       };
     } catch (err) {
+      agent.stopping = true;
       this.agents.delete(id);
       await rpc.stop().catch(() => {});
       throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
@@ -156,6 +160,7 @@ export class AgentHub {
   async stop(id) {
     const a = this.agents.get(id);
     if (!a) return { running: false };
+    a.stopping = true;
     this.agents.delete(id);
     await a.rpc.stop();
     return { running: false };

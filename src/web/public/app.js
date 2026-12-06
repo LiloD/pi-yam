@@ -269,7 +269,7 @@ async function selectWorkspace(id, session) {
     S.messages = agent.messages || [];
     S.streaming = Boolean(agent.streaming);
     S.cost = sumCost(S.messages);
-    S.detail.agent = { running: true, sessionId: agent.sessionId, model: agent.model, streaming: agent.streaming };
+    S.detail.agent = { running: true, sessionId: agent.sessionId, model: agent.model, streaming: agent.streaming, startedAt: agent.startedAt };
   } catch (err) {
     S.banner = err.message;
   }
@@ -301,7 +301,7 @@ function renderWorkspaceShell(loading) {
   main.innerHTML = `
     <div class="head">
       <h1>${esc(d.id)}</h1>
-      <span class="chip ${d.agent?.running ? 'on' : ''}">${d.agent?.running ? '● agent 运行中' : '○ 未运行'}</span>
+      <span class="chip ${d.agent?.running ? 'on' : ''}" id="agent-chip">${d.agent?.running ? '● agent 运行中' : '○ 未运行'}</span>
       <span class="meta">${esc(d.role)}</span>
       <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
       <span class="meta">${esc(d.dir)}</span>
@@ -312,7 +312,7 @@ function renderWorkspaceShell(loading) {
         <button id="btn-stop" class="danger">停止</button>
       </span>
     </div>
-    ${banner()}
+    <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <textarea id="input" placeholder="跟 agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -343,11 +343,27 @@ function renderWorkspaceShell(loading) {
 
   paintTimeline();
   paintStatus();
+  paintHead();
   renderDrawer();
 }
 
 function banner() {
   return S.banner ? `<div class="banner">${esc(S.banner)}</div>` : '';
+}
+
+// 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
+function paintHead() {
+  const chip = document.getElementById('agent-chip');
+  if (chip) {
+    const running = Boolean(S.detail?.agent?.running);
+    chip.textContent = running ? '● agent 运行中' : '○ 未运行';
+    chip.classList.toggle('on', running);
+  }
+  const b = document.getElementById('banner');
+  if (b) {
+    b.textContent = S.banner || '';
+    b.hidden = !S.banner;
+  }
 }
 
 // ---------- 右侧抽屉：AGENTS.md / 文件 ----------
@@ -576,13 +592,17 @@ function paintStatus() {
 
 function onEvent(ev) {
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
-    if (ev.type === 'agent_exit') refreshSidebarOnly();
+    if (ev.type === 'agent_exit' || ev.type === 'agent_stopped' || ev.type === 'agent_idle_stop') refreshSidebarOnly();
     return;
   }
 
   switch (ev.type) {
     case 'agent_start':
       S.streaming = true;
+      if (S.banner) {
+        S.banner = null;
+        paintHead();
+      }
       paintStatus();
       break;
     case 'agent_settled':
@@ -611,17 +631,27 @@ function onEvent(ev) {
       break;
     }
     case 'agent_exit':
+    case 'agent_stopped': {
+      const cur = S.detail?.agent;
+      // 切会话时"先停旧的再起新的"：旧进程的 exit 可能晚到，别把新进程的状态盖掉。
+      if (cur?.startedAt && ev.startedAt && cur.startedAt !== ev.startedAt) break;
       S.streaming = false;
-      S.banner = ev.error || `agent 退出了（code ${ev.code ?? '?'}）${ev.stderr ? `\n${ev.stderr}` : ''}`;
-      if (S.detail) S.detail.agent = { running: false };
-      renderWorkspaceShell(false);
+      if (S.detail) S.detail.agent = { running: false, startedAt: ev.startedAt };
+      if (ev.type === 'agent_exit') {
+        const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
+        if (msg) S.banner = msg;
+      }
+      paintHead();
+      paintStatus();
       refreshSidebarOnly();
       break;
+    }
     case 'agent_idle_stop':
       S.streaming = false;
       if (S.detail) S.detail.agent = { running: false };
       S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
-      renderWorkspaceShell(false);
+      paintHead();
+      paintStatus();
       refreshSidebarOnly();
       break;
   }
@@ -692,7 +722,7 @@ async function restartAgent() {
     const a = await api(`/api/ws/${id}/restart`, { method: 'POST', body: '{}' });
     // reload 之后 AGENTS.md 变了，抽屉里那份也要跟着更新
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
-    if (S.detail) S.detail.agent = { running: true, model: a.model, streaming: Boolean(a.streaming) };
+    if (S.detail) S.detail.agent = { running: true, model: a.model, streaming: Boolean(a.streaming), startedAt: a.startedAt };
     S.messages = a.messages || [];
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
@@ -712,7 +742,7 @@ async function resume(file) {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     S.live = null;
-    if (S.detail) S.detail.agent = { running: true, sessionId: a.sessionId, model: a.model, streaming: a.streaming };
+    if (S.detail) S.detail.agent = { running: true, sessionId: a.sessionId, model: a.model, streaming: a.streaming, startedAt: a.startedAt };
     renderSidebar();
     renderWorkspaceShell(false);
   } catch (err) {
