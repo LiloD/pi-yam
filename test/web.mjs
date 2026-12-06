@@ -107,7 +107,8 @@ process.stdin.on('end', () => process.exit(0));
 // ---- agent 记账 ----
 
 test('agents：按 (workspace, session) 复用，fresh 每次新建', async () => {
-  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
   try {
     const a = await hub.start({ ws: 'w', dir: HERE, session: null });
     assert.equal(a.key, 'w::latest');
@@ -130,6 +131,14 @@ test('agents：按 (workspace, session) 复用，fresh 每次新建', async () =
     assert.equal(snap.messages.length, 2);
     assert.equal(snap.messages[0].role, 'user');
     assert.match(snap.messages[1].content[0].text, /你好/);
+
+    // 事件要带 key / sessionFile：前端靠它判断"这是不是我正在看的会话"
+    assert.ok(events.length > 0);
+    assert.ok(events.every((e) => e.key === d.key));
+    assert.ok(
+      events.every((e) => e.sessionFile === d.sessionFile),
+      '每条事件都应该带 sessionFile',
+    );
   } finally {
     await hub.stopAll();
     hub.dispose();

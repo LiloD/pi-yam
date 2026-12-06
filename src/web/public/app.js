@@ -169,7 +169,44 @@ async function refreshSidebarOnly() {
   try {
     S.state = await api('/api/state');
     renderSidebar();
+    await catchUpAttach();
+    await refreshTranscriptIfIdle();
   } catch {}
+}
+
+// 没连 agent 时页面是文件快照；如果别的终端/标签页把它跑完了，这里把它同步过来。
+async function refreshTranscriptIfIdle() {
+  if (S.view.kind !== 'ws' || S.agentKey || S.live || !S.view.session) return;
+  try {
+    await loadTranscript(S.view.session);
+    S.cost = sumCost(S.messages);
+    paintTimeline();
+    paintStatus();
+  } catch {}
+}
+
+// 别的标签页把 agent 起了：state 里能看到 attached，但主区还停在只读。
+// 补一次 detail + transcript，把视图接上（已接上的直接跳过）。
+async function catchUpAttach() {
+  if (S.view.kind !== 'ws' || S.agentKey) return;
+  const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
+  const s = (w?.sessions?.items || []).find((it) => it.file === S.view.session);
+  if (!s || !s.attached) return;
+  S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
+  const a = (S.detail?.agents || []).find((x) => x.sessionFile === S.view.session);
+  if (!a) return;
+  S.agentKey = a.key;
+  S.streaming = Boolean(a.streaming);
+  try {
+    await loadTranscript(S.view.session);
+    S.cost = sumCost(S.messages);
+  } catch {}
+  renderWorkspaceShell(false);
+}
+
+// Windows 上大小写不可靠，路径比较统一小写。
+function sameLoose(a, b) {
+  return String(a || '').toLowerCase() === String(b || '').toLowerCase();
 }
 
 // ---------- 侧栏 ----------
@@ -320,14 +357,18 @@ async function openSession(wsId, file) {
   return selectWorkspace(wsId, file);
 }
 
-// 只切到这条会话，读文件渲染历史，不碰 pi。
+// 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
   S.view.session = file;
   S.live = null;
   S.streaming = false;
   S.banner = null;
+  try {
+    S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
+  } catch {}
   const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
   S.agentKey = attached?.key || null;
+  S.streaming = Boolean(attached?.streaming);
   try {
     await loadTranscript(file);
   } catch (err) {
@@ -543,7 +584,12 @@ function paintHead() {
 function sessionLabel() {
   if (!S.view.session) return '新会话';
   const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
-  return s ? time(s.mtime) : '会话';
+  if (s) return time(s.mtime);
+  // detail 可能是这个会话落盘之前拉的：从文件名里解析时间（文件名按 UTC 存）。
+  const base = String(S.view.session).split(/[\\/]/).pop() || '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/.exec(base);
+  if (!m) return '会话';
+  return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
 // ---------- 右侧抽屉：AGENTS.md / 文件 ----------
@@ -938,6 +984,28 @@ function onEvent(ev) {
     if (statusEvent) refreshSidebarOnly();
     return;
   }
+  // 没连上，但事件属于我正在看的会话（比如另一个标签页起的 agent）：直接接上。
+  const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  if (!S.agentKey && !S.pendingConnect && !terminal && ev.key && ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session)) {
+    S.agentKey = ev.key;
+    if (S.detail) {
+      S.detail.agents = [
+        {
+          key: ev.key,
+          sessionFile: ev.sessionFile,
+          sessionId: ev.sessionId,
+          running: true,
+          streaming: false,
+          cost: 0,
+          model: null,
+          startedAt: ev.startedAt,
+        },
+        ...(S.detail.agents || []).filter((a) => a.key !== ev.key),
+      ];
+    }
+    paintHead();
+  }
+
   // 事件按 agent key 归属：一个 workspace 下可能同时有好几个会话在跑。
   if (S.agentKey) {
     if (ev.key && ev.key !== S.agentKey) {

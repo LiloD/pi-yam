@@ -120,6 +120,9 @@ export class AgentHub {
 
     rpc.onEvent((rec) => {
       agent.lastAt = Date.now();
+      // 事件带上 sessionFile / sessionId：前端据此判断"这是不是我正在看的那个会话"，
+      // 不等它的 detail 刷新也能接上。
+      const meta = { sessionFile: agent.sessionFile, sessionId: agent.sessionId, startedAt: agent.startedAt };
       if (rec.type === 'agent_start') agent.streaming = true;
       if (rec.type === 'agent_settled') agent.streaming = false;
       if (rec.type === 'message_end' && rec.message?.role === 'assistant') {
@@ -128,9 +131,9 @@ export class AgentHub {
       }
       // system 消息是整段系统提示（含 AGENTS.md），UI 不渲染。
       if ((rec.type === 'message_start' || rec.type === 'message_end') && rec.message?.role === 'system') return;
-      if (rec.type === 'agent_end') return this.onEvent({ ws, key, type: 'agent_end', willRetry: rec.willRetry });
-      if (rec.type === 'turn_end') return this.onEvent({ ws, key, type: 'turn_end' });
-      this.onEvent({ ws, key, ...rec });
+      if (rec.type === 'agent_end') return this.onEvent({ ws, key, ...meta, type: 'agent_end', willRetry: rec.willRetry });
+      if (rec.type === 'turn_end') return this.onEvent({ ws, key, ...meta, type: 'turn_end' });
+      this.onEvent({ ws, key, ...meta, ...rec });
     });
 
     try {
