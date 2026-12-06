@@ -17,7 +17,8 @@ up 的选项:
   --pi <path>       指定 pi 可执行文件
   -- <pi 参数>      原样交给 pi，例如 -- -r、-- --model deepseek/deepseek-v4-pro
 
-默认带 -c，接着这个 workspace 上一次的会话。会话是 pi 的数据，yam 不存。
+up 需要终端。默认带 -c，接着这个 workspace 上一次的会话。会话是 pi 的数据，yam 不存。
+在脚本 / CI 里跑要显式加 -- -p "..."（或 --mode json），否则直接报错退出。
 
 全局:
   --home <dir>   指定 yam home（默认 ~/.yam，可用 YAM_HOME）

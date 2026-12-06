@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, up, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, up, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, wantsNonInteractive, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -340,6 +340,15 @@ test('自动生成的 id 是 <role>-<6 位>，且避开看错的字符', () => {
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('认出 pi 的非交互参数', () => {
+  assert.equal(wantsNonInteractive(['-p', 'hi']), true);
+  assert.equal(wantsNonInteractive(['--print']), true);
+  assert.equal(wantsNonInteractive(['--mode', 'json']), true);
+  assert.equal(wantsNonInteractive(['--mode=json']), true);
+  assert.equal(wantsNonInteractive(['-r']), false);
+  assert.equal(wantsNonInteractive([]), false);
 });
 
 test('默认 home 在用户目录下', () => {

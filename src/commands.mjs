@@ -172,14 +172,24 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
-  let message = initText || null;
-
-  // 用最新的 role 重新渲染。role 没了就沿用旧 AGENTS.md；资源列表变了就必须重跑 init。
+  // 先校验，再动手写文件。role 没了就沿用旧 AGENTS.md；资源变了就必须重跑 init。
+  let profile = null;
   if (meta.roleFile && fs.existsSync(meta.roleFile)) {
-    const profile = loadProfile(meta.roleFile);
+    profile = loadProfile(meta.roleFile);
     if (!sameResources(profile.resources, meta.resources)) {
       throw new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
     }
+  } else {
+    console.error(`yam: 找不到 role 文件，直接用工作区里现有的 AGENTS.md（${meta.roleFile || '?'}）`);
+  }
+
+  // pi 在非 TTY 下会退回 print 模式，等于偷偷跑一轮模型；脚本里要显式说要。
+  if (!isInteractiveTerminal() && !wantsNonInteractive(piArgs)) {
+    throw new Error('不是交互终端。要在脚本里跑，用 `yam up <id> -- -p "<prompt>"`（或 --mode json）');
+  }
+
+  let message = initText || null;
+  if (profile) {
     for (const r of profile.resources) {
       const m = meta.resources.find((x) => x.id === r.id);
       r.resolved = m.resolved;
@@ -187,8 +197,6 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
     }
     writeAgents(profile, instance, wsDir);
     if (!message) message = profile.init || null;
-  } else {
-    console.error(`yam: 找不到 role 文件，直接用工作区里现有的 AGENTS.md（${meta.roleFile || '?'}）`);
   }
 
   const exe = piCmd || findExe('pi');
@@ -232,6 +240,15 @@ function winQuote(s) {
 }
 
 const SESSION_FLAGS = ['-c', '--continue', '-r', '--resume', '--session', '--session-id', '--fork'];
+const NON_INTERACTIVE_FLAGS = ['-p', '--print', '--mode'];
+
+export function isInteractiveTerminal() {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+export function wantsNonInteractive(piArgs = []) {
+  return piArgs.some((a) => NON_INTERACTIVE_FLAGS.includes(a) || a.startsWith('--mode='));
+}
 
 // 默认接上这个目录最近一次会话：任务只在对话里，不接就等于让它失忆。
 // 用户自己指定了会话（-r / --session …）或要新开（--new）时，不塞 -c。

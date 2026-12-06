@@ -81,7 +81,8 @@ yam rm <id>                            删 workspace
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
-- `up` 默认带 `-c`（接着这个目录最近一次会话）。`--new` 不接；`--` 之后的参数原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
+- `up` 需要在终端里跑。默认带 `-c`（接着这个目录最近一次会话）；`--new` 不接；`--` 之后的参数原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
+- 非交互环境（脚本、CI）里必须显式 `-- -p "..."` 或 `--mode json`，否则 yam 直接报错——不然 pi 会悄悄退回 print 模式，等于偷偷跑一轮模型。
 - `--home <dir>` 或 `YAM_HOME` 可以换 yam home，默认 `~/.yam`（跟用户走，不跟 cwd 走）。
 - `up` 的初始 message（`--init` 或 profile 里的 `init:`）会写成工作区里的 `.yam-init.md`，用 Pi 的 `@file` 传进去——中文、引号和 `%` 走 argv 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块。
 
