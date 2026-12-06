@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, up, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -434,12 +434,16 @@ test('init message 落成文件，argv 里只有 @file', () => {
       fs.readFileSync(path.join(root, '.yam-init.md'), 'utf8'),
       '读一遍 resources，注意 "引号" 和 %PATH%',
     );
+
+    // 下一次没 message，就别留着上次那份。
+    assert.deepEqual(prepareInitArg(root, ''), []);
+    assert.ok(!fs.existsSync(path.join(root, '.yam-init.md')));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('资源不存在时报错', () => {
+test('资源不存在时报错，且不留下空 workspace', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-miss-'));
   try {
     const home = path.join(root, '.yam');
@@ -450,7 +454,33 @@ test('资源不存在时报错', () => {
       `    root: ${path.join(root, 'missing')}`,
       '    when: 任何',
     ]);
-    assert.throws(() => init({ home, role: 'bad' }), /资源不存在/);
+    assert.throws(() => init({ home, role: 'bad', as: 'w1' }), /资源不存在/);
+    assert.ok(!fs.existsSync(path.join(home, 'workspaces', 'w1')), '报错前不该建目录');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('role 的资源变了，up 会拒绝并让人先 init', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-changed-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+
+    writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
+    init({ home, role: 'r', as: 'w1' });
+
+    writeRole(home, 'r', [
+      'resources:',
+      '  - id: proj',
+      `    root: ${repo}`,
+      '    when: 任何',
+      '  - id: extra',
+      `    root: ${root}`,
+      '    when: 任何',
+    ]);
+    assert.throws(() => up({ home, instance: 'w1' }), /先跑 `yam init r w1` 再 up/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

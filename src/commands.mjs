@@ -17,7 +17,6 @@ export function defaultHome() {
 export function paths(home) {
   const base = path.resolve(home);
   return {
-    home: base,
     roles: path.join(base, 'roles'),
     workspaces: path.join(base, 'workspaces'),
     workspace: (id) => path.join(base, 'workspaces', id),
@@ -31,6 +30,12 @@ export function init({ home, role, as, force }) {
 
   const profile = loadProfile(roleFile);
   const instance = as || generatedId(p, role);
+
+  // 先把资源确认一遍再建目录，否则半路报错会留下一个空 workspace。
+  for (const r of profile.resources) {
+    if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
+  }
+
   const wsDir = p.workspace(instance);
 
   const existed = fs.existsSync(wsDir);
@@ -43,8 +48,6 @@ export function init({ home, role, as, force }) {
 
   const rows = [];
   for (const r of profile.resources) {
-    if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
-
     // 只有显式写了 worktree: true 才动仓库结构；默认就地读，不替用户建分支。
     const top = repoTop(r.root);
     const atRepoRoot = top !== null && samePath(top, r.root);
@@ -139,7 +142,6 @@ export function list({ home }) {
       return {
         instance: d.name,
         role: meta ? meta.role : '(unknown)',
-        count: meta ? meta.resources.length : 0,
         workspace: path.join(p.workspaces, d.name),
       };
     });
@@ -168,20 +170,21 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
 
   let message = initText || null;
 
-  // 用最新的 role 重新渲染；profile 结构变了就跳过，提示先重跑 init。
+  // 用最新的 role 重新渲染。role 没了就沿用旧 AGENTS.md；资源列表变了就必须重跑 init。
   if (meta.roleFile && fs.existsSync(meta.roleFile)) {
     const profile = loadProfile(meta.roleFile);
-    if (sameIds(profile.resources, meta.resources)) {
-      for (const r of profile.resources) {
-        const m = meta.resources.find((x) => x.id === r.id);
-        r.resolved = m.resolved;
-        r.isWorktree = m.worktree;
-      }
-      writeAgents(profile, instance, wsDir);
-      if (!message) message = profile.init || null;
-    } else {
-      console.error('yam: role 的资源列表变了，先跑 `yam init` 再 up');
+    if (!sameIds(profile.resources, meta.resources)) {
+      throw new Error(`role 的资源列表变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
     }
+    for (const r of profile.resources) {
+      const m = meta.resources.find((x) => x.id === r.id);
+      r.resolved = m.resolved;
+      r.isWorktree = m.worktree;
+    }
+    writeAgents(profile, instance, wsDir);
+    if (!message) message = profile.init || null;
+  } else {
+    console.error(`yam: 找不到 role 文件，直接用工作区里现有的 AGENTS.md（${meta.roleFile || '?'}）`);
   }
 
   const exe = piCmd || findExe('pi');
@@ -248,8 +251,13 @@ function realpathOr(p) {
 // init message 不直接进 argv：中文、引号、%VAR% 在 Windows 的 cmd 里都容易被吃掉。
 // 落成文件，用 Pi 的 @file 语法交给它。
 export function prepareInitArg(wsDir, message) {
-  if (!message) return [];
-  fs.writeFileSync(path.join(wsDir, '.yam-init.md'), message, 'utf8');
+  const file = path.join(wsDir, '.yam-init.md');
+  if (!message) {
+    // 上一次 --init 留下的文件，这次没 message 就别留着误导人。
+    fs.rmSync(file, { force: true });
+    return [];
+  }
+  fs.writeFileSync(file, message, 'utf8');
   return ['@.yam-init.md'];
 }
 

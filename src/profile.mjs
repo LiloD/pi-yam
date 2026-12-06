@@ -30,7 +30,7 @@ export function normalizeProfile(raw, file) {
   const seen = new Set();
   const resources = raw.resources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  return { id, prompt: optStr(raw.prompt), init: optStr(raw.init), resources, file };
+  return { id, prompt: str(raw.prompt), init: str(raw.init), resources, file };
 }
 
 function normalizeResource(r, i, file, seen) {
@@ -67,7 +67,7 @@ function normalizeResource(r, i, file, seen) {
     readOnly,
     worktree,
     when,
-    about: optStr(r.about),
+    about: str(r.about),
     base: str(r.base) || 'HEAD',
     routing: normalizeRouting(r.routing, bad),
   };
@@ -95,9 +95,5 @@ function isPlain(v) {
 }
 
 function str(v) {
-  return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
-}
-
-function optStr(v) {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
 }
