@@ -715,12 +715,53 @@ function paintTimeline() {
   if (!box) return;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   const all = S.live ? [...S.messages, S.live] : S.messages;
-  box.innerHTML = all.map(renderMessage).join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
+  const ctx = toolContext(all);
+
+  // 连续的 toolResult 收成一组：既少了一层间距，也让"几个连续调用"看起来是一件事。
+  const parts = [];
+  let group = [];
+  const flush = () => {
+    if (group.length) {
+      parts.push(`<div class="toolgroup">${group.join('')}</div>`);
+      group = [];
+    }
+  };
+  for (const m of all) {
+    const html = renderMessage(m, ctx);
+    if (!html) continue;
+    if (m.role === 'toolResult') group.push(html);
+    else {
+      flush();
+      parts.push(html);
+    }
+  }
+  flush();
+
+  box.innerHTML = parts.join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
   if (!S.live) highlightAll(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-function renderMessage(m) {
+// toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
+// 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
+function toolContext(messages) {
+  const calls = new Map();
+  const answered = new Set();
+  for (const m of messages) {
+    if (m.role === 'assistant' && Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b.type !== 'toolCall' || !b.id) continue;
+        const arg = b.arguments ?? b.input ?? {};
+        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
+        calls.set(b.id, { name: b.name || 'tool', brief: String(brief).slice(0, 160) });
+      }
+    }
+    if (m.role === 'toolResult' && m.toolCallId) answered.add(m.toolCallId);
+  }
+  return { calls, answered };
+}
+
+function renderMessage(m, ctx = { calls: new Map(), answered: new Set() }) {
   if (!m || m.role === 'system') return '';
 
   if (m.role === 'user') {
@@ -729,9 +770,10 @@ function renderMessage(m) {
 
   if (m.role === 'toolResult') {
     const text = textOf(m.content).trim();
-    const first = text.split('\n')[0] || '';
+    const call = ctx.calls.get(m.toolCallId);
+    const label = call?.brief || text.split('\n')[0]?.slice(0, 120) || '';
     return `<details class="tool ${m.isError ? 'err' : ''}">
-      <summary><span class="name">${esc(m.toolName || 'tool')}</span>${m.isError ? ' · 失败' : ''}${first ? ` · ${esc(first.slice(0, 120))}` : ''}</summary>
+      <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
       <pre>${esc(text)}</pre>
     </details>`;
   }
@@ -745,8 +787,10 @@ function renderMessage(m) {
         return t.trim() ? `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>` : '';
       }
       if (b.type === 'toolCall') {
+        // 有结果的那种已经在结果行里显示了，别重复一行。
+        if (b.id && ctx.answered.has(b.id)) return '';
         const arg = b.arguments ?? b.input ?? {};
-        const brief = typeof arg === 'string' ? arg : arg.command || arg.path || '';
+        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
         const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
         return `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`;
       }
