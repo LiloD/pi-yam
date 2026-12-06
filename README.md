@@ -33,7 +33,8 @@ npm link
 
 `npm link` 之后就有 `yam` 命令（`npm i -g .` 也一样）。不装也行，把下面所有 `yam` 换成 `node ~/src/yam/bin/yam.mjs`。
 
-Windows 上如果 PowerShell 的执行策略挡住了 `npm`，用 `npm.cmd link`，或者在 cmd 里跑。
+- Windows：PowerShell 的执行策略挡住 `npm` 时用 `npm.cmd link`，或者换 cmd。
+- macOS：Homebrew 装的 Node 可能要在前面加 `sudo`，或者先 `npm config set prefix ~/.npm-global` 再 link。`yam` 是从 `PATH` 里找 `pi` 的，两个用同一个 Node 装最省事。
 
 ## 五分钟
 
@@ -78,6 +79,7 @@ yam init <role> [<id>] [--force]       建 workspace：目录 + worktree + AGENT
 yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace
+yam web [--port 7777] [--idle 30]      控制台：看/改 role、看 workspace、连 agent
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
@@ -160,7 +162,31 @@ for n in 42 43 44 45 46; do yam init my-dev issue-$n; done
 yam up issue-42
 ```
 
-这个 role 已经有别的 workspace 时，`init` 会提醒一句——免得你以为是在刷新旧的，其实又开了一个。
+这个 role 已经有别的 workspace 是正常情况——一个 role 本来就会同时开好几个。
+
+## 控制台（web）
+
+```bash
+yam web              # 起在 127.0.0.1:7777，自动开浏览器
+yam web --port 7780  # 端口被占用时换一个
+yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
+```
+
+只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。浏览器没自动打开就把终端里那行 URL 复制过去。
+
+第一次打开大概是空的：侧栏只有一个 `+`。先在「[五分钟](#五分钟)」那节写一个 role，再回网页里建 workspace；没有 role 时新建页会直接告诉你先去写一个。
+
+它管的是 **yam 的对象**：
+
+- **role**：左边 YAML、右边实时渲染，保存后立刻重渲染这个 role 下所有 workspace 的 AGENTS.md
+- **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，worktree 脏会拒
+- **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点一条只读查看，`+ 新会话` 开一条新的。绿点表示这条会话正连着 agent
+- **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 30 分钟自动回收
+- **文件**：右侧抽屉看渲染后的 AGENTS.md，以及只读文件浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——macOS 上是 `open`，Windows 上是 `explorer`
+
+`yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
+
+数据都在老地方：role 和 workspace 在 `~/.yam`，会话在 `~/.pi`。关掉 `yam web` 只会停掉它管着的 agent，不删任何文件；反过来，重启服务会把这些 agent 一起停掉。
 
 ## worktree
 
@@ -191,14 +217,17 @@ git worktree lock <ws>/<id>
 - 路径比较先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要对得上。
 - 渲染时把 `\` 统一成 `/`。
 - Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会在空格处断开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动。
+- 控制台的「用系统程序打开」按平台选命令：macOS `open`、Windows `explorer`、Linux `xdg-open`。页面本身不依赖构建和 CDN，离线也能用。
 
 ## 测试
 
 ```bash
-npm test        # 等价于 node --test test/run.mjs
+npm test        # node --test test/run.mjs test/web.mjs
 ```
 
-覆盖 YAML 解析、init（worktree / direct）、重复 init、多 workspace、ls / rm、worktree 脏检查、`up` 的参数拼装与资源变更检测、Windows shim 解析、报错路径。
+`test/run.mjs` 覆盖 YAML 解析、init（worktree / direct）、重复 init、多 workspace、ls / rm、worktree 脏检查、`up` 的参数拼装与资源变更检测、Windows shim 解析、报错路径。
+
+`test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界，以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
 
 ## 还没做
 

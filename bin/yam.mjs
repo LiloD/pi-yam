@@ -10,6 +10,8 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
   yam rm <id>                           删 workspace（worktree 有改动会拒绝）
+  yam web [--port 7777] [--idle 30] [--no-open]
+                                        起控制台：看/改 role、看 workspace、在里面跟 agent 说话
 
 up 的选项:
   --init "<text>"   这一次的初始 message，覆盖 profile 里的 init
@@ -26,7 +28,7 @@ up 需要终端。默认带 -c，接着这个 workspace 上一次的会话。会
 
 main(process.argv.slice(2));
 
-function main(argv) {
+async function main(argv) {
   const { values, positionals } = parseCli(argv);
   if (values.help) return process.stdout.write(USAGE);
 
@@ -46,7 +48,6 @@ function main(argv) {
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.kind}  ${row.state}  ${row.path}`);
         console.log('\nAGENTS.md 已生成');
-        if (r.hint) console.log(`\n提示: ${r.hint}`);
         return;
       }
 
@@ -86,6 +87,19 @@ function main(argv) {
         return;
       }
 
+      case 'web': {
+        // 懒加载：不用 web 的人不该为它付出启动代价，删掉 src/web 也不影响其余命令。
+        const { serve } = await import('../src/web/server.mjs');
+        await serve({
+          home,
+          port: values.port ? Number(values.port) : 7777,
+          idleMs: values.idle === undefined ? 30 * 60_000 : Number(values.idle) * 60_000,
+          open: !values['no-open'],
+          pi: values.pi,
+        });
+        return;
+      }
+
       default:
         throw new Error(`未知命令: ${cmd}\n\n${USAGE}`);
     }
@@ -105,6 +119,9 @@ function parseCli(argv) {
         init: { type: 'string' },
         pi: { type: 'string' },
         new: { type: 'boolean' },
+        port: { type: 'string', short: 'p' },
+        idle: { type: 'string' },
+        'no-open': { type: 'boolean' },
         force: { type: 'boolean', short: 'f' },
         help: { type: 'boolean', short: 'h' },
       },

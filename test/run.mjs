@@ -422,11 +422,9 @@ test('一个 role 可以起多个 workspace，各有自己的 worktree 和分支
       assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), `agent/${r.instance}`);
     }
 
-    // 不给 id 就自动起一个，猜不到也不撞车；已经有别的 workspace 就提示一句。
+    // 不给 id 就自动起一个，猜不到也不撞车。
     const c = init({ home, role: 'dev' });
     assert.match(c.instance, /^dev-[a-z0-9]{6}$/);
-    assert.match(c.hint, /issue-42/);
-    assert.match(c.hint, /这次是新建的/);
 
     const d = init({ home, role: 'dev' });
     assert.notEqual(d.instance, c.instance, '两次自动起的 id 不能一样');

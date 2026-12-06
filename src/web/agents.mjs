@@ -1,0 +1,240 @@
+// agent 是"某个会话的连接"，不是"某个 workspace 的常驻进程"。
+//
+// 所以这里按 (workspace, session) 记账：同一个 workspace 下可以同时有好几个 agent，
+// 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
+// 或发出第一条消息时才 spawn。
+import { PiRpc } from './pi-rpc.mjs';
+
+// 把流式增量叠进一条消息上（服务端和前端是同一套规则）。
+function applyDelta(agent, e) {
+  if (!e || !agent.live) return;
+  const idx = e.contentIndex || 0;
+  while (agent.live.content.length <= idx) agent.live.content.push({ type: 'text', text: '' });
+
+  if (e.type === 'text_delta' || e.type === 'thinking_delta') {
+    const kind = e.type === 'text_delta' ? 'text' : 'thinking';
+    let block = agent.live.content[idx];
+    if (!block || block.type !== kind) block = agent.live.content[idx] = { type: kind, text: '' };
+    block.text += e.delta || '';
+  } else if (e.type === 'toolcall_start') {
+    agent.live.content[idx] = { type: 'toolCall', id: e.id, name: e.toolName, arguments: {} };
+  }
+}
+
+export class AgentHub {
+  constructor({ pi, onEvent, idleMs = 30 * 60_000 }) {
+    this.pi = pi;
+    this.onEvent = onEvent;
+    this.idleMs = idleMs;
+    this.agents = new Map(); // key -> agent
+    this.starting = new Map();
+    this.sweeping = false;
+    if (idleMs > 0) {
+      // 长时间没人理的连接回收掉；下次要用时再 spawn，会话还在磁盘上。
+      const every = Math.max(1000, Math.min(60_000, Math.floor(idleMs / 4)));
+      this.timer = setInterval(() => this._sweep(), every);
+      this.timer.unref?.();
+    }
+  }
+
+  dispose() {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  listByWs(ws) {
+    return [...this.agents.values()].filter((a) => a.ws === ws);
+  }
+
+  findBySession(ws, file) {
+    if (!file) return null;
+    return this.listByWs(ws).find((a) => a.sessionFile === file) || null;
+  }
+
+  // 没指定会话时找"接最近会话"的那个 agent（kind=latest），不会误认成新开的 session。
+  findLatest(ws) {
+    return this.listByWs(ws).find((a) => a.kind === 'latest') || null;
+  }
+
+  findFor(ws, session) {
+    return session ? this.findBySession(ws, session) : this.findLatest(ws);
+  }
+
+  status(a) {
+    return {
+      key: a.key,
+      ws: a.ws,
+      running: true,
+      streaming: a.streaming,
+      sessionId: a.sessionId,
+      sessionFile: a.sessionFile,
+      messageCount: a.messageCount,
+      cost: a.cost,
+      model: a.model,
+      startedAt: a.startedAt,
+      live: Boolean(a.live),
+    };
+  }
+
+  wsAgents(ws) {
+    return this.listByWs(ws).map((a) => this.status(a));
+  }
+
+  async start({ ws, dir, session, fresh = false }) {
+    // 新会话每次都是一个新进程；其余情况按 (ws, session) 复用。
+    if (!fresh) {
+      const existing = this.findFor(ws, session);
+      if (existing) return this.snapshotOf(existing.key);
+    }
+
+    const kind = fresh ? 'new' : session ? 'session' : 'latest';
+    const key = fresh
+      ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+      : `${ws}::${session || 'latest'}`;
+    if (this.starting.has(key)) return this.starting.get(key);
+    const job = this._start({ key, ws, dir, session, kind, fresh }).finally(() => this.starting.delete(key));
+    this.starting.set(key, job);
+    return job;
+  }
+
+  async _start({ key, ws, dir, session, kind, fresh }) {
+    const args = ['--mode', 'rpc'];
+    if (session) args.push('--session', session);
+    else if (!fresh) args.push('-c'); // 不指定会话也不要求新开：接最近一次
+
+    const rpc = new PiRpc({ exe: this.pi, cwd: dir, args }).start();
+    const agent = {
+      key,
+      ws,
+      kind,
+      requested: session || null,
+      rpc,
+      streaming: false,
+      sessionId: null,
+      sessionFile: session || null,
+      messageCount: 0,
+      cost: 0,
+      model: null,
+      startedAt: Date.now(),
+      lastAt: Date.now(),
+      stopping: false,
+    };
+    this.agents.set(key, agent);
+
+    rpc.onExit((info) => {
+      if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
+      agent.live = null;
+      // 主动停（空闲回收、断开、reload）不是崩溃，别让用户看见红色的"退出了"。
+      this.onEvent({
+        ws,
+        key,
+        type: agent.stopping ? 'agent_stopped' : 'agent_exit',
+        code: info.code,
+        signal: info.signal,
+        startedAt: agent.startedAt,
+        error: info.error ? String(info.error.message || info.error) : null,
+        stderr: (info.stderr || '').slice(-2000),
+      });
+    });
+
+    rpc.onEvent((rec) => {
+      agent.lastAt = Date.now();
+
+      // 服务端自己也攒一份"正在写的这条消息"：客户端切走再切回来时，
+      // message_start 已经错过了，只有快照才能把它接上。
+      if (rec.type === 'message_start' && rec.message?.role === 'assistant') {
+        agent.live = { ...rec.message, content: [] };
+      } else if (rec.type === 'message_update') {
+        applyDelta(agent, rec.assistantMessageEvent);
+      } else if (rec.type === 'message_end' && rec.message?.role === 'assistant') {
+        agent.live = null;
+      }
+
+      // 事件带上 sessionFile / sessionId：前端据此判断"这是不是我正在看的那个会话"，
+      // 不等它的 detail 刷新也能接上。
+      const meta = { sessionFile: agent.sessionFile, sessionId: agent.sessionId, startedAt: agent.startedAt };
+      if (rec.type === 'agent_start') agent.streaming = true;
+      if (rec.type === 'agent_settled') agent.streaming = false;
+      if (rec.type === 'message_end' && rec.message?.role === 'assistant') {
+        agent.cost += rec.message.usage?.cost?.total || 0;
+        agent.messageCount += 1;
+      }
+      // system 消息是整段系统提示（含 AGENTS.md），UI 不渲染。
+      if ((rec.type === 'message_start' || rec.type === 'message_end') && rec.message?.role === 'system') return;
+      if (rec.type === 'agent_end') return this.onEvent({ ws, key, ...meta, type: 'agent_end', willRetry: rec.willRetry });
+      if (rec.type === 'turn_end') return this.onEvent({ ws, key, ...meta, type: 'turn_end' });
+      this.onEvent({ ws, key, ...meta, ...rec });
+    });
+
+    try {
+      const state = await rpc.request('get_state');
+      if (!state.success) throw new Error(state.error || 'get_state 失败');
+      agent.sessionId = state.data.sessionId;
+      agent.sessionFile = state.data.sessionFile || agent.sessionFile;
+      agent.messageCount = state.data.messageCount || 0;
+      agent.model = state.data.model ? `${state.data.model.provider}/${state.data.model.id}` : null;
+      return this.snapshotOf(key);
+    } catch (err) {
+      agent.stopping = true;
+      this.agents.delete(key);
+      await rpc.stop().catch(() => {});
+      throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
+    }
+  }
+
+  async snapshotOf(key) {
+    const a = this.agents.get(key);
+    if (!a) return null;
+    const msgs = await a.rpc.request('get_messages').catch(() => null);
+    return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [], live: a.live || null };
+  }
+
+  async prompt(key, message) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    a.lastAt = Date.now();
+    const res = await a.rpc.request('prompt', { message });
+    if (!res.success) throw new Error(res.error || 'prompt 失败');
+    return res.data;
+  }
+
+  async abort(key) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    a.lastAt = Date.now();
+    const res = await a.rpc.request('abort');
+    if (!res.success) throw new Error(res.error || 'abort 失败');
+    return res.data;
+  }
+
+  async stop(key) {
+    const a = this.agents.get(key);
+    if (!a) return { stopped: false };
+    a.stopping = true;
+    this.agents.delete(key);
+    await a.rpc.stop();
+    return { stopped: true };
+  }
+
+  async stopWs(ws) {
+    for (const a of this.listByWs(ws)) await this.stop(a.key);
+  }
+
+  async stopAll() {
+    for (const key of [...this.agents.keys()]) await this.stop(key);
+  }
+
+  async _sweep() {
+    if (this.sweeping || !this.idleMs) return;
+    this.sweeping = true;
+    try {
+      const now = Date.now();
+      for (const [key, a] of [...this.agents]) {
+        if (a.streaming || now - a.lastAt < this.idleMs) continue;
+        await this.stop(key);
+        this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
+      }
+    } finally {
+      this.sweeping = false;
+    }
+  }
+}
