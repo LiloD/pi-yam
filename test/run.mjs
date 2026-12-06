@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { parseYaml } from '../src/yaml.mjs';
+import { init, list, remove } from '../src/commands.mjs';
+
+const git = (args, cwd) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+function makeRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(['init', '-q'], dir);
+  fs.writeFileSync(path.join(dir, 'README.md'), '# repo\n', 'utf8');
+  git(['add', '.'], dir);
+  git(['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], dir);
+}
+
+function writeRole(home, name, lines) {
+  const dir = path.join(home, 'roles', name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'profile.yaml'), lines.join('\n') + '\n', 'utf8');
+}
+
+test('yaml 子集：块字面量、行内数组、序列映射', () => {
+  const doc = parseYaml(
+    [
+      '# 注释',
+      'id: demo',
+      'prompt: |',
+      '  第一行',
+      '  第二行',
+      '',
+      '  空行之后',
+      'resources:',
+      '  - id: repoA',
+      '    root: /tmp/repoA',
+      '    read_only: false',
+      '    when: 改 API',
+      '    routing:',
+      '      - when: 加接口',
+      '        read: [docs/api.md, src/routes/]',
+      'tags: [a, b]',
+    ].join('\n'),
+  );
+
+  assert.equal(doc.id, 'demo');
+  assert.equal(doc.prompt, '第一行\n第二行\n\n空行之后\n');
+  assert.equal(doc.resources[0].root, '/tmp/repoA');
+  assert.equal(doc.resources[0].read_only, false);
+  assert.deepEqual(doc.resources[0].routing[0].read, ['docs/api.md', 'src/routes/']);
+  assert.deepEqual(doc.tags, ['a', 'b']);
+});
+
+test('实例生命周期：init / 幂等 / ls / rm', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-test-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repoA = path.join(root, 'repos', 'projA');
+    const docs = path.join(root, 'repos', 'docs');
+    makeRepo(repoA);
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(path.join(docs, 'api.md'), '# api\n', 'utf8');
+
+    writeRole(home, 'backend-dev', [
+      'id: backend-dev',
+      'prompt: |',
+      '  你负责 repoA。',
+      'init: |',
+      '  读一遍 resources。',
+      'resources:',
+      '  - id: repoA',
+      `    root: ${repoA}`,
+      '    when: 改 API',
+      '    routing:',
+      '      - when: 加接口',
+      '        read: [docs/api.md]',
+      '  - id: docs',
+      `    root: ${docs}`,
+      '    read_only: true',
+      '    when: 确认对外语义',
+    ]);
+
+    const r1 = init({ home, role: 'backend-dev' });
+    assert.equal(r1.created, true);
+    assert.equal(r1.rows.find((x) => x.id === 'repoA').kind, 'worktree');
+    assert.equal(r1.rows.find((x) => x.id === 'docs').kind, 'direct');
+
+    const ws = path.join(home, 'workspaces', 'backend-dev');
+    const md = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
+    assert.match(md, /### repoA/);
+    assert.match(md, /### repoA（仅在改 API时读）/);
+    assert.match(md, /只在确认对外语义时读|仅在确认对外语义时读/);
+    assert.match(md, /不是当前工作目录/);
+    assert.match(md, /分支 `agent\/backend-dev`/);
+    assert.match(md, /— direct，只读/);
+    assert.match(md, /动手前先读资源目录/);
+    assert.doesNotMatch(md, /^- 动手前：/m);
+    assert.ok(fs.existsSync(path.join(ws, 'repoA')), 'worktree 应存在');
+    assert.ok(!fs.existsSync(path.join(ws, 'docs')), 'direct 不落目录');
+    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], path.join(ws, 'repoA')), 'agent/backend-dev');
+    assert.match(git(['worktree', 'list'], repoA), /agent\/backend-dev/);
+
+    const r2 = init({ home, role: 'backend-dev' });
+    assert.equal(r2.created, false);
+    assert.equal(r2.rows.find((x) => x.id === 'repoA').state, 'exists');
+
+    assert.deepEqual(
+      list({ home }).map((x) => x.instance),
+      ['backend-dev'],
+    );
+
+    fs.writeFileSync(path.join(ws, 'repoA', 'dirty.txt'), 'x', 'utf8');
+    assert.throws(() => remove({ home, instance: 'backend-dev' }), /未提交改动/);
+    fs.rmSync(path.join(ws, 'repoA', 'dirty.txt'));
+
+    remove({ home, instance: 'backend-dev' });
+    assert.ok(!fs.existsSync(ws));
+    assert.doesNotMatch(git(['worktree', 'list'], repoA), /workspaces/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('git 仓库的子目录按 direct 处理并给出警告', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-sub-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+    const sub = path.join(repo, 'packages');
+    fs.mkdirSync(sub, { recursive: true });
+
+    writeRole(home, 'sub', [
+      'id: sub',
+      'resources:',
+      '  - id: pkg',
+      `    root: ${sub}`,
+      '    when: 改包',
+    ]);
+
+    const r = init({ home, role: 'sub' });
+    const row = r.rows.find((x) => x.id === 'pkg');
+    assert.equal(row.kind, 'direct');
+    assert.match(row.warn, /子目录/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('只读的 git 资源同样用 worktree', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ro-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'docs-repo');
+    makeRepo(repo);
+
+    writeRole(home, 'ro', [
+      'id: ro',
+      'resources:',
+      '  - id: docs',
+      `    root: ${repo}`,
+      '    read_only: true',
+      '    when: 查文档',
+    ]);
+
+    const r = init({ home, role: 'ro' });
+    const row = r.rows.find((x) => x.id === 'docs');
+    assert.equal(row.kind, 'worktree');
+    assert.ok(fs.existsSync(row.path));
+    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], row.path), 'agent/ro');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('资源不存在时报错', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-miss-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'bad', [
+      'id: bad',
+      'resources:',
+      '  - id: nope',
+      `    root: ${path.join(root, 'missing')}`,
+      '    when: 任何',
+    ]);
+    assert.throws(() => init({ home, role: 'bad' }), /资源不存在/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

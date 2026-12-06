@@ -1,0 +1,114 @@
+# yam
+
+Pi 之上的角色与资源层。只做三件事：读 role、建实例、渲染 `AGENTS.md`，然后把终端交给 `pi`。
+
+```
+.yam/
+├── roles/<role>/profile.yaml
+└── workspaces/<id>/
+    ├── AGENTS.md        # 生成，每次 init/up 重写
+    ├── .yam.json        # 实例元数据（role、资源解析结果）
+    └── <resource>/      # git 资源的 worktree
+```
+
+## 跑起来
+
+```bash
+node bin/yam.mjs init <role> [--as <id>] [--force]
+node bin/yam.mjs up <id> [--init "<text>"]
+node bin/yam.mjs ls
+node bin/yam.mjs rm <id>
+```
+
+`--home` 指定 `.yam` 目录，默认 `./.yam`，也可用 `YAM_HOME`。
+
+`init` 只碰文件系统，不花 token；`up` 才会起 `pi`。要求 Node >= 22。
+
+## role 文件
+
+放到 `.yam/roles/<role>/profile.yaml`。完整示例见 `examples/roles/demo/profile.yaml`。
+
+```yaml
+id: backend-dev
+
+prompt: |
+  你负责 repoA 的后端服务。
+
+init: |
+  读一遍 resources，回答：入口在哪、怎么跑测试、哪里有坑。
+
+resources:
+  - id: repoA
+    root: ~/repos/projA          # 支持 ~，必须是绝对路径
+    read_only: false
+    when: 改 API、数据层、部署脚本   # 触发条件，必填
+    about: 后端服务仓库。
+    routing:
+      - when: 改 API / 加接口
+        read: [docs/api.md, src/routes/]
+```
+
+## worktree
+
+资源是 **git 仓库的根目录**时自动建 worktree：
+
+```
+git worktree add <ws>/<id> -b agent/<instance> HEAD
+git worktree lock <ws>/<id>
+```
+
+- 不是 git 仓库 → 直接用原目录（`direct`）。
+- 只读资源不例外：`read_only: true` 的 git 仓库同样建 worktree，改动落在分支上，原仓库不受影响。
+- 只是仓库的子目录 → 也按 `direct`，并在 `init` 时警告（否则会建出整个仓库的 worktree）。
+- `rm` 时先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。
+
+## 渲染
+
+和 Pi 的 docs section 同构：标题挂触发条件，下面一组**扁平列表**，每项是一句人话，不嵌套、不写字段标签。
+
+```markdown
+### repoA（仅在改 API、数据层、部署脚本时读）
+- 后端服务仓库；不要在里面写文档。
+- `D:/.../repoA` — worktree，分支 `agent/backend-dev`，可写。
+- 改 API / 加接口：`docs/api.md`、`src/routes/`；改数据层：`docs/schema.md`、`src/db/`。
+- 这里的相对路径都相对上面这个目录，不是当前工作目录。
+```
+
+- 顺序固定：说明 → 路径/形态 → 路由 → 解析规则。
+- 路由压成一句，`<场景>：<路径>` 用 `；` 连接。
+- 单个文件的资源，最后一项换成「这是一个文件，直接用上面的路径打开」。
+- 通用要求（先读 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不放进列表。
+- 工作区路径不写：Pi 的 cwd 就是它。
+
+## YAML 子集
+
+没有依赖，内置一个只够 profile 用的解析器（`src/yaml.mjs`）。支持：
+
+- 映射、序列、`- key: value` 形式的映射项
+- 块字面量 `|`
+- 行内数组 `[a, b]`
+- 单/双引号字符串
+- 整行注释
+
+不支持行内注释、折叠块 `>`、锚点、多文档。遇到不支持的写法会直接报错并给出行号。
+
+## 跨平台
+
+- 只用 `node:path` 和 `execFile` 调 git，路径经参数传递、不过 shell，带空格也安全。
+- 路径比较会先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要能对上。
+- 渲染时把 `\` 统一成 `/`。
+- 要求 git >= 2.5（worktree）。
+
+## 测试
+
+```bash
+node --test test/run.mjs
+```
+
+覆盖：YAML 解析、init（自动 worktree / direct）、重复 init、ls、rm 的脏检查与清理、子目录资源降级、资源缺失报错。
+
+## 未做
+
+- `up` 只做了启动封装（找不到 `pi` 会报错），没有端到端验证。
+- 没有 memory / briefing / artifacts / sessions。
+- `runtime` 配置不落地，全部用 Pi 自己的默认。

@@ -1,0 +1,203 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { loadProfile } from './profile.mjs';
+import { renderAgentsMd } from './render.mjs';
+import { addWorktree, removeWorktree, repoTop, isDirty } from './git.mjs';
+
+export const META = '.yam.json';
+
+export function paths(home) {
+  const base = path.resolve(home);
+  return {
+    home: base,
+    roles: path.join(base, 'roles'),
+    workspaces: path.join(base, 'workspaces'),
+    workspace: (id) => path.join(base, 'workspaces', id),
+  };
+}
+
+export function init({ home, role, as, force }) {
+  const p = paths(home);
+  const roleFile = path.join(p.roles, role, 'profile.yaml');
+  if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
+
+  const profile = loadProfile(roleFile);
+  const instance = as || profile.id;
+  const wsDir = p.workspace(instance);
+
+  const existed = fs.existsSync(wsDir);
+  if (existed && !force) {
+    const hasMeta = fs.existsSync(path.join(wsDir, META));
+    const foreign = fs.readdirSync(wsDir).some((n) => n !== META);
+    if (!hasMeta && foreign) throw new Error(`目录已存在且不是 yam 实例: ${wsDir}\n确认要覆盖请加 --force`);
+  }
+  fs.mkdirSync(wsDir, { recursive: true });
+
+  const rows = [];
+  for (const r of profile.resources) {
+    if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
+
+    // 规则：资源是 git 仓库的根目录就自动用 worktree，否则 direct。
+    const top = repoTop(r.root);
+    const atRepoRoot = top !== null && samePath(top, r.root);
+
+    if (top !== null && !atRepoRoot) {
+      r.resolved = r.root;
+      r.worktree = false;
+      rows.push({ id: r.id, kind: 'direct', state: 'direct', path: r.root, warn: '是 git 仓库的子目录，按 direct 处理' });
+    } else if (atRepoRoot) {
+      const target = path.join(wsDir, r.id);
+      let state;
+      if (fs.existsSync(target)) {
+        if (!samePath(repoTop(target) || '', target)) throw new Error(`目标目录已存在但不是 worktree: ${target}`);
+        state = 'exists';
+      } else {
+        addWorktree(r.root, target, `agent/${instance}`, r.base);
+        state = 'created';
+      }
+      rows.push({ id: r.id, kind: 'worktree', state, path: target });
+      r.resolved = target;
+      r.worktree = true;
+    } else {
+      rows.push({ id: r.id, kind: 'direct', state: 'direct', path: r.root });
+      r.resolved = r.root;
+      r.worktree = false;
+    }
+  }
+
+  writeAgents(profile, instance, wsDir);
+  writeMeta(wsDir, {
+    instance,
+    role,
+    roleFile,
+    resources: profile.resources.map((r) => ({
+      id: r.id,
+      root: r.root,
+      resolved: r.resolved,
+      worktree: r.worktree,
+    })),
+  });
+
+  return { instance, workspace: wsDir, created: !existed, rows };
+}
+
+export function list({ home }) {
+  const p = paths(home);
+  if (!fs.existsSync(p.workspaces)) return [];
+  return fs
+    .readdirSync(p.workspaces, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const meta = readJson(path.join(p.workspaces, d.name, META));
+      return { instance: d.name, role: meta ? meta.role : '(unknown)', count: meta ? meta.resources.length : 0 };
+    });
+}
+
+export function remove({ home, instance }) {
+  const wsDir = paths(home).workspace(instance);
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
+
+  for (const r of meta.resources) {
+    if (!r.worktree || !fs.existsSync(r.resolved)) continue;
+    if (isDirty(r.resolved)) throw new Error(`worktree 有未提交改动，先处理再删:\n  ${r.resolved}`);
+    removeWorktree(r.root, r.resolved);
+  }
+  fs.rmSync(wsDir, { recursive: true, force: true });
+  return { instance, workspace: wsDir };
+}
+
+export function up({ home, instance, init: initText, pi: piCmd }) {
+  const wsDir = paths(home).workspace(instance);
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
+
+  let message = initText || null;
+
+  // 用最新的 role 重新渲染；profile 结构变了就跳过，提示先重跑 init。
+  if (meta.roleFile && fs.existsSync(meta.roleFile)) {
+    const profile = loadProfile(meta.roleFile);
+    if (sameIds(profile.resources, meta.resources)) {
+      for (const r of profile.resources) {
+        const m = meta.resources.find((x) => x.id === r.id);
+        r.resolved = m.resolved;
+        r.worktree = m.worktree;
+      }
+      writeAgents(profile, instance, wsDir);
+      if (!message) message = profile.init || null;
+    } else {
+      console.error('yam: role 的资源列表变了，先跑 `yam init` 再 up');
+    }
+  }
+
+  const exe = piCmd || findExe('pi');
+  if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
+
+  const args = message ? [message] : [];
+  const isCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
+  return isCmd
+    ? spawn(process.env.ComSpec || 'cmd.exe', ['/c', exe, ...args], { cwd: wsDir, stdio: 'inherit' })
+    : spawn(exe, args, { cwd: wsDir, stdio: 'inherit' });
+}
+
+function writeAgents(profile, instance, wsDir) {
+  const md = renderAgentsMd({
+    role: profile.id,
+    instance,
+    prompt: profile.prompt,
+    resources: profile.resources,
+  });
+  fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), md, 'utf8');
+}
+
+function writeMeta(wsDir, data) {
+  fs.writeFileSync(
+    path.join(wsDir, META),
+    JSON.stringify({ ...data, createdAt: new Date().toISOString() }, null, 2) + '\n',
+    'utf8',
+  );
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function sameIds(a, b) {
+  if (a.length !== b.length) return false;
+  const ids = new Set(b.map((x) => x.id));
+  return a.every((x) => ids.has(x.id));
+}
+
+export function samePath(a, b) {
+  // 必须比 realpath：Windows 的临时目录可能是 8.3 短名（ZHIZHU~1），
+  // 而 git 返回的是长名，直接比字符串会假阴性。
+  const norm = (p) => {
+    let real;
+    try {
+      real = fs.realpathSync.native(p);
+    } catch {
+      real = path.resolve(p);
+    }
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
+}
+
+function findExe(name) {
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+  try {
+    const out = execFileSync(finder, [name], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    }).trim();
+    return out.split(/\r?\n/)[0].trim() || null;
+  } catch {
+    return null;
+  }
+}
