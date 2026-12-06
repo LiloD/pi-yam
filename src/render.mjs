@@ -11,7 +11,7 @@ export function renderAgentsMd({ role, instance, prompt, resources }) {
   const out = [`<!-- yam · role: ${role} · instance: ${instance} -->`, ''];
 
   out.push(prompt || defaultPrompt(resources), '');
-  for (const r of resources) out.push(...renderResource(r, instance));
+  for (const r of resources) out.push(...renderResource(r));
   out.push(RULES, '');
 
   return out.join('\n');
@@ -24,7 +24,7 @@ function defaultPrompt(resources) {
   return `你是这些资源的开发者：${names.join('、')}。动手前先确认这次改动属于哪一个。`;
 }
 
-function renderResource(r, instance) {
+function renderResource(r) {
   const out = [];
 
   // 触发条件挂标题上，不单独占一段。
@@ -33,8 +33,12 @@ function renderResource(r, instance) {
   const items = [];
   if (r.about) items.push(period(r.about));
 
-  const mode = r.worktree ? `worktree，分支 \`agent/${instance}\`` : 'direct';
-  items.push(`\`${posix(r.resolved)}\` — ${mode}，${r.readOnly ? '只读' : '可写'}。`);
+  const ro = r.readOnly ? '（只读，不要修改）' : '';
+  items.push(
+    isFile(r.resolved)
+      ? `文件：\`${posix(r.resolved)}\`${ro}`
+      : `项目根目录：\`${posix(r.resolved)}\`${ro}`,
+  );
 
   if (r.routing.length > 0) {
     const parts = r.routing.map((e) => `${e.when}：${e.read.map((p) => `\`${p}\``).join('、')}`);
@@ -42,9 +46,7 @@ function renderResource(r, instance) {
   }
 
   items.push(
-    isFile(r.resolved)
-      ? '这是一个文件，直接用上面的路径打开。'
-      : '这里的相对路径都相对上面这个目录，不是当前工作目录。',
+    isFile(r.resolved) ? '这是一个文件，直接用上面的路径打开。' : '这里的相对路径都相对上面这个目录，不是当前工作目录。',
   );
 
   for (const item of items) out.push(`- ${item}`);

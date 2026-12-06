@@ -95,8 +95,8 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.match(md, /### repoA（仅在改 API时读）/);
     assert.match(md, /只在确认对外语义时读|仅在确认对外语义时读/);
     assert.match(md, /不是当前工作目录/);
-    assert.match(md, /分支 `agent\/backend-dev`/);
-    assert.match(md, /— direct，只读/);
+    assert.match(md, /项目根目录：/);
+    assert.match(md, /只读，不要修改/);
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
     assert.ok(fs.existsSync(path.join(ws, 'repoA')), 'worktree 应存在');
