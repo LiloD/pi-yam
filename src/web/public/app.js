@@ -128,18 +128,15 @@ function init() {
   setInterval(tickLive, 1_000);
 }
 
-// 跑着的那一轮，每秒只改两个秒数，不动 DOM 结构。
+// 跑着的那一轮，每秒只改底部那行用时，不动 DOM 结构。
 function tickLive() {
   if (!S.streaming) return;
   const el = document.getElementById('live-summary');
   if (!el) return;
   const start = Number(el.dataset.start || 0);
-  const actStart = Number(el.dataset.actStart || 0);
-  const now = Date.now();
-  const act = document.getElementById('live-act-time');
+  if (!start) return;
   const total = document.getElementById('live-total');
-  if (act && actStart) act.textContent = `${Math.max(0, Math.round((now - actStart) / 1000))}s`;
-  if (total && start) total.textContent = `总用时 ${Math.max(0, Math.round((now - start) / 1000))}s`;
+  if (total) total.textContent = `运行中，用时 ${formatDuration(Math.max(0, Math.round((Date.now() - start) / 1000)))}`;
 }
 
 function build() {
@@ -880,8 +877,7 @@ function buildTurns(messages, live) {
   let userAt = 0;
   const flushTurn = () => {
     if (!turn) return;
-    const who = turn.who ? '<div class="who">assistant</div>' : '';
-    out.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts, turn)}</div>`);
+    out.push(`<div class="msg assistant turn">${renderTurn(turn.parts, turn)}</div>`);
     turn = null;
   };
   for (const m of all) {
@@ -892,32 +888,36 @@ function buildTurns(messages, live) {
       out.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
       continue;
     }
-    if (!turn) turn = { parts: [], who: false, start: userAt || m.timestamp || Date.now(), end: 0, running: false };
+    if (!turn) turn = { parts: [], start: userAt || m.timestamp || Date.now(), end: 0, running: false };
     const at = (m.timestamp || 0) + (m.durationMs || 0);
     if (at > turn.end) turn.end = at;
     if (m.role === 'assistant') {
-      turn.who = true;
       if (m === live) turn.running = true;
       turn.parts.push(...assistantParts(m, ctx, m === live));
     } else {
       // 工具开始的时间 ≈ 结果时间 - 执行耗时
       const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
-      turn.parts.push({ kind: 'action', sub: 'tool', label: toolLabel(m, ctx), at, html: renderToolResult(m, ctx) });
+      const call = ctx.calls.get(m.toolCallId);
+      const name = m.toolName || call?.name || 'tool';
+      const brief = call?.brief || '';
+      turn.parts.push({
+        kind: 'action',
+        sub: 'tool',
+        name,
+        brief,
+        label: brief ? `${name} ${brief}` : name,
+        at,
+        html: renderToolResult(m, ctx),
+      });
     }
   }
   flushTurn();
   return out;
 }
 
-function toolLabel(m, ctx) {
-  const call = ctx.calls.get(m.toolCallId);
-  const name = m.toolName || call?.name || 'tool';
-  return call?.brief ? `${name} ${call.brief}` : name;
-}
-
 // 一轮里的 action 收成一个 <details>：
-//   跑着 → 当前动作 + 它自己的用时 / 总用时
-//   跑完 → 已完成 · 总用时 N 秒
+//   跑着 → 当前动作 / 一道细线 / 运行中，用时 X
+//   跑完 → 已完成，用时 X
 function renderTurn(parts, turn = {}) {
   const out = [];
   let actions = [];
@@ -944,26 +944,45 @@ function renderTurn(parts, turn = {}) {
 function summaryHtml(turn, last) {
   const start = turn.start || 0;
   const mark = '<span class="mark"></span>';
-  const secs = (from) => (from ? Math.max(0, Math.round((Date.now() - from) / 1000)) : 0);
+  const now = Date.now();
+  const elapsed = (from) => (from ? Math.max(0, Math.round((now - from) / 1000)) : 0);
 
   if (turn.running) {
-    // 动作切换时从"现在"重新计时；消息时间戳只能给出消息开始的时间，对工具调用不准确。
+    // 动作切换时从"现在"重新计时（消息时间戳只能给出消息开始时间，对工具调用不准）。
     const key = last?.label || 'action';
     if (S.liveActionKey !== key) {
       S.liveActionKey = key;
-      S.liveActionAt = Date.now();
+      S.liveActionAt = now;
     }
-    const actStart = S.liveActionAt || last?.at || start;
-    const label = last?.sub === 'think' ? '思考中' : last?.label || '动作';
-    return `<summary id="live-summary" data-start="${start}" data-act-start="${actStart}" data-label="${esc(label)}">
-      <span class="sum-row">${mark}<span class="sum-act">${esc(label)}</span><span class="sum-t" id="live-act-time">${secs(actStart)}s</span></span>
-      <span class="sum-total" id="live-total">总用时 ${secs(start)}s</span>
+    const label = actionLabel(last);
+    return `<summary id="live-summary" data-start="${start}" data-label="${esc(label)}">
+      <span class="sum-row">${mark}<span class="sum-act">${esc(label)}</span></span>
+      <span class="sum-rule"></span>
+      <span class="sum-total" id="live-total">运行中，用时 ${formatDuration(elapsed(start))}</span>
     </summary>`;
   }
 
   const end = turn.end || start;
   const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
-  return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成</span><span class="sum-t">总用时 ${total} 秒</span></span></summary>`;
+  return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
+}
+
+// "正在运行命令 · Delete local branch…" 这种，比单纯一个工具名好读。
+function actionLabel(a) {
+  if (!a) return '准备中';
+  if (a.sub === 'think') return '思考中';
+  const name = a.name || 'tool';
+  const brief = a.brief || '';
+  if (name === 'bash' || name === 'powershell') return brief ? `正在运行命令 · ${brief}` : '正在运行命令';
+  return brief ? `正在使用 ${name} · ${brief}` : `正在使用 ${name}`;
+}
+
+function formatDuration(sec) {
+  if (!sec) return '0 秒';
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m} 分 ${s} 秒` : `${m} 分`;
 }
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
@@ -1029,6 +1048,8 @@ function assistantParts(m, ctx, live = false) {
       out.push({
         kind: 'action',
         sub: 'tool',
+        name: b.name || 'tool',
+        brief: String(brief).slice(0, 120),
         label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
         at: m.timestamp || Date.now(),
         html: `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
