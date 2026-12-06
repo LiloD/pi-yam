@@ -230,15 +230,39 @@ details.actions > summary {
   color: var(--dim);
   font-family: var(--mono);
   font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 details.actions > summary::-webkit-details-marker {
   display: none;
 }
-details.actions > summary::before {
-  content: '▸ ';
+.sum-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
 }
-details.actions[open] > summary::before {
-  content: '▾ ';
+.sum-row .mark::before {
+  content: '▸';
+}
+details.actions[open] .sum-row .mark::before {
+  content: '▾';
+}
+.sum-act {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sum-t {
+  margin-left: auto;
+  flex: none;
+  color: var(--dim);
+}
+.sum-total {
+  color: var(--dim);
+  font-size: 11.5px;
+  padding-left: 15px;
 }
 .actions-body {
   display: flex;
