@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
 import { renderAgentsMd } from './render.mjs';
@@ -29,7 +30,7 @@ export function init({ home, role, as, force }) {
   if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
 
   const profile = loadProfile(roleFile);
-  const instance = as || profile.id;
+  const instance = as || generatedId(p, role);
   const wsDir = p.workspace(instance);
 
   const existed = fs.existsSync(wsDir);
@@ -96,9 +97,23 @@ export function init({ home, role, as, force }) {
     workspace: wsDir,
     created: !existed,
     rows,
-    // 没给 id 却已经有好几个实例，多半是想再开一个而不是刷新旧的。
-    hint: as ? null : siblingsHint(p, role, instance),
+    // 这个 role 已经有别的 workspace 了：提醒一句，别以为是在刷新旧的。
+    hint: existed ? null : siblingsHint(p, role, instance),
   };
+}
+
+// 不给 id 时不拿 role 名当 id：一个 role 会并行开好几个，名字得能区分。
+// 去掉 i l o 0 1，剩下 31 个字符，6 位差不多 9 亿种。
+const ID_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+export function generatedId(p, role) {
+  for (let i = 0; i < 20; i++) {
+    let suffix = '';
+    for (let n = 0; n < 6; n++) suffix += ID_ALPHABET[crypto.randomInt(ID_ALPHABET.length)];
+    const id = `${role}-${suffix}`;
+    if (!fs.existsSync(p.workspace(id))) return id;
+  }
+  throw new Error('连着 20 次都撞到已有的 id，先看看 workspaces 目录');
 }
 
 function siblingsHint(p, role, self) {
@@ -110,7 +125,7 @@ function siblingsHint(p, role, self) {
     .filter((x) => x.meta && x.meta.role === role)
     .map((x) => x.name);
   if (others.length === 0) return null;
-  return `role "${role}" 还有别的实例：${others.join('、')}。要再开一个，用 \`yam init ${role} <id>\``;
+  return `role "${role}" 已有别的 workspace：${others.join('、')}；这次是新建的（想接着用旧的，yam up <id>）`;
 }
 
 export function list({ home }) {

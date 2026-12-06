@@ -6,7 +6,7 @@ import { init, list, remove, up, defaultHome } from '../src/commands.mjs';
 const USAGE = `yam — Pi 之上的角色与资源层
 
 用法:
-  yam init <role> [<id>] [--force]      按 role 建一个 workspace（目录 + worktree + AGENTS.md）
+  yam init <role> [<id>] [--force]      按 role 建一个 workspace；不给 id 就起一个 <role>-xxxxxx
   yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
   yam rm <id>                           删 workspace（worktree 有改动会拒绝）
@@ -40,7 +40,7 @@ function main(argv) {
       case 'init': {
         if (!arg) throw new Error('用法: yam init <role> [<id>]');
         if (rest.length > 1) throw new Error(`多余的参数: ${rest.slice(1).join(' ')}`);
-        const r = init({ home, role: arg, as: values.as ?? rest[0], force: values.force });
+        const r = init({ home, role: arg, as: rest[0], force: values.force });
         console.log(`${r.instance}  ${r.created ? '(new)' : '(refresh)'}`);
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.kind}  ${row.state}  ${row.path}`);
@@ -101,7 +101,6 @@ function parseCli(argv) {
       allowPositionals: true,
       options: {
         home: { type: 'string', short: 'H' },
-        as: { type: 'string' },
         init: { type: 'string' },
         pi: { type: 'string' },
         new: { type: 'boolean' },

@@ -51,7 +51,7 @@ for n in 42 43 44 45 46; do node bin/yam.mjs init a-developer issue-$n; done
 node bin/yam.mjs up issue-42
 ```
 
-`ls` 显示 id、role 和路径；`init` 不给 id 时沿用 role 名，如果这个 role 已经有别的 workspace，会提示你大概是忘了写 id。
+`init` 不给 id 时会自动起一个 `<role>-<6 位>`，比如 `dev-7k2m4q`；字母表去掉了 `i l o 0 1`，不容易看错。`ls` 显示 id、role 和路径。这个 role 已经有别的 workspace 时，`init` 会提醒一句——免得你以为是在刷新旧的，其实是又开了一个。
 
 ## role 文件
 

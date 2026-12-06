@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareInitArg, buildPiArgs, resolveShimEntry, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -90,7 +90,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
       '    when: 确认对外语义',
     ]);
 
-    const r1 = init({ home, role: 'backend-dev' });
+    const r1 = init({ home, role: 'backend-dev', as: 'backend-dev' });
     assert.equal(r1.created, true);
     assert.equal(r1.rows.find((x) => x.id === 'repoA').kind, 'worktree');
     assert.equal(r1.rows.find((x) => x.id === 'repoB').kind, 'direct');
@@ -113,7 +113,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], path.join(ws, 'repoA')), 'agent/backend-dev');
     assert.match(git(['worktree', 'list'], repoA), /agent\/backend-dev/);
 
-    const r2 = init({ home, role: 'backend-dev' });
+    const r2 = init({ home, role: 'backend-dev', as: 'backend-dev' });
     assert.equal(r2.created, false);
     assert.equal(r2.rows.find((x) => x.id === 'repoA').state, 'exists');
 
@@ -209,7 +209,7 @@ test('read_only 只管提示，worktree 只看自己的开关', () => {
     const wt = r.rows.find((x) => x.id === 'docs');
     assert.equal(wt.kind, 'worktree');
     assert.ok(fs.existsSync(wt.path));
-    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path), 'agent/ro');
+    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path), `agent/${r.instance}`);
 
     const direct = r.rows.find((x) => x.id === 'other');
     assert.equal(direct.kind, 'direct');
@@ -236,22 +236,22 @@ test('worktree 从 true 改回 false 时收掉旧副本', () => {
     ];
 
     writeRole(home, 'flip', role(true));
-    const r1 = init({ home, role: 'flip' });
+    const r1 = init({ home, role: 'flip', as: 'flip' });
     const wtPath = path.join(r1.workspace, 'proj');
     assert.ok(fs.existsSync(wtPath));
 
     writeRole(home, 'flip', role(false));
-    const r2 = init({ home, role: 'flip' });
+    const r2 = init({ home, role: 'flip', as: 'flip' });
     assert.equal(r2.rows.find((x) => x.id === 'proj').kind, 'direct');
     assert.ok(!fs.existsSync(wtPath), '旧 worktree 应被收掉');
     assert.doesNotMatch(git(['worktree', 'list'], repo), /workspaces/);
 
     // 副本里有未提交的改动就不动它，先把话说清楚。
     writeRole(home, 'flip', role(true));
-    const r3 = init({ home, role: 'flip', force: true });
+    const r3 = init({ home, role: 'flip', as: 'flip', force: true });
     fs.writeFileSync(path.join(r3.workspace, 'proj', 'wip.txt'), 'x', 'utf8');
     writeRole(home, 'flip', role(false));
-    assert.throws(() => init({ home, role: 'flip', force: true }), /未提交改动/);
+    assert.throws(() => init({ home, role: 'flip', as: 'flip', force: true }), /未提交改动/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -302,7 +302,7 @@ test('id 可省略：role 用目录名，resource 用路径最后一截', () => 
     assert.deepEqual(p.resources[0].routing[0].read, ['docs/api.md', 'src/routes/']);
 
     const r = init({ home, role: 'no-id' });
-    assert.equal(r.instance, 'no-id');
+    assert.match(r.instance, /^no-id-[a-z0-9]{6}$/, '不给 id 就起一个 role-xxxxxx');
     const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
     assert.match(md, /你是 projA 的开发者。/);
   } finally {
@@ -326,6 +326,19 @@ test('带 BOM 的 profile 也能读', () => {
     assert.equal(loadProfile(file).id, 'bom');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('自动生成的 id 是 <role>-<6 位>，且避开看错的字符', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-gen-'));
+  try {
+    const p = { workspace: (id) => path.join(base, id) };
+    const id = generatedId(p, 'dev');
+    assert.match(id, /^dev-[a-hj-km-np-z2-9]{6}$/);
+    assert.ok(!fs.existsSync(p.workspace(id)));
+    assert.notEqual(generatedId(p, 'dev'), id);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
@@ -394,17 +407,17 @@ test('一个 role 可以起多个 workspace，各有自己的 worktree 和分支
       assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), `agent/${r.instance}`);
     }
 
-    // 不给 id 时沿用 role 名；已经有别的实例就提示一句。
+    // 不给 id 就自动起一个，猜不到也不撞车；已经有别的 workspace 就提示一句。
     const c = init({ home, role: 'dev' });
-    assert.equal(c.instance, 'dev');
+    assert.match(c.instance, /^dev-[a-z0-9]{6}$/);
     assert.match(c.hint, /issue-42/);
-    assert.match(c.hint, /yam init dev <id>/);
+    assert.match(c.hint, /这次是新建的/);
 
-    // 显式给了 id 就不提示。
-    assert.equal(init({ home, role: 'dev', as: 'issue-44' }).hint, null);
+    const d = init({ home, role: 'dev' });
+    assert.notEqual(d.instance, c.instance, '两次自动起的 id 不能一样');
 
     const rows = list({ home });
-    assert.deepEqual(rows.map((r) => r.instance).sort(), ['dev', 'issue-42', 'issue-43', 'issue-44']);
+    assert.deepEqual(rows.map((r) => r.instance).sort(), [c.instance, d.instance, 'issue-42', 'issue-43'].sort());
     assert.ok(rows.every((r) => r.workspace.endsWith(r.instance)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
