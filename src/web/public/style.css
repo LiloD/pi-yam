@@ -954,3 +954,21 @@ button.mini {
   border: 1px solid var(--line);
   padding: 3px 8px;
 }
+
+/* ---- 布局稳定：滚动条出现/消失不该让内容左右跳 ---- */
+
+html,
+body,
+#app {
+  overflow: hidden;
+}
+.layout {
+  overflow: hidden;
+}
+.main {
+  overflow: hidden;
+}
+.timeline {
+  /* 始终给滚动条留位置：否则流式输出时内容一变高，滚动条出现，正文宽度和换行都会跳一下 */
+  scrollbar-gutter: stable;
+}
