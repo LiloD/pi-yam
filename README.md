@@ -8,7 +8,7 @@ Pi 之上的角色与资源层。只做三件事：读 role、建实例、渲染
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成，每次 init/up 重写
     ├── .yam.json        # 实例元数据（role、资源解析结果）
-    └── <resource>/      # git 资源的 worktree
+    └── <resource>/      # 写了 worktree: true 的 git 资源
 ```
 
 ## 跑起来
@@ -39,6 +39,7 @@ init: |
 
 resources:
   - root: ~/repos/projA
+    worktree: true
     when: 改 API、数据层、部署脚本
     about: 后端服务仓库。
     routing:
@@ -55,17 +56,23 @@ resources:
 
 ## worktree
 
-资源是 **git 仓库的根目录**时自动建 worktree：
+默认就地读原目录。**只有写了 `worktree: true` 的 git 仓库**才会建一份副本：
+
+```yaml
+- root: ~/repos/projA
+  worktree: true
+```
 
 ```
 git worktree add <ws>/<id> -b agent/<instance> HEAD
 git worktree lock <ws>/<id>
 ```
 
-- 不是 git 仓库 → 直接用原目录（`direct`）。
-- 只读资源不例外：`read_only: true` 的 git 仓库同样建 worktree，改动落在分支上，原仓库不受影响。
-- 只是仓库的子目录 → 也按 `direct`，并在 `init` 时警告（否则会建出整个仓库的 worktree）。
-- `rm` 时先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。
+- 没写、或写 `false`（默认）→ `direct`，直接用 `root` 那个目录，哪怕它是仓库根目录。写进去就是原目录，没有隔离。
+- 写了 `true` 但 `root` 不是 git 仓库 → 报错。是仓库的子目录也报错，因为没有“子目录的 worktree”，要么指向仓库根目录，要么去掉这个开关。
+- `read_only` 跟它无关：只影响渲染时的提示，不决定要不要建 worktree。只读资源同样可以 `worktree: true`。
+- 从 `true` 改回 `false` 再跑 `init`，工作区里那份旧副本会被收掉；里面有未提交改动则报错，不替你丢东西。
+- `rm` 时先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。分支 `agent/<instance>` 留着。
 
 ## 渲染
 
@@ -114,7 +121,7 @@ git worktree lock <ws>/<id>
 node --test test/run.mjs
 ```
 
-覆盖：YAML 解析、init（自动 worktree / direct）、重复 init、ls、rm 的脏检查与清理、子目录资源降级、资源缺失报错。
+覆盖：YAML 解析、init（worktree / direct）、重复 init、ls、rm 的脏检查与清理、`worktree: true` 用在非仓库或子目录时报错、关掉开关时收副本、资源缺失报错。
 
 ## 未做
 

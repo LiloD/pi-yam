@@ -44,16 +44,19 @@ export function init({ home, role, as, force }) {
   for (const r of profile.resources) {
     if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
 
-    // 规则：资源是 git 仓库的根目录就自动用 worktree，否则 direct。
+    // 只有显式写了 worktree: true 才动仓库结构；默认就地读，不替用户建分支。
     const top = repoTop(r.root);
     const atRepoRoot = top !== null && samePath(top, r.root);
+    const target = path.join(wsDir, r.id);
 
-    if (top !== null && !atRepoRoot) {
-      r.resolved = r.root;
-      r.worktree = false;
-      rows.push({ id: r.id, kind: 'direct', state: 'direct', path: r.root, warn: '是 git 仓库的子目录，按 direct 处理' });
-    } else if (atRepoRoot) {
-      const target = path.join(wsDir, r.id);
+    if (r.worktree) {
+      if (!atRepoRoot) {
+        throw new Error(
+          top === null
+            ? `${r.id} 写了 worktree: true，但不是 git 仓库：${r.root}\n去掉 worktree: true，或把 root 指向一个仓库`
+            : `${r.id} 写了 worktree: true，但它是仓库的子目录：${r.root}\nroot 要指向仓库根目录 ${top}，或者去掉 worktree: true`,
+        );
+      }
       let state;
       if (fs.existsSync(target)) {
         if (!samePath(repoTop(target) || '', target)) throw new Error(`目标目录已存在但不是 worktree: ${target}`);
@@ -64,12 +67,15 @@ export function init({ home, role, as, force }) {
       }
       rows.push({ id: r.id, kind: 'worktree', state, path: target });
       r.resolved = target;
-      r.worktree = true;
-    } else {
-      rows.push({ id: r.id, kind: 'direct', state: 'direct', path: r.root });
-      r.resolved = r.root;
-      r.worktree = false;
+      r.isWorktree = true;
+      continue;
     }
+
+    // 之前开过 worktree、现在关掉了：把工作区里那份收掉，否则留下一个没人用的副本。
+    if (fs.existsSync(target)) dropStaleWorktree(r, target);
+    rows.push({ id: r.id, kind: 'direct', state: 'direct', path: r.root });
+    r.resolved = r.root;
+    r.isWorktree = false;
   }
 
   writeAgents(profile, instance, wsDir);
@@ -81,7 +87,7 @@ export function init({ home, role, as, force }) {
       id: r.id,
       root: r.root,
       resolved: r.resolved,
-      worktree: r.worktree,
+      worktree: r.isWorktree,
     })),
   });
 
@@ -128,7 +134,7 @@ export function up({ home, instance, init: initText, pi: piCmd }) {
       for (const r of profile.resources) {
         const m = meta.resources.find((x) => x.id === r.id);
         r.resolved = m.resolved;
-        r.worktree = m.worktree;
+        r.isWorktree = m.worktree;
       }
       writeAgents(profile, instance, wsDir);
       if (!message) message = profile.init || null;
@@ -163,6 +169,23 @@ function writeAgents(profile, instance, wsDir) {
     resources: profile.resources,
   });
   fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), md, 'utf8');
+}
+
+// worktree 从 true 改回 false 时留下的副本：确认是 yam 建的那份、且干净，才收掉。
+function dropStaleWorktree(r, target) {
+  const dotGit = path.join(target, '.git');
+  const linked =
+    fs.existsSync(dotGit) &&
+    fs.statSync(dotGit).isFile() &&
+    // 链接的 worktree 里 .git 是个文件，指向 <repo>/.git/worktrees/<name>。
+    // git 在 Windows 上写的是正斜杠，所以两边都归一。
+    fs.readFileSync(dotGit, 'utf8').replace(/\\/g, '/').includes('/worktrees/');
+  if (!linked) throw new Error(`工作区里的 ${target} 已存在，但不是上次建的 worktree，先手动清掉`);
+
+  if (isDirty(target)) {
+    throw new Error(`${r.id} 已改成 direct，但工作区里那份 worktree 还有未提交改动：\n  ${target}\n先提交或丢弃，再重跑 init`);
+  }
+  removeWorktree(r.root, target);
 }
 
 function writeMeta(wsDir, data) {

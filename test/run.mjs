@@ -60,8 +60,10 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
   try {
     const home = path.join(root, '.yam');
     const repoA = path.join(root, 'repos', 'projA');
+    const repoB = path.join(root, 'repos', 'projB');
     const docs = path.join(root, 'repos', 'docs');
     makeRepo(repoA);
+    makeRepo(repoB);
     fs.mkdirSync(docs, { recursive: true });
     fs.writeFileSync(path.join(docs, 'api.md'), '# api\n', 'utf8');
 
@@ -74,10 +76,14 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
       'resources:',
       '  - id: repoA',
       `    root: ${repoA}`,
+      '    worktree: true',
       '    when: 改 API',
       '    routing:',
       '      - when: 加接口',
       '        read: [docs/api.md]',
+      '  - id: repoB',
+      `    root: ${repoB}`,
+      '    when: 查依赖实现',
       '  - id: docs',
       `    root: ${docs}`,
       '    read_only: true',
@@ -87,7 +93,9 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     const r1 = init({ home, role: 'backend-dev' });
     assert.equal(r1.created, true);
     assert.equal(r1.rows.find((x) => x.id === 'repoA').kind, 'worktree');
+    assert.equal(r1.rows.find((x) => x.id === 'repoB').kind, 'direct');
     assert.equal(r1.rows.find((x) => x.id === 'docs').kind, 'direct');
+    assert.equal(r1.rows.find((x) => x.id === 'repoB').path, repoB);
 
     const ws = path.join(home, 'workspaces', 'backend-dev');
     const md = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
@@ -100,6 +108,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
     assert.ok(fs.existsSync(path.join(ws, 'repoA')), 'worktree 应存在');
+    assert.ok(!fs.existsSync(path.join(ws, 'repoB')), '没写 worktree 的仓库不落目录');
     assert.ok(!fs.existsSync(path.join(ws, 'docs')), 'direct 不落目录');
     assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], path.join(ws, 'repoA')), 'agent/backend-dev');
     assert.match(git(['worktree', 'list'], repoA), /agent\/backend-dev/);
@@ -125,7 +134,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
   }
 });
 
-test('git 仓库的子目录按 direct 处理并给出警告', () => {
+test('子目录或不存在的仓库写 worktree: true 会报错', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-sub-'));
   try {
     const home = path.join(root, '.yam');
@@ -133,6 +142,8 @@ test('git 仓库的子目录按 direct 处理并给出警告', () => {
     makeRepo(repo);
     const sub = path.join(repo, 'packages');
     fs.mkdirSync(sub, { recursive: true });
+    const plain = path.join(root, 'plain');
+    fs.mkdirSync(plain, { recursive: true });
 
     writeRole(home, 'sub', [
       'id: sub',
@@ -141,22 +152,44 @@ test('git 仓库的子目录按 direct 处理并给出警告', () => {
       `    root: ${sub}`,
       '    when: 改包',
     ]);
+    // 没写 worktree: true，子目录就地读。
+    const ok = init({ home, role: 'sub' });
+    assert.equal(ok.rows.find((x) => x.id === 'pkg').kind, 'direct');
+    assert.equal(ok.rows.find((x) => x.id === 'pkg').path, sub);
+    assert.ok(!fs.existsSync(path.join(ok.workspace, 'pkg')));
 
-    const r = init({ home, role: 'sub' });
-    const row = r.rows.find((x) => x.id === 'pkg');
-    assert.equal(row.kind, 'direct');
-    assert.match(row.warn, /子目录/);
+    writeRole(home, 'sub-wt', [
+      'id: sub-wt',
+      'resources:',
+      '  - id: pkg',
+      `    root: ${sub}`,
+      '    worktree: true',
+      '    when: 改包',
+    ]);
+    assert.throws(() => init({ home, role: 'sub-wt' }), /子目录/);
+
+    writeRole(home, 'plain-wt', [
+      'id: plain-wt',
+      'resources:',
+      '  - id: plain',
+      `    root: ${plain}`,
+      '    worktree: true',
+      '    when: 任何',
+    ]);
+    assert.throws(() => init({ home, role: 'plain-wt' }), /不是 git 仓库/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('只读的 git 资源同样用 worktree', () => {
+test('read_only 只管提示，worktree 只看自己的开关', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ro-'));
   try {
     const home = path.join(root, '.yam');
     const repo = path.join(root, 'docs-repo');
+    const other = path.join(root, 'other-repo');
     makeRepo(repo);
+    makeRepo(other);
 
     writeRole(home, 'ro', [
       'id: ro',
@@ -164,14 +197,61 @@ test('只读的 git 资源同样用 worktree', () => {
       '  - id: docs',
       `    root: ${repo}`,
       '    read_only: true',
+      '    worktree: true',
       '    when: 查文档',
+      '  - id: other',
+      `    root: ${other}`,
+      '    read_only: true',
+      '    when: 查别的',
     ]);
 
     const r = init({ home, role: 'ro' });
-    const row = r.rows.find((x) => x.id === 'docs');
-    assert.equal(row.kind, 'worktree');
-    assert.ok(fs.existsSync(row.path));
-    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], row.path), 'agent/ro');
+    const wt = r.rows.find((x) => x.id === 'docs');
+    assert.equal(wt.kind, 'worktree');
+    assert.ok(fs.existsSync(wt.path));
+    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path), 'agent/ro');
+
+    const direct = r.rows.find((x) => x.id === 'other');
+    assert.equal(direct.kind, 'direct');
+    assert.equal(direct.path, other);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('worktree 从 true 改回 false 时收掉旧副本', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-flip-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+
+    const role = (wt) => [
+      'id: flip',
+      'resources:',
+      '  - id: proj',
+      `    root: ${repo}`,
+      ...(wt ? ['    worktree: true'] : []),
+      '    when: 任何',
+    ];
+
+    writeRole(home, 'flip', role(true));
+    const r1 = init({ home, role: 'flip' });
+    const wtPath = path.join(r1.workspace, 'proj');
+    assert.ok(fs.existsSync(wtPath));
+
+    writeRole(home, 'flip', role(false));
+    const r2 = init({ home, role: 'flip' });
+    assert.equal(r2.rows.find((x) => x.id === 'proj').kind, 'direct');
+    assert.ok(!fs.existsSync(wtPath), '旧 worktree 应被收掉');
+    assert.doesNotMatch(git(['worktree', 'list'], repo), /workspaces/);
+
+    // 副本里有未提交的改动就不动它，先把话说清楚。
+    writeRole(home, 'flip', role(true));
+    const r3 = init({ home, role: 'flip', force: true });
+    fs.writeFileSync(path.join(r3.workspace, 'proj', 'wip.txt'), 'x', 'utf8');
+    writeRole(home, 'flip', role(false));
+    assert.throws(() => init({ home, role: 'flip', force: true }), /未提交改动/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

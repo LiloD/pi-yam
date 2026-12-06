@@ -55,6 +55,9 @@ function normalizeResource(r, i, file, seen) {
   const readOnly = r.read_only ?? false;
   if (typeof readOnly !== 'boolean') throw bad('read_only 必须是 true / false');
 
+  const worktree = r.worktree ?? false;
+  if (typeof worktree !== 'boolean') throw bad('worktree 必须是 true / false');
+
   const when = str(r.when);
   if (!when) throw bad('when 必填（触发条件）');
 
@@ -62,6 +65,7 @@ function normalizeResource(r, i, file, seen) {
     id,
     root: abs,
     readOnly,
+    worktree,
     when,
     about: optStr(r.about),
     base: str(r.base) || 'HEAD',
