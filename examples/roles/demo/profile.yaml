@@ -1,3 +1,4 @@
+# 复制到 ~/.yam/roles/demo/profile.yaml，把两个 root 换成你自己的仓库
 prompt: |
   你负责 repoA 的后端服务：API、数据层、部署脚本。
   docs 只在确认对外语义时读，不要改。

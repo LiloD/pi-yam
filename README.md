@@ -1,6 +1,12 @@
 # yam
 
-Pi 之上的角色与资源层。只做三件事：读 role、建 workspace、渲染 `AGENTS.md`，然后把终端交给 `pi`。
+Pi 之上的角色与资源层。
+
+`pi` 本身已经够用，缺的是**开工前的准备**：这个 agent 是谁、该读哪些仓库和文档、哪些目录可以改。yam 把这些写成文件、渲染成一份 `AGENTS.md`，然后把终端交给 `pi`。
+
+- 只通过一个通道接入 Pi（`AGENTS.md`），不调它的 API、不碰 agent loop、不藏状态
+- role 是模板，workspace 是实例；一个 role 可以开好几个 workspace 并行干活
+- 零依赖，装好 Node 就能跑
 
 ```
 ~/.yam/
@@ -11,51 +17,77 @@ Pi 之上的角色与资源层。只做三件事：读 role、建 workspace、�
     └── <resource>/      # 写了 worktree: true 的 git 资源
 ```
 
-## 跑起来
+## 需要什么
+
+- Node >= 22
+- git >= 2.5（要 `git worktree`）
+- 装好并登录 `pi`（`pi --version`、`pi auth`）
+
+## 安装
 
 ```bash
-node bin/yam.mjs init <role> [<id>] [--force]
-node bin/yam.mjs up <id> [--init "<text>"] [--new] [-- <pi 参数>]
-node bin/yam.mjs ls
-node bin/yam.mjs rm <id>
+git clone <这个仓库> ~/src/yam
+cd ~/src/yam
+npm link
 ```
 
-`--home` 指定 yam home，默认 `~/.yam`（跟用户走，不跟 cwd 走），也可用 `YAM_HOME`。
+`npm link` 之后就有 `yam` 命令（`npm i -g .` 也一样）。不装也行，把下面所有 `yam` 换成 `node ~/src/yam/bin/yam.mjs`。
 
-`init` 只碰文件系统，不花 token；`up` 才会起 `pi`。要求 Node >= 22。
+Windows 上如果 PowerShell 的执行策略挡住了 `npm`，用 `npm.cmd link`，或者在 cmd 里跑。
 
-`up` 的初始 message（`--init` 或 profile 的 `init:`）会写成工作区里的 `.yam-init.md`，再用 Pi 的 `@file` 传进去。走文件而不是 argv，是因为中文、引号和 `%` 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块，不是一条纯文本 user message。
+## 五分钟
 
-## workspace 与会话
-
-**workspace 不跟任务绑定**，它是这台机器上一块长期存在的地方：一个目录、几份 worktree、一份 `AGENTS.md`。今天修 issue 42，明天修 43，用的是同一个 workspace；想并行做，就再 `init` 一个。
-
-会话（session）是 Pi 的数据，不是 yam 的：
-
-- Pi 按 **cwd 字符串** 存会话：`~/.pi/agent/sessions/--<编码后的 cwd>--/`。workspace 就是 cwd，所以每个 workspace 天然有一套自己的会话。
-- 一个 workspace 可以有多个会话（在 pi 里敲 `/new` 就多一个，旧的留着）。
-- `yam up` 默认带 `-c`，接着这个 workspace 最近一次会话——任务只活在对话里，不接就等于让它失忆。
-- `--new` 不接，开一个新的；`-- <pi 参数>` 原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
-- yam 不存任何会话信息。`rm` 也不会删它们（还在 `~/.pi` 里，重建同名 workspace 会接上上一次的对话）。
-
-由此有两条约定：
-
-- **分支属于 workspace，不属于任务**。一个 workspace 连着干几件事，commit 都落在 `agent/<id>` 上。想要干净的分支/PR，就开新的 workspace。
-- **不要挪 workspace**。会话目录名是 cwd 编出来的，改路径等于换了一套会话（旧的还在，只是接不上）。`up` 会先 realpath 再启动，避免 8.3 短路径和长路径各存一套。
-
-多开几个并行干活：
+**1. 写一个 role**，描述「谁、能读什么」：
 
 ```bash
-for n in 42 43 44 45 46; do node bin/yam.mjs init a-developer issue-$n; done
-# 五个终端，各自
-node bin/yam.mjs up issue-42
+mkdir -p ~/.yam/roles/my-dev
 ```
 
-`init` 不给 id 时会自动起一个 `<role>-<6 位>`，比如 `dev-7k2m4q`；字母表去掉了 `i l o 0 1`，不容易看错。`ls` 显示 id、role 和路径。这个 role 已经有别的 workspace 时，`init` 会提醒一句——免得你以为是在刷新旧的，其实是又开了一个。
+```yaml
+# ~/.yam/roles/my-dev/profile.yaml
+resources:
+  - root: ~/repos/my-repo
+    worktree: true
+    when: 改这个仓库的代码
+```
+
+（`root` 换成你自己的 git 仓库；`worktree: true` 表示给它一份独立副本，见下文。）
+
+**2. 建一个 workspace**：
+
+```bash
+yam init my-dev
+# my-dev-7k2m4q  (new)
+# workspace  ~/.yam/workspaces/my-dev-7k2m4q
+```
+
+不给 id 就自动起一个 `<role>-<6 位>`。想指定就 `yam init my-dev issue-42`。
+
+**3. 进去干活**：
+
+```bash
+yam up my-dev-7k2m4q
+```
+
+剩下就是和 `pi` 聊天：「看一下 issue 42，修掉」。下次 `yam up my-dev-7k2m4q` 会接上这个 workspace 上一次的会话。
+
+## 命令
+
+```
+yam init <role> [<id>] [--force]       建 workspace：目录 + worktree + AGENTS.md
+yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
+yam ls                                 列出 workspace（id、role、路径）
+yam rm <id>                            删 workspace
+```
+
+- `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
+- `up` 默认带 `-c`（接着这个目录最近一次会话）。`--new` 不接；`--` 之后的参数原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
+- `--home <dir>` 或 `YAM_HOME` 可以换 yam home，默认 `~/.yam`（跟用户走，不跟 cwd 走）。
+- `up` 的初始 message（`--init` 或 profile 里的 `init:`）会写成工作区里的 `.yam-init.md`，用 Pi 的 `@file` 传进去——中文、引号和 `%` 走 argv 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块。
 
 ## role 文件
 
-放到 `~/.yam/roles/<role>/profile.yaml`。完整示例见 `examples/roles/demo/profile.yaml`。
+放在 `~/.yam/roles/<role>/profile.yaml`，完整例子见 [`examples/roles/demo/profile.yaml`](examples/roles/demo/profile.yaml)。
 
 ```yaml
 prompt: |
@@ -77,84 +109,99 @@ resources:
           - test/
 ```
 
-两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截（要覆盖才写 `id`）。
-`prompt` 也可以不写，省略时生成「你是 X 的开发者。」
-`read` 支持内联数组和块状数组，两者等价。
+| 字段 | 含义 |
+|---|---|
+| `root` | 绝对路径（支持 `~`）；文件也行，就是单文件资源 |
+| `id` | 可省，默认取 `root` 最后一截；决定 worktree 目录名 |
+| `when` | 必填，什么时候该读它 |
+| `about` | 一两句说明 |
+| `read_only` | 只是告知（渲染成「只读，不要修改」），不强制 |
+| `worktree` | 不填为 `false`；`true` 才给这份资源建 worktree |
+| `routing` | `<场景>` → 相对 `root` 的路径，可以写块状数组 |
+| `base` | 建 worktree 的起点，默认 `HEAD` |
 
-## worktree
+两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt` 也能省，省略时生成「你是 X 的开发者。」
 
-默认就地读原目录。**只有写了 `worktree: true` 的 git 仓库**才会建一份副本：
+## 渲染出来的 AGENTS.md
 
-```yaml
-- root: ~/repos/projA
-  worktree: true
-```
-
-```
-git worktree add <ws>/<id> -b agent/<instance> HEAD
-git worktree lock <ws>/<id>
-```
-
-- 没写、或写 `false`（默认）→ `direct`，直接用 `root` 那个目录，哪怕它是仓库根目录。写进去就是原目录，没有隔离。
-- 写了 `true` 但 `root` 不是 git 仓库 → 报错。是仓库的子目录也报错，因为没有“子目录的 worktree”，要么指向仓库根目录，要么去掉这个开关。
-- `read_only` 跟它无关：只影响渲染时的提示，不决定要不要建 worktree。只读资源同样可以 `worktree: true`。
-- 从 `true` 改回 `false` 再跑 `init`，工作区里那份旧副本会被收掉；里面有未提交改动则报错，不替你丢东西。
-- `rm` 时先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。分支 `agent/<instance>` 留着。
-
-## 渲染
-
-和 Pi 的 docs section 同构：标题挂触发条件，下面一组**扁平列表**，每项是一句人话，不嵌套、不写字段标签。
+和 Pi 自己的 docs section 同构：标题挂触发条件，下面一组**扁平列表**，每项一句人话，不嵌套、不写字段标签。
 
 ```markdown
 ### repoA（仅在改 API、数据层、部署脚本时读）
 - 后端服务仓库；不要在里面写文档。
-- 项目根目录：`D:/.../repoA`
-- 改 API / 加接口：`docs/api.md`、`src/routes/`；改数据层：`docs/schema.md`、`src/db/`。
+- 项目根目录：`D:/.../.yam/workspaces/x/repoA`
+- 改 API / 加接口：`docs/api.md`、`src/routes/`。
 - 这里的相对路径都相对上面这个目录，不是当前工作目录。
 ```
 
-- 顺序固定：说明 → 路径 → 路由 → 解析规则。
-- 路径只说“项目根目录在哪”，不写 worktree / 分支 / 可写——那些是实现细节，模型用不上。
-- 只读资源会在路径后补一句“（只读，不要修改）”。
-- 路由压成一句，`<场景>：<路径>` 用 `；` 连接。
-- 单个文件的资源，最后一项换成「这是一个文件，直接用上面的路径打开」。
-- 通用要求（先读 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不放进列表。
-- 工作区路径不写：Pi 的 cwd 就是它。
+- 顺序固定：说明 → 路径 → 路由 → 解析规则；解析规则紧挨路径，挪远了模型遵守率会掉。
+- 只写「项目根目录在哪」，不写 worktree / 分支——那些是实现细节，模型用不上。
+- 只读资源在路径后补一句「（只读，不要修改）」。
+- 通用要求（先读资源里的 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不进列表。
+
+## workspace 与会话
+
+**workspace 不跟任务绑定**，它是这台机器上一块长期存在的地方：一个目录、几份 worktree、一份 `AGENTS.md`。今天修 issue 42、明天修 43，可以都用它；想并行就再 `init` 一个。
+
+会话是 Pi 的数据，不是 yam 的：
+
+- Pi 按 **cwd 字符串**存会话：`~/.pi/agent/sessions/--<编码后的 cwd>--/`。workspace 就是 cwd，所以每个 workspace 天然有一套自己的会话。
+- 一个 workspace 可以有多个会话（在 pi 里敲 `/new` 就多一个，旧的留着）。
+- yam 不存会话信息，`rm` 也不删它们；重建同名 workspace 会接上上一次的对话。
+- **分支属于 workspace，不属于任务**：一个 workspace 连着干几件事，commit 都落在 `agent/<id>` 上。想要干净的分支/PR，就开新的 workspace。
+- **别挪 workspace**：会话目录名是 cwd 编出来的，改路径等于换一套会话。`up` 会先 realpath 再启动，避免 Windows 的 8.3 短路径和长路径各存一套。
+
+并行做五件事：
+
+```bash
+for n in 42 43 44 45 46; do yam init my-dev issue-$n; done
+# 五个终端，各自
+yam up issue-42
+```
+
+这个 role 已经有别的 workspace 时，`init` 会提醒一句——免得你以为是在刷新旧的，其实又开了一个。
+
+## worktree
+
+默认就地读原目录。**只有写了 `worktree: true` 的 git 仓库**才会建副本：
+
+```
+git worktree add <ws>/<id> -b agent/<workspace> HEAD
+git worktree lock <ws>/<id>
+```
+
+- 没写或写 `false` → `direct`，直接用 `root` 那个目录。写进去就是原目录，没有隔离。
+- 写了 `true` 却不是仓库、或只是仓库的子目录 → 直接报错，不猜。子目录没有 worktree，要么把 `root` 指向仓库根，要么去掉这个开关。
+- `read_only` 跟它无关，只影响渲染时的提示。
+- 从 `true` 改回 `false` 再 `init`，工作区里那份旧副本会被收掉；有未提交改动则报错，不替你丢东西。
+- `rm` 前先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。分支 `agent/<id>` 留着。
 
 ## YAML 子集
 
-没有依赖，内置一个只够 profile 用的解析器（`src/yaml.mjs`）。支持：
+没有依赖，内置一个只够 profile 用的解析器（`src/yaml.mjs`）。支持：映射、序列、`- key: value` 形式的映射项、块字面量 `|`、行内数组 `[a, b]`、单双引号字符串、整行注释。
 
-- 映射、序列、`- key: value` 形式的映射项
-- 块字面量 `|`
-- 行内数组 `[a, b]`
-- 单/双引号字符串
-- 整行注释
+不支持行内注释、折叠块 `>`、锚点、多文档；遇到不支持的写法直接报错并给行号。文件开头的 BOM 会被忽略（记事本存 UTF-8 会加）。
 
-文件开头的 BOM 会被忽略（记事本、PowerShell 存 UTF-8 时会加）。
-
-不支持行内注释、折叠块 `>`、锚点、多文档。遇到不支持的写法会直接报错并给出行号。
-
-**注释必须整行**。`when: 改 API  # 触发条件` 会把 `# 触发条件` 当成值的一部分。
+**注释必须整行**：`when: 改 API  # 触发条件` 会把 `# 触发条件` 当成值的一部分。
 
 ## 跨平台
 
 - 只用 `node:path` 和 `execFile` 调 git，路径经参数传递、不过 shell，带空格也安全。
-- 路径比较会先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要能对上。
+- 路径比较先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要对得上。
 - 渲染时把 `\` 统一成 `/`。
-- Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会被拆开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动，让 node 自己做参数转义。
-- 要求 git >= 2.5（worktree）。
+- Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会在空格处断开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动。
 
 ## 测试
 
 ```bash
-node --test test/run.mjs
+npm test        # 等价于 node --test test/run.mjs
 ```
 
-覆盖：YAML 解析、init（worktree / direct）、重复 init、ls、rm 的脏检查与清理、`worktree: true` 用在非仓库或子目录时报错、关掉开关时收副本、一个 role 起多个 workspace、`up` 的参数拼装（`-c` / `--new` / `--` 透传）、npm shim 解析、资源缺失报错。
+覆盖 YAML 解析、init（worktree / direct）、重复 init、多 workspace、ls / rm、worktree 脏检查、`up` 的参数拼装与资源变更检测、Windows shim 解析、报错路径。
 
-## 未做
+## 还没做
 
-- 没有 memory / briefing / artifacts。会话全交给 Pi。
-- `runtime` 配置不落地，全部用 Pi 自己的默认。
-- `ls` 只看得到 id 和 role；想看“这个 workspace 在做什么”，得靠 `pi -r` 或自己起的名字。
+- memory / briefing / artifacts：会话和记忆全交给 Pi。
+- `runtime` 配置不落地，用 Pi 自己的默认。
+- `ls` 只有 id / role / 路径，看不到「这个 workspace 在做什么」——得靠 `pi -r` 或自己起 id。
+- 多个 agent 在同一个 workspace 里对话（群聊那层）没做。
