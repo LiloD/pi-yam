@@ -78,7 +78,8 @@ function normalizeRouting(raw, bad) {
     if (typeof read === 'string') read = [read];
     if (!Array.isArray(read) || read.length === 0) throw at('read 必须是字符串数组');
     for (const p of read) if (typeof p !== 'string' || !p) throw at('read 里只能放非空字符串');
-    return { when, read };
+    // Windows 上写成 packages\cli 也认，但 \c 在 bash 里是转义，会变成 packagescli。
+    return { when, read: read.map((p) => p.replace(/\\/g, '/')) };
   });
 }
 

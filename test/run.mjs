@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
+import { loadProfile } from '../src/profile.mjs';
 import { init, list, remove, prepareInitArg, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
@@ -171,6 +172,27 @@ test('只读的 git 资源同样用 worktree', () => {
     assert.equal(row.kind, 'worktree');
     assert.ok(fs.existsSync(row.path));
     assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], row.path), 'agent/ro');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('routing 里的反斜杠统一成 /', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-slash-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'w', [
+      'id: w',
+      'resources:',
+      '  - id: r',
+      `    root: ${root}`,
+      '    when: 任何时候',
+      '    routing:',
+      '      - when: 看 cli',
+      '        read: [packages\\cli, src\\db\\]',
+    ]);
+    const { resources } = loadProfile(path.join(home, 'roles', 'w', 'profile.yaml'));
+    assert.deepEqual(resources[0].routing[0].read, ['packages/cli', 'src/db/']);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
