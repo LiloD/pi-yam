@@ -193,13 +193,9 @@ async function catchUpAttach() {
   const s = (w?.sessions?.items || []).find((it) => it.file === S.view.session);
   if (!s || !s.attached) return;
   S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
-  const a = (S.detail?.agents || []).find((x) => x.sessionFile === S.view.session);
-  if (!a) return;
-  S.agentKey = a.key;
-  S.streaming = Boolean(a.streaming);
+  if (!(S.detail?.agents || []).some((a) => a.sessionFile === S.view.session)) return;
   try {
-    await loadTranscript(S.view.session);
-    S.cost = sumCost(S.messages);
+    await attachSnapshot(S.view.session);
   } catch {}
   renderWorkspaceShell(false);
 }
@@ -340,9 +336,12 @@ async function selectWorkspace(id, session) {
     // 默认看最近一条会话；没有历史就留空（发消息时会新建）。
     const target = session || S.detail.sessionsList?.[0]?.file || null;
     S.view.session = target;
-    if (target) await loadTranscript(target);
     const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
     S.agentKey = attached?.key || null;
+    if (target) {
+      if (attached) await attachSnapshot(target);
+      else await loadTranscript(target);
+    }
     S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
   } catch (err) {
@@ -350,6 +349,22 @@ async function selectWorkspace(id, session) {
   }
   renderSidebar();
   renderWorkspaceShell(false);
+}
+
+// 已经连着的会话：从服务端拿"历史 + 正在写的那条"，而不是只读文件。
+async function attachSnapshot(file) {
+  const snap = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
+    method: 'POST',
+    body: JSON.stringify({ session: file }),
+  });
+  S.messages = snap.messages || [];
+  S.live = snap.live || null;
+  S.agentKey = snap.key;
+  S.streaming = Boolean(snap.streaming);
+  S.cost = sumCost(S.messages);
+  if (S.detail) {
+    S.detail.agents = [snap, ...(S.detail.agents || []).filter((a) => a.key !== snap.key)];
+  }
 }
 
 async function openSession(wsId, file) {
@@ -368,12 +383,14 @@ async function selectSession(file) {
   } catch {}
   const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
   S.agentKey = attached?.key || null;
-  S.streaming = Boolean(attached?.streaming);
   try {
-    await loadTranscript(file);
+    // 连着的会话走快照：能拿到正在写的那条消息，切回来不会停在半句上
+    if (attached) await attachSnapshot(file);
+    else await loadTranscript(file);
   } catch (err) {
     S.banner = err.message;
     S.messages = [];
+    S.live = null;
   }
   S.cost = sumCost(S.messages);
   renderSidebar();
@@ -404,6 +421,7 @@ async function connectAgent() {
       S.view.fresh = false;
     }
     S.messages = a.messages || S.messages;
+    S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];

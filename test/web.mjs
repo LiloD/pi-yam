@@ -131,6 +131,7 @@ test('agents：按 (workspace, session) 复用，fresh 每次新建', async () =
     assert.equal(snap.messages.length, 2);
     assert.equal(snap.messages[0].role, 'user');
     assert.match(snap.messages[1].content[0].text, /你好/);
+    assert.ok('live' in snap, '快照要带 live 字段，切回会话时靠它接上没写完的消息');
 
     // 事件要带 key / sessionFile：前端靠它判断"这是不是我正在看的会话"
     assert.ok(events.length > 0);

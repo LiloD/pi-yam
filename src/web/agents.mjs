@@ -5,6 +5,22 @@
 // 或发出第一条消息时才 spawn。
 import { PiRpc } from './pi-rpc.mjs';
 
+// 把流式增量叠进一条消息上（服务端和前端是同一套规则）。
+function applyDelta(agent, e) {
+  if (!e || !agent.live) return;
+  const idx = e.contentIndex || 0;
+  while (agent.live.content.length <= idx) agent.live.content.push({ type: 'text', text: '' });
+
+  if (e.type === 'text_delta' || e.type === 'thinking_delta') {
+    const kind = e.type === 'text_delta' ? 'text' : 'thinking';
+    let block = agent.live.content[idx];
+    if (!block || block.type !== kind) block = agent.live.content[idx] = { type: kind, text: '' };
+    block.text += e.delta || '';
+  } else if (e.type === 'toolcall_start') {
+    agent.live.content[idx] = { type: 'toolCall', id: e.id, name: e.toolName, arguments: {} };
+  }
+}
+
 export class AgentHub {
   constructor({ pi, onEvent, idleMs = 30 * 60_000 }) {
     this.pi = pi;
@@ -55,6 +71,7 @@ export class AgentHub {
       cost: a.cost,
       model: a.model,
       startedAt: a.startedAt,
+      live: Boolean(a.live),
     };
   }
 
@@ -105,6 +122,7 @@ export class AgentHub {
 
     rpc.onExit((info) => {
       if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
+      agent.live = null;
       // 主动停（空闲回收、断开、reload）不是崩溃，别让用户看见红色的"退出了"。
       this.onEvent({
         ws,
@@ -120,6 +138,17 @@ export class AgentHub {
 
     rpc.onEvent((rec) => {
       agent.lastAt = Date.now();
+
+      // 服务端自己也攒一份"正在写的这条消息"：客户端切走再切回来时，
+      // message_start 已经错过了，只有快照才能把它接上。
+      if (rec.type === 'message_start' && rec.message?.role === 'assistant') {
+        agent.live = { ...rec.message, content: [] };
+      } else if (rec.type === 'message_update') {
+        applyDelta(agent, rec.assistantMessageEvent);
+      } else if (rec.type === 'message_end' && rec.message?.role === 'assistant') {
+        agent.live = null;
+      }
+
       // 事件带上 sessionFile / sessionId：前端据此判断"这是不是我正在看的那个会话"，
       // 不等它的 detail 刷新也能接上。
       const meta = { sessionFile: agent.sessionFile, sessionId: agent.sessionId, startedAt: agent.startedAt };
@@ -156,7 +185,7 @@ export class AgentHub {
     const a = this.agents.get(key);
     if (!a) return null;
     const msgs = await a.rpc.request('get_messages').catch(() => null);
-    return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [] };
+    return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [], live: a.live || null };
   }
 
   async prompt(key, message) {
