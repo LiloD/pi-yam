@@ -208,6 +208,7 @@ async function selectWorkspace(id) {
     S.messages = agent.messages || [];
     S.streaming = Boolean(agent.streaming);
     S.cost = sumCost(S.messages);
+    S.detail.agent = { running: true, model: agent.model, streaming: agent.streaming };
   } catch (err) {
     S.banner = err.message;
   }
