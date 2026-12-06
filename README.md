@@ -28,11 +28,9 @@ node bin/yam.mjs rm <id>
 
 ## role 文件
 
-放到 `.yam/roles/<role>/profile.yaml`。完整示例见 `examples/roles/demo/profile.yaml`。
+放到 `~/.yam/roles/<role>/profile.yaml`。完整示例见 `examples/roles/demo/profile.yaml`。
 
 ```yaml
-id: backend-dev
-
 prompt: |
   你负责 repoA 的后端服务。
 
@@ -40,17 +38,20 @@ init: |
   读一遍 resources，回答：入口在哪、怎么跑测试、哪里有坑。
 
 resources:
-  - id: repoA
-    root: ~/repos/projA
-    read_only: false
+  - root: ~/repos/projA
     when: 改 API、数据层、部署脚本
     about: 后端服务仓库。
     routing:
       - when: 改 API / 加接口
         read: [docs/api.md, src/routes/]
+      - when: 查测试
+        read:
+          - test/
 ```
 
-`root` 支持 `~`，但必须是绝对路径。`when` 必填，写的是“什么时候该来读这个资源”。
+两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截（要覆盖才写 `id`）。
+`prompt` 也可以不写，省略时生成「你是 X 的开发者。」
+`read` 支持内联数组和块状数组，两者等价。
 
 ## worktree
 

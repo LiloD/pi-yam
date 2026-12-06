@@ -10,11 +10,18 @@ const RULES =
 export function renderAgentsMd({ role, instance, prompt, resources }) {
   const out = [`<!-- yam · role: ${role} · instance: ${instance} -->`, ''];
 
-  if (prompt) out.push(prompt, '');
+  out.push(prompt || defaultPrompt(resources), '');
   for (const r of resources) out.push(...renderResource(r, instance));
   out.push(RULES, '');
 
   return out.join('\n');
+}
+
+// profile 里没写 prompt 时的通用身份，省得每次都要写一句。
+function defaultPrompt(resources) {
+  const names = resources.map((r) => r.id);
+  if (names.length === 1) return `你是 ${names[0]} 的开发者。`;
+  return `你是这些资源的开发者：${names.join('、')}。动手前先确认这次改动属于哪一个。`;
 }
 
 function renderResource(r, instance) {

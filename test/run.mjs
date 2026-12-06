@@ -198,6 +198,38 @@ test('routing 里的反斜杠统一成 /', () => {
   }
 });
 
+test('id 可省略：role 用目录名，resource 用路径最后一截', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-noid-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'repos', 'projA');
+    makeRepo(repo);
+
+    writeRole(home, 'no-id', [
+      'resources:',
+      `  - root: ${repo}`,
+      '    when: 任何时候',
+      '    routing:',
+      '      - when: 看接口',
+      '        read:',
+      '          - docs/api.md',
+      '          - src/routes/',
+    ]);
+
+    const p = loadProfile(path.join(home, 'roles', 'no-id', 'profile.yaml'));
+    assert.equal(p.id, 'no-id');
+    assert.equal(p.resources[0].id, 'projA');
+    assert.deepEqual(p.resources[0].routing[0].read, ['docs/api.md', 'src/routes/']);
+
+    const r = init({ home, role: 'no-id' });
+    assert.equal(r.instance, 'no-id');
+    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
+    assert.match(md, /你是 projA 的开发者。/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('默认 home 在用户目录下', () => {
   assert.equal(defaultHome(), path.join(os.homedir(), '.yam'));
 });

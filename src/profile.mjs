@@ -37,17 +37,20 @@ function normalizeResource(r, i, file, seen) {
   const bad = (msg) => new Error(`${file}: resources[${i}]: ${msg}`);
   if (!isPlain(r)) throw bad('必须是映射');
 
-  const id = str(r.id);
-  if (!id || !RESOURCE_ID_RE.test(id)) throw bad(`id 不合法（字母数字 . _ -）: ${id ?? '(空)'}`);
+  const rootRaw = str(r.root);
+  if (!rootRaw) throw bad('root 必填');
+  const abs = path.resolve(expandHome(rootRaw));
+  if (!path.isAbsolute(abs)) throw bad(`root 必须是绝对路径: ${rootRaw}`);
+
+  // id 可省：默认取路径最后一截。
+  const id = str(r.id) || path.basename(abs);
+  if (!RESOURCE_ID_RE.test(id)) {
+    throw bad(`从路径推导出的 id 不合法（字母数字 . _ -）: ${id}；请显式写 id`);
+  }
   // 大小写不敏感的文件系统上，"repoA" 和 "Repoa" 会撞进同一个目录。
   const key = id.toLowerCase();
   if (seen.has(key)) throw bad(`id 重复（忽略大小写）: ${id}`);
   seen.add(key);
-
-  const root = str(r.root);
-  if (!root) throw bad('root 必填');
-  const abs = path.resolve(expandHome(root));
-  if (!path.isAbsolute(abs)) throw bad(`root 必须是绝对路径: ${root}`);
 
   const readOnly = r.read_only ?? false;
   if (typeof readOnly !== 'boolean') throw bad('read_only 必须是 true / false');

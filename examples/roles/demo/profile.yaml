@@ -1,5 +1,3 @@
-id: backend-dev
-
 prompt: |
   你负责 repoA 的后端服务：API、数据层、部署脚本。
   docs 只在确认对外语义时读，不要改。
@@ -8,9 +6,7 @@ init: |
   读一遍 resources，回答：入口在哪、怎么跑测试、哪里有坑。
 
 resources:
-  - id: repoA
-    root: ~/repos/projA
-    read_only: false
+  - root: ~/repos/projA
     when: 改 API、数据层、部署脚本
     about: 后端服务仓库；不要在里面写文档。
     routing:
@@ -19,10 +15,10 @@ resources:
       - when: 改数据层
         read: [docs/schema.md, src/db/]
 
-  - id: docs
-    root: ~/repos/docs
+  - root: ~/repos/docs
     read_only: true
     when: 确认对外语义
     routing:
       - when: 确认接口对外行为
-        read: [api/]
+        read:
+          - api/
