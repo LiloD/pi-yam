@@ -644,7 +644,11 @@ async function restartAgent() {
   try {
     S.banner = null;
     S.live = null;
-    const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/restart`, { method: 'POST', body: '{}' });
+    const id = encodeURIComponent(S.view.id);
+    const a = await api(`/api/ws/${id}/restart`, { method: 'POST', body: '{}' });
+    // reload 之后 AGENTS.md 变了，抽屉里那份也要跟着更新
+    S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
+    if (S.detail) S.detail.agent = { running: true, model: a.model, streaming: Boolean(a.streaming) };
     S.messages = a.messages || [];
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
