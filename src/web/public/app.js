@@ -18,6 +18,7 @@ const S = {
   messages: [],
   live: null,
   liveBlock: null,
+  rendered: { count: 0, last: '' },
   streaming: false,
   cost: 0,
   banner: null,
@@ -512,6 +513,8 @@ function renderWorkspaceShell(loading) {
     }
   });
 
+  // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
+  S.rendered = { count: 0, last: '' };
   paintTimeline();
   paintStatus();
   paintHead();
@@ -751,39 +754,71 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  const all = S.live ? [...S.messages, S.live] : S.messages;
+  const turns = buildTurns(S.messages, S.live);
+
+  if (!turns.length) {
+    box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
+    S.rendered = { count: 0, last: '' };
+    return;
+  }
+
+  // 历史轮次不会变（消息只追加），所以只补新的、只换最后一轮。
+  // 整块重建会把滚动位置、展开状态和代码高亮全部推倒重来——那正是"闪"的来源。
+  const fresh = [];
+  if (turns.length < S.rendered.count) {
+    box.innerHTML = '';
+    S.rendered = { count: 0, last: '' };
+  }
+  for (let i = S.rendered.count; i < turns.length - 1; i++) {
+    box.insertAdjacentHTML('beforeend', turns[i]);
+    fresh.push(box.lastElementChild);
+  }
+
+  const last = turns[turns.length - 1];
+  if (S.rendered.last !== last || S.rendered.count !== turns.length) {
+    const node = S.rendered.count === turns.length ? box.lastElementChild : null;
+    if (node) node.outerHTML = last;
+    else box.insertAdjacentHTML('beforeend', last);
+    fresh.push(box.lastElementChild);
+  }
+  S.rendered = { count: turns.length, last };
+
+  // 只高亮这次新加/替换的节点，历史里的代码块保持原样
+  for (const node of fresh) highlightAll(node);
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function buildTurns(messages, live) {
+  const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
 
   // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
   // 一轮里的思考和工具调用全部收进一个默认折叠的组，屏幕上只留正文。
-  const parts = [];
+  const out = [];
   let turn = null;
   const flushTurn = () => {
     if (!turn) return;
     const who = turn.who ? '<div class="who">assistant</div>' : '';
-    parts.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts)}</div>`);
+    out.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts)}</div>`);
     turn = null;
   };
   for (const m of all) {
     if (!m || m.role === 'system') continue;
     if (m.role === 'user') {
       flushTurn();
-      parts.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
+      out.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
       continue;
     }
     if (!turn) turn = { parts: [], who: false };
     if (m.role === 'assistant') {
       turn.who = true;
-      turn.parts.push(...assistantParts(m, ctx, m === S.live));
+      turn.parts.push(...assistantParts(m, ctx, m === live));
     } else {
       turn.parts.push({ kind: 'action', sub: 'tool', html: renderToolResult(m, ctx) });
     }
   }
   flushTurn();
-
-  box.innerHTML = parts.join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
-  if (!S.live) highlightAll(box);
-  if (nearBottom) box.scrollTop = box.scrollHeight;
+  return out;
 }
 
 // 把一轮里的 action 收成一个 <details>，正文留在外面；顺序保持"第一次出现的位置"。
