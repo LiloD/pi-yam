@@ -250,19 +250,20 @@ details.actions[open] .sum-row .mark::before {
   content: '▾';
 }
 .sum-act {
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.sum-t {
-  margin-left: auto;
-  flex: none;
-  color: var(--dim);
 }
 .sum-total {
   color: var(--dim);
   font-size: 11.5px;
   padding-left: 15px;
+}
+.sum-rule {
+  height: 1px;
+  background: var(--line);
+  margin: 1px 0;
 }
 .actions-body {
   display: flex;
