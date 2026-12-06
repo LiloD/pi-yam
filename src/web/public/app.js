@@ -22,8 +22,8 @@ const S = {
   rolePreview: '',
   roleError: null,
   roleAffected: null,
-  sessions: [],
-  drawer: { open: false, tab: 'agents', root: null, path: null, entries: [], file: null, error: null, truncated: false },
+  expanded: new Set(),
+  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false },
 };
 
 // ---------- 基础 ----------
@@ -174,11 +174,29 @@ function renderSidebar() {
         const run = w.agent?.running;
         const cls = run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
         const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
+        const expanded = S.expanded.has(w.id);
+        const items = (w.sessions?.items || []).slice(0, 8);
+        const more = (w.sessions?.count || 0) - items.length;
+        const activeSession = active ? S.detail?.agent?.sessionId : null;
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-          <span class="dot ${cls}"></span>
-          <span class="id">${esc(w.id)}</span>
-          <span class="sub">${esc(sub)}</span>
-        </div>`;
+            <span class="dot ${cls}"></span>
+            <span class="id">${esc(w.id)}</span>
+            <span class="sub">${esc(sub)}</span>
+            <span class="caret" data-toggle="${esc(w.id)}">${expanded ? '▾' : '▸'}</span>
+          </div>
+          ${
+            expanded
+              ? items
+                  .map(
+                    (s) => `<div class="sess ${activeSession && activeSession === s.id ? 'on' : ''}"
+                      data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}" title="${esc(s.file)}">
+                      <span class="t">${time(s.mtime)}</span>
+                      <span class="p">${esc(s.preview || '(空会话)')}</span>
+                    </div>`,
+                  )
+                  .join('') + (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
+              : ''
+          }`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
   `;
@@ -197,7 +215,24 @@ function renderSidebar() {
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
   `;
 
-  for (const el of document.querySelectorAll('[data-ws]')) el.onclick = () => selectWorkspace(el.dataset.ws);
+  for (const el of document.querySelectorAll('[data-ws]')) {
+    el.onclick = () => {
+      S.expanded.add(el.dataset.ws);
+      selectWorkspace(el.dataset.ws);
+    };
+  }
+  for (const el of document.querySelectorAll('[data-toggle]')) {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const id = el.dataset.toggle;
+      if (S.expanded.has(id)) S.expanded.delete(id);
+      else S.expanded.add(id);
+      renderSidebar();
+    };
+  }
+  for (const el of document.querySelectorAll('[data-sess-file]')) {
+    el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
+  }
   for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
 }
 
@@ -211,7 +246,7 @@ function renderEmpty() {
     </div>`;
 }
 
-async function selectWorkspace(id) {
+async function selectWorkspace(id, session) {
   S.view = { kind: 'ws', id };
   S.detail = null;
   S.messages = [];
@@ -219,23 +254,32 @@ async function selectWorkspace(id) {
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
-  S.sessions = [];
+  S.expanded.add(id);
   S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
   renderWorkspaceShell(true);
 
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(id)}`);
-    S.sessions = S.detail.sessionsList || [];
-    const agent = await api(`/api/ws/${encodeURIComponent(id)}/start`, { method: 'POST', body: '{}' });
+    // 从侧栏点某条历史会话时直接接那一条，否则接最近一条（等价于 yam up 的 -c）。
+    const agent = await api(`/api/ws/${encodeURIComponent(id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify(session ? { session } : {}),
+    });
     S.messages = agent.messages || [];
     S.streaming = Boolean(agent.streaming);
     S.cost = sumCost(S.messages);
-    S.detail.agent = { running: true, model: agent.model, streaming: agent.streaming };
+    S.detail.agent = { running: true, sessionId: agent.sessionId, model: agent.model, streaming: agent.streaming };
   } catch (err) {
     S.banner = err.message;
   }
+  renderSidebar();
   renderWorkspaceShell(false);
+}
+
+async function openSession(wsId, file) {
+  if (S.view.kind === 'ws' && S.view.id === wsId) return resume(file);
+  return selectWorkspace(wsId, file);
 }
 
 function sumCost(messages) {
@@ -269,7 +313,6 @@ function renderWorkspaceShell(loading) {
       </span>
     </div>
     ${banner()}
-    <div class="sessions" id="sessions"></div>
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <textarea id="input" placeholder="跟 agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -298,7 +341,6 @@ function renderWorkspaceShell(loading) {
     }
   });
 
-  renderSessions();
   paintTimeline();
   paintStatus();
   renderDrawer();
@@ -308,25 +350,6 @@ function banner() {
   return S.banner ? `<div class="banner">${esc(S.banner)}</div>` : '';
 }
 
-function renderSessions() {
-  const box = document.getElementById('sessions');
-  if (!box) return;
-  const list = S.sessions.slice(0, 6);
-  box.innerHTML = `
-    <div class="side-title" style="padding:0 0 6px"><span>会话历史（pi 的，${S.sessions.length} 个）</span></div>
-    ${list
-      .map(
-        (s) => `<div class="row">
-          <span class="t">${time(s.mtime)}</span>
-          <span class="p">${esc(s.preview || '(空会话)')}</span>
-          <button data-resume="${esc(s.file)}">接上</button>
-        </div>`,
-      )
-      .join('') || '<div class="row"><span class="p">还没有历史会话</span></div>'}
-  `;
-  for (const b of box.querySelectorAll('[data-resume]')) b.onclick = () => resume(b.dataset.resume);
-}
-
 // ---------- 右侧抽屉：AGENTS.md / 文件 ----------
 // AGENTS.md 是 yam 的产物：它到底给 agent 看了什么，得能直接看见。
 
@@ -334,7 +357,9 @@ function toggleDrawer(tab) {
   S.drawer.open = !(S.drawer.open && S.drawer.tab === tab);
   S.drawer.tab = tab;
   if (S.drawer.open && tab === 'files' && !S.drawer.path) {
-    const root = S.detail?.roots?.[0]?.path;
+    // 默认落到第一个资源根：workspace 目录里通常只有 AGENTS.md 和 .yam.json，
+    // 真正想翻的是仓库。
+    const root = S.detail?.roots?.find((r) => r.id !== 'workspace')?.path || S.detail?.roots?.[0]?.path;
     if (root) return loadTree(root);
   }
   renderDrawer();
@@ -414,6 +439,17 @@ function renderDrawer() {
       S.drawer.file = null;
       renderDrawer();
     };
+  const openBtn = el.querySelector('#file-open');
+  if (openBtn) openBtn.onclick = () => openInOs(S.drawer.file.path);
+}
+
+async function openInOs(p) {
+  try {
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify({ path: p }) });
+  } catch (err) {
+    S.drawer.error = err.message;
+    renderDrawer();
+  }
 }
 
 function renderAgentsView() {
@@ -444,6 +480,7 @@ function renderFiles() {
       <div class="filemeta">
         <span class="p">${esc(f.path)}</span>
         <span>${kb(f.size)}${f.truncated ? ' · 只显示前 512KB' : ''}</span>
+        <button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>
         <button id="file-back">← 返回目录</button>
       </div>
       ${f.binary ? '<div class="empty">二进制文件，不预览</div>' : `<pre class="fileview">${esc(f.text)}</pre>`}
@@ -580,6 +617,13 @@ function onEvent(ev) {
       renderWorkspaceShell(false);
       refreshSidebarOnly();
       break;
+    case 'agent_idle_stop':
+      S.streaming = false;
+      if (S.detail) S.detail.agent = { running: false };
+      S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
+      renderWorkspaceShell(false);
+      refreshSidebarOnly();
+      break;
   }
 }
 
@@ -668,6 +712,8 @@ async function resume(file) {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     S.live = null;
+    if (S.detail) S.detail.agent = { running: true, sessionId: a.sessionId, model: a.model, streaming: a.streaming };
+    renderSidebar();
     renderWorkspaceShell(false);
   } catch (err) {
     S.banner = err.message;

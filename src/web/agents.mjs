@@ -3,11 +3,38 @@
 import { PiRpc } from './pi-rpc.mjs';
 
 export class AgentHub {
-  constructor({ pi, onEvent }) {
+  constructor({ pi, onEvent, idleMs = 30 * 60_000 }) {
     this.pi = pi;
     this.onEvent = onEvent;
+    this.idleMs = idleMs;
     this.agents = new Map();
     this.starting = new Map();
+    this.sweeping = false;
+    if (idleMs > 0) {
+      // 空闲收工：pi 进程按 workspace 常驻，没人用的就让它睡回去，下次点开 600ms 接回来。
+      const every = Math.max(1000, Math.min(60_000, Math.floor(idleMs / 4)));
+      this.timer = setInterval(() => this._sweep(), every);
+      this.timer.unref?.();
+    }
+  }
+
+  dispose() {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  async _sweep() {
+    if (this.sweeping || !this.idleMs) return;
+    this.sweeping = true;
+    try {
+      const now = Date.now();
+      for (const [id, a] of [...this.agents]) {
+        if (a.streaming || now - a.lastAt < this.idleMs) continue;
+        await this.stop(id);
+        this.onEvent({ ws: id, type: 'agent_idle_stop' });
+      }
+    } finally {
+      this.sweeping = false;
+    }
   }
 
   status(id) {
@@ -49,6 +76,7 @@ export class AgentHub {
       cost: 0,
       model: null,
       startedAt: Date.now(),
+      lastAt: Date.now(),
     };
     this.agents.set(id, agent);
 
@@ -66,6 +94,7 @@ export class AgentHub {
     });
 
     rpc.onEvent((rec) => {
+      agent.lastAt = Date.now();
       if (rec.type === 'agent_start') agent.streaming = true;
       if (rec.type === 'agent_settled') agent.streaming = false;
       if (rec.type === 'message_end' && rec.message?.role === 'assistant') {
@@ -110,6 +139,7 @@ export class AgentHub {
 
   async prompt(id, message) {
     const a = this._need(id);
+    a.lastAt = Date.now();
     const res = await a.rpc.request('prompt', { message });
     if (!res.success) throw new Error(res.error || 'prompt 失败');
     return res.data;
@@ -117,6 +147,7 @@ export class AgentHub {
 
   async abort(id) {
     const a = this._need(id);
+    a.lastAt = Date.now();
     const res = await a.rpc.request('abort');
     if (!res.success) throw new Error(res.error || 'abort 失败');
     return res.data;

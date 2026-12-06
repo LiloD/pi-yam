@@ -27,7 +27,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-export async function serve({ home, port = 7777, open = true, pi } = {}) {
+export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 60_000 } = {}) {
   const root = path.resolve(home);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
@@ -36,6 +36,7 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
   const clients = new Set();
   const hub = new AgentHub({
     pi: exe,
+    idleMs,
     onEvent: (ev) => broadcast(Object.assign({ ws: ev.ws }, ev)),
   });
 
@@ -117,15 +118,15 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
     return out;
   }
 
-  function listSessions(dir) {
+  function listSessions(dir, limit = 30) {
     const sdir = sessionDir(dir);
     let names;
     try {
       names = fs.readdirSync(sdir);
     } catch {
-      return [];
+      return { total: 0, items: [] };
     }
-    return names
+    const files = names
       .filter((n) => n.endsWith('.jsonl'))
       .map((n) => {
         const file = path.join(sdir, n);
@@ -133,9 +134,15 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
         try {
           st = fs.statSync(file);
         } catch {}
-        return { file, name: n, size: st?.size || 0, mtime: st?.mtimeMs || 0, ...peekSession(file) };
+        return { file, name: n, size: st?.size || 0, mtime: st?.mtimeMs || 0 };
       })
       .sort((a, b) => b.mtime - a.mtime);
+
+    // 只给列表页读前 N 个：历史可能有几百个，每个都读一遍文件头不值得。
+    return {
+      total: files.length,
+      items: files.slice(0, limit).map((f) => ({ ...f, ...peekSession(f.file) })),
+    };
   }
 
   function gitInfo(dir) {
@@ -176,7 +183,7 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
       const g = gitInfo(r.resolved || r.root);
       return { id: r.id, path: r.resolved || r.root, worktree: Boolean(r.worktree), ...g };
     });
-    const sessions = listSessions(row.workspace);
+    const sessions = listSessions(row.workspace, 12);
     return {
       id: row.instance,
       role: row.role,
@@ -184,7 +191,7 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
       resources,
       dirty: resources.some((r) => r.dirty),
       branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
-      sessions: { count: sessions.length, last: sessions[0]?.mtime || 0, id: sessions[0]?.id || null, preview: sessions[0]?.preview || '' },
+      sessions: { count: sessions.total, items: sessions.items },
       agent: hub.status(row.instance),
       stale: meta ? null : 'meta 缺失',
       error: meta ? null : `${row.workspace} 里没有 ${META}`,
@@ -216,7 +223,7 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
     return {
       ...row,
       agentsMd,
-      sessionsList: listSessions(dir),
+      sessionsList: listSessions(dir).items,
       roots: [
         { id: 'workspace', path: dir },
         ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),
@@ -411,9 +418,15 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
         const id = decodeURIComponent(parts[2]);
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
-        if (req.method === 'GET' && action === 'sessions') return json(200, { sessions: listSessions(wsDir(id)) });
+        if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
+        if (req.method === 'POST' && action === 'open') {
+          const body = await readJson(req);
+          const real = browsePath(wsDir(id), body.path);
+          openExternal(real);
+          return json(200, { ok: true, path: real });
+        }
         if (req.method === 'POST' && action === 'start') {
           const body = await readJson(req).catch(() => ({}));
           return json(200, await startAgent(id, body.session));
@@ -485,6 +498,7 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
 
   const shutdown = async () => {
     clearInterval(beat);
+    hub.dispose();
     for (const res of clients) {
       try {
         res.end();
@@ -527,6 +541,19 @@ function readJson(req) {
     });
     req.on('error', reject);
   });
+}
+
+function openExternal(target) {
+  // explorer 比 cmd start 少一层引号解析；explorer 成功时也可能返回 1，所以不看退出码。
+  const [cmd, args] =
+    process.platform === 'win32'
+      ? ['explorer.exe', [target]]
+      : process.platform === 'darwin'
+        ? ['open', [target]]
+        : ['xdg-open', [target]];
+  try {
+    spawn(cmd, args, { stdio: 'ignore', windowsHide: true, detached: true }).unref();
+  } catch {}
 }
 
 function openBrowser(url) {
