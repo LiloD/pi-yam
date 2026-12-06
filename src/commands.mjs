@@ -173,15 +173,8 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
   // 先校验，再动手写文件。role 没了就沿用旧 AGENTS.md；资源变了就必须重跑 init。
-  let profile = null;
-  if (meta.roleFile && fs.existsSync(meta.roleFile)) {
-    profile = loadProfile(meta.roleFile);
-    if (!sameResources(profile.resources, meta.resources)) {
-      throw new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
-    }
-  } else {
-    console.error(`yam: 找不到 role 文件，直接用工作区里现有的 AGENTS.md（${meta.roleFile || '?'}）`);
-  }
+  const { profile, warning } = prepareWorkspace(wsDir, instance);
+  if (warning) console.error(`yam: ${warning}`);
 
   // pi 在非 TTY 下会退回 print 模式，等于偷偷跑一轮模型；脚本里要显式说要。
   if (!isInteractiveTerminal() && !wantsNonInteractive(piArgs)) {
@@ -189,15 +182,7 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
   }
 
   let message = initText || null;
-  if (profile) {
-    for (const r of profile.resources) {
-      const m = meta.resources.find((x) => x.id === r.id);
-      r.resolved = m.resolved;
-      r.isWorktree = m.worktree;
-    }
-    writeAgents(profile, instance, wsDir);
-    if (!message) message = profile.init || null;
-  }
+  if (!message && profile) message = profile.init || null;
 
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
@@ -284,6 +269,33 @@ export function prepareInitArg(wsDir, message) {
   return ['@.yam-init.md'];
 }
 
+// 进 workspace 前的准备：校验 meta 和 role 还对得上，然后把 AGENTS.md 重新渲染一遍。
+// up 和 web 都走这里，避免"两个入口各自记得刷新"这种约定。
+export function prepareWorkspace(wsDir, instance) {
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 workspace（缺 ${META}）: ${wsDir}`);
+
+  if (!meta.roleFile || !fs.existsSync(meta.roleFile)) {
+    return {
+      meta,
+      profile: null,
+      warning: `找不到 role 文件，直接用工作区里现有的 AGENTS.md（${meta.roleFile || '?'}）`,
+    };
+  }
+
+  const profile = loadProfile(meta.roleFile);
+  if (!sameResources(profile.resources, meta.resources)) {
+    throw new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
+  }
+  for (const r of profile.resources) {
+    const m = meta.resources.find((x) => x.id === r.id);
+    r.resolved = m.resolved;
+    r.isWorktree = m.worktree;
+  }
+  writeAgents(profile, instance, wsDir);
+  return { meta, profile };
+}
+
 function writeAgents(profile, instance, wsDir) {
   const md = renderAgentsMd({
     role: profile.id,
@@ -351,7 +363,7 @@ export function samePath(a, b) {
   return norm(a) === norm(b);
 }
 
-function findExe(name) {
+export function findExe(name) {
   const finder = process.platform === 'win32' ? 'where' : 'which';
   try {
     const out = execFileSync(finder, [name], {

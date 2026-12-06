@@ -1,0 +1,606 @@
+// yam web 的前端。没有构建步骤，没有依赖：读 /api/state，开一条 SSE，剩下的都是 DOM。
+//
+// 这一版的重心不是"聊天"，而是把 yam 的对象摆出来：
+//   A 多个 workspace 的状态一眼看完
+//   D 每个 workspace 的历史会话能看见、能被接上
+//   E 点进去能直接跟 agent 说话（发消息 / 看流式 / 中止 / 看花了多少钱）
+//   C role 的 YAML 改完立刻看到渲染结果，并能 reload 到同一个 workspace
+
+const app = document.getElementById('app');
+
+const S = {
+  token: sessionStorage.getItem('yam-token') || null,
+  state: null,
+  view: { kind: 'empty' },
+  detail: null,
+  messages: [],
+  live: null,
+  streaming: false,
+  cost: 0,
+  banner: null,
+  roleYaml: '',
+  rolePreview: '',
+  roleError: null,
+  roleAffected: null,
+  sessions: [],
+};
+
+// ---------- 基础 ----------
+
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function api(path, opts = {}) {
+  const headers = { 'x-yam-token': S.token || '' };
+  if (opts.body) headers['content-type'] = 'application/json';
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+const time = (ms) => {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
+
+// 极简 markdown：代码块、行内代码、粗体、换行。够看，不做完整实现。
+function md(text) {
+  const parts = String(text ?? '').split('```');
+  return parts
+    .map((part, i) => {
+      if (i % 2 === 1) {
+        const nl = part.indexOf('\n');
+        const body = nl >= 0 ? part.slice(nl + 1) : part;
+        return `<pre><code>${esc(body.replace(/\n$/, ''))}</code></pre>`;
+      }
+      return esc(part)
+        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+        .replace(/\n/g, '<br>');
+    })
+    .join('');
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((c) => c.type === 'text').map((c) => c.text).join('');
+}
+
+// ---------- 启动 ----------
+
+function init() {
+  const url = new URL(location.href);
+  const t = url.searchParams.get('t');
+  if (t) {
+    S.token = t;
+    sessionStorage.setItem('yam-token', t);
+    url.searchParams.delete('t');
+    history.replaceState(null, '', url);
+  }
+  if (!S.token) {
+    app.innerHTML = '<div class="empty">缺少 token。<br>从 `yam web` 打印的那个 URL 进入。</div>';
+    return;
+  }
+  build();
+  connect();
+  refresh();
+  setInterval(refreshSidebarOnly, 15_000);
+}
+
+function build() {
+  app.innerHTML = `
+    <div class="layout">
+      <aside class="side">
+        <div class="brand">yam <small>· 控制台</small></div>
+        <div class="side-section" id="ws-list"></div>
+        <div class="side-section" id="role-list"></div>
+      </aside>
+      <main class="main" id="main"></main>
+    </div>`;
+}
+
+function connect() {
+  const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
+  es.onmessage = (ev) => {
+    let data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    onEvent(data);
+  };
+  es.onerror = () => {
+    // EventSource 自己会重连；这里只提示一下
+    S.streaming = false;
+  };
+  S.es = es;
+}
+
+async function refresh() {
+  try {
+    S.state = await api('/api/state');
+    renderSidebar();
+    if (S.view.kind === 'empty') renderEmpty();
+  } catch (err) {
+    app.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+async function refreshSidebarOnly() {
+  try {
+    S.state = await api('/api/state');
+    renderSidebar();
+  } catch {}
+}
+
+// ---------- 侧栏 ----------
+
+function renderSidebar() {
+  const ws = S.state?.workspaces || [];
+  const roles = S.state?.roles || [];
+
+  document.getElementById('ws-list').innerHTML = `
+    <div class="side-title"><span>workspaces</span><span>${ws.length}</span></div>
+    ${ws
+      .map((w) => {
+        const active = S.view.kind === 'ws' && S.view.id === w.id;
+        const run = w.agent?.running;
+        const cls = run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
+        const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
+        return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
+          <span class="dot ${cls}"></span>
+          <span class="id">${esc(w.id)}</span>
+          <span class="sub">${esc(sub)}</span>
+        </div>`;
+      })
+      .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
+  `;
+
+  document.getElementById('role-list').innerHTML = `
+    <div class="side-title"><span>roles</span><span>${roles.length}</span></div>
+    ${roles
+      .map((r) => {
+        const active = S.view.kind === 'role' && S.view.name === r.name;
+        return `<div class="item ${active ? 'active' : ''}" data-role="${esc(r.name)}">
+          <span class="dot ${r.error ? 'err' : ''}"></span>
+          <span class="id">${esc(r.name)}</span>
+          <span class="sub">${r.error ? 'yaml 错误' : `${r.resources?.length || 0} 资源`}</span>
+        </div>`;
+      })
+      .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
+  `;
+
+  for (const el of document.querySelectorAll('[data-ws]')) el.onclick = () => selectWorkspace(el.dataset.ws);
+  for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+}
+
+// ---------- 主区 ----------
+
+function renderEmpty() {
+  document.getElementById('main').innerHTML = `
+    <div class="empty">
+      选一个 workspace 进去干活，或者点一个 role 改它的配置。<br />
+      <span style="font-size:12px">agent 在服务端跑，关掉这个标签页它也不会停。</span>
+    </div>`;
+}
+
+async function selectWorkspace(id) {
+  S.view = { kind: 'ws', id };
+  S.detail = null;
+  S.messages = [];
+  S.live = null;
+  S.streaming = false;
+  S.cost = 0;
+  S.banner = null;
+  S.sessions = [];
+  renderSidebar();
+  renderWorkspaceShell(true);
+
+  try {
+    S.detail = await api(`/api/ws/${encodeURIComponent(id)}`);
+    S.sessions = S.detail.sessionsList || [];
+    const agent = await api(`/api/ws/${encodeURIComponent(id)}/start`, { method: 'POST', body: '{}' });
+    S.messages = agent.messages || [];
+    S.streaming = Boolean(agent.streaming);
+    S.cost = sumCost(S.messages);
+  } catch (err) {
+    S.banner = err.message;
+  }
+  renderWorkspaceShell(false);
+}
+
+function sumCost(messages) {
+  return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
+}
+
+function renderWorkspaceShell(loading) {
+  const d = S.detail;
+  const main = document.getElementById('main');
+  if (!d && loading) {
+    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">正在启动 agent…</div>`;
+    return;
+  }
+  if (!d) {
+    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div>${banner()}${loading ? '' : '<div class="empty">加载失败</div>'}`;
+    return;
+  }
+
+  main.innerHTML = `
+    <div class="head">
+      <h1>${esc(d.id)}</h1>
+      <span class="meta">${esc(d.role)}</span>
+      <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
+      <span class="meta">${esc(d.dir)}</span>
+      <span class="spacer"></span>
+      <span class="actions">
+        <button id="btn-restart" title="重新渲染 AGENTS.md 并用同一个会话重启 pi">reload</button>
+        <button id="btn-stop" class="danger">停止</button>
+      </span>
+    </div>
+    ${banner()}
+    <div class="sessions" id="sessions"></div>
+    <div class="timeline" id="timeline"></div>
+    <div class="composer">
+      <textarea id="input" placeholder="跟 agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div class="row">
+        <span id="status"></span>
+        <span class="spacer"></span>
+        <span class="cost" id="cost"></span>
+        <button id="btn-abort" class="danger" disabled>中止</button>
+        <button id="btn-send" class="primary">发送</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-send').onclick = send;
+  document.getElementById('btn-abort').onclick = abort;
+  document.getElementById('btn-stop').onclick = stopAgent;
+  document.getElementById('btn-restart').onclick = restartAgent;
+
+  const ta = document.getElementById('input');
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  });
+
+  renderSessions();
+  paintTimeline();
+  paintStatus();
+}
+
+function banner() {
+  return S.banner ? `<div class="banner">${esc(S.banner)}</div>` : '';
+}
+
+function renderSessions() {
+  const box = document.getElementById('sessions');
+  if (!box) return;
+  const list = S.sessions.slice(0, 6);
+  box.innerHTML = `
+    <div class="side-title" style="padding:0 0 6px"><span>会话历史（pi 的，${S.sessions.length} 个）</span></div>
+    ${list
+      .map(
+        (s) => `<div class="row">
+          <span class="t">${time(s.mtime)}</span>
+          <span class="p">${esc(s.preview || '(空会话)')}</span>
+          <button data-resume="${esc(s.file)}">接上</button>
+        </div>`,
+      )
+      .join('') || '<div class="row"><span class="p">还没有历史会话</span></div>'}
+  `;
+  for (const b of box.querySelectorAll('[data-resume]')) b.onclick = () => resume(b.dataset.resume);
+}
+
+// ---------- 消息渲染 ----------
+
+let paintQueued = false;
+function schedulePaint() {
+  if (paintQueued) return;
+  paintQueued = true;
+  requestAnimationFrame(() => {
+    paintQueued = false;
+    paintTimeline();
+  });
+}
+
+function paintTimeline() {
+  const box = document.getElementById('timeline');
+  if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const all = S.live ? [...S.messages, S.live] : S.messages;
+  box.innerHTML = all.map(renderMessage).join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function renderMessage(m) {
+  if (!m || m.role === 'system') return '';
+
+  if (m.role === 'user') {
+    return `<div class="msg user">${md(textOf(m.content))}</div>`;
+  }
+
+  if (m.role === 'toolResult') {
+    const text = textOf(m.content).trim();
+    const first = text.split('\n').slice(0, 3).join('\n');
+    return `<div class="tool ${m.isError ? 'err' : ''}"><span class="name">${esc(m.toolName || 'tool')}</span>${
+      m.isError ? ' · 失败' : ''
+    }${first ? ` · ${esc(first)}` : ''}</div>`;
+  }
+
+  const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
+  const body = blocks
+    .map((b) => {
+      if (b.type === 'text') return md(b.text);
+      if (b.type === 'thinking') {
+        const t = b.thinking ?? b.text ?? '';
+        return t.trim() ? `<div class="tool">思考 · ${esc(t.slice(0, 400))}</div>` : '';
+      }
+      if (b.type === 'toolCall') {
+        const arg = b.arguments ?? b.input ?? {};
+        const brief = typeof arg === 'string' ? arg : arg.command || arg.path || JSON.stringify(arg);
+        return `<div class="tool"><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 200))}</div>`;
+      }
+      return '';
+    })
+    .join('');
+  return `<div class="msg assistant"><div class="who">assistant</div>${body}</div>`;
+}
+
+function paintStatus() {
+  const st = document.getElementById('status');
+  if (st) {
+    const model = S.detail?.agent?.model || '';
+    st.textContent = `${model}${S.streaming ? ' · 正在回复…' : ''}`;
+  }
+  const cost = document.getElementById('cost');
+  if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
+  const abort = document.getElementById('btn-abort');
+  if (abort) abort.disabled = !S.streaming;
+}
+
+// ---------- agent 事件 ----------
+
+function onEvent(ev) {
+  if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
+    if (ev.type === 'agent_exit') refreshSidebarOnly();
+    return;
+  }
+
+  switch (ev.type) {
+    case 'agent_start':
+      S.streaming = true;
+      paintStatus();
+      break;
+    case 'agent_settled':
+      S.streaming = false;
+      paintStatus();
+      break;
+    case 'message_start':
+      if (ev.message?.role === 'assistant') S.live = { ...ev.message, content: [] };
+      break;
+    case 'message_update':
+      applyDelta(ev.assistantMessageEvent);
+      schedulePaint();
+      break;
+    case 'message_end': {
+      const msg = ev.message;
+      if (!msg || msg.role === 'system') break;
+      if (S.live && msg.role === 'assistant') {
+        S.messages.push(msg);
+        S.live = null;
+      } else {
+        S.messages.push(msg);
+      }
+      if (msg.role === 'assistant') S.cost += msg.usage?.cost?.total || 0;
+      schedulePaint();
+      paintStatus();
+      break;
+    }
+    case 'agent_exit':
+      S.streaming = false;
+      S.banner = ev.error || `agent 退出了（code ${ev.code ?? '?'}）${ev.stderr ? `\n${ev.stderr}` : ''}`;
+      if (S.detail) S.detail.agent = { running: false };
+      renderWorkspaceShell(false);
+      refreshSidebarOnly();
+      break;
+  }
+}
+
+function applyDelta(e) {
+  if (!e || !S.live) return;
+  const idx = e.contentIndex || 0;
+  while (S.live.content.length <= idx) S.live.content.push({ type: 'text', text: '' });
+
+  if (e.type === 'text_delta' || e.type === 'thinking_delta') {
+    const kind = e.type === 'text_delta' ? 'text' : 'thinking';
+    let block = S.live.content[idx];
+    if (!block || block.type !== kind) block = S.live.content[idx] = { type: kind, text: '' };
+    block.text += e.delta || '';
+  } else if (e.type === 'toolcall_start') {
+    S.live.content[idx] = { type: 'toolCall', id: e.id, name: e.toolName, arguments: {} };
+  }
+}
+
+// ---------- 动作 ----------
+
+async function send() {
+  const ta = document.getElementById('input');
+  const message = ta.value.trim();
+  if (!message) return;
+  ta.value = '';
+  try {
+    if (!S.detail?.agent?.running) {
+      const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, { method: 'POST', body: '{}' });
+      if (a.messages) S.messages = a.messages;
+    }
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, { method: 'POST', body: JSON.stringify({ message }) });
+  } catch (err) {
+    S.banner = err.message;
+    renderWorkspaceShell(false);
+  }
+}
+
+async function abort() {
+  try {
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, { method: 'POST', body: '{}' });
+  } catch (err) {
+    S.banner = err.message;
+    renderWorkspaceShell(false);
+  }
+}
+
+async function stopAgent() {
+  try {
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, { method: 'POST', body: '{}' });
+    S.streaming = false;
+    if (S.detail) S.detail.agent = { running: false };
+    S.banner = null;
+    renderWorkspaceShell(false);
+    refreshSidebarOnly();
+  } catch (err) {
+    S.banner = err.message;
+    renderWorkspaceShell(false);
+  }
+}
+
+async function restartAgent() {
+  try {
+    S.banner = null;
+    S.live = null;
+    const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/restart`, { method: 'POST', body: '{}' });
+    S.messages = a.messages || [];
+    S.streaming = Boolean(a.streaming);
+    S.cost = sumCost(S.messages);
+    renderWorkspaceShell(false);
+  } catch (err) {
+    S.banner = err.message;
+    renderWorkspaceShell(false);
+  }
+}
+
+async function resume(file) {
+  try {
+    S.banner = null;
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, { method: 'POST', body: '{}' });
+    const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, { method: 'POST', body: JSON.stringify({ session: file }) });
+    S.messages = a.messages || [];
+    S.streaming = Boolean(a.streaming);
+    S.cost = sumCost(S.messages);
+    S.live = null;
+    renderWorkspaceShell(false);
+  } catch (err) {
+    S.banner = err.message;
+    renderWorkspaceShell(false);
+  }
+}
+
+// ---------- role 编辑 ----------
+
+async function selectRole(name) {
+  S.view = { kind: 'role', name };
+  S.roleAffected = null;
+  S.roleError = null;
+  renderSidebar();
+  document.getElementById('main').innerHTML = `<div class="empty">读取 ${esc(name)}…</div>`;
+
+  try {
+    const r = await api(`/api/roles/${encodeURIComponent(name)}`);
+    S.roleYaml = r.yaml;
+    S.rolePreview = '';
+    renderRole();
+    preview();
+  } catch (err) {
+    document.getElementById('main').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+function renderRole() {
+  document.getElementById('main').innerHTML = `
+    <div class="head">
+      <h1>${esc(S.view.name)}</h1>
+      <span class="meta">role · profile.yaml</span>
+      <span class="spacer"></span>
+      <span class="actions">
+        <button id="btn-save" class="primary">保存并应用</button>
+      </span>
+    </div>
+    <div class="role-edit">
+      <div>
+        <div class="pane-title">profile.yaml</div>
+        <textarea id="role-yaml" spellcheck="false"></textarea>
+      </div>
+      <div>
+        <div class="pane-title">渲染出的 AGENTS.md</div>
+        <div class="preview"><pre id="role-md"></pre></div>
+      </div>
+    </div>
+    <div class="role-status" id="role-status"></div>
+  `;
+
+  const ta = document.getElementById('role-yaml');
+  ta.value = S.roleYaml;
+  ta.addEventListener('input', () => {
+    S.roleYaml = ta.value;
+    clearTimeout(ta._t);
+    ta._t = setTimeout(preview, 350);
+  });
+  document.getElementById('btn-save').onclick = saveRole;
+  paintRolePreview();
+}
+
+let previewSeq = 0;
+async function preview() {
+  const seq = ++previewSeq;
+  try {
+    const r = await api('/api/roles/preview', {
+      method: 'POST',
+      body: JSON.stringify({ yaml: S.roleYaml, name: S.view.name, instance: '<id>' }),
+    });
+    if (seq !== previewSeq) return;
+    S.roleError = r.ok ? null : r.error;
+    S.rolePreview = r.ok ? r.md : '';
+  } catch (err) {
+    S.roleError = err.message;
+  }
+  paintRolePreview();
+}
+
+function paintRolePreview() {
+  const mdEl = document.getElementById('role-md');
+  if (mdEl) mdEl.textContent = S.rolePreview;
+  const st = document.getElementById('role-status');
+  if (!st) return;
+  if (S.roleError) {
+    st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
+  } else {
+    const affected = S.roleAffected
+      ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（需要重新 init）'}`).join('、')}`
+      : '';
+    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
+  }
+}
+
+async function saveRole() {
+  try {
+    const r = await api(`/api/roles/${encodeURIComponent(S.view.name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ yaml: S.roleYaml }),
+    });
+    S.roleAffected = r.affected || [];
+    S.roleError = null;
+    paintRolePreview();
+    refreshSidebarOnly();
+  } catch (err) {
+    S.roleError = err.message;
+    paintRolePreview();
+  }
+}
+
+init();

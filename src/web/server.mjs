@@ -1,0 +1,436 @@
+// yam web：把 yam 的对象（role / workspace / 会话）和 pi 的 RPC 接到浏览器。
+//
+// 这个模块不认识 pi 的内部实现，只通过 `--mode rpc` 的 JSONL 协议说话。
+// 它也不写任何自己的状态：进程、token 全在内存，重启 server 相当于什么都没发生过。
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { list, paths, prepareWorkspace, findExe, META } from '../commands.mjs';
+import { loadProfile, normalizeProfile } from '../profile.mjs';
+import { renderAgentsMd } from '../render.mjs';
+import { tryGit, isDirty } from '../git.mjs';
+import { parseYaml } from '../yaml.mjs';
+import { AgentHub } from './agents.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(HERE, 'public');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+export async function serve({ home, port = 7777, open = true, pi } = {}) {
+  const root = path.resolve(home);
+  const exe = pi || findExe('pi');
+  if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
+
+  const token = crypto.randomBytes(12).toString('hex');
+  const clients = new Set();
+  const hub = new AgentHub({
+    pi: exe,
+    onEvent: (ev) => broadcast(Object.assign({ ws: ev.ws }, ev)),
+  });
+
+  function broadcast(ev) {
+    const line = `data: ${JSON.stringify(ev)}\n\n`;
+    for (const res of clients) {
+      try {
+        res.write(line);
+      } catch {}
+    }
+  }
+
+  // ---- 认证：只绑本机，token 进 cookie。没有 token 的请求一律 401 ----
+
+  function authorized(req, url) {
+    if (url.searchParams.get('t') === token) return true;
+    if (req.headers['x-yam-token'] === token) return true;
+    const cookie = req.headers.cookie || '';
+    return cookie.split(';').some((c) => c.trim() === `yam=${token}`);
+  }
+
+  function sameOrigin(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true; // curl / 非浏览器
+    return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
+  }
+
+  // ---- 只读的 yam 视图 ----
+
+  const wsDir = (id) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) throw new Error('非法 id');
+    return path.join(paths(root).workspaces, id);
+  };
+
+  function readMeta(dir) {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, META), 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  // pi 的会话目录按 cwd 编码：每个分隔符换成一个 '-'，两头各加 '--'。
+  function sessionDir(dir) {
+    let real = dir;
+    try {
+      real = fs.realpathSync.native(dir);
+    } catch {}
+    return path.join(os.homedir(), '.pi', 'agent', 'sessions', `--${real.replace(/[:\\/]/g, '-')}--`);
+  }
+
+  // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
+  function peekSession(file) {
+    const out = { id: null, preview: '', messages: 0 };
+    let text = '';
+    try {
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(256 * 1024);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      fs.closeSync(fd);
+      text = buf.subarray(0, n).toString('utf8');
+    } catch {
+      return out;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let e;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (e.type === 'session') out.id = e.id;
+      if (e.type === 'message') {
+        out.messages += 1;
+        if (!out.preview && e.message?.role === 'user') out.preview = textOf(e.message.content).slice(0, 160);
+      }
+    }
+    return out;
+  }
+
+  function listSessions(dir) {
+    const sdir = sessionDir(dir);
+    let names;
+    try {
+      names = fs.readdirSync(sdir);
+    } catch {
+      return [];
+    }
+    return names
+      .filter((n) => n.endsWith('.jsonl'))
+      .map((n) => {
+        const file = path.join(sdir, n);
+        let st = null;
+        try {
+          st = fs.statSync(file);
+        } catch {}
+        return { file, name: n, size: st?.size || 0, mtime: st?.mtimeMs || 0, ...peekSession(file) };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+  }
+
+  function gitInfo(dir) {
+    const branch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD'], dir);
+    return {
+      branch: branch.ok ? branch.out : null,
+      dirty: isDirty(dir),
+    };
+  }
+
+  function roleList() {
+    const dirs = paths(root).roles;
+    let names = [];
+    try {
+      names = fs.readdirSync(dirs, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    } catch {
+      return [];
+    }
+    return names.map((name) => {
+      const file = path.join(dirs, name, 'profile.yaml');
+      try {
+        const profile = loadProfile(file);
+        return {
+          name,
+          file,
+          id: profile.id,
+          resources: profile.resources.map((r) => ({ id: r.id, root: r.root, worktree: r.worktree, exists: fs.existsSync(r.root) })),
+        };
+      } catch (err) {
+        return { name, file, error: err.message };
+      }
+    });
+  }
+
+  function workspaceRow(row) {
+    const meta = readMeta(row.workspace);
+    const resources = (meta?.resources || []).map((r) => {
+      const g = gitInfo(r.resolved || r.root);
+      return { id: r.id, path: r.resolved || r.root, worktree: Boolean(r.worktree), ...g };
+    });
+    const sessions = listSessions(row.workspace);
+    return {
+      id: row.instance,
+      role: row.role,
+      dir: row.workspace,
+      resources,
+      dirty: resources.some((r) => r.dirty),
+      branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
+      sessions: { count: sessions.length, last: sessions[0]?.mtime || 0, id: sessions[0]?.id || null, preview: sessions[0]?.preview || '' },
+      agent: hub.status(row.instance),
+      stale: meta ? null : 'meta 缺失',
+      error: meta ? null : `${row.workspace} 里没有 ${META}`,
+    };
+  }
+
+  function state() {
+    let rows = [];
+    try {
+      rows = list({ home: root });
+    } catch {}
+    return {
+      home: root,
+      pi: exe,
+      roles: roleList(),
+      workspaces: rows.map(workspaceRow),
+    };
+  }
+
+  function detail(id) {
+    const dir = wsDir(id);
+    if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
+    const row = workspaceRow({ instance: id, role: readMeta(dir)?.role || '?', workspace: dir });
+    let agentsMd = null;
+    try {
+      agentsMd = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+    } catch {}
+    return { ...row, agentsMd, sessionsList: listSessions(dir) };
+  }
+
+  // ---- 动作 ----
+
+  async function startAgent(id, session) {
+    const dir = wsDir(id);
+    const real = fs.realpathSync.native(dir);
+    // 和 up 走同一条准备逻辑：校验资源没变、把 AGENTS.md 重新渲染一遍再起 pi。
+    prepareWorkspace(real, id);
+    return hub.start({ id, dir: real, session });
+  }
+
+  // ---- HTTP ----
+
+  async function handle(req, res) {
+    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const json = (code, obj) => {
+      const body = JSON.stringify(obj);
+      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(body);
+    };
+
+    if (!sameOrigin(req)) return json(403, { error: '跨站请求被拒绝' });
+    if (!authorized(req, url)) {
+      return json(401, { error: '缺少 token。用启动时打印的那个 URL 打开。' });
+    }
+    if (url.searchParams.get('t') === token) {
+      res.setHeader('Set-Cookie', `yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    }
+
+    try {
+      // 静态文件
+      if (req.method === 'GET' && parts.length === 0) return sendFile(res, 'index.html');
+      if (req.method === 'GET' && parts.length === 1 && !parts[0].startsWith('api')) {
+        return sendFile(res, parts[0]);
+      }
+
+      if (parts[0] !== 'api') return json(404, { error: 'not found' });
+
+      if (req.method === 'GET' && parts[1] === 'state') return json(200, state());
+
+      if (req.method === 'GET' && parts[1] === 'events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-store',
+          connection: 'keep-alive',
+        });
+        res.write(': yam\n\n');
+        clients.add(res);
+        req.on('close', () => clients.delete(res));
+        return;
+      }
+
+      if (parts[1] === 'roles') {
+        if (req.method === 'GET' && parts[2]) {
+          const file = path.join(paths(root).roles, parts[2], 'profile.yaml');
+          if (!fs.existsSync(file)) return json(404, { error: `找不到 role: ${parts[2]}` });
+          return json(200, { name: parts[2], file, yaml: fs.readFileSync(file, 'utf8') });
+        }
+        if (req.method === 'POST' && parts[2] === 'preview') {
+          const body = await readJson(req);
+          try {
+            const profile = normalizeProfile(parseYaml(body.yaml || ''), path.join(paths(root).roles, body.name || 'preview', 'profile.yaml'));
+            for (const r of profile.resources) {
+              r.resolved = r.root;
+              r.isWorktree = false;
+            }
+            const md = renderAgentsMd({ role: profile.id, instance: body.instance || '<id>', prompt: profile.prompt, resources: profile.resources });
+            return json(200, { ok: true, md });
+          } catch (err) {
+            return json(200, { ok: false, error: err.message });
+          }
+        }
+        if (req.method === 'PUT' && parts[2]) {
+          const body = await readJson(req);
+          const file = path.join(paths(root).roles, parts[2], 'profile.yaml');
+          normalizeProfile(parseYaml(body.yaml || ''), file); // 先校验，别把坏配置落盘
+          fs.writeFileSync(file, body.yaml, 'utf8');
+          // 该 role 下的 workspace 立刻用新配置重渲染；资源变了的那种会被标出来要求重新 init。
+          const affected = [];
+          for (const row of list({ home: root })) {
+            if (row.role !== parts[2]) continue;
+            try {
+              prepareWorkspace(row.workspace, row.instance);
+              affected.push({ id: row.instance, ok: true });
+            } catch (err) {
+              affected.push({ id: row.instance, ok: false, error: err.message });
+            }
+          }
+          return json(200, { ok: true, affected });
+        }
+      }
+
+      if (parts[1] === 'ws' && parts[2]) {
+        const id = decodeURIComponent(parts[2]);
+        const action = parts[3];
+        if (req.method === 'GET' && !action) return json(200, detail(id));
+        if (req.method === 'GET' && action === 'sessions') return json(200, { sessions: listSessions(wsDir(id)) });
+        if (req.method === 'POST' && action === 'start') {
+          const body = await readJson(req).catch(() => ({}));
+          return json(200, await startAgent(id, body.session));
+        }
+        if (req.method === 'POST' && action === 'restart') {
+          await hub.stop(id);
+          return json(200, await startAgent(id));
+        }
+        if (req.method === 'POST' && action === 'stop') {
+          return json(200, await hub.stop(id));
+        }
+        if (req.method === 'POST' && action === 'prompt') {
+          const body = await readJson(req);
+          if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
+          return json(200, await hub.prompt(id, String(body.message)));
+        }
+        if (req.method === 'POST' && action === 'abort') {
+          return json(200, await hub.abort(id));
+        }
+      }
+
+      return json(404, { error: 'not found' });
+    } catch (err) {
+      return json(500, { error: err.message || String(err) });
+    }
+  }
+
+  function sendFile(res, name) {
+    const file = path.join(PUBLIC, name);
+    const rel = path.relative(PUBLIC, file);
+    if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(file)) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('not found');
+    }
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    fs.createReadStream(file).pipe(res);
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err.message }));
+    });
+  });
+
+  // 心跳：SSE 长时间没数据时，中间的代理/系统会掐连接。
+  const beat = setInterval(() => {
+    for (const res of clients) {
+      try {
+        res.write(': ping\n\n');
+      } catch {}
+    }
+  }, 20_000);
+  beat.unref();
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  });
+
+  const url = `http://127.0.0.1:${port}/?t=${token}`;
+  console.log(`yam web  ${url}`);
+  console.log(`  home  ${root}`);
+  console.log(`  pi    ${exe}`);
+  console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
+
+  const shutdown = async () => {
+    clearInterval(beat);
+    for (const res of clients) {
+      try {
+        res.end();
+      } catch {}
+    }
+    await hub.stopAll();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
+  if (open) openBrowser(url);
+  return { server, url, hub };
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+  return '';
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (d) => {
+      chunks.push(d);
+      size += d.length;
+      if (size > 4_000_000) reject(new Error('请求体太大'));
+    });
+    req.on('end', () => {
+      try {
+        // 拼完再解码：一个中文字符可能被 TCP 切在两个 chunk 里，逐块 toString 会坏。
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (err) {
+        reject(new Error(`JSON 解析失败: ${err.message}`));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function openBrowser(url) {
+  const cmd =
+    process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  try {
+    spawn(cmd[0], cmd[1], { stdio: 'ignore', windowsHide: true, detached: true }).unref();
+  } catch {}
+}
