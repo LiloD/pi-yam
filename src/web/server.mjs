@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { list, paths, prepareWorkspace, findExe, init, generatedId, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
@@ -363,8 +363,8 @@ export async function serve({
     return a.key;
   }
 
-  // 读 pi 的会话文件渲染只读历史：不启动进程也能看。
-  function transcriptOf(dir, file) {
+  // 会话文件必须在这个 workspace 的会话目录里：不然 transcript / 删除都成了任意读删文件。
+  function sessionPathOf(dir, file) {
     const sdir = sessionDir(dir);
     let real, sdirReal;
     try {
@@ -374,6 +374,12 @@ export async function serve({
       throw new Error('会话文件不存在');
     }
     if (!fold(real).startsWith(fold(sdirReal) + path.sep)) throw new Error('不是这个 workspace 的会话文件');
+    return real;
+  }
+
+  // 读 pi 的会话文件渲染只读历史：不启动进程也能看。
+  function transcriptOf(dir, file) {
+    const real = sessionPathOf(dir, file);
 
     const entries = [];
     try {
@@ -424,10 +430,9 @@ export async function serve({
     }
 
     try {
-      // 静态文件
-      if (req.method === 'GET' && parts.length === 0) return sendFile(res, 'index.html');
-      if (req.method === 'GET' && parts.length === 1 && !parts[0].startsWith('api')) {
-        return sendFile(res, parts[0]);
+      // 静态文件（含 vendor/ 这种多级路径）
+      if (req.method === 'GET' && parts[0] !== 'api') {
+        return sendFile(res, parts.length === 0 ? 'index.html' : parts.join('/'));
       }
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
@@ -506,6 +511,13 @@ export async function serve({
             rows: r.rows,
           });
         }
+        // 删 workspace：先把它名下的 agent 停掉，再交给 core 的 remove（worktree 脏了会拒）。
+        if (req.method === 'DELETE' && parts[2]) {
+          const id = decodeURIComponent(parts[2]);
+          await hub.stopWs(id);
+          remove({ home: root, instance: id });
+          return json(200, { deleted: true });
+        }
       }
 
       if (parts[1] === 'ws' && parts[2]) {
@@ -561,6 +573,16 @@ export async function serve({
           const body = await readJson(req).catch(() => ({}));
           const key = body.key || agentKey(id, body.session);
           return json(200, await hub.abort(key));
+        }
+        if (req.method === 'DELETE' && action === 'session') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file);
+          // 这条会话要是连着 agent，先断开再删，免得进程还握着它。
+          const agent = hub.listByWs(id).find((a) => a.sessionFile && fold(a.sessionFile) === fold(real));
+          if (agent) await hub.stop(agent.key);
+          fs.unlinkSync(real);
+          return json(200, { deleted: true });
         }
       }
 

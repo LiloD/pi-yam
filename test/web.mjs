@@ -224,6 +224,12 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(withSession.sessionsList.length, 1);
   assert.equal(withSession.sessionsList[0].preview, '你好');
 
+  // 删会话：文件真的没了，列表跟着空
+  const delSession = await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sessionFile)}`, { method: 'DELETE', headers: H });
+  assert.equal(delSession.status, 200);
+  assert.equal(fs.existsSync(sessionFile), false);
+  assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.length, 0);
+
   // 断开
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
   assert.equal(stopped.stopped, true);
@@ -236,4 +242,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(preview.ok, true);
   assert.ok(preview.md.includes('### repo'));
   assert.ok(!fs.existsSync(repo + '/AGENTS.md'), '预览不该写盘');
+
+  // 删 workspace
+  const delWs = await fetch(`${base}/api/workspaces/w1`, { method: 'DELETE', headers: H });
+  assert.equal(delWs.status, 200);
+  assert.equal(fs.existsSync(wsDir), false);
+  assert.deepEqual((await (await get('/api/state')).json()).workspaces, []);
 });

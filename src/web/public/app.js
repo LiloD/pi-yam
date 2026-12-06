@@ -6,6 +6,8 @@
 //   E 点进去能直接跟 agent 说话（发消息 / 看流式 / 中止 / 看花了多少钱）
 //   C role 的 YAML 改完立刻看到渲染结果，并能 reload 到同一个 workspace
 
+import { marked } from './vendor/marked.esm.js';
+
 const app = document.getElementById('app');
 
 const S = {
@@ -49,43 +51,49 @@ const time = (ms) => {
 };
 const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
 
-// 极简 markdown：代码块、标题、列表、行内代码、粗体。够看，不做完整实现。
-function mdInline(s) {
-  return esc(s)
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-}
+// markdown：交给 marked（vendored，见 public/vendor/README.md）。
+// 渲染结果来自模型输出，注入前过一遍白名单：去掉危险标签、on* 属性、javascript: 链接。
+marked.setOptions({ gfm: true, breaks: true });
 
-function mdText(part) {
-  const out = [];
-  for (const line of part.split('\n')) {
-    const h = /^(#{1,4})\s+(.*)$/.exec(line);
-    if (h) {
-      out.push(`<h${h[1].length}>${mdInline(h[2])}</h${h[1].length}>`);
-      continue;
+const UNSAFE = 'script,style,iframe,object,embed,link,meta,base,form';
+
+function sanitize(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  for (const el of tpl.content.querySelectorAll(UNSAFE)) el.remove();
+  for (const el of tpl.content.querySelectorAll('*')) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on')) el.removeAttribute(attr.name);
+      else if ((name === 'href' || name === 'src') && /^\s*(javascript|data|vbscript):/i.test(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
     }
-    const li = /^[-*]\s+(.*)$/.exec(line);
-    if (li) {
-      out.push(`<div class="li">· ${mdInline(li[1])}</div>`);
-      continue;
+    if (el.tagName === 'A') {
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noreferrer');
     }
-    if (!line.trim()) continue;
-    out.push(`<div>${mdInline(line)}</div>`);
   }
-  return out.join('');
+  return tpl.innerHTML;
 }
 
 function md(text) {
-  return String(text ?? '')
-    .split('```')
-    .map((part, i) => {
-      if (i % 2 === 1) {
-        const body = part.includes('\n') ? part.slice(part.indexOf('\n') + 1) : part;
-        return `<pre><code>${esc(body.replace(/\n$/, ''))}</code></pre>`;
-      }
-      return mdText(part);
-    })
-    .join('');
+  if (!text) return '';
+  try {
+    return sanitize(marked.parse(String(text)));
+  } catch {
+    return `<pre>${esc(text)}</pre>`;
+  }
+}
+
+// 代码高亮只在"不再流式"的时候做：每个 delta 都重排一遍太浪费。
+function highlightAll(root) {
+  if (!root || !window.hljs) return;
+  for (const el of root.querySelectorAll('pre code')) {
+    try {
+      window.hljs.highlightElement(el);
+    } catch {}
+  }
 }
 
 function textOf(content) {
@@ -195,6 +203,7 @@ function renderSidebar() {
                       <span class="dot ${s.attached ? 'run' : ''}"></span>
                       <span class="t">${time(s.mtime)}</span>
                       <span class="p">${esc(s.preview || '(空会话)')}</span>
+                      <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
                     </div>`,
                   )
                   .join('') +
@@ -250,6 +259,12 @@ function renderSidebar() {
       if (S.view.kind === 'ws' && S.view.id === id) return newSession();
       await selectWorkspace(id);
       newSession();
+    };
+  }
+  for (const el of document.querySelectorAll('[data-del-sess-file]')) {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      deleteSession(el.dataset.delSessWs, el.dataset.delSessFile);
     };
   }
   for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
@@ -390,6 +405,51 @@ function newSession() {
   document.getElementById('input')?.focus();
 }
 
+async function deleteSession(wsId, file) {
+  if (!confirm('删除这条会话？\n文件会从 pi 的会话目录里删掉，不能恢复。')) return;
+  try {
+    await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+
+  if (S.view.kind === 'ws' && S.view.id === wsId) {
+    if (S.view.session === file) {
+      S.view.session = null;
+      S.messages = [];
+      S.agentKey = null;
+      S.streaming = false;
+      S.live = null;
+      S.cost = 0;
+    }
+    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
+    const next = S.view.session || S.detail?.sessionsList?.[0]?.file || null;
+    if (next) return selectSession(next);
+  }
+  await refreshSidebarOnly();
+  renderWorkspaceShell(false);
+}
+
+async function deleteWorkspace() {
+  const id = S.view.id;
+  if (!confirm(`删除 workspace "${id}"？\n\nworktree 里有未提交改动会被拒绝。\npi 的会话不会被删。`)) return;
+  try {
+    await api(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  S.view = { kind: 'empty' };
+  S.detail = null;
+  S.messages = [];
+  S.live = null;
+  S.agentKey = null;
+  S.streaming = false;
+  await refresh();
+  renderEmpty();
+}
+
 function sumCost(messages) {
   return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
 }
@@ -418,6 +478,7 @@ function renderWorkspaceShell(loading) {
         <button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>
         <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
         <button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">reload</button>
+        <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
       </span>
     </div>
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
@@ -439,6 +500,7 @@ function renderWorkspaceShell(loading) {
   document.getElementById('btn-abort').onclick = abort;
   document.getElementById('btn-connect').onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
   document.getElementById('btn-restart').onclick = restartAgent;
+  document.getElementById('btn-del-ws').onclick = deleteWorkspace;
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
@@ -553,6 +615,7 @@ function renderDrawer() {
     <div class="drawer-tabs">${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}</div>
     <div class="drawer-body">${body}</div>
   `;
+  highlightAll(el.querySelector('.drawer-body'));
 
   el.querySelector('#drawer-close').onclick = () => {
     S.drawer.open = false;
@@ -653,6 +716,7 @@ function paintTimeline() {
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   const all = S.live ? [...S.messages, S.live] : S.messages;
   box.innerHTML = all.map(renderMessage).join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
+  if (!S.live) highlightAll(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
@@ -665,10 +729,11 @@ function renderMessage(m) {
 
   if (m.role === 'toolResult') {
     const text = textOf(m.content).trim();
-    const first = text.split('\n').slice(0, 3).join('\n');
-    return `<div class="tool ${m.isError ? 'err' : ''}"><span class="name">${esc(m.toolName || 'tool')}</span>${
-      m.isError ? ' · 失败' : ''
-    }${first ? ` · ${esc(first)}` : ''}</div>`;
+    const first = text.split('\n')[0] || '';
+    return `<details class="tool ${m.isError ? 'err' : ''}">
+      <summary><span class="name">${esc(m.toolName || 'tool')}</span>${m.isError ? ' · 失败' : ''}${first ? ` · ${esc(first.slice(0, 120))}` : ''}</summary>
+      <pre>${esc(text)}</pre>
+    </details>`;
   }
 
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
@@ -677,12 +742,13 @@ function renderMessage(m) {
       if (b.type === 'text') return md(b.text);
       if (b.type === 'thinking') {
         const t = b.thinking ?? b.text ?? '';
-        return t.trim() ? `<div class="tool">思考 · ${esc(t.slice(0, 400))}</div>` : '';
+        return t.trim() ? `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>` : '';
       }
       if (b.type === 'toolCall') {
         const arg = b.arguments ?? b.input ?? {};
-        const brief = typeof arg === 'string' ? arg : arg.command || arg.path || JSON.stringify(arg);
-        return `<div class="tool"><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 200))}</div>`;
+        const brief = typeof arg === 'string' ? arg : arg.command || arg.path || '';
+        const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
+        return `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`;
       }
       return '';
     })
