@@ -23,6 +23,7 @@ const S = {
   roleError: null,
   roleAffected: null,
   sessions: [],
+  drawer: { open: false, tab: 'agents', root: null, path: null, entries: [], file: null, error: null, truncated: false },
 };
 
 // ---------- 基础 ----------
@@ -46,20 +47,41 @@ const time = (ms) => {
 };
 const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
 
-// 极简 markdown：代码块、行内代码、粗体、换行。够看，不做完整实现。
+// 极简 markdown：代码块、标题、列表、行内代码、粗体。够看，不做完整实现。
+function mdInline(s) {
+  return esc(s)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+}
+
+function mdText(part) {
+  const out = [];
+  for (const line of part.split('\n')) {
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (h) {
+      out.push(`<h${h[1].length}>${mdInline(h[2])}</h${h[1].length}>`);
+      continue;
+    }
+    const li = /^[-*]\s+(.*)$/.exec(line);
+    if (li) {
+      out.push(`<div class="li">· ${mdInline(li[1])}</div>`);
+      continue;
+    }
+    if (!line.trim()) continue;
+    out.push(`<div>${mdInline(line)}</div>`);
+  }
+  return out.join('');
+}
+
 function md(text) {
-  const parts = String(text ?? '').split('```');
-  return parts
+  return String(text ?? '')
+    .split('```')
     .map((part, i) => {
       if (i % 2 === 1) {
-        const nl = part.indexOf('\n');
-        const body = nl >= 0 ? part.slice(nl + 1) : part;
+        const body = part.includes('\n') ? part.slice(part.indexOf('\n') + 1) : part;
         return `<pre><code>${esc(body.replace(/\n$/, ''))}</code></pre>`;
       }
-      return esc(part)
-        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-        .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-        .replace(/\n/g, '<br>');
+      return mdText(part);
     })
     .join('');
 }
@@ -198,6 +220,7 @@ async function selectWorkspace(id) {
   S.cost = 0;
   S.banner = null;
   S.sessions = [];
+  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
   renderWorkspaceShell(true);
 
@@ -234,11 +257,13 @@ function renderWorkspaceShell(loading) {
   main.innerHTML = `
     <div class="head">
       <h1>${esc(d.id)}</h1>
+      <span class="chip ${d.agent?.running ? 'on' : ''}">${d.agent?.running ? '● agent 运行中' : '○ 未运行'}</span>
       <span class="meta">${esc(d.role)}</span>
       <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
       <span class="meta">${esc(d.dir)}</span>
       <span class="spacer"></span>
       <span class="actions">
+        <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
         <button id="btn-restart" title="重新渲染 AGENTS.md 并用同一个会话重启 pi">reload</button>
         <button id="btn-stop" class="danger">停止</button>
       </span>
@@ -256,12 +281,14 @@ function renderWorkspaceShell(loading) {
         <button id="btn-send" class="primary">发送</button>
       </div>
     </div>
+    <aside class="drawer" id="drawer" hidden></aside>
   `;
 
   document.getElementById('btn-send').onclick = send;
   document.getElementById('btn-abort').onclick = abort;
   document.getElementById('btn-stop').onclick = stopAgent;
   document.getElementById('btn-restart').onclick = restartAgent;
+  document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
   ta.addEventListener('keydown', (e) => {
@@ -274,6 +301,7 @@ function renderWorkspaceShell(loading) {
   renderSessions();
   paintTimeline();
   paintStatus();
+  renderDrawer();
 }
 
 function banner() {
@@ -297,6 +325,147 @@ function renderSessions() {
       .join('') || '<div class="row"><span class="p">还没有历史会话</span></div>'}
   `;
   for (const b of box.querySelectorAll('[data-resume]')) b.onclick = () => resume(b.dataset.resume);
+}
+
+// ---------- 右侧抽屉：AGENTS.md / 文件 ----------
+// AGENTS.md 是 yam 的产物：它到底给 agent 看了什么，得能直接看见。
+
+function toggleDrawer(tab) {
+  S.drawer.open = !(S.drawer.open && S.drawer.tab === tab);
+  S.drawer.tab = tab;
+  if (S.drawer.open && tab === 'files' && !S.drawer.path) {
+    const root = S.detail?.roots?.[0]?.path;
+    if (root) return loadTree(root);
+  }
+  renderDrawer();
+}
+
+function activeRoot(p = S.drawer.path) {
+  const roots = S.detail?.roots || [];
+  const low = (s) => String(s || '').toLowerCase();
+  return roots.find((r) => low(p) === low(r.path) || low(p).startsWith(low(r.path))) || roots[0] || null;
+}
+
+async function loadTree(p) {
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/tree?path=${encodeURIComponent(p)}`);
+    S.drawer.path = r.path;
+    S.drawer.crumbs = r.crumbs || [];
+    S.drawer.entries = r.entries || [];
+    S.drawer.truncated = r.truncated;
+    S.drawer.file = null;
+    S.drawer.error = null;
+  } catch (err) {
+    S.drawer.error = err.message;
+  }
+  renderDrawer();
+}
+
+async function openFile(p) {
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(p)}`);
+    S.drawer.file = r;
+    S.drawer.error = null;
+  } catch (err) {
+    S.drawer.error = err.message;
+  }
+  renderDrawer();
+}
+
+function kb(n) {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}K`;
+  return `${(n / 1024 / 1024).toFixed(1)}M`;
+}
+
+function renderDrawer() {
+  const el = document.getElementById('drawer');
+  if (!el) return;
+  if (!S.drawer.open) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+
+  const tabBtn = (id, label) => `<button data-tab="${id}" class="${S.drawer.tab === id ? 'on' : ''}">${label}</button>`;
+  const body = S.drawer.tab === 'agents' ? renderAgentsView() : renderFiles();
+
+  el.innerHTML = `
+    <div class="drawer-head">
+      <span class="title">${esc(S.view.id)}</span>
+      <button id="drawer-close" title="关闭">×</button>
+    </div>
+    <div class="drawer-tabs">${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}</div>
+    <div class="drawer-body">${body}</div>
+  `;
+
+  el.querySelector('#drawer-close').onclick = () => {
+    S.drawer.open = false;
+    el.hidden = true;
+  };
+  for (const b of el.querySelectorAll('[data-tab]')) b.onclick = () => toggleDrawer(b.dataset.tab);
+  for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(c.dataset.crumb);
+  for (const r of el.querySelectorAll('[data-root]')) r.onclick = () => loadTree(r.dataset.root);
+  for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(d.dataset.dir);
+  for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(f.dataset.file);
+  const back = el.querySelector('#file-back');
+  if (back)
+    back.onclick = () => {
+      S.drawer.file = null;
+      renderDrawer();
+    };
+}
+
+function renderAgentsView() {
+  const text = S.detail?.agentsMd;
+  if (!text) return '<div class="empty">这个 workspace 里没有 AGENTS.md</div>';
+  return `<div class="preview">${md(text)}</div>`;
+}
+
+function renderFiles() {
+  const roots = S.detail?.roots || [];
+  if (!roots.length) return '<div class="empty">没有可浏览的目录</div>';
+
+  const root = activeRoot();
+  const chips = roots
+    .map((r) => `<button data-root="${esc(r.path)}" class="${root && r.path === root.path ? 'on' : ''}">${esc(r.id)}</button>`)
+    .join('');
+  const crumbs = (S.drawer.crumbs || [])
+    .map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`)
+    .join('<span class="sep">/</span>');
+
+  if (S.drawer.error) return `<div class="rootbar">${chips}</div><div class="banner">${esc(S.drawer.error)}</div>`;
+
+  if (S.drawer.file) {
+    const f = S.drawer.file;
+    return `
+      <div class="rootbar">${chips}</div>
+      <div class="crumbs">${crumbs}</div>
+      <div class="filemeta">
+        <span class="p">${esc(f.path)}</span>
+        <span>${kb(f.size)}${f.truncated ? ' · 只显示前 512KB' : ''}</span>
+        <button id="file-back">← 返回目录</button>
+      </div>
+      ${f.binary ? '<div class="empty">二进制文件，不预览</div>' : `<pre class="fileview">${esc(f.text)}</pre>`}
+    `;
+  }
+
+  const entries = S.drawer.entries
+    .map(
+      (e) => `<div class="entry" ${e.dir ? `data-dir="${esc(e.path)}"` : `data-file="${esc(e.path)}"`}>
+        <span class="mark">${e.dir ? '▸' : '·'}</span>
+        <span class="nm">${esc(e.name)}${e.dir ? '/' : ''}</span>
+        <span class="sz">${e.dir ? '' : kb(e.size)}</span>
+      </div>`,
+    )
+    .join('');
+
+  return `
+    <div class="rootbar">${chips}</div>
+    <div class="crumbs">${crumbs}</div>
+    <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
+    ${S.drawer.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
+  `;
 }
 
 // ---------- 消息渲染 ----------

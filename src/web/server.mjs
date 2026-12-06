@@ -207,12 +207,112 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
   function detail(id) {
     const dir = wsDir(id);
     if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
-    const row = workspaceRow({ instance: id, role: readMeta(dir)?.role || '?', workspace: dir });
+    const meta = readMeta(dir);
+    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir });
     let agentsMd = null;
     try {
       agentsMd = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
     } catch {}
-    return { ...row, agentsMd, sessionsList: listSessions(dir) };
+    return {
+      ...row,
+      agentsMd,
+      sessionsList: listSessions(dir),
+      roots: [
+        { id: 'workspace', path: dir },
+        ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),
+      ],
+    };
+  }
+
+  // ---- 只读文件浏览 ----
+  // 只看 workspace 目录和它引用的资源根：这个页面能驱动 agent 跑命令，
+  // 不能再变成一个任意读盘的接口。
+
+  function browseRoots(dir) {
+    const meta = readMeta(dir);
+    const roots = [];
+    for (const p of [dir, ...(meta?.resources || []).map((r) => r.resolved || r.root)]) {
+      try {
+        roots.push(fs.realpathSync.native(p));
+      } catch {}
+    }
+    return [...new Set(roots)];
+  }
+
+  const fold = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+
+  function browsePath(dir, raw) {
+    const roots = browseRoots(dir);
+    if (!roots.length) throw new Error('workspace 不存在');
+    const target = raw ? path.resolve(raw) : roots[0];
+    let real;
+    try {
+      real = fs.realpathSync.native(target);
+    } catch {
+      throw new Error(`路径不存在: ${target}`);
+    }
+    const inside = roots.some((r) => fold(real) === fold(r) || fold(real).startsWith(fold(r) + path.sep));
+    if (!inside) throw new Error('路径不在这个 workspace 的范围内');
+    return real;
+  }
+
+  function treeOf(dir, raw) {
+    const real = browsePath(dir, raw);
+    if (!fs.statSync(real).isDirectory()) throw new Error('不是目录');
+    let names;
+    try {
+      names = fs.readdirSync(real, { withFileTypes: true });
+    } catch (err) {
+      throw new Error(`读不了目录: ${err.message}`);
+    }
+    const entries = [];
+    for (const d of names) {
+      if (d.name === '.git') continue;
+      const full = path.join(real, d.name);
+      let st = null;
+      try {
+        st = fs.statSync(full);
+      } catch {}
+      entries.push({ name: d.name, dir: d.isDirectory(), size: st?.size ?? 0, path: full });
+      if (entries.length >= 400) break;
+    }
+    entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    const roots = browseRoots(dir);
+    const crumbs = [];
+    let cur = real;
+    for (;;) {
+      crumbs.unshift({ name: path.basename(cur) || cur, path: cur });
+      if (roots.some((r) => fold(r) === fold(cur))) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return { path: real, crumbs, entries, truncated: names.length > entries.length };
+  }
+
+  const MAX_PREVIEW = 512 * 1024;
+
+  function fileOf(dir, raw) {
+    const real = browsePath(dir, raw);
+    const st = fs.statSync(real);
+    if (st.isDirectory()) throw new Error('这是目录');
+    const fd = fs.openSync(real, 'r');
+    try {
+      const len = Math.min(st.size, MAX_PREVIEW);
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, 0);
+      const data = buf.subarray(0, n);
+      const binary = data.includes(0);
+      return {
+        path: real,
+        size: st.size,
+        truncated: st.size > n,
+        binary,
+        text: binary ? '' : data.toString('utf8'),
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   // ---- 动作 ----
@@ -312,6 +412,8 @@ export async function serve({ home, port = 7777, open = true, pi } = {}) {
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, { sessions: listSessions(wsDir(id)) });
+        if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
+        if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'POST' && action === 'start') {
           const body = await readJson(req).catch(() => ({}));
           return json(200, await startAgent(id, body.session));
