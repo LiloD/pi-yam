@@ -1,5 +1,8 @@
-// 一个 workspace 最多一个 pi 进程。
-// 浏览器开几个标签页都行——它们连的是同一个进程，这里才是唯一的 driver。
+// agent 是"某个会话的连接"，不是"某个 workspace 的常驻进程"。
+//
+// 所以这里按 (workspace, session) 记账：同一个 workspace 下可以同时有好几个 agent，
+// 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
+// 或发出第一条消息时才 spawn。
 import { PiRpc } from './pi-rpc.mjs';
 
 export class AgentHub {
@@ -7,11 +10,11 @@ export class AgentHub {
     this.pi = pi;
     this.onEvent = onEvent;
     this.idleMs = idleMs;
-    this.agents = new Map();
+    this.agents = new Map(); // key -> agent
     this.starting = new Map();
     this.sweeping = false;
     if (idleMs > 0) {
-      // 空闲收工：pi 进程按 workspace 常驻，没人用的就让它睡回去，下次点开 600ms 接回来。
+      // 长时间没人理的连接回收掉；下次要用时再 spawn，会话还在磁盘上。
       const every = Math.max(1000, Math.min(60_000, Math.floor(idleMs / 4)));
       this.timer = setInterval(() => this._sweep(), every);
       this.timer.unref?.();
@@ -22,25 +25,28 @@ export class AgentHub {
     if (this.timer) clearInterval(this.timer);
   }
 
-  async _sweep() {
-    if (this.sweeping || !this.idleMs) return;
-    this.sweeping = true;
-    try {
-      const now = Date.now();
-      for (const [id, a] of [...this.agents]) {
-        if (a.streaming || now - a.lastAt < this.idleMs) continue;
-        await this.stop(id);
-        this.onEvent({ ws: id, type: 'agent_idle_stop' });
-      }
-    } finally {
-      this.sweeping = false;
-    }
+  listByWs(ws) {
+    return [...this.agents.values()].filter((a) => a.ws === ws);
   }
 
-  status(id) {
-    const a = this.agents.get(id);
-    if (!a) return { running: false };
+  findBySession(ws, file) {
+    if (!file) return null;
+    return this.listByWs(ws).find((a) => a.sessionFile === file) || null;
+  }
+
+  // 没指定会话时找"接最近会话"的那个 agent（key 以 ::latest 结尾）。
+  findLatest(ws) {
+    return this.listByWs(ws).find((a) => a.requested === null) || null;
+  }
+
+  findFor(ws, session) {
+    return session ? this.findBySession(ws, session) : this.findLatest(ws);
+  }
+
+  status(a) {
     return {
+      key: a.key,
+      ws: a.ws,
       running: true,
       streaming: a.streaming,
       sessionId: a.sessionId,
@@ -52,42 +58,50 @@ export class AgentHub {
     };
   }
 
-  async start({ id, dir, session }) {
-    if (this.starting.has(id)) return this.starting.get(id);
-    const job = this._start({ id, dir, session }).finally(() => this.starting.delete(id));
-    this.starting.set(id, job);
+  wsAgents(ws) {
+    return this.listByWs(ws).map((a) => this.status(a));
+  }
+
+  async start({ ws, dir, session }) {
+    const existing = this.findFor(ws, session);
+    if (existing) return this.snapshotOf(existing.key);
+
+    const key = `${ws}::${session || 'latest'}`;
+    if (this.starting.has(key)) return this.starting.get(key);
+    const job = this._start({ key, ws, dir, session }).finally(() => this.starting.delete(key));
+    this.starting.set(key, job);
     return job;
   }
 
-  async _start({ id, dir, session }) {
-    if (this.agents.has(id)) return this.snapshot(id);
-
+  async _start({ key, ws, dir, session }) {
     const args = ['--mode', 'rpc', session ? '--session' : '-c'];
     if (session) args.push(session);
 
     const rpc = new PiRpc({ exe: this.pi, cwd: dir, args }).start();
     const agent = {
-      id,
+      key,
+      ws,
+      requested: session || null,
       rpc,
       streaming: false,
       sessionId: null,
-      sessionFile: null,
+      sessionFile: session || null,
       messageCount: 0,
       cost: 0,
       model: null,
       startedAt: Date.now(),
       lastAt: Date.now(),
+      stopping: false,
     };
-    this.agents.set(id, agent);
+    this.agents.set(key, agent);
 
     rpc.onExit((info) => {
-      // 只有当前这个进程才清表：restart 时旧进程的 exit 可能晚到。
-      if (this.agents.get(id)?.rpc === rpc) this.agents.delete(id);
-      // 主动停（切会话、空闲收工、按停止）不是崩溃，别让用户看见红色的"退出了"。
-      const stopped = agent.stopping === true;
+      if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
+      // 主动停（空闲回收、断开、reload）不是崩溃，别让用户看见红色的"退出了"。
       this.onEvent({
-        ws: id,
-        type: stopped ? 'agent_stopped' : 'agent_exit',
+        ws,
+        key,
+        type: agent.stopping ? 'agent_stopped' : 'agent_exit',
         code: info.code,
         signal: info.signal,
         startedAt: agent.startedAt,
@@ -104,75 +118,83 @@ export class AgentHub {
         agent.cost += rec.message.usage?.cost?.total || 0;
         agent.messageCount += 1;
       }
-      // system 消息就是整段系统提示（含 AGENTS.md），UI 不渲染，没必要推给浏览器。
+      // system 消息是整段系统提示（含 AGENTS.md），UI 不渲染。
       if ((rec.type === 'message_start' || rec.type === 'message_end') && rec.message?.role === 'system') return;
-      // agent_end / turn_end 会带整份消息副本，前端用不上，只留信号。
-      if (rec.type === 'agent_end') return this.onEvent({ ws: id, type: 'agent_end', willRetry: rec.willRetry });
-      if (rec.type === 'turn_end') return this.onEvent({ ws: id, type: 'turn_end' });
-      this.onEvent({ ws: id, ...rec });
+      if (rec.type === 'agent_end') return this.onEvent({ ws, key, type: 'agent_end', willRetry: rec.willRetry });
+      if (rec.type === 'turn_end') return this.onEvent({ ws, key, type: 'turn_end' });
+      this.onEvent({ ws, key, ...rec });
     });
 
     try {
       const state = await rpc.request('get_state');
       if (!state.success) throw new Error(state.error || 'get_state 失败');
       agent.sessionId = state.data.sessionId;
-      agent.sessionFile = state.data.sessionFile || null;
+      agent.sessionFile = state.data.sessionFile || agent.sessionFile;
       agent.messageCount = state.data.messageCount || 0;
       agent.model = state.data.model ? `${state.data.model.provider}/${state.data.model.id}` : null;
-
-      const msgs = await rpc.request('get_messages');
-      return {
-        ...this.status(id),
-        model: agent.model,
-        messages: msgs.success ? msgs.data.messages : [],
-      };
+      return this.snapshotOf(key);
     } catch (err) {
       agent.stopping = true;
-      this.agents.delete(id);
+      this.agents.delete(key);
       await rpc.stop().catch(() => {});
       throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
     }
   }
 
-  async snapshot(id) {
-    const a = this.agents.get(id);
-    if (!a) return { running: false, messages: [] };
+  async snapshotOf(key) {
+    const a = this.agents.get(key);
+    if (!a) return null;
     const msgs = await a.rpc.request('get_messages').catch(() => null);
-    return { ...this.status(id), messages: msgs?.success ? msgs.data.messages : [] };
+    return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [] };
   }
 
-  async prompt(id, message) {
-    const a = this._need(id);
+  async prompt(key, message) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
     a.lastAt = Date.now();
     const res = await a.rpc.request('prompt', { message });
     if (!res.success) throw new Error(res.error || 'prompt 失败');
     return res.data;
   }
 
-  async abort(id) {
-    const a = this._need(id);
+  async abort(key) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
     a.lastAt = Date.now();
     const res = await a.rpc.request('abort');
     if (!res.success) throw new Error(res.error || 'abort 失败');
     return res.data;
   }
 
-  async stop(id) {
-    const a = this.agents.get(id);
-    if (!a) return { running: false };
+  async stop(key) {
+    const a = this.agents.get(key);
+    if (!a) return { stopped: false };
     a.stopping = true;
-    this.agents.delete(id);
+    this.agents.delete(key);
     await a.rpc.stop();
-    return { running: false };
+    return { stopped: true };
+  }
+
+  async stopWs(ws) {
+    for (const a of this.listByWs(ws)) await this.stop(a.key);
   }
 
   async stopAll() {
-    await Promise.all([...this.agents.keys()].map((id) => this.stop(id)));
+    for (const key of [...this.agents.keys()]) await this.stop(key);
   }
 
-  _need(id) {
-    const a = this.agents.get(id);
-    if (!a) throw new Error('这个 workspace 的 agent 没在跑');
-    return a;
+  async _sweep() {
+    if (this.sweeping || !this.idleMs) return;
+    this.sweeping = true;
+    try {
+      const now = Date.now();
+      for (const [key, a] of [...this.agents]) {
+        if (a.streaming || now - a.lastAt < this.idleMs) continue;
+        await this.stop(key);
+        this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
+      }
+    } finally {
+      this.sweeping = false;
+    }
   }
 }

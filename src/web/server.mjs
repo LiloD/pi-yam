@@ -184,6 +184,8 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
       return { id: r.id, path: r.resolved || r.root, worktree: Boolean(r.worktree), ...g };
     });
     const sessions = listSessions(row.workspace, 12);
+    const agents = hub.wsAgents(row.instance);
+    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
     return {
       id: row.instance,
       role: row.role,
@@ -191,8 +193,11 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
       resources,
       dirty: resources.some((r) => r.dirty),
       branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
-      sessions: { count: sessions.total, items: sessions.items },
-      agent: hub.status(row.instance),
+      sessions: {
+        count: sessions.total,
+        items: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
+      },
+      agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       stale: meta ? null : 'meta 缺失',
       error: meta ? null : `${row.workspace} 里没有 ${META}`,
     };
@@ -220,10 +225,14 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     try {
       agentsMd = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
     } catch {}
+    const sessions = listSessions(dir);
+    const agents = hub.wsAgents(id);
+    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
     return {
       ...row,
+      agents,
       agentsMd,
-      sessionsList: listSessions(dir).items,
+      sessionsList: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
       roots: [
         { id: 'workspace', path: dir },
         ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),
@@ -329,7 +338,57 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     const real = fs.realpathSync.native(dir);
     // 和 up 走同一条准备逻辑：校验资源没变、把 AGENTS.md 重新渲染一遍再起 pi。
     prepareWorkspace(real, id);
-    return hub.start({ id, dir: real, session });
+    // 不指定会话时明确接最近一条：否则两个进程都用 -c 会落到同一个会话文件上，
+    // 而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
+    const target = session || listSessions(dir, 1).items[0]?.file || null;
+    return hub.start({ ws: id, dir: real, session: target });
+  }
+
+  function agentKey(id, session) {
+    const a = hub.findFor(id, session || null);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    return a.key;
+  }
+
+  // 读 pi 的会话文件渲染只读历史：不启动进程也能看。
+  function transcriptOf(dir, file) {
+    const sdir = sessionDir(dir);
+    let real, sdirReal;
+    try {
+      real = fs.realpathSync.native(path.resolve(file));
+      sdirReal = fs.realpathSync.native(sdir);
+    } catch {
+      throw new Error('会话文件不存在');
+    }
+    if (!fold(real).startsWith(fold(sdirReal) + path.sep)) throw new Error('不是这个 workspace 的会话文件');
+
+    const entries = [];
+    try {
+      for (const line of fs.readFileSync(real, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          entries.push(JSON.parse(line));
+        } catch {}
+      }
+    } catch (err) {
+      throw new Error(`读不了会话文件: ${err.message}`);
+    }
+
+    // 注意父链：往后翻是"活动分支"，别把已经分叉出去的旧分支也铺出来。
+    const byId = new Map(entries.filter((e) => e.id).map((e) => [e.id, e]));
+    let leaf = [...entries].reverse().find((e) => e.id);
+    const chain = [];
+    while (leaf) {
+      chain.push(leaf);
+      leaf = leaf.parentId ? byId.get(leaf.parentId) : null;
+    }
+    chain.reverse();
+
+    const messages = chain
+      .filter((e) => e.type === 'message' && e.message && !['system', 'custom'].includes(e.message.role))
+      .map((e) => e.message);
+
+    return { file: real, messages, total: entries.length };
   }
 
   // ---- HTTP ----
@@ -421,6 +480,11 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
+        if (req.method === 'GET' && action === 'transcript') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          return json(200, transcriptOf(wsDir(id), file));
+        }
         if (req.method === 'POST' && action === 'open') {
           const body = await readJson(req);
           const real = browsePath(wsDir(id), body.path);
@@ -431,20 +495,35 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
           const body = await readJson(req).catch(() => ({}));
           return json(200, await startAgent(id, body.session));
         }
-        if (req.method === 'POST' && action === 'restart') {
-          await hub.stop(id);
-          return json(200, await startAgent(id));
+        // reload：重新渲染 AGENTS.md，把这个会话的连接重建一次（其他会话不受影响）。
+        if (req.method === 'POST' && action === 'reload') {
+          const body = await readJson(req).catch(() => ({}));
+          const a = hub.findFor(id, body.session || null);
+          if (a) await hub.stop(a.key);
+          return json(200, await startAgent(id, body.session));
         }
         if (req.method === 'POST' && action === 'stop') {
-          return json(200, await hub.stop(id));
+          const body = await readJson(req).catch(() => ({}));
+          if (body.all) {
+            await hub.stopWs(id);
+            return json(200, { stopped: true });
+          }
+          const a = hub.findFor(id, body.session || null);
+          if (!a) return json(200, { stopped: false });
+          await hub.stop(a.key);
+          return json(200, { stopped: true });
         }
         if (req.method === 'POST' && action === 'prompt') {
           const body = await readJson(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
-          return json(200, await hub.prompt(id, String(body.message)));
+          // 没连就先连：发消息本身就是"要一个 agent"的信号。
+          const agent = await startAgent(id, body.session);
+          const d = await hub.prompt(agent.key, String(body.message));
+          return json(200, { key: agent.key, sessionFile: agent.sessionFile, disposition: d.disposition });
         }
         if (req.method === 'POST' && action === 'abort') {
-          return json(200, await hub.abort(id));
+          const body = await readJson(req).catch(() => ({}));
+          return json(200, await hub.abort(agentKey(id, body.session)));
         }
       }
 

@@ -134,8 +134,8 @@ button.danger {
   background: #3a4354;
 }
 .dot.run {
-  background: var(--accent);
-  box-shadow: 0 0 6px var(--accent);
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
 }
 .dot.dirty {
   background: var(--warn);
@@ -619,6 +619,11 @@ button.danger {
 .sess .t {
   font-family: var(--mono);
   flex: none;
+}
+.sess .dot {
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
 }
 .sess .p {
   overflow: hidden;

@@ -23,6 +23,8 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  agentKey: null,
+  pendingConnect: false,
   drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false },
 };
 
@@ -177,7 +179,7 @@ function renderSidebar() {
         const expanded = S.expanded.has(w.id);
         const items = (w.sessions?.items || []).slice(0, 8);
         const more = (w.sessions?.count || 0) - items.length;
-        const activeSession = active ? S.detail?.agent?.sessionId : null;
+        const current = active ? S.view.session : null;
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="dot ${cls}"></span>
             <span class="id">${esc(w.id)}</span>
@@ -188,8 +190,9 @@ function renderSidebar() {
             expanded
               ? items
                   .map(
-                    (s) => `<div class="sess ${activeSession && activeSession === s.id ? 'on' : ''}"
+                    (s) => `<div class="sess ${current && current === s.file ? 'on' : ''}"
                       data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}" title="${esc(s.file)}">
+                      <span class="dot ${s.attached ? 'run' : ''}"></span>
                       <span class="t">${time(s.mtime)}</span>
                       <span class="p">${esc(s.preview || '(空会话)')}</span>
                     </div>`,
@@ -246,14 +249,17 @@ function renderEmpty() {
     </div>`;
 }
 
+// 点 workspace / 点会话都只是"看"，不启动任何东西。
+// 启动只发生在两个动作上：点"连接"，或者发第一条消息（服务端在 prompt 里顺手连上）。
 async function selectWorkspace(id, session) {
-  S.view = { kind: 'ws', id };
+  S.view = { kind: 'ws', id, session: session || null };
   S.detail = null;
   S.messages = [];
   S.live = null;
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
+  S.agentKey = null;
   S.expanded.add(id);
   S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
@@ -261,15 +267,14 @@ async function selectWorkspace(id, session) {
 
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(id)}`);
-    // 从侧栏点某条历史会话时直接接那一条，否则接最近一条（等价于 yam up 的 -c）。
-    const agent = await api(`/api/ws/${encodeURIComponent(id)}/start`, {
-      method: 'POST',
-      body: JSON.stringify(session ? { session } : {}),
-    });
-    S.messages = agent.messages || [];
-    S.streaming = Boolean(agent.streaming);
+    // 默认看最近一条会话；没有历史就留空（发消息时会新建）。
+    const target = session || S.detail.sessionsList?.[0]?.file || null;
+    S.view.session = target;
+    if (target) await loadTranscript(target);
+    const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
+    S.agentKey = attached?.key || null;
+    S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
-    S.detail.agent = { running: true, sessionId: agent.sessionId, model: agent.model, streaming: agent.streaming, startedAt: agent.startedAt };
   } catch (err) {
     S.banner = err.message;
   }
@@ -278,8 +283,76 @@ async function selectWorkspace(id, session) {
 }
 
 async function openSession(wsId, file) {
-  if (S.view.kind === 'ws' && S.view.id === wsId) return resume(file);
+  if (S.view.kind === 'ws' && S.view.id === wsId) return selectSession(file);
   return selectWorkspace(wsId, file);
+}
+
+// 只切到这条会话，读文件渲染历史，不碰 pi。
+async function selectSession(file) {
+  S.view.session = file;
+  S.live = null;
+  S.streaming = false;
+  S.banner = null;
+  const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
+  S.agentKey = attached?.key || null;
+  try {
+    await loadTranscript(file);
+  } catch (err) {
+    S.banner = err.message;
+    S.messages = [];
+  }
+  S.cost = sumCost(S.messages);
+  renderSidebar();
+  renderWorkspaceShell(false);
+}
+
+async function loadTranscript(file) {
+  if (!file) {
+    S.messages = [];
+    return;
+  }
+  const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/transcript?session=${encodeURIComponent(file)}`);
+  S.messages = r.messages || [];
+  S.cost = sumCost(S.messages);
+}
+
+async function connectAgent() {
+  S.pendingConnect = true;
+  try {
+    S.banner = null;
+    const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify({ session: S.view.session || undefined }),
+    });
+    S.agentKey = a.key;
+    S.messages = a.messages || S.messages;
+    S.streaming = Boolean(a.streaming);
+    S.cost = sumCost(S.messages);
+    S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
+  } catch (err) {
+    S.banner = err.message;
+  } finally {
+    S.pendingConnect = false;
+  }
+  refreshSidebarOnly();
+  renderWorkspaceShell(false);
+}
+
+async function disconnectAgent() {
+  const key = S.agentKey;
+  try {
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, {
+      method: 'POST',
+      body: JSON.stringify({ session: S.view.session || undefined }),
+    });
+    S.streaming = false;
+    S.detail.agents = (S.detail.agents || []).filter((a) => a.key !== key);
+    if (S.agentKey === key) S.agentKey = null;
+  } catch (err) {
+    S.banner = err.message;
+  }
+  refreshSidebarOnly();
+  renderWorkspaceShell(false);
 }
 
 function sumCost(messages) {
@@ -290,7 +363,7 @@ function renderWorkspaceShell(loading) {
   const d = S.detail;
   const main = document.getElementById('main');
   if (!d && loading) {
-    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">正在启动 agent…</div>`;
+    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">读取 workspace…</div>`;
     return;
   }
   if (!d) {
@@ -301,21 +374,21 @@ function renderWorkspaceShell(loading) {
   main.innerHTML = `
     <div class="head">
       <h1>${esc(d.id)}</h1>
-      <span class="chip ${d.agent?.running ? 'on' : ''}" id="agent-chip">${d.agent?.running ? '● agent 运行中' : '○ 未运行'}</span>
+      <span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>
+      <span class="meta">${esc(sessionLabel())}</span>
       <span class="meta">${esc(d.role)}</span>
       <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
-      <span class="meta">${esc(d.dir)}</span>
       <span class="spacer"></span>
       <span class="actions">
+        <button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>
         <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
-        <button id="btn-restart" title="重新渲染 AGENTS.md 并用同一个会话重启 pi">reload</button>
-        <button id="btn-stop" class="danger">停止</button>
+        <button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">reload</button>
       </span>
     </div>
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <div class="timeline" id="timeline"></div>
     <div class="composer">
-      <textarea id="input" placeholder="跟 agent 说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <textarea id="input" placeholder="${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 发送，Shift+Enter 换行）"></textarea>
       <div class="row">
         <span id="status"></span>
         <span class="spacer"></span>
@@ -329,7 +402,7 @@ function renderWorkspaceShell(loading) {
 
   document.getElementById('btn-send').onclick = send;
   document.getElementById('btn-abort').onclick = abort;
-  document.getElementById('btn-stop').onclick = stopAgent;
+  document.getElementById('btn-connect').onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
   document.getElementById('btn-restart').onclick = restartAgent;
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
@@ -355,15 +428,21 @@ function banner() {
 function paintHead() {
   const chip = document.getElementById('agent-chip');
   if (chip) {
-    const running = Boolean(S.detail?.agent?.running);
-    chip.textContent = running ? '● agent 运行中' : '○ 未运行';
-    chip.classList.toggle('on', running);
+    const on = Boolean(S.agentKey);
+    chip.textContent = on ? '● 已连接' : S.view.session ? '○ 只读' : '○ 未连接';
+    chip.classList.toggle('on', on);
   }
   const b = document.getElementById('banner');
   if (b) {
     b.textContent = S.banner || '';
     b.hidden = !S.banner;
   }
+}
+
+function sessionLabel() {
+  if (!S.view.session) return '新会话';
+  const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
+  return s ? time(s.mtime) : '会话';
 }
 
 // ---------- 右侧抽屉：AGENTS.md / 文件 ----------
@@ -579,8 +658,10 @@ function renderMessage(m) {
 function paintStatus() {
   const st = document.getElementById('status');
   if (st) {
-    const model = S.detail?.agent?.model || '';
-    st.textContent = `${model}${S.streaming ? ' · 正在回复…' : ''}`;
+    const a = (S.detail?.agents || []).find((x) => x.key === S.agentKey);
+    st.textContent = S.agentKey
+      ? `${a?.model || '已连接'}${S.streaming ? ' · 正在回复…' : ''}`
+      : '只读预览 · 发消息或点「连接 agent」才会启动 pi';
   }
   const cost = document.getElementById('cost');
   if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
@@ -591,8 +672,20 @@ function paintStatus() {
 // ---------- agent 事件 ----------
 
 function onEvent(ev) {
+  const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
-    if (ev.type === 'agent_exit' || ev.type === 'agent_stopped' || ev.type === 'agent_idle_stop') refreshSidebarOnly();
+    if (statusEvent) refreshSidebarOnly();
+    return;
+  }
+  // 事件按 agent key 归属：一个 workspace 下可能同时有好几个会话在跑。
+  if (S.agentKey) {
+    if (ev.key && ev.key !== S.agentKey) {
+      if (statusEvent) refreshSidebarOnly();
+      return;
+    }
+  } else if (!S.pendingConnect) {
+    // 当前会话没连 agent，别把别的会话的消息混进来
+    if (statusEvent) refreshSidebarOnly();
     return;
   }
 
@@ -632,11 +725,16 @@ function onEvent(ev) {
     }
     case 'agent_exit':
     case 'agent_stopped': {
-      const cur = S.detail?.agent;
-      // 切会话时"先停旧的再起新的"：旧进程的 exit 可能晚到，别把新进程的状态盖掉。
+      const agents = S.detail?.agents || [];
+      const idx = agents.findIndex((a) => a.key === ev.key);
+      const cur = idx >= 0 ? agents[idx] : null;
+      // reload 时旧进程的 exit 可能晚到，别把新进程的状态盖掉。
       if (cur?.startedAt && ev.startedAt && cur.startedAt !== ev.startedAt) break;
-      S.streaming = false;
-      if (S.detail) S.detail.agent = { running: false, startedAt: ev.startedAt };
+      if (idx >= 0) agents.splice(idx, 1);
+      if (S.agentKey === ev.key) {
+        S.agentKey = null;
+        S.streaming = false;
+      }
       if (ev.type === 'agent_exit') {
         const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
         if (msg) S.banner = msg;
@@ -647,9 +745,12 @@ function onEvent(ev) {
       break;
     }
     case 'agent_idle_stop':
-      S.streaming = false;
-      if (S.detail) S.detail.agent = { running: false };
-      S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
+      S.detail.agents = (S.detail?.agents || []).filter((a) => a.key !== ev.key);
+      if (S.agentKey === ev.key) {
+        S.agentKey = null;
+        S.streaming = false;
+        S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
+      }
       paintHead();
       paintStatus();
       refreshSidebarOnly();
@@ -679,71 +780,54 @@ async function send() {
   const message = ta.value.trim();
   if (!message) return;
   ta.value = '';
+  S.pendingConnect = true;
   try {
-    if (!S.detail?.agent?.running) {
-      const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, { method: 'POST', body: '{}' });
-      if (a.messages) S.messages = a.messages;
-    }
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, { method: 'POST', body: JSON.stringify({ message }) });
+    // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ message, session: S.view.session || undefined }),
+    });
+    if (r.key) S.agentKey = r.key;
+    if (r.sessionFile && !S.view.session) S.view.session = r.sessionFile;
+    S.banner = null;
+    paintHead();
   } catch (err) {
     S.banner = err.message;
-    renderWorkspaceShell(false);
+    paintHead();
+  } finally {
+    S.pendingConnect = false;
   }
 }
 
 async function abort() {
   try {
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, { method: 'POST', body: '{}' });
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
+      method: 'POST',
+      body: JSON.stringify({ session: S.view.session || undefined }),
+    });
   } catch (err) {
     S.banner = err.message;
-    renderWorkspaceShell(false);
+    paintHead();
   }
 }
 
-async function stopAgent() {
-  try {
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, { method: 'POST', body: '{}' });
-    S.streaming = false;
-    if (S.detail) S.detail.agent = { running: false };
-    S.banner = null;
-    renderWorkspaceShell(false);
-    refreshSidebarOnly();
-  } catch (err) {
-    S.banner = err.message;
-    renderWorkspaceShell(false);
-  }
-}
-
+// reload：重新渲染 AGENTS.md，并把当前会话的连接重建一次（别的会话不动）。
 async function restartAgent() {
   try {
     S.banner = null;
     S.live = null;
     const id = encodeURIComponent(S.view.id);
-    const a = await api(`/api/ws/${id}/restart`, { method: 'POST', body: '{}' });
-    // reload 之后 AGENTS.md 变了，抽屉里那份也要跟着更新
+    const a = await api(`/api/ws/${id}/reload`, {
+      method: 'POST',
+      body: JSON.stringify({ session: S.view.session || undefined }),
+    });
+    S.agentKey = a.key;
+    S.messages = a.messages || [];
+    S.streaming = Boolean(a.streaming);
+    S.cost = sumCost(S.messages);
+    // AGENTS.md 变了，抽屉里那份也要跟着更新；顺带刷新 agents 列表
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
-    if (S.detail) S.detail.agent = { running: true, model: a.model, streaming: Boolean(a.streaming), startedAt: a.startedAt };
-    S.messages = a.messages || [];
-    S.streaming = Boolean(a.streaming);
-    S.cost = sumCost(S.messages);
-    renderWorkspaceShell(false);
-  } catch (err) {
-    S.banner = err.message;
-    renderWorkspaceShell(false);
-  }
-}
-
-async function resume(file) {
-  try {
-    S.banner = null;
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, { method: 'POST', body: '{}' });
-    const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, { method: 'POST', body: JSON.stringify({ session: file }) });
-    S.messages = a.messages || [];
-    S.streaming = Boolean(a.streaming);
-    S.cost = sumCost(S.messages);
-    S.live = null;
-    if (S.detail) S.detail.agent = { running: true, sessionId: a.sessionId, model: a.model, streaming: a.streaming, startedAt: a.startedAt };
-    renderSidebar();
+    refreshSidebarOnly();
     renderWorkspaceShell(false);
   } catch (err) {
     S.banner = err.message;
