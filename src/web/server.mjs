@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { list, paths, prepareWorkspace, findExe, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, findExe, init, generatedId, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
@@ -470,6 +470,29 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
             }
           }
           return json(200, { ok: true, affected });
+        }
+      }
+
+      if (parts[1] === 'workspaces') {
+        if (req.method === 'GET' && parts[2] === 'suggest') {
+          const role = url.searchParams.get('role');
+          if (!role) return json(400, { error: '缺少 role' });
+          return json(200, { id: generatedId(paths(root), role) });
+        }
+        if (req.method === 'POST' && !parts[2]) {
+          const body = await readJson(req);
+          if (!body.role) return json(400, { error: '缺少 role' });
+          if (body.id && !/^[a-z0-9][a-z0-9._-]*$/.test(body.id)) {
+            return json(400, { error: 'id 只能用小写字母、数字、. _ -，且以字母或数字开头' });
+          }
+          const r = init({ home: root, role: body.role, as: body.id || undefined });
+          return json(200, {
+            instance: r.instance,
+            workspace: r.workspace,
+            created: r.created,
+            rows: r.rows,
+            hint: r.hint || null,
+          });
         }
       }
 

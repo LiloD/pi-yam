@@ -169,7 +169,7 @@ function renderSidebar() {
   const roles = S.state?.roles || [];
 
   document.getElementById('ws-list').innerHTML = `
-    <div class="side-title"><span>workspaces</span><span>${ws.length}</span></div>
+    <div class="side-title"><span>workspaces</span><span class="title-actions">${ws.length}<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
     ${ws
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
@@ -218,6 +218,12 @@ function renderSidebar() {
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
   `;
 
+  const newBtn = document.getElementById('btn-new-ws');
+  if (newBtn)
+    newBtn.onclick = (e) => {
+      e.stopPropagation();
+      openNewWorkspace();
+    };
   for (const el of document.querySelectorAll('[data-ws]')) {
     el.onclick = () => {
       S.expanded.add(el.dataset.ws);
@@ -833,6 +839,172 @@ async function restartAgent() {
     S.banner = err.message;
     renderWorkspaceShell(false);
   }
+}
+
+// ---------- 新建 workspace ----------
+// 表单只做一件事：把 role 会产生的目录摊开给用户看，然后调 init。
+
+let newWs = { role: null, id: '', auto: true, busy: false };
+
+function openNewWorkspace() {
+  const roles = (S.state?.roles || []).filter((r) => !r.error);
+  S.view = { kind: 'new' };
+  newWs = {
+    role: roles.some((r) => r.name === newWs.role) ? newWs.role : roles[0]?.name || null,
+    id: '',
+    auto: true,
+    busy: false,
+  };
+  renderSidebar();
+  renderNewWorkspace();
+  if (newWs.role) refreshSuggestion();
+}
+
+function renderNewWorkspace() {
+  const roles = (S.state?.roles || []).filter((r) => !r.error);
+  const main = document.getElementById('main');
+  if (!roles.length) {
+    main.innerHTML = `<div class="head"><h1>新建 workspace</h1></div>
+      <div class="empty">还没有可用的 role。<br />先在 <code>~/.yam/roles/&lt;role&gt;/profile.yaml</code> 写一个。</div>`;
+    return;
+  }
+
+  main.innerHTML = `
+    <div class="head"><h1>新建 workspace</h1><span class="meta">按 role 建一个工作区，AGENTS.md 当场生成</span></div>
+    <div class="form">
+      <div>
+        <label for="new-role">role</label>
+        <select id="new-role">
+          ${roles
+            .map(
+              (r) =>
+                `<option value="${esc(r.name)}" ${r.name === newWs.role ? 'selected' : ''}>${esc(r.name)}（${r.resources.length} 个资源）</option>`,
+            )
+            .join('')}
+        </select>
+      </div>
+      <div>
+        <label for="new-id">id</label>
+        <input id="new-id" spellcheck="false" placeholder="留空会自动生成 &lt;role&gt;-xxxxxx" />
+        <div class="hint" id="new-id-hint"></div>
+      </div>
+      <div>
+        <label>这个 role 会在 workspace 里放什么</label>
+        <div class="res" id="new-preview"></div>
+      </div>
+      <div class="form-actions">
+        <button id="btn-create" class="primary">创建</button>
+        <span id="new-status"></span>
+      </div>
+    </div>
+  `;
+
+  const sel = document.getElementById('new-role');
+  sel.onchange = () => {
+    newWs.role = sel.value;
+    newWs.auto = true;
+    refreshSuggestion();
+  };
+
+  const inp = document.getElementById('new-id');
+  inp.value = newWs.id;
+  inp.oninput = () => {
+    newWs.id = inp.value.trim();
+    newWs.auto = false;
+    paintNewPreview();
+  };
+
+  document.getElementById('btn-create').onclick = createWorkspace;
+  paintNewPreview();
+}
+
+let suggestSeq = 0;
+async function refreshSuggestion() {
+  const seq = ++suggestSeq;
+  try {
+    const r = await api(`/api/workspaces/suggest?role=${encodeURIComponent(newWs.role)}`);
+    if (seq !== suggestSeq) return;
+    newWs.id = r.id;
+    newWs.auto = true;
+    const inp = document.getElementById('new-id');
+    if (inp) inp.value = r.id;
+  } catch (err) {
+    newWs.id = '';
+  }
+  paintNewPreview();
+}
+
+function paintNewPreview() {
+  const box = document.getElementById('new-preview');
+  if (!box) return;
+  const role = (S.state?.roles || []).find((r) => r.name === newWs.role);
+  const st = document.getElementById('new-status');
+  const btn = document.getElementById('btn-create');
+
+  if (!role) {
+    box.innerHTML = '<div class="row"><span class="root">先选一个 role</span></div>';
+    if (btn) btn.disabled = true;
+    return;
+  }
+
+  const sep = (S.state?.home || '').includes('\\') ? '\\' : '/';
+  const wsName = newWs.id || '<自动>';
+  const wsDir = `${S.state.home}${sep}workspaces${sep}${wsName}`;
+
+  box.innerHTML =
+    role.resources
+      .map((r) => {
+        const target = r.worktree ? `${wsDir}${sep}${r.id}` : r.root;
+        const kind = r.worktree ? '<span class="badge wt">worktree</span>' : '<span class="badge">就地</span>';
+        const ok = r.exists ? '<span class="badge ok">存在</span>' : '<span class="badge bad">不存在</span>';
+        return `<div class="row"><span class="id">${esc(r.id)}</span>${kind}${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
+      })
+      .join('') +
+    `<div class="row"><span class="id">AGENTS.md</span><span class="root">${esc(wsDir + sep + 'AGENTS.md')}</span></div>`;
+
+  const badId = !/^[a-z0-9][a-z0-9._-]*$/.test(newWs.id);
+  const missing = role.resources.filter((r) => !r.exists);
+  const existing = (S.state?.workspaces || []).find((w) => w.id === newWs.id);
+
+  const hint = document.getElementById('new-id-hint');
+  if (hint) {
+    hint.textContent = existing
+      ? `已存在（role: ${existing.role}）—— 会重新 init${existing.role !== role.name ? '，但 role 不同会报错' : ''}`
+      : '';
+  }
+
+  if (btn) btn.disabled = newWs.busy || badId || missing.length > 0;
+  if (st && !newWs.busy) {
+    st.textContent = badId ? 'id 只能用小写字母、数字、. _ -' : missing.length ? `资源不存在：${missing.map((r) => r.id).join('、')}` : '';
+  }
+}
+
+async function createWorkspace() {
+  newWs.busy = true;
+  paintNewPreview();
+  const st = document.getElementById('new-status');
+  if (st) st.textContent = '创建中…（要建 worktree 的话会慢一点）';
+
+  try {
+    const r = await api('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined }),
+    });
+    const hint = r.hint;
+    S.state = await api('/api/state');
+    S.expanded.add(r.instance);
+    await selectWorkspace(r.instance);
+    if (hint) {
+      S.banner = hint;
+      paintHead();
+    }
+  } catch (err) {
+    newWs.busy = false;
+    const el = document.getElementById('new-status');
+    if (el) el.textContent = err.message;
+    return;
+  }
+  newWs.busy = false;
 }
 
 // ---------- role 编辑 ----------
