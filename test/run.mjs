@@ -310,6 +310,25 @@ test('id 可省略：role 用目录名，resource 用路径最后一截', () => 
   }
 });
 
+test('带 BOM 的 profile 也能读', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-bom-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'bom', [
+      'id: bom',
+      'resources:',
+      '  - id: r',
+      `    root: ${root}`,
+      '    when: 任何',
+    ]);
+    const file = path.join(home, 'roles', 'bom', 'profile.yaml');
+    fs.writeFileSync(file, '\uFEFF' + fs.readFileSync(file, 'utf8'), 'utf8');
+    assert.equal(loadProfile(file).id, 'bom');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('默认 home 在用户目录下', () => {
   assert.equal(defaultHome(), path.join(os.homedir(), '.yam'));
 });

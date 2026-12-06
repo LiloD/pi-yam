@@ -7,7 +7,9 @@
 // 而 yam 的 profile 结构是固定的，解析器可以很小。
 
 export function parseYaml(src) {
-  const tokens = tokenize(src);
+  // Windows 的记事本、PowerShell 的 Set-Content 都会给 UTF-8 加 BOM。
+  // 不去掉的话第一行的缩进会多半格，报错还指在第二行。
+  const tokens = tokenize(String(src).replace(/^\uFEFF/, ''));
   let i = skipBlank(tokens, 0);
   if (i >= tokens.length) return {};
   const r = parseNode(tokens, i, tokens[i].indent);
