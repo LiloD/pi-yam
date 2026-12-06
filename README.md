@@ -33,7 +33,8 @@ npm link
 
 `npm link` 之后就有 `yam` 命令（`npm i -g .` 也一样）。不装也行，把下面所有 `yam` 换成 `node ~/src/yam/bin/yam.mjs`。
 
-Windows 上如果 PowerShell 的执行策略挡住了 `npm`，用 `npm.cmd link`，或者在 cmd 里跑。
+- Windows：PowerShell 的执行策略挡住 `npm` 时用 `npm.cmd link`，或者换 cmd。
+- macOS：Homebrew 装的 Node 可能要在前面加 `sudo`，或者先 `npm config set prefix ~/.npm-global` 再 link。`yam` 是从 `PATH` 里找 `pi` 的，两个用同一个 Node 装最省事。
 
 ## 五分钟
 
@@ -167,18 +168,25 @@ yam up issue-42
 
 ```bash
 yam web              # 起在 127.0.0.1:7777，自动开浏览器
+yam web --port 7780  # 端口被占用时换一个
 yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
 ```
 
-只绑本机，启动时打印带 token 的 URL（token 进 cookie）。它管的是 **yam 的对象**：
+只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。浏览器没自动打开就把终端里那行 URL 复制过去。
+
+第一次打开大概是空的：侧栏只有一个 `+`。先在「[五分钟](#五分钟)」那节写一个 role，再回网页里建 workspace；没有 role 时新建页会直接告诉你先去写一个。
+
+它管的是 **yam 的对象**：
 
 - **role**：左边 YAML、右边实时渲染，保存后立刻重渲染这个 role 下所有 workspace 的 AGENTS.md
-- **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用
-- **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点一条只读查看。绿点表示这条会话正连着 agent
+- **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，worktree 脏会拒
+- **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点一条只读查看，`+ 新会话` 开一条新的。绿点表示这条会话正连着 agent
 - **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 30 分钟自动回收
-- **文件**：右侧抽屉看渲染后的 AGENTS.md，以及只读文件浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」
+- **文件**：右侧抽屉看渲染后的 AGENTS.md，以及只读文件浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——macOS 上是 `open`，Windows 上是 `explorer`
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
+
+数据都在老地方：role 和 workspace 在 `~/.yam`，会话在 `~/.pi`。关掉 `yam web` 只会停掉它管着的 agent，不删任何文件；反过来，重启服务会把这些 agent 一起停掉。
 
 ## worktree
 
@@ -209,6 +217,7 @@ git worktree lock <ws>/<id>
 - 路径比较先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要对得上。
 - 渲染时把 `\` 统一成 `/`。
 - Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会在空格处断开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动。
+- 控制台的「用系统程序打开」按平台选命令：macOS `open`、Windows `explorer`、Linux `xdg-open`。页面本身不依赖构建和 CDN，离线也能用。
 
 ## 测试
 
