@@ -383,6 +383,12 @@ test('从 npm shim 里找出真正的 js 入口', () => {
     fs.writeFileSync(shim, `@ECHO off\n"%_prog%"  "%dp0%${path.sep}${rel}" %*\n`, 'utf8');
     assert.equal(resolveShimEntry(shim), entry);
 
+    // 正斜杠的写法：抓到的是 "/node_modules/..."，在 POSIX 上会被当成绝对路径。
+    const fwd = path.join(root, 'pi-fwd.cmd');
+    const relFwd = ['node_modules', 'pkg', 'cli.js'].join('/');
+    fs.writeFileSync(fwd, `@ECHO off\n"%_prog%"  "%dp0%/${relFwd}" %*\n`, 'utf8');
+    assert.equal(resolveShimEntry(fwd), entry);
+
     // 只有 node.exe 的脚本不是 shim，交给调用方退回 cmd。
     const other = path.join(root, 'other.cmd');
     fs.writeFileSync(other, `@ECHO off\n"%dp0%${path.sep}node.exe" %*\n`, 'utf8');

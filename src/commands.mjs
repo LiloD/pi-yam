@@ -228,7 +228,9 @@ export function resolveShimEntry(cmdFile) {
     const text = fs.readFileSync(cmdFile, 'utf8');
     const m = /"%_?dp0%\\?([^"]+\.(?:js|cjs|mjs))"/i.exec(text);
     if (!m) return null;
-    const entry = path.resolve(path.dirname(cmdFile), m[1]);
+    // 去开头的分隔符：shim 里写的是 %dp0%\...，抓下来是相对路径；
+    // 但 POSIX 上 "/node_modules/x.js" 会被当成绝对路径，直接就找错了。
+    const entry = path.resolve(path.dirname(cmdFile), m[1].replace(/^[/\\]+/, ''));
     return fs.existsSync(entry) ? entry : null;
   } catch {
     return null;
