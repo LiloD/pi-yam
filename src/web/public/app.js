@@ -17,6 +17,7 @@ const S = {
   detail: null,
   messages: [],
   live: null,
+  liveBlock: null,
   streaming: false,
   cost: 0,
   banner: null,
@@ -701,13 +702,49 @@ function renderFiles() {
 // ---------- 消息渲染 ----------
 
 let paintQueued = false;
-function schedulePaint() {
+let paintOnlyLive = false;
+
+// 流式时每帧只重画"正在长的那段文字"，整块 DOM 不重建——否则整页闪。
+function schedulePaint(onlyLive = false) {
+  paintOnlyLive = paintQueued ? paintOnlyLive && onlyLive : onlyLive;
   if (paintQueued) return;
   paintQueued = true;
   requestAnimationFrame(() => {
+    const only = paintOnlyLive;
     paintQueued = false;
+    paintOnlyLive = false;
+    if (only && paintLiveBlock()) return;
     paintTimeline();
   });
+}
+
+function lastTextIndex(m) {
+  const c = m?.content;
+  if (!Array.isArray(c)) return -1;
+  for (let i = c.length - 1; i >= 0; i--) if (c[i].type === 'text') return i;
+  return -1;
+}
+
+// 只更新活动消息里"正在长"的那个块（可能在思考，也可能是正文）。
+// 返回 false 表示结构变了（比如新开了一个块），需要整块重画。
+function paintLiveBlock() {
+  if (!S.live) return false;
+  const i = S.liveBlock ?? lastTextIndex(S.live);
+  if (i == null || i < 0) return false;
+  const el = document.getElementById(`live-b-${i}`);
+  const b = S.live.content?.[i];
+  if (!el || !b) return false;
+  if (b.type === 'thinking') {
+    const pre = el.querySelector('pre');
+    if (!pre) return false;
+    pre.textContent = b.thinking ?? b.text ?? '';
+    return true;
+  }
+  if (b.type === 'text') {
+    el.innerHTML = md(b.text || '');
+    return true;
+  }
+  return false;
 }
 
 function paintTimeline() {
@@ -737,7 +774,7 @@ function paintTimeline() {
     if (!turn) turn = { parts: [], who: false };
     if (m.role === 'assistant') {
       turn.who = true;
-      turn.parts.push(...assistantParts(m, ctx));
+      turn.parts.push(...assistantParts(m, ctx, m === S.live));
     } else {
       turn.parts.push({ kind: 'action', sub: 'tool', html: renderToolResult(m, ctx) });
     }
@@ -806,27 +843,31 @@ function renderToolResult(m, ctx) {
 }
 
 // 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
-function assistantParts(m, ctx) {
+// live=true 时给每个块打上 id，流式增量只重画"正在长"的那一个。
+function assistantParts(m, ctx, live = false) {
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
   const out = [];
-  for (const b of blocks) {
+  blocks.forEach((b, i) => {
+    const id = live ? ` id="live-b-${i}"` : '';
     if (b.type === 'text') {
-      if (b.text && b.text.trim()) out.push({ kind: 'text', html: md(b.text) });
-      continue;
+      if (!b.text || !b.text.trim()) return;
+      const html = md(b.text);
+      out.push({ kind: 'text', html: live ? `<div class="md"${id}>${html}</div>` : html });
+      return;
     }
     if (b.type === 'thinking') {
       const t = b.thinking ?? b.text ?? '';
-      if (!t.trim()) continue;
+      if (!t.trim()) return;
       out.push({
         kind: 'action',
         sub: 'think',
-        html: `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+        html: `<details class="tool think"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
       });
-      continue;
+      return;
     }
     if (b.type === 'toolCall') {
       // 有结果的那种已经在结果行里显示了，别重复一行。
-      if (b.id && ctx.answered.has(b.id)) continue;
+      if (b.id && ctx.answered.has(b.id)) return;
       const arg = b.arguments ?? b.input ?? {};
       const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
       const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
@@ -836,7 +877,7 @@ function assistantParts(m, ctx) {
         html: `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
       });
     }
-  }
+  });
   return out;
 }
 
@@ -888,11 +929,14 @@ function onEvent(ev) {
       paintStatus();
       break;
     case 'message_start':
-      if (ev.message?.role === 'assistant') S.live = { ...ev.message, content: [] };
+      if (ev.message?.role === 'assistant') {
+        S.live = { ...ev.message, content: [] };
+        S.liveBlock = null;
+      }
       break;
     case 'message_update':
       applyDelta(ev.assistantMessageEvent);
-      schedulePaint();
+      schedulePaint(true);
       break;
     case 'message_end': {
       const msg = ev.message;
@@ -900,6 +944,7 @@ function onEvent(ev) {
       if (S.live && msg.role === 'assistant') {
         S.messages.push(msg);
         S.live = null;
+        S.liveBlock = null;
       } else {
         S.messages.push(msg);
       }
@@ -946,6 +991,7 @@ function onEvent(ev) {
 function applyDelta(e) {
   if (!e || !S.live) return;
   const idx = e.contentIndex || 0;
+  S.liveBlock = idx;
   while (S.live.content.length <= idx) S.live.content.push({ type: 'text', text: '' });
 
   if (e.type === 'text_delta' || e.type === 'thinking_delta') {
