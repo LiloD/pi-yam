@@ -1,21 +1,21 @@
 # yam
 
-Pi 之上的角色与资源层。只做三件事：读 role、建实例、渲染 `AGENTS.md`，然后把终端交给 `pi`。
+Pi 之上的角色与资源层。只做三件事：读 role、建 workspace、渲染 `AGENTS.md`，然后把终端交给 `pi`。
 
 ```
 ~/.yam/
 ├── roles/<role>/profile.yaml
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成，每次 init/up 重写
-    ├── .yam.json        # 实例元数据（role、资源解析结果）
+    ├── .yam.json        # 元数据（role、资源解析结果）
     └── <resource>/      # 写了 worktree: true 的 git 资源
 ```
 
 ## 跑起来
 
 ```bash
-node bin/yam.mjs init <role> [--as <id>] [--force]
-node bin/yam.mjs up <id> [--init "<text>"]
+node bin/yam.mjs init <role> [<id>] [--force]
+node bin/yam.mjs up <id> [--init "<text>"] [--new] [-- <pi 参数>]
 node bin/yam.mjs ls
 node bin/yam.mjs rm <id>
 ```
@@ -25,6 +25,33 @@ node bin/yam.mjs rm <id>
 `init` 只碰文件系统，不花 token；`up` 才会起 `pi`。要求 Node >= 22。
 
 `up` 的初始 message（`--init` 或 profile 的 `init:`）会写成工作区里的 `.yam-init.md`，再用 Pi 的 `@file` 传进去。走文件而不是 argv，是因为中文、引号和 `%` 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块，不是一条纯文本 user message。
+
+## workspace 与会话
+
+**workspace 不跟任务绑定**，它是这台机器上一块长期存在的地方：一个目录、几份 worktree、一份 `AGENTS.md`。今天修 issue 42，明天修 43，用的是同一个 workspace；想并行做，就再 `init` 一个。
+
+会话（session）是 Pi 的数据，不是 yam 的：
+
+- Pi 按 **cwd 字符串** 存会话：`~/.pi/agent/sessions/--<编码后的 cwd>--/`。workspace 就是 cwd，所以每个 workspace 天然有一套自己的会话。
+- 一个 workspace 可以有多个会话（在 pi 里敲 `/new` 就多一个，旧的留着）。
+- `yam up` 默认带 `-c`，接着这个 workspace 最近一次会话——任务只活在对话里，不接就等于让它失忆。
+- `--new` 不接，开一个新的；`-- <pi 参数>` 原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
+- yam 不存任何会话信息。`rm` 也不会删它们（还在 `~/.pi` 里，重建同名 workspace 会接上上一次的对话）。
+
+由此有两条约定：
+
+- **分支属于 workspace，不属于任务**。一个 workspace 连着干几件事，commit 都落在 `agent/<id>` 上。想要干净的分支/PR，就开新的 workspace。
+- **不要挪 workspace**。会话目录名是 cwd 编出来的，改路径等于换了一套会话（旧的还在，只是接不上）。`up` 会先 realpath 再启动，避免 8.3 短路径和长路径各存一套。
+
+多开几个并行干活：
+
+```bash
+for n in 42 43 44 45 46; do node bin/yam.mjs init a-developer issue-$n; done
+# 五个终端，各自
+node bin/yam.mjs up issue-42
+```
+
+`ls` 显示 id、role 和路径；`init` 不给 id 时沿用 role 名，如果这个 role 已经有别的 workspace，会提示你大概是忘了写 id。
 
 ## role 文件
 
@@ -115,6 +142,7 @@ git worktree lock <ws>/<id>
 - 只用 `node:path` 和 `execFile` 调 git，路径经参数传递、不过 shell，带空格也安全。
 - 路径比较会先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要能对上。
 - 渲染时把 `\` 统一成 `/`。
+- Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会被拆开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动，让 node 自己做参数转义。
 - 要求 git >= 2.5（worktree）。
 
 ## 测试
@@ -123,10 +151,10 @@ git worktree lock <ws>/<id>
 node --test test/run.mjs
 ```
 
-覆盖：YAML 解析、init（worktree / direct）、重复 init、ls、rm 的脏检查与清理、`worktree: true` 用在非仓库或子目录时报错、关掉开关时收副本、资源缺失报错。
+覆盖：YAML 解析、init（worktree / direct）、重复 init、ls、rm 的脏检查与清理、`worktree: true` 用在非仓库或子目录时报错、关掉开关时收副本、一个 role 起多个 workspace、`up` 的参数拼装（`-c` / `--new` / `--` 透传）、npm shim 解析、资源缺失报错。
 
 ## 未做
 
-- `up` 已用假模型（本地 OpenAI 兼容服务）跑通：AGENTS.md 确认进入 system prompt 的 `<project_context>`，`<cwd>` 是实例工作区。还没接过真实模型。
-- 没有 memory / briefing / artifacts / sessions。
+- 没有 memory / briefing / artifacts。会话全交给 Pi。
 - `runtime` 配置不落地，全部用 Pi 自己的默认。
+- `ls` 只看得到 id 和 role；想看“这个 workspace 在做什么”，得靠 `pi -r` 或自己起的名字。

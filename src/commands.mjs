@@ -91,7 +91,26 @@ export function init({ home, role, as, force }) {
     })),
   });
 
-  return { instance, workspace: wsDir, created: !existed, rows };
+  return {
+    instance,
+    workspace: wsDir,
+    created: !existed,
+    rows,
+    // 没给 id 却已经有好几个实例，多半是想再开一个而不是刷新旧的。
+    hint: as ? null : siblingsHint(p, role, instance),
+  };
+}
+
+function siblingsHint(p, role, self) {
+  if (!fs.existsSync(p.workspaces)) return null;
+  const others = fs
+    .readdirSync(p.workspaces, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && d.name !== self)
+    .map((d) => ({ name: d.name, meta: readJson(path.join(p.workspaces, d.name, META)) }))
+    .filter((x) => x.meta && x.meta.role === role)
+    .map((x) => x.name);
+  if (others.length === 0) return null;
+  return `role "${role}" 还有别的实例：${others.join('、')}。要再开一个，用 \`yam init ${role} <id>\``;
 }
 
 export function list({ home }) {
@@ -102,7 +121,12 @@ export function list({ home }) {
     .filter((d) => d.isDirectory())
     .map((d) => {
       const meta = readJson(path.join(p.workspaces, d.name, META));
-      return { instance: d.name, role: meta ? meta.role : '(unknown)', count: meta ? meta.resources.length : 0 };
+      return {
+        instance: d.name,
+        role: meta ? meta.role : '(unknown)',
+        count: meta ? meta.resources.length : 0,
+        workspace: path.join(p.workspaces, d.name),
+      };
     });
 }
 
@@ -120,8 +144,10 @@ export function remove({ home, instance }) {
   return { instance, workspace: wsDir };
 }
 
-export function up({ home, instance, init: initText, pi: piCmd }) {
-  const wsDir = paths(home).workspace(instance);
+// fresh: 不接上次的会话；piArgs: `--` 之后原样交给 pi 的参数。
+export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh }) {
+  // 会话目录名就是 cwd 字符串编码出来的，所以每次都要传同一个写法。
+  const wsDir = realpathOr(paths(home).workspace(instance));
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
@@ -146,11 +172,62 @@ export function up({ home, instance, init: initText, pi: piCmd }) {
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
-  const args = prepareInitArg(wsDir, message);
-  const isCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
-  return isCmd
-    ? spawn(process.env.ComSpec || 'cmd.exe', ['/c', exe, ...args], { cwd: wsDir, stdio: 'inherit' })
-    : spawn(exe, args, { cwd: wsDir, stdio: 'inherit' });
+  const args = buildPiArgs(wsDir, message, { piArgs, fresh });
+  return launch(exe, args, { cwd: wsDir, stdio: 'inherit' });
+}
+
+// Windows 上 .cmd 不能直接 spawn，而交给 cmd.exe 又会被它二次解析：
+// `cmd /c "<带空格的路径>" ... "带空格的参数"` 会被 cmd 剥掉首尾引号，在空格处断开。
+// npm 的 shim 本来就只是把 %* 转给 node，所以直接跳过它，让 node 自己做参数转义。
+function launch(exe, args, opts) {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(exe)) return spawn(exe, args, opts);
+
+  const entry = resolveShimEntry(exe);
+  if (entry) return spawn(process.execPath, [entry, ...args], opts);
+
+  // 不是 npm 的 shim：退回到 cmd，外面再包一层引号给 /s 剥。
+  const line = [exe, ...args].map(winQuote).join(' ');
+  const cmd = process.env.ComSpec || 'cmd.exe';
+  return spawn(cmd, ['/d', '/s', '/c', `"${line}"`], { ...opts, windowsVerbatimArguments: true });
+}
+
+// 从 npm 的 .cmd shim 里找出它实际执行的 js 入口，例如
+//   "%_prog%"  "%dp0%\node_modules\...\dist\bundle\cli.js" %*
+export function resolveShimEntry(cmdFile) {
+  try {
+    const text = fs.readFileSync(cmdFile, 'utf8');
+    const m = /"%_?dp0%\\?([^"]+\.(?:js|cjs|mjs))"/i.exec(text);
+    if (!m) return null;
+    const entry = path.resolve(path.dirname(cmdFile), m[1]);
+    return fs.existsSync(entry) ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function winQuote(s) {
+  return /[\s"]/.test(s) ? `"${String(s).replace(/"/g, '""')}"` : s;
+}
+
+const SESSION_FLAGS = ['-c', '--continue', '-r', '--resume', '--session', '--session-id', '--fork'];
+
+// 默认接上这个目录最近一次会话：任务只在对话里，不接就等于让它失忆。
+// 用户自己指定了会话（-r / --session …）或要新开（--new）时，不塞 -c。
+export function buildPiArgs(wsDir, message, { piArgs = [], fresh = false } = {}) {
+  const args = [...piArgs];
+  const picked = args.some((a) => SESSION_FLAGS.some((f) => a === f || a.startsWith(`${f}=`)));
+  // 放最前面：透传参数里可能有 `--`，放后面会被当成 message。
+  if (!fresh && !picked) args.unshift('-c');
+  args.push(...prepareInitArg(wsDir, message));
+  return args;
+}
+
+function realpathOr(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
 }
 
 // init message 不直接进 argv：中文、引号、%VAR% 在 Windows 的 cmd 里都容易被吃掉。

@@ -6,36 +6,31 @@ import { init, list, remove, up, defaultHome } from '../src/commands.mjs';
 const USAGE = `yam — Pi 之上的角色与资源层
 
 用法:
-  yam init <role> [--as <id>] [--force]   建实例：目录 + worktree + AGENTS.md
-  yam up <id> [--init "<text>"]           渲染 AGENTS.md 并启动 pi
-  yam ls                                  列出实例
-  yam rm <id>                             删实例（worktree 有改动会拒绝）
+  yam init <role> [<id>] [--force]      按 role 建一个 workspace（目录 + worktree + AGENTS.md）
+  yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
+  yam ls                                列出 workspace
+  yam rm <id>                           删 workspace（worktree 有改动会拒绝）
+
+up 的选项:
+  --init "<text>"   这一次的初始 message，覆盖 profile 里的 init
+  --new             不接上次的会话，开一个新的
+  --pi <path>       指定 pi 可执行文件
+  -- <pi 参数>      原样交给 pi，例如 -- -r、-- --model deepseek/deepseek-v4-pro
+
+默认带 -c，接着这个 workspace 上一次的会话。会话是 pi 的数据，yam 不存。
 
 全局:
   --home <dir>   指定 yam home（默认 ~/.yam，可用 YAM_HOME）
-  --pi <path>    指定 pi 可执行文件
 `;
 
 main(process.argv.slice(2));
 
 function main(argv) {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      home: { type: 'string', short: 'H' },
-      as: { type: 'string' },
-      init: { type: 'string' },
-      pi: { type: 'string' },
-      force: { type: 'boolean', short: 'f' },
-      help: { type: 'boolean', short: 'h' },
-    },
-  });
-
+  const { values, positionals } = parseCli(argv);
   if (values.help) return process.stdout.write(USAGE);
 
   const home = path.resolve(values.home ?? process.env.YAM_HOME ?? defaultHome());
-  const [cmd, arg] = positionals;
+  const [cmd, arg, ...rest] = positionals;
 
   try {
     switch (cmd) {
@@ -43,19 +38,23 @@ function main(argv) {
         return process.stdout.write(USAGE);
 
       case 'init': {
-        if (!arg) throw new Error('用法: yam init <role> [--as <id>]');
-        const r = init({ home, role: arg, as: values.as, force: values.force });
+        if (!arg) throw new Error('用法: yam init <role> [<id>]');
+        if (rest.length > 1) throw new Error(`多余的参数: ${rest.slice(1).join(' ')}`);
+        const r = init({ home, role: arg, as: values.as ?? rest[0], force: values.force });
         console.log(`${r.instance}  ${r.created ? '(new)' : '(refresh)'}`);
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.kind}  ${row.state}  ${row.path}`);
         console.log('\nAGENTS.md 已生成');
+        if (r.hint) console.log(`\n提示: ${r.hint}`);
         return;
       }
 
       case 'ls': {
         const rows = list({ home });
         if (rows.length === 0) return console.log('(空)');
-        for (const r of rows) console.log(`${r.instance}  ${r.role}  ${r.count} resources`);
+        const w1 = Math.max(...rows.map((r) => r.instance.length));
+        const w2 = Math.max(...rows.map((r) => r.role.length));
+        for (const r of rows) console.log(`${r.instance.padEnd(w1)}  ${r.role.padEnd(w2)}  ${r.workspace}`);
         return;
       }
 
@@ -63,12 +62,21 @@ function main(argv) {
         if (!arg) throw new Error('用法: yam rm <id>');
         remove({ home, instance: arg });
         console.log(`已删除 ${arg}`);
+        console.log('（pi 的会话没动，还在 ~/.pi 里）');
         return;
       }
 
       case 'up': {
-        if (!arg) throw new Error('用法: yam up <id> [--init "<text>"]');
-        const child = up({ home, instance: arg, init: values.init, pi: values.pi });
+        if (!arg) throw new Error('用法: yam up <id> [--new] [-- <pi 参数>]');
+        console.log(`yam · ${arg}`);
+        const child = up({
+          home,
+          instance: arg,
+          init: values.init,
+          pi: values.pi,
+          piArgs: rest,
+          fresh: values.new,
+        });
         child.on('error', (e) => {
           console.error(`yam: 启动 pi 失败: ${e.message}`);
           process.exit(1);
@@ -82,6 +90,28 @@ function main(argv) {
     }
   } catch (e) {
     console.error(`yam: ${e.message}`);
+    process.exit(1);
+  }
+}
+
+function parseCli(argv) {
+  try {
+    return parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        home: { type: 'string', short: 'H' },
+        as: { type: 'string' },
+        init: { type: 'string' },
+        pi: { type: 'string' },
+        new: { type: 'boolean' },
+        force: { type: 'boolean', short: 'f' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    // 未知参数（比如忘了 `--` 就写 pi 的 -r）走这里，给用法而不是抛栈。
+    console.error(`yam: ${e.message}\n\n${USAGE}`);
     process.exit(1);
   }
 }

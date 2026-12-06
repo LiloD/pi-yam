@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareInitArg, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, prepareInitArg, buildPiArgs, resolveShimEntry, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -331,6 +331,84 @@ test('带 BOM 的 profile 也能读', () => {
 
 test('默认 home 在用户目录下', () => {
   assert.equal(defaultHome(), path.join(os.homedir(), '.yam'));
+});
+
+test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-up-'));
+  try {
+    assert.deepEqual(buildPiArgs(root, ''), ['-c'], '默认接上次会话');
+    assert.deepEqual(buildPiArgs(root, '开工'), ['-c', '@.yam-init.md']);
+    assert.deepEqual(buildPiArgs(root, '', { fresh: true }), [], '--new 不接');
+    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['-r'] }), ['-r'], '-r 已指定会话');
+    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--resume'] }), ['--resume']);
+    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--session=abc'] }), ['--session=abc']);
+    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--model', 'x'] }), ['-c', '--model', 'x'], '普通参数后面补 -c');
+    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['-p', '--', 'hi'] }), ['-c', '-p', '--', 'hi']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('从 npm shim 里找出真正的 js 入口', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-shim-'));
+  try {
+    const entry = path.join(root, 'node_modules', 'pkg', 'cli.js');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, '// js\n', 'utf8');
+
+    const shim = path.join(root, 'pi.cmd');
+    const rel = ['node_modules', 'pkg', 'cli.js'].join(path.sep);
+    fs.writeFileSync(shim, `@ECHO off\n"%_prog%"  "%dp0%${path.sep}${rel}" %*\n`, 'utf8');
+    assert.equal(resolveShimEntry(shim), entry);
+
+    // 只有 node.exe 的脚本不是 shim，交给调用方退回 cmd。
+    const other = path.join(root, 'other.cmd');
+    fs.writeFileSync(other, `@ECHO off\n"%dp0%${path.sep}node.exe" %*\n`, 'utf8');
+    assert.equal(resolveShimEntry(other), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('一个 role 可以起多个 workspace，各有自己的 worktree 和分支', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-multi-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+
+    writeRole(home, 'dev', [
+      'resources:',
+      '  - id: proj',
+      `    root: ${repo}`,
+      '    worktree: true',
+      '    when: 任何',
+    ]);
+
+    const a = init({ home, role: 'dev', as: 'issue-42' });
+    const b = init({ home, role: 'dev', as: 'issue-43' });
+    assert.notEqual(a.workspace, b.workspace);
+    for (const r of [a, b]) {
+      const wt = path.join(r.workspace, 'proj');
+      assert.ok(fs.existsSync(wt));
+      assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), `agent/${r.instance}`);
+    }
+
+    // 不给 id 时沿用 role 名；已经有别的实例就提示一句。
+    const c = init({ home, role: 'dev' });
+    assert.equal(c.instance, 'dev');
+    assert.match(c.hint, /issue-42/);
+    assert.match(c.hint, /yam init dev <id>/);
+
+    // 显式给了 id 就不提示。
+    assert.equal(init({ home, role: 'dev', as: 'issue-44' }).hint, null);
+
+    const rows = list({ home });
+    assert.deepEqual(rows.map((r) => r.instance).sort(), ['dev', 'issue-42', 'issue-43', 'issue-44']);
+    assert.ok(rows.every((r) => r.workspace.endsWith(r.instance)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('init message 落成文件，argv 里只有 @file', () => {
