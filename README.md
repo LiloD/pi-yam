@@ -41,14 +41,16 @@ init: |
 
 resources:
   - id: repoA
-    root: ~/repos/projA          # 支持 ~，必须是绝对路径
+    root: ~/repos/projA
     read_only: false
-    when: 改 API、数据层、部署脚本   # 触发条件，必填
+    when: 改 API、数据层、部署脚本
     about: 后端服务仓库。
     routing:
       - when: 改 API / 加接口
         read: [docs/api.md, src/routes/]
 ```
+
+`root` 支持 `~`，但必须是绝对路径。`when` 必填，写的是“什么时候该来读这个资源”。
 
 ## worktree
 
@@ -93,6 +95,8 @@ git worktree lock <ws>/<id>
 - 整行注释
 
 不支持行内注释、折叠块 `>`、锚点、多文档。遇到不支持的写法会直接报错并给出行号。
+
+**注释必须整行**。`when: 改 API  # 触发条件` 会把 `# 触发条件` 当成值的一部分。
 
 ## 跨平台
 
