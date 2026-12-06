@@ -134,11 +134,19 @@ export function up({ home, instance, init: initText, pi: piCmd }) {
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
-  const args = message ? [message] : [];
+  const args = prepareInitArg(wsDir, message);
   const isCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
   return isCmd
     ? spawn(process.env.ComSpec || 'cmd.exe', ['/c', exe, ...args], { cwd: wsDir, stdio: 'inherit' })
     : spawn(exe, args, { cwd: wsDir, stdio: 'inherit' });
+}
+
+// init message 不直接进 argv：中文、引号、%VAR% 在 Windows 的 cmd 里都容易被吃掉。
+// 落成文件，用 Pi 的 @file 语法交给它。
+export function prepareInitArg(wsDir, message) {
+  if (!message) return [];
+  fs.writeFileSync(path.join(wsDir, '.yam-init.md'), message, 'utf8');
+  return ['@.yam-init.md'];
 }
 
 function writeAgents(profile, instance, wsDir) {

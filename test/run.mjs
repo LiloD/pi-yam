@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
-import { init, list, remove } from '../src/commands.mjs';
+import { init, list, remove, prepareInitArg } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -171,6 +171,21 @@ test('只读的 git 资源同样用 worktree', () => {
     assert.equal(row.kind, 'worktree');
     assert.ok(fs.existsSync(row.path));
     assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], row.path), 'agent/ro');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('init message 落成文件，argv 里只有 @file', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-msg-'));
+  try {
+    assert.deepEqual(prepareInitArg(root, ''), []);
+    const args = prepareInitArg(root, '读一遍 resources，注意 "引号" 和 %PATH%');
+    assert.deepEqual(args, ['@.yam-init.md']);
+    assert.equal(
+      fs.readFileSync(path.join(root, '.yam-init.md'), 'utf8'),
+      '读一遍 resources，注意 "引号" 和 %PATH%',
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

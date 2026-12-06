@@ -24,6 +24,8 @@ node bin/yam.mjs rm <id>
 
 `init` 只碰文件系统，不花 token；`up` 才会起 `pi`。要求 Node >= 22。
 
+`up` 的初始 message（`--init` 或 profile 的 `init:`）会写成工作区里的 `.yam-init.md`，再用 Pi 的 `@file` 传进去。走文件而不是 argv，是因为中文、引号和 `%` 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块，不是一条纯文本 user message。
+
 ## role 文件
 
 放到 `.yam/roles/<role>/profile.yaml`。完整示例见 `examples/roles/demo/profile.yaml`。
@@ -109,6 +111,6 @@ node --test test/run.mjs
 
 ## 未做
 
-- `up` 只做了启动封装（找不到 `pi` 会报错），没有端到端验证。
+- `up` 已用假模型（本地 OpenAI 兼容服务）跑通：AGENTS.md 确认进入 system prompt 的 `<project_context>`，`<cwd>` 是实例工作区。还没接过真实模型。
 - 没有 memory / briefing / artifacts / sessions。
 - `runtime` 配置不落地，全部用 Pi 自己的默认。
