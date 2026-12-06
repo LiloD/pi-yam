@@ -717,25 +717,32 @@ function paintTimeline() {
   const all = S.live ? [...S.messages, S.live] : S.messages;
   const ctx = toolContext(all);
 
-  // 连续的 toolResult 收成一组：既少了一层间距，也让"几个连续调用"看起来是一件事。
+  // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
+  // 它们在协议里是好几条消息，但界面上是一件事：块内 2px，块与块之间才留空。
   const parts = [];
-  let group = [];
-  const flush = () => {
-    if (group.length) {
-      parts.push(`<div class="toolgroup">${group.join('')}</div>`);
-      group = [];
-    }
+  let turn = null;
+  const flushTurn = () => {
+    if (!turn) return;
+    const who = turn.who ? '<div class="who">assistant</div>' : '';
+    parts.push(`<div class="msg assistant turn">${who}${turn.parts.join('')}</div>`);
+    turn = null;
   };
   for (const m of all) {
-    const html = renderMessage(m, ctx);
-    if (!html) continue;
-    if (m.role === 'toolResult') group.push(html);
-    else {
-      flush();
-      parts.push(html);
+    if (!m || m.role === 'system') continue;
+    if (m.role === 'user') {
+      flushTurn();
+      parts.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
+      continue;
+    }
+    if (!turn) turn = { parts: [], who: false };
+    if (m.role === 'assistant') {
+      turn.who = true;
+      turn.parts.push(renderAssistantBody(m, ctx));
+    } else {
+      turn.parts.push(renderToolResult(m, ctx));
     }
   }
-  flush();
+  flushTurn();
 
   box.innerHTML = parts.join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
   if (!S.live) highlightAll(box);
@@ -761,27 +768,22 @@ function toolContext(messages) {
   return { calls, answered };
 }
 
-function renderMessage(m, ctx = { calls: new Map(), answered: new Set() }) {
-  if (!m || m.role === 'system') return '';
+function renderToolResult(m, ctx) {
+  const text = textOf(m.content).trim();
+  const call = ctx.calls.get(m.toolCallId);
+  const label = call?.brief || text.split('\n')[0]?.slice(0, 120) || '';
+  return `<details class="tool ${m.isError ? 'err' : ''}">
+    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
+    <pre>${esc(text)}</pre>
+  </details>`;
+}
 
-  if (m.role === 'user') {
-    return `<div class="msg user">${md(textOf(m.content))}</div>`;
-  }
-
-  if (m.role === 'toolResult') {
-    const text = textOf(m.content).trim();
-    const call = ctx.calls.get(m.toolCallId);
-    const label = call?.brief || text.split('\n')[0]?.slice(0, 120) || '';
-    return `<details class="tool ${m.isError ? 'err' : ''}">
-      <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
-      <pre>${esc(text)}</pre>
-    </details>`;
-  }
-
+// 一条 assistant 消息的正文（不含外层容器和 who 标签）。
+function renderAssistantBody(m, ctx) {
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
-  const body = blocks
+  return blocks
     .map((b) => {
-      if (b.type === 'text') return md(b.text);
+      if (b.type === 'text') return b.text?.trim() ? md(b.text) : '';
       if (b.type === 'thinking') {
         const t = b.thinking ?? b.text ?? '';
         return t.trim() ? `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>` : '';
@@ -797,7 +799,6 @@ function renderMessage(m, ctx = { calls: new Map(), answered: new Set() }) {
       return '';
     })
     .join('');
-  return `<div class="msg assistant"><div class="who">assistant</div>${body}</div>`;
 }
 
 function paintStatus() {

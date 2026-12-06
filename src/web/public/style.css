@@ -205,7 +205,17 @@ button.danger {
   padding: 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 8px;
+}
+
+/* 一轮：assistant 的思考 / 工具调用 / 正文，块内 2px */
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.turn > details.tool {
+  margin: 0;
 }
 
 .msg {
@@ -661,11 +671,6 @@ details.tool {
   border-left: 2px solid var(--line);
   padding: 2px 0 2px 10px;
   margin: 2px 0;
-}
-.toolgroup {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 details.tool > summary {
   cursor: pointer;
