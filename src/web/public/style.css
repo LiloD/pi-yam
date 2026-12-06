@@ -218,6 +218,39 @@ button.danger {
   margin: 0;
 }
 
+/* 一轮里的思考 + 工具调用，整体折叠 */
+details.actions {
+  border-left: 2px solid var(--line);
+  padding: 2px 0 2px 10px;
+  margin: 2px 0;
+}
+details.actions > summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+details.actions > summary::-webkit-details-marker {
+  display: none;
+}
+details.actions > summary::before {
+  content: '▸ ';
+}
+details.actions[open] > summary::before {
+  content: '▾ ';
+}
+.actions-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0 2px;
+}
+.actions-body details.tool {
+  border-left: none;
+  padding-left: 0;
+}
+
 .msg {
   max-width: 900px;
   width: 100%;

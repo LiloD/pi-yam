@@ -718,13 +718,13 @@ function paintTimeline() {
   const ctx = toolContext(all);
 
   // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
-  // 它们在协议里是好几条消息，但界面上是一件事：块内 2px，块与块之间才留空。
+  // 一轮里的思考和工具调用全部收进一个默认折叠的组，屏幕上只留正文。
   const parts = [];
   let turn = null;
   const flushTurn = () => {
     if (!turn) return;
     const who = turn.who ? '<div class="who">assistant</div>' : '';
-    parts.push(`<div class="msg assistant turn">${who}${turn.parts.join('')}</div>`);
+    parts.push(`<div class="msg assistant turn">${who}${renderTurn(turn.parts)}</div>`);
     turn = null;
   };
   for (const m of all) {
@@ -737,9 +737,9 @@ function paintTimeline() {
     if (!turn) turn = { parts: [], who: false };
     if (m.role === 'assistant') {
       turn.who = true;
-      turn.parts.push(renderAssistantBody(m, ctx));
+      turn.parts.push(...assistantParts(m, ctx));
     } else {
-      turn.parts.push(renderToolResult(m, ctx));
+      turn.parts.push({ kind: 'action', sub: 'tool', html: renderToolResult(m, ctx) });
     }
   }
   flushTurn();
@@ -747,6 +747,33 @@ function paintTimeline() {
   box.innerHTML = parts.join('') || '<div class="empty">还没有消息。<br />说点什么试试。</div>';
   if (!S.live) highlightAll(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+// 把一轮里的 action 收成一个 <details>，正文留在外面；顺序保持"第一次出现的位置"。
+function renderTurn(parts) {
+  const out = [];
+  let actions = [];
+  const flush = () => {
+    if (!actions.length) return;
+    const tools = actions.filter((a) => a.sub === 'tool').length;
+    const thinks = actions.filter((a) => a.sub === 'think').length;
+    const label = [thinks ? '思考' : '', tools ? `${tools} 个动作` : ''].filter(Boolean).join(' + ') || '动作';
+    out.push(
+      `<details class="actions"><summary>${esc(label)}</summary><div class="actions-body">${actions
+        .map((a) => a.html)
+        .join('')}</div></details>`,
+    );
+    actions = [];
+  };
+  for (const p of parts) {
+    if (p.kind === 'action') actions.push(p);
+    else {
+      flush();
+      out.push(p.html);
+    }
+  }
+  flush();
+  return out.join('');
 }
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
@@ -778,27 +805,39 @@ function renderToolResult(m, ctx) {
   </details>`;
 }
 
-// 一条 assistant 消息的正文（不含外层容器和 who 标签）。
-function renderAssistantBody(m, ctx) {
+// 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
+function assistantParts(m, ctx) {
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
-  return blocks
-    .map((b) => {
-      if (b.type === 'text') return b.text?.trim() ? md(b.text) : '';
-      if (b.type === 'thinking') {
-        const t = b.thinking ?? b.text ?? '';
-        return t.trim() ? `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>` : '';
-      }
-      if (b.type === 'toolCall') {
-        // 有结果的那种已经在结果行里显示了，别重复一行。
-        if (b.id && ctx.answered.has(b.id)) return '';
-        const arg = b.arguments ?? b.input ?? {};
-        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
-        const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
-        return `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`;
-      }
-      return '';
-    })
-    .join('');
+  const out = [];
+  for (const b of blocks) {
+    if (b.type === 'text') {
+      if (b.text && b.text.trim()) out.push({ kind: 'text', html: md(b.text) });
+      continue;
+    }
+    if (b.type === 'thinking') {
+      const t = b.thinking ?? b.text ?? '';
+      if (!t.trim()) continue;
+      out.push({
+        kind: 'action',
+        sub: 'think',
+        html: `<details class="tool think"><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+      });
+      continue;
+    }
+    if (b.type === 'toolCall') {
+      // 有结果的那种已经在结果行里显示了，别重复一行。
+      if (b.id && ctx.answered.has(b.id)) continue;
+      const arg = b.arguments ?? b.input ?? {};
+      const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
+      const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
+      out.push({
+        kind: 'action',
+        sub: 'tool',
+        html: `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
+      });
+    }
+  }
+  return out;
 }
 
 function paintStatus() {
