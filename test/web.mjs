@@ -1,0 +1,239 @@
+// yam web 的测试：协议层、agent 记账、HTTP 接口、以及"web 是独立模块"这条边界。
+//
+// 全部用假 pi（test/fake-pi.mjs）跑，不叫模型、不联网、不碰 ~/.pi。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { serve } from '../src/web/server.mjs';
+import { AgentHub } from '../src/web/agents.mjs';
+import { PiRpc } from '../src/web/pi-rpc.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FAKE = path.join(HERE, 'fake-pi.mjs');
+
+const tmp = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+const walk = (dir) =>
+  fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) return walk(p);
+    return d.name.endsWith('.mjs') ? [p] : [];
+  });
+
+function makeHome() {
+  const base = tmp('yam-web-');
+  const home = path.join(base, 'home');
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(path.join(home, 'roles', 'dev'), { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(
+    path.join(home, 'roles', 'dev', 'profile.yaml'),
+    `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n`,
+    'utf8',
+  );
+  return { base, home, repo };
+}
+
+// pi 的会话目录编码：cwd 里每个分隔符换成一个 '-', 两头各加 '--'。
+const encodeCwd = (dir) => `--${fs.realpathSync.native(dir).replace(/[:\\/]/g, '-')}--`;
+
+function writeSession(sessionsRoot, wsDir, lines) {
+  const dir = path.join(sessionsRoot, encodeCwd(wsDir));
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, '2026-01-01T00-00-00-000Z_test.jsonl');
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+  return file;
+}
+
+// ---- 边界 ----
+
+test('web 是独立模块：core 不 import 它，bin 只动态加载', () => {
+  const srcRoot = path.join(HERE, '..', 'src');
+  const webRoot = path.join(srcRoot, 'web');
+  const offenders = walk(srcRoot)
+    .filter((f) => !f.startsWith(webRoot + path.sep))
+    .filter((f) => /from\s+['"][^'"]*web\//.test(fs.readFileSync(f, 'utf8')));
+  assert.deepEqual(offenders, [], 'src 下除 src/web 之外的文件不该 import web');
+
+  const bin = fs.readFileSync(path.join(HERE, '..', 'bin', 'yam.mjs'), 'utf8');
+  assert.match(bin, /import\(['"][^'"]*web\/server\.mjs['"]\)/, 'bin 里 web 应该是动态 import');
+  assert.doesNotMatch(bin, /^import .*web\/server\.mjs/m, 'bin 里不该有静态 import');
+});
+
+// ---- 协议 ----
+
+test('pi-rpc：只按 LF 切分，U+2028 / U+2029 留在字符串里', async () => {
+  const dir = tmp('yam-rpc-');
+  const script = path.join(dir, 'echo-pi.mjs');
+  fs.writeFileSync(
+    script,
+    `
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const cmd = JSON.parse(line);
+    process.stdout.write(JSON.stringify({ type: 'echo_event', n: cmd.text.length }) + '\\n');
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: cmd.type, success: true, data: { text: cmd.text, n: cmd.text.length } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+    'utf8',
+  );
+
+  const rpc = new PiRpc({ exe: script, cwd: dir, args: [] }).start();
+  const events = [];
+  rpc.onEvent((rec) => events.push(rec));
+
+  const text = 'a\u2028b\u2029c';
+  const res = await rpc.request('echo', { text });
+  assert.equal(res.success, true);
+  assert.equal(res.data.text, text);
+  assert.equal(res.data.n, text.length);
+  assert.equal(events.filter((e) => e.type === 'echo_event').length, 1);
+
+  await rpc.stop();
+});
+
+// ---- agent 记账 ----
+
+test('agents：按 (workspace, session) 复用，fresh 每次新建', async () => {
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    assert.equal(a.key, 'w::latest');
+
+    const b = await hub.start({ ws: 'w', dir: HERE, session: null });
+    assert.equal(b.key, a.key, '同一个 workspace 的"最近会话"应该复用');
+
+    const c = await hub.start({ ws: 'w', dir: HERE, session: '/tmp/other.jsonl' });
+    assert.notEqual(c.key, a.key, '不同 session 是不同 agent');
+
+    const d = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
+    assert.match(d.key, /^w::new-/);
+    const e = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
+    assert.notEqual(d.key, e.key, 'fresh 不复用');
+
+    assert.equal(hub.wsAgents('w').length, 4);
+
+    await hub.prompt(d.key, '你好');
+    const snap = await hub.snapshotOf(d.key);
+    assert.equal(snap.messages.length, 2);
+    assert.equal(snap.messages[0].role, 'user');
+    assert.match(snap.messages[1].content[0].text, /你好/);
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+// ---- HTTP ----
+
+test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {
+  const { base: dir, home, repo } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body, headers = {}) =>
+    fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  // 没 token 一律 401
+  assert.equal((await fetch(`${base}/api/state`)).status, 401);
+
+  // 空状态
+  let state = await (await get('/api/state')).json();
+  assert.deepEqual(state.workspaces, []);
+  assert.equal(state.roles[0].name, 'dev');
+
+  // 建 workspace（走 init）
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  assert.equal(created.instance, 'w1');
+  assert.equal(created.created, true);
+  const wsDir = created.workspace;
+
+  const detail = await (await get('/api/ws/w1')).json();
+  assert.equal(detail.id, 'w1');
+  assert.equal(detail.agents.length, 0);
+  const same = (a, b) => {
+    try {
+      return fs.realpathSync.native(a) === fs.realpathSync.native(b);
+    } catch {
+      return false;
+    }
+  };
+  assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
+  assert.ok(detail.agentsMd.includes('### repo'));
+
+  // 文件浏览限定在 workspace / 资源根内
+  const outside = path.join(home, '..', 'outside.txt');
+  fs.writeFileSync(outside, 'secret');
+  assert.equal((await get(`/api/ws/w1/file?path=${encodeURIComponent(outside)}`)).status, 500);
+
+  // 跨站请求直接拒
+  assert.equal((await post('/api/workspaces', { role: 'dev', id: 'w2' }, { origin: 'http://evil.example' })).status, 403);
+
+  // 新会话 + 发消息（假 pi）
+  const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
+  assert.match(started.key, /^w1::new-/);
+  assert.deepEqual(started.messages, []);
+
+  const prompted = await (await post('/api/ws/w1/prompt', { message: 'hi', key: started.key })).json();
+  assert.equal(prompted.disposition, 'started');
+
+  state = await (await get('/api/state')).json();
+  assert.equal(state.workspaces[0].agent.count, 1);
+
+  // 写一份 pi 的会话文件，验证只读渲染（system 不出现、活动分支按 parent 链走）
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'system', content: 'sys' } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }] } },
+  ]);
+
+  const transcript = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
+  assert.deepEqual(transcript.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(transcript.messages[0].content[0].text, '你好');
+
+  const withSession = await (await get('/api/ws/w1')).json();
+  assert.equal(withSession.sessionsList.length, 1);
+  assert.equal(withSession.sessionsList[0].preview, '你好');
+
+  // 断开
+  const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
+  assert.equal(stopped.stopped, true);
+  state = await (await get('/api/state')).json();
+  assert.equal(state.workspaces[0].agent.count, 0);
+
+  // role 预览
+  const roleYaml = fs.readFileSync(path.join(home, 'roles', 'dev', 'profile.yaml'), 'utf8');
+  const preview = await (await post('/api/roles/preview', { yaml: roleYaml, name: 'dev' })).json();
+  assert.equal(preview.ok, true);
+  assert.ok(preview.md.includes('### repo'));
+  assert.ok(!fs.existsSync(repo + '/AGENTS.md'), '预览不该写盘');
+});

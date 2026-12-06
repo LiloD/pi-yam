@@ -5,7 +5,7 @@
   "type": "module",
   "bin": { "yam": "bin/yam.mjs" },
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/run.mjs" },
+  "scripts": { "test": "node --test test/run.mjs test/web.mjs" },
   "keywords": ["pi", "agent", "agents-md", "worktree", "cli"],
   "license": "MIT",
   "repository": {

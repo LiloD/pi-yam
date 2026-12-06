@@ -27,10 +27,20 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 60_000 } = {}) {
+export async function serve({
+  home,
+  port = 7777,
+  open = true,
+  pi,
+  idleMs = 30 * 60_000,
+  sessionRoot,
+  handleSignals = true,
+  quiet = false,
+} = {}) {
   const root = path.resolve(home);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
+  const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
 
   const token = crypto.randomBytes(12).toString('hex');
   const clients = new Set();
@@ -58,10 +68,13 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     return cookie.split(';').some((c) => c.trim() === `yam=${token}`);
   }
 
+  // port 可能是 0（让系统分配），所以同源判断里用实际端口。
+  let actualPort = port;
+
   function sameOrigin(req) {
     const origin = req.headers.origin;
     if (!origin) return true; // curl / 非浏览器
-    return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
+    return origin === `http://127.0.0.1:${actualPort}` || origin === `http://localhost:${actualPort}`;
   }
 
   // ---- 只读的 yam 视图 ----
@@ -85,7 +98,7 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     try {
       real = fs.realpathSync.native(dir);
     } catch {}
-    return path.join(os.homedir(), '.pi', 'agent', 'sessions', `--${real.replace(/[:\\/]/g, '-')}--`);
+    return path.join(sessionsRoot, `--${real.replace(/[:\\/]/g, '-')}--`);
   }
 
   // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
@@ -592,12 +605,15 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   });
+  actualPort = server.address().port;
 
-  const url = `http://127.0.0.1:${port}/?t=${token}`;
-  console.log(`yam web  ${url}`);
-  console.log(`  home  ${root}`);
-  console.log(`  pi    ${exe}`);
-  console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
+  const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
+  if (!quiet) {
+    console.log(`yam web  ${url}`);
+    console.log(`  home  ${root}`);
+    console.log(`  pi    ${exe}`);
+    console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
+  }
 
   const shutdown = async () => {
     clearInterval(beat);
@@ -611,11 +627,13 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 1500).unref();
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  if (handleSignals) {
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  }
 
   if (open) openBrowser(url);
-  return { server, url, hub };
+  return { server, url, hub, port: actualPort, token, shutdown };
 }
 
 function textOf(content) {

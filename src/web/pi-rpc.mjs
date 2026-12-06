@@ -147,6 +147,9 @@ export class PiRpc {
 // Windows 上 .cmd 不能直接 spawn，而交给 cmd.exe 又会被它二次解析；
 // npm 的 shim 只是把 %* 转给 node，所以解开 shim、让 node 自己做参数转义。
 function spawnCommand(exe, args) {
+  // 允许把 pi 指向一个 js 文件（测试里的假 pi 就是这么跑的）。
+  if (/\.(mjs|cjs|js)$/i.test(exe)) return { cmd: process.execPath, args: [exe, ...args] };
+
   if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(exe)) return { cmd: exe, args };
 
   const entry = resolveShimEntry(exe);

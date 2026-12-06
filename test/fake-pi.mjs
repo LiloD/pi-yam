@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// 假 pi：只实现 `--mode rpc` 的 JSONL 协议，不叫模型、不碰网络。
+// 用来在测试里把 yam web 的整条链路跑通。
+//
+// 支持的参数：--session <file>（只影响上报的 sessionFile），其余忽略。
+
+let buf = '';
+let messages = [];
+
+const argv = process.argv.slice(2);
+const sessionArg = argv.indexOf('--session');
+const sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
+
+const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+
+function handle(cmd) {
+  switch (cmd.type) {
+    case 'get_state':
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_state',
+        success: true,
+        data: {
+          model: { provider: 'fake', id: 'fake-1' },
+          thinkingLevel: 'off',
+          isStreaming: false,
+          isCompacting: false,
+          steeringMode: 'all',
+          followUpMode: 'all',
+          sessionFile,
+          sessionId: 'fake-session',
+          autoCompactionEnabled: true,
+          messageCount: messages.length,
+          pendingMessageCount: 0,
+        },
+      });
+
+    case 'get_messages':
+      return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
+
+    case 'prompt': {
+      out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+
+      const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
+      const assistant = {
+        role: 'assistant',
+        content: [{ type: 'text', text: `echo: ${cmd.message}` }],
+        usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+        timestamp: Date.now(),
+      };
+
+      out({ type: 'agent_start' });
+      out({ type: 'message_start', message: user });
+      out({ type: 'message_end', message: user });
+      out({ type: 'message_start', message: { ...assistant, content: [] } });
+      out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'echo: ' } });
+      out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message } });
+      out({ type: 'message_end', message: assistant });
+      out({ type: 'agent_end', messages, willRetry: false });
+      out({ type: 'agent_settled', aborted: false });
+
+      messages = messages.concat(user, assistant);
+      return;
+    }
+
+    case 'abort':
+      return out({ id: cmd.id, type: 'response', command: 'abort', success: true });
+
+    default:
+      return out({ id: cmd.id, type: 'response', command: cmd.type, success: false, error: `假 pi 不支持 ${cmd.type}` });
+  }
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    try {
+      handle(JSON.parse(line));
+    } catch {
+      // 假 pi 不处理坏行
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
