@@ -104,8 +104,6 @@ export function init({ home, role, as, force }) {
     workspace: wsDir,
     created: !existed,
     rows,
-    // 这个 role 已经有别的 workspace 了：提醒一句，别以为是在刷新旧的。
-    hint: existed ? null : siblingsHint(p, role, instance),
   };
 }
 
@@ -121,18 +119,6 @@ export function generatedId(p, role) {
     if (!fs.existsSync(p.workspace(id))) return id;
   }
   throw new Error('连着 20 次都撞到已有的 id，先看看 workspaces 目录');
-}
-
-function siblingsHint(p, role, self) {
-  if (!fs.existsSync(p.workspaces)) return null;
-  const others = fs
-    .readdirSync(p.workspaces, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && d.name !== self)
-    .map((d) => ({ name: d.name, meta: readJson(path.join(p.workspaces, d.name, META)) }))
-    .filter((x) => x.meta && x.meta.role === role)
-    .map((x) => x.name);
-  if (others.length === 0) return null;
-  return `role "${role}" 已有别的 workspace：${others.join('、')}；这次是新建的（想接着用旧的，yam up <id>）`;
 }
 
 export function list({ home }) {

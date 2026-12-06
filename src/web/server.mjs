@@ -333,15 +333,15 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
 
   // ---- 动作 ----
 
-  async function startAgent(id, session) {
+  async function startAgent(id, { session, fresh = false } = {}) {
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
     // 和 up 走同一条准备逻辑：校验资源没变、把 AGENTS.md 重新渲染一遍再起 pi。
     prepareWorkspace(real, id);
-    // 不指定会话时明确接最近一条：否则两个进程都用 -c 会落到同一个会话文件上，
-    // 而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
-    const target = session || listSessions(dir, 1).items[0]?.file || null;
-    return hub.start({ ws: id, dir: real, session: target });
+    // 不指定会话时明确接最近一条（除非要求新开）：否则两个进程都用 -c 会落到同一个
+    // 会话文件上，而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
+    const target = session || (fresh ? null : listSessions(dir, 1).items[0]?.file) || null;
+    return hub.start({ ws: id, dir: real, session: target, fresh });
   }
 
   function agentKey(id, session) {
@@ -491,7 +491,6 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
             workspace: r.workspace,
             created: r.created,
             rows: r.rows,
-            hint: r.hint || null,
           });
         }
       }
@@ -516,14 +515,14 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readJson(req).catch(() => ({}));
-          return json(200, await startAgent(id, body.session));
+          return json(200, await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) }));
         }
         // reload：重新渲染 AGENTS.md，把这个会话的连接重建一次（其他会话不受影响）。
         if (req.method === 'POST' && action === 'reload') {
           const body = await readJson(req).catch(() => ({}));
           const a = hub.findFor(id, body.session || null);
           if (a) await hub.stop(a.key);
-          return json(200, await startAgent(id, body.session));
+          return json(200, await startAgent(id, { session: body.session }));
         }
         if (req.method === 'POST' && action === 'stop') {
           const body = await readJson(req).catch(() => ({}));
@@ -531,7 +530,7 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
             await hub.stopWs(id);
             return json(200, { stopped: true });
           }
-          const a = hub.findFor(id, body.session || null);
+          const a = body.key ? hub.agents.get(body.key) : hub.findFor(id, body.session || null);
           if (!a) return json(200, { stopped: false });
           await hub.stop(a.key);
           return json(200, { stopped: true });
@@ -539,14 +538,16 @@ export async function serve({ home, port = 7777, open = true, pi, idleMs = 30 * 
         if (req.method === 'POST' && action === 'prompt') {
           const body = await readJson(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
-          // 没连就先连：发消息本身就是"要一个 agent"的信号。
-          const agent = await startAgent(id, body.session);
+          // 已经连上就直接发；没连就先连——发消息本身就是"要一个 agent"的信号。
+          const existing = body.key ? hub.agents.get(body.key) : null;
+          const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) }));
           const d = await hub.prompt(agent.key, String(body.message));
           return json(200, { key: agent.key, sessionFile: agent.sessionFile, disposition: d.disposition });
         }
         if (req.method === 'POST' && action === 'abort') {
           const body = await readJson(req).catch(() => ({}));
-          return json(200, await hub.abort(agentKey(id, body.session)));
+          const key = body.key || agentKey(id, body.session);
+          return json(200, await hub.abort(key));
         }
       }
 

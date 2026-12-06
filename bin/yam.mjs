@@ -48,7 +48,6 @@ async function main(argv) {
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.kind}  ${row.state}  ${row.path}`);
         console.log('\nAGENTS.md 已生成');
-        if (r.hint) console.log(`\n提示: ${r.hint}`);
         return;
       }
 

@@ -34,9 +34,9 @@ export class AgentHub {
     return this.listByWs(ws).find((a) => a.sessionFile === file) || null;
   }
 
-  // 没指定会话时找"接最近会话"的那个 agent（key 以 ::latest 结尾）。
+  // 没指定会话时找"接最近会话"的那个 agent（kind=latest），不会误认成新开的 session。
   findLatest(ws) {
-    return this.listByWs(ws).find((a) => a.requested === null) || null;
+    return this.listByWs(ws).find((a) => a.kind === 'latest') || null;
   }
 
   findFor(ws, session) {
@@ -62,25 +62,33 @@ export class AgentHub {
     return this.listByWs(ws).map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session }) {
-    const existing = this.findFor(ws, session);
-    if (existing) return this.snapshotOf(existing.key);
+  async start({ ws, dir, session, fresh = false }) {
+    // 新会话每次都是一个新进程；其余情况按 (ws, session) 复用。
+    if (!fresh) {
+      const existing = this.findFor(ws, session);
+      if (existing) return this.snapshotOf(existing.key);
+    }
 
-    const key = `${ws}::${session || 'latest'}`;
+    const kind = fresh ? 'new' : session ? 'session' : 'latest';
+    const key = fresh
+      ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+      : `${ws}::${session || 'latest'}`;
     if (this.starting.has(key)) return this.starting.get(key);
-    const job = this._start({ key, ws, dir, session }).finally(() => this.starting.delete(key));
+    const job = this._start({ key, ws, dir, session, kind, fresh }).finally(() => this.starting.delete(key));
     this.starting.set(key, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session }) {
-    const args = ['--mode', 'rpc', session ? '--session' : '-c'];
-    if (session) args.push(session);
+  async _start({ key, ws, dir, session, kind, fresh }) {
+    const args = ['--mode', 'rpc'];
+    if (session) args.push('--session', session);
+    else if (!fresh) args.push('-c'); // 不指定会话也不要求新开：接最近一次
 
     const rpc = new PiRpc({ exe: this.pi, cwd: dir, args }).start();
     const agent = {
       key,
       ws,
+      kind,
       requested: session || null,
       rpc,
       streaming: false,

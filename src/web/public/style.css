@@ -634,6 +634,10 @@ button.danger {
   cursor: default;
   opacity: 0.7;
 }
+.sess.new {
+  color: var(--accent);
+  padding-left: 24px;
+}
 
 /* ---- 新建 workspace ---- */
 

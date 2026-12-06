@@ -197,7 +197,9 @@ function renderSidebar() {
                       <span class="p">${esc(s.preview || '(空会话)')}</span>
                     </div>`,
                   )
-                  .join('') + (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
+                  .join('') +
+                (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '') +
+                `<div class="sess new" data-new-session="${esc(w.id)}">+ 新会话</div>`
               : ''
           }`;
       })
@@ -242,6 +244,14 @@ function renderSidebar() {
   for (const el of document.querySelectorAll('[data-sess-file]')) {
     el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
   }
+  for (const el of document.querySelectorAll('[data-new-session]')) {
+    el.onclick = async () => {
+      const id = el.dataset.newSession;
+      if (S.view.kind === 'ws' && S.view.id === id) return newSession();
+      await selectWorkspace(id);
+      newSession();
+    };
+  }
   for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
 }
 
@@ -258,7 +268,7 @@ function renderEmpty() {
 // 点 workspace / 点会话都只是"看"，不启动任何东西。
 // 启动只发生在两个动作上：点"连接"，或者发第一条消息（服务端在 prompt 里顺手连上）。
 async function selectWorkspace(id, session) {
-  S.view = { kind: 'ws', id, session: session || null };
+  S.view = { kind: 'ws', id, session: session || null, fresh: false };
   S.detail = null;
   S.messages = [];
   S.live = null;
@@ -328,9 +338,13 @@ async function connectAgent() {
     S.banner = null;
     const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
       method: 'POST',
-      body: JSON.stringify({ session: S.view.session || undefined }),
+      body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
     });
     S.agentKey = a.key;
+    if (a.sessionFile) {
+      S.view.session = a.sessionFile;
+      S.view.fresh = false;
+    }
     S.messages = a.messages || S.messages;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
@@ -349,7 +363,7 @@ async function disconnectAgent() {
   try {
     await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, {
       method: 'POST',
-      body: JSON.stringify({ session: S.view.session || undefined }),
+      body: JSON.stringify({ key: key || undefined, session: S.view.session || undefined }),
     });
     S.streaming = false;
     S.detail.agents = (S.detail.agents || []).filter((a) => a.key !== key);
@@ -359,6 +373,21 @@ async function disconnectAgent() {
   }
   refreshSidebarOnly();
   renderWorkspaceShell(false);
+}
+
+// 新会话：不指定会话文件，让 pi 自己开一个（发第一条消息时落盘）。
+function newSession() {
+  S.view.session = null;
+  S.view.fresh = true;
+  S.messages = [];
+  S.live = null;
+  S.streaming = false;
+  S.agentKey = null;
+  S.banner = null;
+  S.cost = 0;
+  renderSidebar();
+  renderWorkspaceShell(false);
+  document.getElementById('input')?.focus();
 }
 
 function sumCost(messages) {
@@ -791,12 +820,21 @@ async function send() {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({ message, session: S.view.session || undefined }),
+      body: JSON.stringify({
+        message,
+        session: S.view.session || undefined,
+        fresh: S.view.fresh && !S.agentKey ? true : undefined,
+        key: S.agentKey || undefined,
+      }),
     });
     if (r.key) S.agentKey = r.key;
-    if (r.sessionFile && !S.view.session) S.view.session = r.sessionFile;
+    if (r.sessionFile) {
+      S.view.session = r.sessionFile;
+      S.view.fresh = false;
+    }
     S.banner = null;
     paintHead();
+    refreshSidebarOnly();
   } catch (err) {
     S.banner = err.message;
     paintHead();
@@ -809,7 +847,7 @@ async function abort() {
   try {
     await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
       method: 'POST',
-      body: JSON.stringify({ session: S.view.session || undefined }),
+      body: JSON.stringify({ key: S.agentKey || undefined, session: S.view.session || undefined }),
     });
   } catch (err) {
     S.banner = err.message;
@@ -990,14 +1028,9 @@ async function createWorkspace() {
       method: 'POST',
       body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined }),
     });
-    const hint = r.hint;
     S.state = await api('/api/state');
     S.expanded.add(r.instance);
     await selectWorkspace(r.instance);
-    if (hint) {
-      S.banner = hint;
-      paintHead();
-    }
   } catch (err) {
     newWs.busy = false;
     const el = document.getElementById('new-status');
