@@ -203,8 +203,19 @@ function findExe(name) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
-    }).trim();
-    return out.split(/\r?\n/)[0].trim() || null;
+    });
+    const list = out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (process.platform !== 'win32') return list[0] || null;
+    // `where` 会同时列出无扩展名的 shim 和 .cmd；无扩展名的那个 spawn 不了。
+    return (
+      list.find((p) => /\.exe$/i.test(p)) ||
+      list.find((p) => /\.cmd$/i.test(p)) ||
+      list.find((p) => /\.bat$/i.test(p)) ||
+      null
+    );
   } catch {
     return null;
   }
