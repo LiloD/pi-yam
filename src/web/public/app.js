@@ -7,7 +7,7 @@
 //   C role 的 YAML 改完立刻看到渲染结果，并能 reload 到同一个 workspace
 
 import { marked } from './vendor/marked.esm.js';
-import { esc, textOf, formatDuration, buildTurns, toolBody, clearToolBodies } from './render.js';
+import { esc, textOf, formatDuration, buildTurns, toolBody, clearToolBodies, overviewHtml } from './render.js';
 
 const app = document.getElementById('app');
 
@@ -20,6 +20,7 @@ const S = {
   live: null,
   liveBlock: null,
   rendered: { count: 0, last: '', lastChildren: null },
+  overview: false, // 消息区现在摆的是会话清单（没选会话）
   streaming: false,
   cost: 0,
   banner: null,
@@ -211,6 +212,8 @@ async function refreshSidebarOnly() {
     renderSidebar();
     await catchUpAttach();
     await refreshTranscriptIfIdle();
+    // 停在会话清单上：清单里的状态点、新出现的会话都跟着刷
+    if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
   } catch {}
 }
 
@@ -337,8 +340,7 @@ function renderSidebar() {
                     },
                   )
                   .join('') +
-                (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '') +
-                `<div class="sess new" data-new-session="${esc(w.id)}">+ 新会话</div>`
+                (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
               : ''
           }`;
       })
@@ -381,14 +383,6 @@ function renderSidebar() {
   }
   for (const el of document.querySelectorAll('[data-sess-file]')) {
     el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
-  }
-  for (const el of document.querySelectorAll('[data-new-session]')) {
-    el.onclick = async () => {
-      const id = el.dataset.newSession;
-      if (S.view.kind === 'ws' && S.view.id === id) return newSession();
-      await selectWorkspace(id);
-      newSession();
-    };
   }
   for (const el of document.querySelectorAll('[data-sess-file]')) {
     el.ondblclick = (e) => {
@@ -439,9 +433,10 @@ function renderEmpty() {
 }
 
 // 点 workspace / 点会话都只是"看"，不启动任何东西。
-// 启动只发生在两个动作上：点"连接"，或者发第一条消息（服务端在 prompt 里顺手连上）。
+// 点 workspace 进的是这个 workspace 的会话清单，不再顺手跳进最近一条——
+// 想看哪条自己点。清单下面照样有输入框，在那儿发消息就是新开一条会话。
 async function selectWorkspace(id, session) {
-  S.view = { kind: 'ws', id, session: session || null, fresh: false };
+  S.view = { kind: 'ws', id, session: session || null, fresh: !session };
   S.detail = null;
   S.messages = [];
   S.live = null;
@@ -461,8 +456,8 @@ async function selectWorkspace(id, session) {
 
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(id)}`);
-    // 默认看最近一条会话；没有历史就留空（发消息时会新建）。
-    const target = session || S.detail.sessionsList?.[0]?.file || null;
+    // 显式点了哪条就看哪条；没指定就停在清单上，等用户自己选。
+    const target = session || null;
     S.view.session = target;
     const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
     S.agentKey = attached?.key || null;
@@ -504,6 +499,7 @@ async function openSession(wsId, file) {
 // 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
   S.view.session = file;
+  S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
   S.live = null;
   S.streaming = false;
   S.banner = null;
@@ -589,7 +585,8 @@ async function disconnectAgent() {
   renderWorkspaceShell(false);
 }
 
-// 新会话：不指定会话文件，让 pi 自己开一个（发第一条消息时落盘）。
+// 新会话的"状态"就是：没有选中会话、直接发消息（fresh）。
+// 现在没有单独的"新会话"按钮了，清空选择等于回到会话清单。
 function newSession() {
   S.view.session = null;
   S.view.fresh = true;
@@ -626,8 +623,8 @@ async function reinitWorkspace() {
   S.detail = await api(`/api/ws/${encodeURIComponent(id)}`).catch(() => S.detail);
   renderWorkspaceShell(false);
   refreshSidebarOnly();
-  // 本来就是想连上它，重建完顺手连
-  if (!S.agentKey) connectAgent();
+  // 本来就是想连上它，重建完顺手连（停在会话清单上就别连了，那儿没有对象可连）
+  if (!S.agentKey && S.view.session) connectAgent();
 }
 
 // 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
@@ -677,21 +674,17 @@ async function deleteSession(wsId, file) {
     return;
   }
 
-  if (S.view.kind === 'ws' && S.view.id === wsId) {
-    if (S.view.session === file) {
-      S.view.session = null;
-      S.messages = [];
-      S.agentKey = null;
-      S.streaming = false;
-      S.live = null;
-      S.cost = 0;
-    }
-    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-    const next = S.view.session || S.detail?.sessionsList?.[0]?.file || null;
-    if (next) return selectSession(next);
-  }
+  const wasCurrent = S.view.kind === 'ws' && S.view.id === wsId && S.view.session === file;
+  // 先把 state 刷一遍：清单和侧栏都是照着它画的，不刷的话刚删掉的那条还挂在那儿
   await refreshSidebarOnly();
-  renderWorkspaceShell(false);
+  if (S.view.kind === 'ws' && S.view.id === wsId) {
+    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
+    // 删掉的正好是正在看的那条（或者本来就停在清单上）：回清单，别顺手跳去别的会话
+    if (wasCurrent || !S.view.session) return newSession();
+    renderWorkspaceShell(false);
+    return;
+  }
+  renderSidebar();
 }
 
 async function deleteWorkspace() {
@@ -787,15 +780,21 @@ function renderWorkspaceShell(loading) {
   main.innerHTML = `
     <div class="head">
       <h1>${esc(d.id)}</h1>
-      <span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>
+      ${S.view.session ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>` : ''}
       <span class="meta" id="session-label">${esc(sessionLabel())}</span>
       <span class="meta">${esc(d.role)}</span>
       <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
       <span class="spacer"></span>
       <span class="actions">
-        <button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>
+        ${
+          // "连接 / reload" 都是针对某一条会话的；停在清单上时没有对象可连，
+          // 发第一条消息服务端自己会连，用不着这两个按钮。
+          S.view.session
+            ? `<button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>`
+            : ''
+        }
         <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
-        <button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">reload</button>
+        ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">reload</button>' : ''}
         <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
       </span>
     </div>
@@ -803,7 +802,11 @@ function renderWorkspaceShell(loading) {
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
-      <textarea id="input" placeholder="${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）"></textarea>
+      <textarea id="input" placeholder="${
+        S.view.session
+          ? `${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）`
+          : `输入一句话就是新开一条会话（Enter 换行，${SEND_KEY}+Enter 发送）`
+      }"></textarea>
       <div class="row">
         <span id="status"></span>
         <span class="spacer"></span>
@@ -817,8 +820,11 @@ function renderWorkspaceShell(loading) {
 
   document.getElementById('btn-send').onclick = send;
   document.getElementById('btn-abort').onclick = abort;
-  document.getElementById('btn-connect').onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
-  document.getElementById('btn-restart').onclick = restartAgent;
+  // 清单模式下这两个按钮不渲染，取不到就算了
+  const btnConnect = document.getElementById('btn-connect');
+  if (btnConnect) btnConnect.onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
+  const btnRestart = document.getElementById('btn-restart');
+  if (btnRestart) btnRestart.onclick = restartAgent;
   document.getElementById('btn-del-ws').onclick = deleteWorkspace;
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
@@ -841,6 +847,7 @@ function renderWorkspaceShell(loading) {
 
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
   S.rendered = { count: 0, last: '', lastChildren: null };
+  S.overview = false;
   paintTimeline();
   paintStatus();
   paintHead();
@@ -853,6 +860,8 @@ function banner() {
 
 // 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
 function paintHead() {
+  const label = document.getElementById('session-label');
+  if (label) label.textContent = sessionLabel();
   const chip = document.getElementById('agent-chip');
   if (chip) {
     const on = Boolean(S.agentKey);
@@ -875,7 +884,7 @@ function paintHead() {
 }
 
 function sessionLabel() {
-  if (!S.view.session) return '新会话';
+  if (!S.view.session) return S.messages.length || S.live ? '新会话' : '会话列表';
   const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
   if (s?.name) return s.name;
   if (s) return time(s.mtime);
@@ -1093,6 +1102,19 @@ function paintLiveBlock() {
 function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
+  // 没选中会话、也还没有任何消息：消息区摆这个 workspace 的会话清单。
+  // 刚从清单里发出第一条消息时会话文件可能还没回来，但消息已经在路上了，
+  // 这时候就该切回对话，不能继续摆着清单。
+  if (S.view.kind === 'ws' && !S.view.session && !S.messages.length && !S.live) {
+    paintOverview(box);
+    return;
+  }
+  // 从清单切进某条会话：清单是直接写进 timeline 的，得先清掉，否则会挂在对话上面
+  if (S.overview) {
+    S.overview = false;
+    box.innerHTML = '';
+    S.rendered = { count: 0, last: '', lastChildren: null };
+  }
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   // agent 还在跑（含刚发出、还没收到 agent_start）时，最后一轮显示"正在运行中"。
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
@@ -1144,6 +1166,22 @@ function paintTimeline() {
   // 折叠是用户的状态：这一轮还在跑时整块会被重建，重建后按 data-k 还原展开的组。
   restoreOpen(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+// 会话清单：HTML 由 render.js 拼（纯字符串、可单测），这里只负责数据来源和点击。
+function paintOverview(box) {
+  S.overview = true;
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  box.innerHTML = overviewHtml(overviewSessions());
+  for (const el of box.querySelectorAll('[data-ov-file]')) {
+    el.onclick = () => selectSession(el.dataset.ovFile);
+  }
+}
+
+// 清单要最新的一份：state 每 15 秒刷一次、agent 状态变了也会刷，比 detail 新。
+function overviewSessions() {
+  const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
+  return w?.sessions?.items || S.detail?.sessionsList || [];
 }
 
 // 用一个轮次里最外层的块做比对：上一帧没变的块原样留着，只替换变了的那几块。
@@ -1241,7 +1279,7 @@ function paintStatus() {
       if (tps) bits.push(`${tps} tok/s`);
       const hit = cacheHit();
       if (hit !== null) bits.push(`缓存 ${hit}%`);
-      if (bits.length === 1) bits.push('发消息或点「连接 agent」才会启动 pi');
+      if (bits.length === 1) bits.push(S.view.session ? '发消息或点「连接 agent」才会启动 pi' : '发消息就会开一条新会话');
     }
     st.textContent = bits.join(' · ');
     st.title = title.trim();
@@ -1416,6 +1454,7 @@ async function send() {
   const ta = document.getElementById('input');
   const message = ta.value.trim();
   if (!message) return;
+  const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
   ta.value = '';
   S.draft = '';
   autoGrow(ta);
@@ -1438,7 +1477,14 @@ async function send() {
     }
     S.banner = null;
     S.bannerCode = null;
-    paintHead();
+    if (fromOverview && r.sessionFile) {
+      // 刚开出来的会话文件：头部那几个按钮（连接/断开、reload）这时候才有意义，
+      // 顺手把整个 shell 换过来。
+      renderWorkspaceShell(false);
+    } else {
+      paintHead();
+      paintTimeline();
+    }
     refreshSidebarOnly();
   } catch (err) {
     S.banner = err.message;

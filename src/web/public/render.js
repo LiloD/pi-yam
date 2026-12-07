@@ -200,6 +200,49 @@ export function formatDuration(sec) {
   return s ? `${m} 分 ${s} 秒` : `${m} 分`;
 }
 
+// 会话列表上的"多久以前"。只说个大概，不需要精确到分秒。
+export function ago(ms, now = Date.now()) {
+  if (!ms) return '';
+  const sec = Math.max(0, Math.round((now - ms) / 1000));
+  if (sec < 60) return '刚刚';
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.round(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  const day = Math.round(hour / 24);
+  if (day < 30) return `${day} 天前`;
+  return new Date(ms).toLocaleDateString();
+}
+
+// 点开一个 workspace、还没挑会话时，消息区摆的就是这张清单：
+// 这个 workspace 下有哪些会话、各自什么状态，点一条进去接着聊。
+// 也是纯字符串，方便单测（空列表、转义、状态点）。
+export function overviewHtml(items = [], now = Date.now()) {
+  const rows = (items || [])
+    .map((s) => {
+      // 标题只留一行：会话的第一句往往是贴进来的需求或日志，原样摆会把行撑得很难看
+      const oneLine = String(s.name || s.preview || '').replace(/\s+/g, ' ').trim();
+      const title = oneLine ? (oneLine.length > 72 ? `${oneLine.slice(0, 72)}…` : oneLine) : '(空会话)';
+      const bits = [];
+      if (s.messages) bits.push(`${s.messages} 条消息`);
+      const when = ago(s.mtime, now);
+      if (when) bits.push(when);
+      const state = s.streaming ? 'busy' : s.attached ? 'on' : '';
+      return `<div class="ov-row" data-ov-file="${esc(s.file)}">
+        <span class="dot ${state}"></span>
+        <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
+        <span class="ov-go">进入</span>
+      </div>`;
+    })
+    .join('');
+
+  return `<div class="ov">
+    <div class="ov-head"><span>这个 workspace 里的会话</span><span class="ov-n">${(items || []).length}</span></div>
+    ${rows || '<div class="ov-empty">还没有会话。在下面输入第一句话，就是新开一条。</div>'}
+    <div class="ov-tip">点一条接着聊；直接在下面输入，就是新开一条会话。</div>
+  </div>`;
+}
+
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
 // 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
 function toolContext(messages) {

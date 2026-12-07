@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildTurns, formatDuration, esc, textOf, toolBody } from '../src/web/public/render.js';
+import { buildTurns, formatDuration, esc, textOf, toolBody, ago, overviewHtml } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
@@ -210,4 +210,55 @@ test('render：一轮里有多组动作时，key 不撞、且只有最后一组�
     assert.match(g, /已完成，用时 [^<]+/);
     assert.ok(!g.includes('正在运行中'));
   }
+});
+
+
+test('overview：点 workspace 进来先看会话清单，标题/状态/时间都对', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const items = [
+    { file: '/s/a.jsonl', name: '修个 bug', messages: 12, mtime: now - 5 * 60 * 1000, streaming: true, attached: true },
+    { file: '/s/b.jsonl', preview: '看看这个接口', messages: 3, mtime: now - 3 * 60 * 60 * 1000, attached: true },
+    { file: '/s/c.jsonl', messages: 0, mtime: now - 40 * 1000 },
+  ];
+  const html = overviewHtml(items, now);
+
+  // 一条一行，都能点进去
+  assert.equal((html.match(/class="ov-row"/g) || []).length, 3);
+  assert.equal((html.match(/data-ov-file="([^"]+)"/g) || []).length, 3);
+
+  // 有名字用名字，没名字用第一句话
+  assert.ok(html.includes('修个 bug'));
+  assert.ok(html.includes('看看这个接口'));
+
+  // 状态：在跑的绿点带圆环，连着的绿点，没 agent 的灰点
+  assert.match(html, /<span class="dot busy"><\/span>\s*<span class="ov-main"><span class="ov-title">修个 bug/);
+  assert.match(html, /<span class="dot on"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/);
+  assert.match(html, /<span class="dot "><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
+
+  // 每条都带点信息量：消息条数 + 多久以前
+  assert.ok(html.includes('12 条消息 · 5 分钟前'));
+  assert.ok(html.includes('3 条消息 · 3 小时前'));
+  assert.ok(html.includes('刚刚'));
+});
+
+test('overview：没有会话时给一句"直接输入就是新开一条"，标题里的标签要转义', () => {
+  const empty = overviewHtml([], Date.UTC(2026, 0, 1));
+  assert.ok(!empty.includes('ov-row'));
+  assert.ok(empty.includes('还没有会话'));
+  assert.ok(empty.includes('新开一条'), '得告诉用户输入框还能用');
+
+  const evil = overviewHtml([{ file: '/s/x.jsonl', name: '<img src=x onerror=alert(1)>', mtime: 0 }]);
+  assert.ok(!evil.includes('<img'));
+  assert.ok(evil.includes('&lt;img'));
+});
+
+test('overview：ago 的口径', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  assert.equal(ago(now - 30 * 1000, now), '刚刚');
+  assert.equal(ago(now - 5 * 60 * 1000, now), '5 分钟前');
+  assert.equal(ago(now - 3 * 3600 * 1000, now), '3 小时前');
+  assert.equal(ago(now - 2 * 24 * 3600 * 1000, now), '2 天前');
+  assert.equal(ago(0, now), '', '没有时间就不显示');
+  // 一个月以上直接给日期，别数天了
+  assert.ok(!/天前/.test(ago(now - 60 * 24 * 3600 * 1000, now)));
 });

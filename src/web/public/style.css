@@ -259,6 +259,73 @@ body.dragging {
   gap: 8px;
 }
 
+/* 会话清单：点 workspace 进来、还没挑会话时，消息区摆的就是这张单子。
+   点一条进去接着聊；直接在下面输入，就是新开一条。 */
+.ov {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 860px;
+}
+.ov-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 12px;
+  margin: 2px 0 4px;
+}
+.ov-n {
+  font-family: var(--mono);
+}
+.ov-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ov-row:hover {
+  background: var(--bg-3);
+  border-color: var(--accent);
+}
+.ov-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.ov-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-sub {
+  color: var(--dim);
+  font-size: 12px;
+}
+.ov-go {
+  color: var(--dim);
+  font-size: 12px;
+  opacity: 0;
+}
+.ov-row:hover .ov-go {
+  opacity: 1;
+}
+.ov-empty {
+  color: var(--dim);
+  padding: 10px 2px;
+}
+.ov-tip {
+  color: var(--dim);
+  font-size: 12px;
+  padding-top: 2px;
+}
+
 /* 一轮：assistant 的思考 / 工具调用 / 正文，块内 2px */
 .turn {
   display: flex;
@@ -809,10 +876,6 @@ body.row-dragging {
 .sess.more {
   cursor: default;
   opacity: 0.7;
-}
-.sess.new {
-  color: var(--accent);
-  padding-left: 24px;
 }
 .sess .x {
   margin-left: auto;
