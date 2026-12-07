@@ -551,7 +551,8 @@ body.row-dragging {
   outline: none;
   overflow-y: hidden;
 }
-.composer .editor.empty::before {
+/* 占位提示：只有空着时才出现 */
+.composer .editor.is-blank::before {
   content: attr(data-placeholder);
   color: var(--dim);
   pointer-events: none;

@@ -772,14 +772,15 @@ function wireQuoteMenu() {
     if (!text.trim()) return hide();
     picked = text;
 
-    // 贴在选区最后一行的下面；下面放不下就翻到上面去
-    const rect = lastRect(range);
+    // 浮在选区正上方、左右居中；上面实在放不下（选区贴着顶）才翻到下面
+    const rect = range.getBoundingClientRect();
     menu.hidden = false;
     const w = menu.offsetWidth;
     const h = menu.offsetHeight;
-    const x = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - w - 8));
-    let y = rect.bottom + 6;
-    if (y + h > window.innerHeight - 8) y = Math.max(8, rect.top - h - 6);
+    const cx = (rect.left + rect.right) / 2;
+    const x = Math.min(Math.max(8, cx - w / 2), Math.max(8, window.innerWidth - w - 8));
+    let y = rect.top - h - 6;
+    if (y < 8) y = Math.min(rect.bottom + 6, window.innerHeight - h - 8);
     menu.style.left = `${Math.round(x)}px`;
     menu.style.top = `${Math.round(y)}px`;
   };
@@ -833,13 +834,6 @@ function selectionText(range) {
   const text = selHost.innerText || selHost.textContent || '';
   selHost.replaceChildren();
   return text.replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '');
-}
-
-function lastRect(range) {
-  const rects = range.getClientRects();
-  const last = rects[rects.length - 1];
-  if (last && (last.width || last.height)) return last;
-  return range.getBoundingClientRect();
 }
 
 // 引用是输入框里的一块，位置就是你摆的位置：可以贴在一段字后面，也可以在它后面接着写字。
@@ -939,7 +933,8 @@ function syncDraft() {
 function updatePlaceholder() {
   const el = editorEl();
   if (!el) return;
-  el.classList.toggle('empty', !el.querySelector('[data-q]') && !(el.textContent || '').trim());
+  // 类名别用 .empty：那是消息区空状态的样式（居中、灰字），会把占位提示也带歪
+  el.classList.toggle('is-blank', !el.querySelector('[data-q]') && !(el.textContent || '').trim());
 }
 
 // 光标在哪：编辑器里有就用它，没有（刚去对话里选完字）就用上次记下的位置，都行就接在最后
