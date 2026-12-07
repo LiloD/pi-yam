@@ -343,7 +343,7 @@ function renderSidebar() {
     ws.length > 0 && ws.every((w) => S.expanded.has(w.id) && !S.attachedOnly.has(w.id));
 
   document.getElementById('ws-list').innerHTML = `
-    <div class="side-title"><span>workspaces</span><span class="title-actions">${ws.length}${
+    <div class="side-title"><span>workspaces</span><span class="title-actions">${
       ws.length > 0
         ? `<button class="mini icon" id="btn-expand-all" title="${
             allExpanded ? '收起全部（连着 agent 的会留着）' : '展开全部'
@@ -362,14 +362,8 @@ function renderSidebar() {
         const all = w.sessions?.items || [];
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        const attached = all.filter((s) => s.attached).length;
-        // agent 是绑在会话上的，工作区这行只报自己的事：改没改、有几个会话。
-        // 只列连着的会话时顺便把比例写出来，省得以为会话丢了。
-        const sub = w.dirty
-          ? '有改动'
-          : onlyAttached
-            ? `${attached}/${w.sessions?.count || 0} 会话`
-            : `${w.sessions?.count || 0} 会话`;
+        // 只在真有话要说时占位：计数一律不写，侧栏越安静越好
+        const sub = w.dirty ? '有改动' : '';
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
             <span class="sub">${esc(sub)}</span>
@@ -401,7 +395,7 @@ function renderSidebar() {
                     },
                   )
                   .join('') +
-                (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
+                (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
               : ''
           }`;
       })
@@ -409,13 +403,13 @@ function renderSidebar() {
   `;
 
   document.getElementById('role-list').innerHTML = `
-    <div class="side-title"><span>roles</span><span>${roles.length}</span></div>
+    <div class="side-title"><span>roles</span></div>
     ${roles
       .map((r) => {
         const active = S.view.kind === 'role' && S.view.name === r.name;
         return `<div class="item ${active ? 'active' : ''}" data-role="${esc(r.name)}">
           <span class="id">${esc(r.name)}</span>
-          <span class="sub">${r.error ? 'yaml 错误' : `${r.resources?.length || 0} 资源`}</span>
+          <span class="sub">${r.error ? 'yaml 错误' : ''}</span>
         </div>`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}

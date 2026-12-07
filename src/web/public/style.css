@@ -147,6 +147,10 @@ body.dragging {
   margin-left: auto;
   white-space: nowrap;
 }
+/* 空列表的"（空）"没有 id，别被 auto 推到右边 */
+.item .sub:only-child {
+  margin-left: 0;
+}
 
 /* 所有"活着"的绿点共用一套呼吸：连着 agent 的会话、正在跑的动作组、页头状态。
    只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
