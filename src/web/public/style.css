@@ -698,18 +698,27 @@ details.actions[open] .sum-row .mark::before {
   background: #1c2740;
 }
 .sess .t {
-  font-family: var(--mono);
-  flex: none;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sess .dot {
   width: 6px;
   height: 6px;
   margin-top: 5px;
 }
-.sess .p {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.sess input.rename {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font: inherit;
+  outline: none;
 }
 .sess.more {
   cursor: default;

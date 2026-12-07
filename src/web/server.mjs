@@ -102,9 +102,38 @@ export async function serve({
     return path.join(sessionsRoot, encodeSessionDir(real));
   }
 
+  // 改名是往文件末尾追加一条 session_info，所以名字得看结尾；只读最后 128KB 就够。
+  function tailSessionName(file) {
+    try {
+      const size = fs.statSync(file).size;
+      const len = Math.min(size, 128 * 1024);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, size - len);
+      fs.closeSync(fd);
+      let text = buf.subarray(0, n).toString('utf8');
+      if (size > len) text = text.slice(text.indexOf('\n') + 1); // 切在半行上，丢掉
+      let name = null;
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        let e;
+        try {
+          e = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
+        if (e.type === 'session_info') name = (e.name || '').trim() || null;
+      }
+      return name;
+    } catch {
+      return null;
+    }
+  }
+
   // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
   function peekSession(file) {
-    const out = { id: null, preview: '', messages: 0 };
+    const out = { id: null, preview: '', messages: 0, name: tailSessionName(file) };
     let text = '';
     try {
       const fd = fs.openSync(file, 'r');
@@ -318,6 +347,38 @@ export async function serve({
       cur = parent;
     }
     return { path: real, crumbs, entries, truncated: names.length > entries.length };
+  }
+
+  // 改名用的是 pi 自己的格式：往会话文件末尾追加一条 session_info。
+  // 不自己发明字段，pi 的 /name、--name 写的也是这个，下次 `pi -r` 能看到。
+  function appendSessionName(file, raw) {
+    const name = String(raw ?? '')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    const text = fs.readFileSync(file, 'utf8');
+    const lines = text.split('\n').filter((l) => l.trim());
+    // parentId 接在当前最后一个条目上，别在会话树里留一条断开的枝。
+    let parentId = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const e = JSON.parse(lines[i]);
+        if (e.id) {
+          parentId = e.id;
+          break;
+        }
+      } catch {}
+    }
+    const entry = {
+      type: 'session_info',
+      id: crypto.randomBytes(4).toString('hex'),
+      parentId,
+      timestamp: new Date().toISOString(),
+      name,
+    };
+    const prefix = text === '' || text.endsWith('\n') ? '' : '\n';
+    fs.appendFileSync(file, `${prefix}${JSON.stringify(entry)}\n`, 'utf8');
+    return name;
   }
 
   const MAX_PREVIEW = 512 * 1024;
@@ -574,6 +635,25 @@ export async function serve({
           const body = await readJson(req).catch(() => ({}));
           const key = body.key || agentKey(id, body.session);
           return json(200, await hub.abort(key));
+        }
+        // 改名：先确认这条会话没连着 agent（两边同时写一个文件会打架）。
+        if (req.method === 'POST' && action === 'rename') {
+          const body = await readJson(req);
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), body.session);
+          // 同一个文件可能一边是 realpath、一边是符号链接的写法（macOS 的 /var → /private/var）。
+          const sameFile = (a) => {
+            if (!a) return false;
+            try {
+              return fold(fs.realpathSync.native(a)) === fold(real);
+            } catch {
+              return fold(a) === fold(real);
+            }
+          };
+          const busy = hub.listByWs(id).some((a) => sameFile(a.sessionFile));
+          if (busy) return json(409, { error: '这条会话正连着 agent，先断开再改名' });
+          const name = appendSessionName(real, body.name);
+          return json(200, { ok: true, name });
         }
         if (req.method === 'DELETE' && action === 'session') {
           const file = url.searchParams.get('session');

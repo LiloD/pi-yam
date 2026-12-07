@@ -27,6 +27,8 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  editing: null, // 正在改名的会话文件
+  editDraft: '',
   // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
   openDetails: new Set(),
   agentKey: null,
@@ -287,6 +289,8 @@ function wireResizer() {
 }
 
 function renderSidebar() {
+  // 改名时的输入框是用户正在敲的东西，别被 15 秒一次的刷新或 agent 事件冲掉。
+  if (S.editing && document.querySelector('.sess input.rename')) return;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
 
@@ -312,13 +316,22 @@ function renderSidebar() {
             expanded
               ? items
                   .map(
-                    (s) => `<div class="sess ${current && current === s.file ? 'on' : ''}"
-                      data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}" title="${esc(s.file)}">
-                      <span class="dot ${s.attached ? 'run' : ''}"></span>
-                      <span class="t">${time(s.mtime)}</span>
-                      <span class="p">${esc(s.preview || '(空会话)')}</span>
-                      <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
-                    </div>`,
+                    (s) => {
+                      if (S.editing === s.file) {
+                        return `<div class="sess editing">
+                          <span class="dot"></span>
+                          <input class="rename" data-ws="${esc(w.id)}" data-file="${esc(s.file)}"
+                            value="${esc(S.editDraft)}" placeholder="${esc(s.name || s.preview || '给这条会话起个名字')}" />
+                        </div>`;
+                      }
+                      return `<div class="sess ${current && current === s.file ? 'on' : ''}"
+                        data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
+                        title="${esc(time(s.mtime))} · 双击改名">
+                        <span class="dot ${s.attached ? 'run' : ''}"></span>
+                        <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
+                        <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
+                      </div>`;
+                    },
                   )
                   .join('') +
                 (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '') +
@@ -373,6 +386,35 @@ function renderSidebar() {
       if (S.view.kind === 'ws' && S.view.id === id) return newSession();
       await selectWorkspace(id);
       newSession();
+    };
+  }
+  for (const el of document.querySelectorAll('[data-sess-file]')) {
+    el.ondblclick = (e) => {
+      e.stopPropagation();
+      startRename(el.dataset.sessWs, el.dataset.sessFile);
+    };
+  }
+  const input = document.querySelector('.sess input.rename');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.oninput = () => {
+      S.editDraft = input.value;
+    };
+    // 点输入框本身不该顺带把这条会话重新打开一次
+    input.onclick = (e) => e.stopPropagation();
+    input.onmousedown = (e) => e.stopPropagation();
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveSessionName(input.dataset.ws, input.dataset.file, input.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelRename();
+      }
+    };
+    input.onblur = () => {
+      if (S.editing) cancelRename();
     };
   }
   for (const el of document.querySelectorAll('[data-del-sess-file]')) {
@@ -551,6 +593,44 @@ function newSession() {
   document.getElementById('input')?.focus();
 }
 
+// 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
+function startRename(wsId, file) {
+  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
+  S.editing = file;
+  S.editDraft = s?.name || '';
+  renderSidebar();
+}
+
+function cancelRename() {
+  if (!S.editing) return;
+  S.editing = null;
+  S.editDraft = '';
+  renderSidebar();
+}
+
+async function saveSessionName(wsId, file, name) {
+  if (!S.editing) return;
+  S.editing = null;
+  S.editDraft = '';
+  renderSidebar();
+  try {
+    await api(`/api/ws/${encodeURIComponent(wsId)}/rename`, {
+      method: 'POST',
+      body: JSON.stringify({ session: file, name }),
+    });
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  await refreshSidebarOnly();
+  if (S.view.kind === 'ws' && S.view.id === wsId) {
+    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
+    const el = document.getElementById('session-label');
+    if (el) el.textContent = sessionLabel();
+    renderSidebar();
+  }
+}
+
 async function deleteSession(wsId, file) {
   if (!confirm('删除这条会话？\n文件会从 pi 的会话目录里删掉，不能恢复。')) return;
   try {
@@ -629,7 +709,7 @@ function renderWorkspaceShell(loading) {
     <div class="head">
       <h1>${esc(d.id)}</h1>
       <span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>
-      <span class="meta">${esc(sessionLabel())}</span>
+      <span class="meta" id="session-label">${esc(sessionLabel())}</span>
       <span class="meta">${esc(d.role)}</span>
       <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
       <span class="spacer"></span>
@@ -704,6 +784,7 @@ function paintHead() {
 function sessionLabel() {
   if (!S.view.session) return '新会话';
   const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
+  if (s?.name) return s.name;
   if (s) return time(s.mtime);
   // detail 可能是这个会话落盘之前拉的：从文件名里解析时间（文件名按 UTC 存）。
   const base = String(S.view.session).split(/[\\/]/).pop() || '';
