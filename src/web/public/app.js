@@ -41,10 +41,13 @@ const S = {
   roleAffected: null,
   expanded: new Set(),
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
-  draft: '', // 输入框里还没发出去的内容，重绘后要还原
-  // 从消息里引用进来的段落：输入框下面一块一块摆着，发送时按 markdown 引用拼在最后
+  // 输入框里还没发出去的内容，按顺序记成"段"：[{kind:'text',text},{kind:'quote',id}…]
+  // 重绘后照这个摆回去，发送时也照这个拼——顺序就是用户打字的顺序
+  draft: [],
+  // 引用块的内容（full 是发送用的 markdown 原文），draft 里只放 id
   quotes: [],
   quoteSeq: 0,
+  editorRange: null, // 编辑器里最后的光标位置（去对话里选完字再回来，光标不能丢）
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
   editDraft: '',
@@ -157,6 +160,14 @@ function init() {
     },
     true,
   );
+  // 记住输入框里的光标：去对话里选完字再回来插引用，得插在原来的位置
+  document.addEventListener('selectionchange', () => {
+    const ed = editorEl();
+    const sel = document.getSelection();
+    if (!ed || !sel?.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    if (ed.contains(range.startContainer)) S.editorRange = range.cloneRange();
+  });
   build();
   restoreSideWidth();
   wireResizer();
@@ -463,7 +474,7 @@ async function selectWorkspace(id, session) {
   S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
-  S.draft = '';
+  S.draft = [];
   S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
@@ -523,7 +534,7 @@ async function selectSession(file) {
   S.banner = null;
   S.bannerCode = null;
   S.stats = null;
-  S.draft = '';
+  S.draft = [];
   S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
@@ -609,7 +620,7 @@ async function disconnectAgent() {
 function newSession() {
   S.view.session = null;
   S.view.fresh = true;
-  S.draft = '';
+  S.draft = [];
   S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
@@ -831,45 +842,155 @@ function lastRect(range) {
   return range.getBoundingClientRect();
 }
 
-// 引用不再是 textarea 里的一段文字，而是输入框下面一个单独的小块：
-// 只占一行（多了就省略号），右边 × 去掉，点块本身跳回原文。
-// 发出去时由 composeMessage 拼在文字后面，中间空一行。
-function insertQuote(text) {
-  const q = quoteOf(text);
-  if (!q.line) return;
-  S.quotes.push({ ...q, id: ++S.quoteSeq });
-  renderQuotes();
-  document.getElementById('input')?.focus(); // 光标留在文字区：接着写问题就行
+// 引用是输入框里的一块，位置就是你摆的位置：可以贴在一段字后面，也可以在它后面接着写字。
+// 块是 contenteditable=false，光标进不去；块上只有第一行（多了就省略号），全文留到发送时带上。
+const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE', 'TABLE', 'TR']);
+
+const editorEl = () => document.getElementById('input');
+
+function chipEl(q) {
+  const el = document.createElement('span');
+  el.className = 'qchip';
+  el.contentEditable = 'false';
+  el.dataset.q = String(q.id);
+  el.title = q.rows > 1 ? `共 ${q.rows} 行，发送时带全文；点一下跳到原文` : '点一下跳到原文';
+  el.innerHTML = `<span class="q-mark">&gt;</span><span class="q-line">${esc(q.line)}</span>${
+    q.rows > 1 ? `<span class="q-rows">${q.rows} 行</span>` : ''
+  }<button class="q-x" title="去掉这条引用">×</button>`;
+  el.querySelector('.q-x').onclick = (e) => {
+    e.stopPropagation(); // 别顺手把"跳回原文"也触发了
+    el.remove();
+    const ed = editorEl();
+    // 删完只剩换行就清干净，别留一条空行在那儿
+    if (ed && !ed.querySelector('[data-q]') && !ed.textContent.trim()) ed.replaceChildren();
+    syncDraft();
+    ed?.focus();
+  };
+  el.onclick = () => jumpToQuote(q.id);
+  return el;
 }
 
-function removeQuote(id) {
-  S.quotes = S.quotes.filter((q) => String(q.id) !== String(id));
-  renderQuotes();
-  document.getElementById('input')?.focus();
+// 把编辑器读成一串"段"：文字和引用块按 DOM 里的先后顺序排好，这就是发言顺序。
+// 块级元素和 <br> 都算换行——浏览器按 Enter 时造出来的结构千奇百怪，读回来要一致。
+function readEditor() {
+  const root = editorEl();
+  const segs = [];
+  let buf = '';
+  const flush = () => {
+    if (buf.trim()) segs.push({ kind: 'text', text: buf });
+    buf = '';
+  };
+  // 块级元素只保证"这里要有个换行"，不强加——浏览器按 Enter 造出来的
+  // <div><br></div> 之类，如果前后都硬塞换行，一次回车会读出两个空行。
+  const newline = () => {
+    if (buf && !buf.endsWith('\n')) buf += '\n';
+  };
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        buf += child.data;
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      if (child.dataset?.q) {
+        flush();
+        segs.push({ kind: 'quote', id: Number(child.dataset.q) });
+        continue;
+      }
+      if (child.tagName === 'BR') {
+        buf += '\n'; // <br> 是用户真按了换行，照数
+        continue;
+      }
+      const block = BLOCK_TAGS.has(child.tagName);
+      if (block) newline();
+      walk(child);
+      if (block) newline();
+    }
+  };
+  if (root) walk(root);
+  flush();
+  return segs;
 }
 
-function renderQuotes() {
-  const box = document.getElementById('qlist');
-  if (!box) return;
-  box.hidden = !S.quotes.length;
-  box.innerHTML = S.quotes
-    .map(
-      (q) => `<div class="qchip" data-q="${q.id}" title="${q.rows > 1 ? `共 ${q.rows} 行，发送时带全文；` : ''}点一下跳到原文">
-        <span class="q-mark">&gt;</span>
-        <span class="q-line">${esc(q.line)}</span>
-        ${q.rows > 1 ? `<span class="q-rows">${q.rows} 行</span>` : ''}
-        <button class="q-x" title="去掉这条引用">×</button>
-      </div>`,
-    )
-    .join('');
-  for (const el of box.children) {
-    const id = el.dataset.q; // 块和它里面那个 × 用的是同一条引用的 id
-    el.onclick = () => jumpToQuote(id);
-    el.querySelector('.q-x').onclick = (e) => {
-      e.stopPropagation(); // 别顺手把"跳回原文"也触发了
-      removeQuote(id);
-    };
+// 按草稿把编辑器摆回去（重绘 shell、发送失败还原都走这里）
+function renderEditor() {
+  const el = editorEl();
+  if (!el) return;
+  el.replaceChildren();
+  for (const seg of S.draft || []) {
+    if (seg.kind === 'quote') {
+      const q = S.quotes.find((x) => x.id === seg.id);
+      if (q) el.append(chipEl(q));
+      continue;
+    }
+    if (seg.text) el.append(document.createTextNode(seg.text));
   }
+  S.editorRange = null;
+  syncDraft();
+  autoGrow(el);
+}
+
+function syncDraft() {
+  S.draft = readEditor();
+  updatePlaceholder();
+}
+
+// 占位提示：没字也没引用的时候才显示（有引用块时占位符冒在块上面很怪）
+function updatePlaceholder() {
+  const el = editorEl();
+  if (!el) return;
+  el.classList.toggle('empty', !el.querySelector('[data-q]') && !(el.textContent || '').trim());
+}
+
+// 光标在哪：编辑器里有就用它，没有（刚去对话里选完字）就用上次记下的位置，都行就接在最后
+function caretRange(root) {
+  const sel = document.getSelection();
+  if (sel?.rangeCount && root.contains(sel.getRangeAt(0).startContainer)) return sel.getRangeAt(0);
+  const saved = S.editorRange;
+  if (saved && root.contains(saved.startContainer)) return saved.cloneRange();
+  return null;
+}
+
+function setCaret(root, range) {
+  const sel = document.getSelection();
+  if (!sel) return;
+  sel.removeAllRanges();
+  sel.addRange(range);
+  S.editorRange = range.cloneRange();
+}
+
+// 插引用：插在光标处（没有光标就接在最后），插完光标停在它后面，接着打字就在下面。
+function insertQuote(text) {
+  const q = { ...quoteOf(text), id: ++S.quoteSeq };
+  const root = editorEl();
+  if (!q.line || !root) return;
+  S.quotes.push(q);
+
+  const chip = chipEl(q);
+  const range = caretRange(root);
+  if (range) {
+    range.deleteContents();
+    range.insertNode(chip);
+  } else {
+    root.append(chip);
+  }
+  // 块后面垫一个 <br>：Chrome 不肯把光标停在"不可编辑块的末尾"，会把它挪回块前面，
+  // 结果接着打的字全跑到引用上面去了。垫了 br 光标就能停住，用户一打字 br 自己消失。
+  // 注意 Range.insertNode 会把文字节点劈开，原地留一个空文字节点——那个也算"后面没东西"，
+  // 得一起清掉，否则判断成"后面还有内容"，br 就漏了。
+  const next = chip.nextSibling;
+  if (!next || (next.nodeType === Node.TEXT_NODE && !next.data)) {
+    next?.remove();
+    chip.after(document.createElement('br'));
+  }
+  // 先聚焦再摆光标：contenteditable 聚焦会把选区挪到开头，顺序反了就白摆了
+  root.focus();
+  const after = document.createRange();
+  after.setStartAfter(chip);
+  after.collapse(true);
+  setCaret(root, after);
+  syncDraft();
+  autoGrow(root);
 }
 
 // 点引用块跳回它来的地方：按块上那行字在对话里找最贴近的一块，滚到中间闪一下。
@@ -908,22 +1029,18 @@ function findQuoteSource(root, line) {
   return best;
 }
 
-function oneLine(s) {
-  return String(s ?? '').replace(/\s+/g, ' ').trim();
-}
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 // 输入框跟着内容长：最少一行（CSS 的 min-height 兜底），超过屏幕的 45% 之后自己滚。
-// 不能直接 height = scrollHeight：box-sizing 是 border-box，scrollHeight 不含边框，
-// 直接赋值会矮 2px，反而多出一条滚动条。
-function autoGrow(ta) {
-  if (!ta) return;
-  ta.style.height = 'auto';
-  const border = ta.offsetHeight - ta.clientHeight;
+// 编辑器是个 div（里面还要摆引用块，textarea 做不到），边框在 .field 上，这里只量内容。
+function autoGrow(el) {
+  if (!el) return;
+  el.style.height = 'auto';
   const cap = Math.max(160, Math.round(window.innerHeight * 0.45));
   // 拖出来的高度是"基准"：内容少了就用它，内容多了照样长
-  const want = Math.max(ta.scrollHeight + border, S.inputH || 0);
-  ta.style.height = `${Math.min(want, cap)}px`;
-  ta.style.overflowY = want > cap ? 'auto' : 'hidden';
+  const want = Math.max(el.scrollHeight, S.inputH || 0);
+  el.style.height = `${Math.min(want, cap)}px`;
+  el.style.overflowY = want > cap ? 'auto' : 'hidden';
 }
 
 // 输入框高度也可以拖，逻辑和侧栏那条一样；双击复位成"完全跟着内容"。
@@ -1005,8 +1122,7 @@ function renderWorkspaceShell(loading) {
     <div class="composer">
       <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
       <div class="field">
-        <textarea id="input" placeholder="${placeholder()}"></textarea>
-        <div class="qlist" id="qlist" hidden></div>
+        <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
       </div>
       <div class="row">
         <span id="status"></span>
@@ -1030,20 +1146,30 @@ function renderWorkspaceShell(loading) {
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
-  ta.value = S.draft || '';
   ta.addEventListener('input', () => {
-    S.draft = ta.value;
+    S.draft = readEditor();
+    updatePlaceholder();
     autoGrow(ta);
   });
   ta.addEventListener('keydown', (e) => {
-    // 单独的 Enter 留给 textarea：写代码、贴日志、用输入法选词都不会误发。
+    // 单独的 Enter 只是换行：写代码、贴日志、用输入法选词都不会误发。
     // 发送走 ⌘/Ctrl+Enter——两个系统的习惯键都认，不用各记一套。
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       send();
     }
   });
-  renderQuotes();
+  // 只收纯文本：粘进来的 HTML 会把"字 + 引用块"这个结构搅乱
+  ta.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (!text) return;
+    document.execCommand('insertText', false, text);
+    S.draft = readEditor();
+    updatePlaceholder();
+    autoGrow(ta);
+  });
+  renderEditor();
   autoGrow(ta);
   wireGrip(ta);
 
@@ -1663,17 +1789,17 @@ function applyDelta(e) {
 
 async function send() {
   const ta = document.getElementById('input');
-  const raw = ta.value;
-  // 你打的字 + 下面摆着的引用，按"文字、空行、引用"拼起来
-  const message = composeMessage(raw, S.quotes);
+  const draft = readEditor(); // 你打的字和引用块，按你摆的顺序
+  const message = composeMessage(draft, S.quotes);
   if (!message) return;
   const quotes = S.quotes; // 发不出去时要把引用一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
-  ta.value = '';
-  S.draft = '';
+  ta.replaceChildren();
+  S.draft = [];
   S.quotes = [];
+  S.editorRange = null;
+  updatePlaceholder();
   autoGrow(ta);
-  renderQuotes();
   S.pendingConnect = true;
   try {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
@@ -1706,12 +1832,10 @@ async function send() {
     S.banner = err.message;
     S.bannerCode = err.code || null;
     // 没发出去就别把用户打的东西弄丢（引用块也一起还原）
-    if (!ta.value) {
-      ta.value = raw;
-      S.draft = raw;
+    if (!readEditor().length) {
+      S.draft = draft;
       S.quotes = quotes;
-      autoGrow(ta);
-      renderQuotes();
+      renderEditor();
     }
     paintHead();
   } finally {

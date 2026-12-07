@@ -295,20 +295,35 @@ test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', (
   assert.equal(quoteOf('  if (x) {\n    y();\n  }').full, '>   if (x) {\n>     y();\n>   }');
 });
 
-test('quote：发出去的是"你打的字 + 空行 + 引用"，引用后面不留尾巴', () => {
+test('quote：按输入的顺序拼——字、引用、字，谁先谁后都照原样', () => {
   const a = quoteOf('第一段');
   const b = quoteOf('第二段');
+  const store = [
+    { id: 1, ...a },
+    { id: 2, ...b },
+  ];
+  const text = (t) => ({ kind: 'text', text: t });
+  const quote = (id) => ({ kind: 'quote', id });
 
   // 只有字
-  assert.equal(composeMessage('看看这个', []), '看看这个');
+  assert.equal(composeMessage([text('看看这个')], store), '看看这个');
   // 只有引用：直接从引用开始，前面不留空行
-  assert.equal(composeMessage('   ', [a]), '> 第一段');
-  assert.equal(composeMessage('', [a, b]), '> 第一段\n\n> 第二段');
-  // 字在前、引用在后，中间一个空行；字两头的空白收掉
-  assert.equal(composeMessage('  看看这个  \n\n', [a]), '看看这个\n\n> 第一段');
-  assert.equal(composeMessage('看看这个', [a, b]), '看看这个\n\n> 第一段\n\n> 第二段');
+  assert.equal(composeMessage([text('   '), quote(1)], store), '> 第一段');
+  assert.equal(composeMessage([quote(1), quote(2)], store), '> 第一段\n\n> 第二段');
+  // 字在前、引用在后：一个空行隔开，字两头的空白收掉
+  assert.equal(composeMessage([text('  看看这个  \n\n'), quote(1)], store), '看看这个\n\n> 第一段');
+  // 引用在前、字在后：同样一个空行，这是"引用完接着问"的写法
+  assert.equal(composeMessage([quote(1), text('这儿为什么这么写')], store), '> 第一段\n\n这儿为什么这么写');
+  // 字、引用、字混着来：顺序就是数组顺序，不会被重排
+  assert.equal(
+    composeMessage([text('先问一句'), quote(1), text('中间再说一句'), quote(2), text('最后收尾')], store),
+    '先问一句\n\n> 第一段\n\n中间再说一句\n\n> 第二段\n\n最后收尾',
+  );
+  // 文字段自己的空行不动
+  assert.equal(composeMessage([text('第一段\n\n第二段')], store), '第一段\n\n第二段');
   // 什么都没写：没有可发的
-  assert.equal(composeMessage('   \n\n ', []), '');
-  // 半截数据（比如老状态里没有 full 的）跳过，别往消息里塞 undefined
-  assert.equal(composeMessage('字', [{}, null, { full: '> 有' }]), '字\n\n> 有');
+  assert.equal(composeMessage([text('   \n\n ')], store), '');
+  assert.equal(composeMessage([], store), '');
+  // 引用的内容不在库里（比如被删了）就跳过，别往消息里塞 undefined
+  assert.equal(composeMessage([text('字'), quote(99)], store), '字');
 });

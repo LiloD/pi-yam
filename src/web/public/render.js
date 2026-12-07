@@ -257,15 +257,21 @@ export function quoteOf(text) {
   };
 }
 
-// 输入框里的东西：你打的字 + 若干条引用。发出去时按"文字、空行、引用、空行、引用"拼起来：
-//   有字就先摆字（右端空白去掉），没字就直接从引用开始
-//   引用之间、引用末尾都不多留空行
-// 以前靠正则把 textarea 里的截断版换回全文，现在引用根本不在 textarea 里，拼一下就行。
-export function composeMessage(text, quotes = []) {
+// 输入框里的东西是一串"段"：你打的字和引用块按你摆的顺序排着（顺序就是输入顺序）。
+// 发出去时每段之间空一行，文字段两头的空白去掉——于是"字、空行、引用、空行、字"
+// 这个结构直接由你摆的位置决定，谁前谁后都不会被重排。
+export function composeMessage(segments = [], quotes = []) {
   const parts = [];
-  const body = String(text ?? '').trim();
-  if (body) parts.push(body);
-  for (const q of quotes || []) if (q?.full) parts.push(q.full);
+  for (const seg of segments || []) {
+    if (!seg) continue;
+    if (seg.kind === 'quote') {
+      const q = (quotes || []).find((x) => x && String(x.id) === String(seg.id));
+      if (q?.full) parts.push(q.full);
+      continue;
+    }
+    const text = String(seg.text ?? '').trim();
+    if (text) parts.push(text);
+  }
   return parts.join('\n\n');
 }
 

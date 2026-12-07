@@ -529,7 +529,7 @@ body.row-dragging {
   user-select: none;
 }
 
-/* 文字区和引用块装在同一个框里：看起来是"一个输入框 + 贴在里面的几块引用" */
+/* 文字区和引用块装在同一个框里：看起来是"一个输入框，引用块就摆在文字中间" */
 .composer .field {
   background: var(--bg);
   border: 1px solid var(--line);
@@ -538,54 +538,32 @@ body.row-dragging {
 .composer .field:focus-within {
   border-color: var(--accent);
 }
-.composer textarea {
-  display: block;
-  width: 100%;
+/* 编辑器：contenteditable 的 div。用 pre-wrap 让换行原样保留，
+   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。 */
+.composer .editor {
   min-height: 64px;
-  resize: none;
-  overflow-y: hidden;
-  background: none;
-  color: var(--text);
-  border: none;
-  border-radius: 8px;
   padding: 10px 12px;
   font: inherit;
   line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
   outline: none;
+  overflow-y: hidden;
 }
-.composer .row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 8px;
+.composer .editor.empty::before {
+  content: attr(data-placeholder);
   color: var(--dim);
-  font-size: 12px;
-}
-.composer .row .spacer {
-  flex: 1;
-}
-.cost {
-  font-family: var(--mono);
+  pointer-events: none;
 }
 
-/* 引用块：一条引用占一行，再长也只占一行（CSS 省略号），全文留到发送时带上 */
-.composer .qlist {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 0 8px 8px;
-  /* 引用堆太多时自己滚，别把对话区挤没了 */
-  max-height: 28vh;
-  overflow-y: auto;
-}
-.composer .qlist[hidden] {
-  display: none;
-}
+/* 引用块：一条引用一块，独占一行（多了省略号），全文留到发送时带上。
+   块本身 contenteditable=false，光标进不去，前后都能接着打字。 */
 .composer .qchip {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
+  margin: 3px 0;
   padding: 2px 4px 2px 8px;
   font-size: 12px;
   background: #1a2030;
@@ -593,6 +571,7 @@ body.row-dragging {
   border-left: 3px solid var(--accent);
   border-radius: 5px;
   cursor: pointer;
+  user-select: none;
   animation: qchip-in 0.12s ease-out;
 }
 .composer .qchip:hover {
@@ -635,7 +614,29 @@ body.row-dragging {
   color: var(--err);
 }
 
-/* 在消息里拖选文字后冒出来的小菜单，位置由 app.js 按选区算 */
+.composer .row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  color: var(--dim);
+  font-size: 12px;
+}
+.composer .row .spacer {
+  flex: 1;
+  min-width: 8px;
+}
+/* 状态那句很长（"发消息或点连接 agent 才会启动 pi"），别把右边的按钮挤开 */
+.composer .row #status {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cost {
+  font-family: var(--mono);
+}
+
 /* 点引用块跳回原文时，目标块闪一下。只动 outline 的颜色，一闪就完；
    时间留够——平滑滚动过去的路上（几百毫秒）也还看得见。 */
 .timeline .hit {
