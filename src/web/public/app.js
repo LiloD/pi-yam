@@ -42,6 +42,8 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  // 顶部"一键展开/收起"自己的状态：点了它才翻，单个 workspace 的折叠不带着它跑
+  allFolded: false,
   // 收起之后留下的、只列连着 agent 的会话的 workspace。
   // 正在跑的会话不该被折起来藏掉；手动打开某个 workspace 会去掉这个标记。
   attachedOnly: new Set(),
@@ -339,15 +341,15 @@ function renderSidebar() {
     for (const w of ws) S.expanded.add(w.id);
     S.expandedReady = true;
   }
-  const allExpanded =
-    ws.length > 0 && ws.every((w) => S.expanded.has(w.id) && !S.attachedOnly.has(w.id));
+  // 顶部按钮的状态只由它自己改：点单个 workspace 的箭头不该让它跟着变
+  const allFolded = S.allFolded && ws.length > 0;
 
   document.getElementById('ws-list').innerHTML = `
     <div class="side-title"><span>workspaces</span><span class="title-actions">${
       ws.length > 0
         ? `<button class="mini icon" id="btn-expand-all" title="${
-            allExpanded ? '收起全部（连着 agent 的会留着）' : '展开全部'
-          }">${allExpanded ? '⇈' : '⇊'}</button>`
+            allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
+          }">${allFolded ? '⇊' : '⇈'}</button>`
         : ''
     }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span></div>
     ${ws
@@ -420,7 +422,14 @@ function renderSidebar() {
   if (expandAll)
     expandAll.onclick = (e) => {
       e.stopPropagation();
-      if (allExpanded) {
+      if (S.allFolded) {
+        // 展开就是全部展开：不过滤，所有 workspace 的所有会话都列出来。
+        for (const w of ws) {
+          S.expanded.add(w.id);
+          S.attachedOnly.delete(w.id);
+        }
+        S.allFolded = false;
+      } else {
         // 收起：有 agent 连着的 workspace 留着（只列连着的那几条会话），
         // 其余整块折起来——正在跑的会话不该被藏掉。
         for (const w of ws) {
@@ -431,12 +440,7 @@ function renderSidebar() {
             S.attachedOnly.delete(w.id);
           }
         }
-      } else {
-        // 展开就是全部展开：不过滤，所有 workspace 的所有会话都列出来。
-        for (const w of ws) {
-          S.expanded.add(w.id);
-          S.attachedOnly.delete(w.id);
-        }
+        S.allFolded = true;
       }
       renderSidebar();
     };
