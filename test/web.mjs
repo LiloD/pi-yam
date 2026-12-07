@@ -337,3 +337,54 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
 
   assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
 });
+
+test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表里', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+
+  // 13 条会话，第 0 条最旧：只取最近 12 条时会落在窗口外面
+  const sdir = path.join(sessionsRoot, encodeSessionDir(fs.realpathSync.native(wsDir)));
+  fs.mkdirSync(sdir, { recursive: true });
+  const files = [];
+  for (let i = 0; i < 13; i++) {
+    const file = path.join(sdir, `2026-01-01T00-00-${String(i).padStart(2, '0')}-000Z_s${i}.jsonl`);
+    const lines = [
+      { type: 'session', version: 3, id: `s${i}`, timestamp: new Date().toISOString(), cwd: wsDir },
+      { type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text: `第 ${i} 条` }] } },
+    ];
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+    const when = new Date(Date.UTC(2026, 0, 1, 0, i));
+    fs.utimesSync(file, when, when);
+    files.push(file);
+  }
+
+  const started = await (await post('/api/ws/w1/start', { session: files[0] })).json();
+  assert.ok(started.key, 'agent 应该起来了');
+  const state = await (await get('/api/state')).json();
+  const row = state.workspaces[0];
+  assert.equal(row.sessions.count, 13);
+  const hit = row.sessions.items.find((s) => s.file === files[0]);
+  assert.ok(hit, '接上的那条老会话不该被 12 条的窗口切掉');
+  assert.equal(hit.attached, true);
+  await post('/api/ws/w1/stop', { key: started.key });
+});

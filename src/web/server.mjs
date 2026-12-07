@@ -230,6 +230,29 @@ export async function serve({
     const agents = hub.wsAgents(row.instance);
     // 每条会话要知道两件事：有没有 agent 挂着、这个 agent 是不是正在干活
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
+    const items = sessions.items.map((s) => {
+      const a = agentOf.get(fold(s.file));
+      return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+    });
+    // 连着的会话可能在最近 12 条之外（用户接的是条老会话）：补进列表，
+    // 否则侧栏"只列连着的"会把正在跑的那条藏掉。
+    const known = new Set(items.map((s) => fold(s.file)));
+    for (const a of agents) {
+      if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
+      known.add(fold(a.sessionFile));
+      let st = null;
+      try {
+        st = fs.statSync(a.sessionFile);
+      } catch {}
+      items.push({
+        file: a.sessionFile,
+        size: st?.size || 0,
+        mtime: st?.mtimeMs || 0,
+        attached: true,
+        streaming: Boolean(a.streaming),
+        ...peekSession(a.sessionFile),
+      });
+    }
     return {
       id: row.instance,
       role: row.role,
@@ -237,13 +260,7 @@ export async function serve({
       resources,
       dirty: resources.some((r) => r.dirty),
       branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
-      sessions: {
-        count: sessions.total,
-        items: sessions.items.map((s) => {
-          const a = agentOf.get(fold(s.file));
-          return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
-        }),
-      },
+      sessions: { count: sessions.total, items },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       stale: meta ? null : 'meta 缺失',
       error: meta ? null : `${row.workspace} 里没有 ${META}`,

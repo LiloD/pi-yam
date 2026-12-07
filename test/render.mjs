@@ -17,6 +17,7 @@ import {
   overviewHtml,
   quoteOf,
   composeMessage,
+  sessionRows,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -326,4 +327,21 @@ test('quote：按输入的顺序拼——字、引用、字，谁先谁后都照
   assert.equal(composeMessage([], store), '');
   // 引用的内容不在库里（比如被删了）就跳过，别往消息里塞 undefined
   assert.equal(composeMessage([text('字'), quote(99)], store), '字');
+});
+
+test('sessionRows：一键展开只列连着的会话，当前这条要留下', () => {
+  const items = [
+    { file: 'a', attached: true },
+    { file: 'b', attached: false },
+    { file: 'c', attached: true },
+    { file: 'd', attached: false },
+  ];
+  assert.deepEqual(sessionRows(items).map((s) => s.file), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(sessionRows(items, { onlyAttached: true }).map((s) => s.file), ['a', 'c']);
+  // 正在看的那条即使没连也要留着，否则一键展开时它会消失
+  assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'd' }).map((s) => s.file), ['a', 'c', 'd']);
+  assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'b' }).map((s) => s.file), ['a', 'b', 'c']);
+  assert.equal(sessionRows(items, { limit: 2 }).length, 2);
+  assert.equal(sessionRows(undefined, { onlyAttached: true }).length, 0);
+  assert.equal(items.length, 4, '不该改原数组');
 });

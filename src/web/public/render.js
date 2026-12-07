@@ -372,4 +372,9 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
   return out;
 }
 
-// 最近一条 assistant 回复的用量：tps 和缓存命中率都从它算。
+// 侧栏里每个 workspace 下面列哪些会话：一键展开时只列连着 agent 的，
+// 但当前正在看的那条要留下——否则它会在展开的瞬间凭空消失。
+export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
+  const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
+  return items.filter(keep).slice(0, limit);
+}

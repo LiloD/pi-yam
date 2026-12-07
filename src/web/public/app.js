@@ -17,6 +17,7 @@ import {
   overviewHtml,
   quoteOf,
   composeMessage,
+  sessionRows,
 } from './render.js';
 
 const app = document.getElementById('app');
@@ -40,6 +41,10 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  // 一键展开带出来的"只列连着 agent 的会话"标记（按 workspace 粒度）。
+  // 手动展开某个 workspace 会把它去掉，回到正常列全部会话。
+  attachedOnly: new Set(),
+  expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   // 输入框里还没发出去的内容，按顺序记成"段"：[{kind:'text',text},{kind:'quote',id}…]
   // 重绘后照这个摆回去，发送时也照这个拼——顺序就是用户打字的顺序
@@ -327,17 +332,39 @@ function renderSidebar() {
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
 
+  // 打开页面时先全部展开，进来就能看见每个 workspace 的会话；
+  // 只做一次，之后用户折起来的保持折着。
+  if (!S.expandedReady && ws.length > 0) {
+    for (const w of ws) S.expanded.add(w.id);
+    S.expandedReady = true;
+  }
+  const allExpanded = ws.length > 0 && ws.every((w) => S.expanded.has(w.id));
+
   document.getElementById('ws-list').innerHTML = `
-    <div class="side-title"><span>workspaces</span><span class="title-actions">${ws.length}<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
+    <div class="side-title"><span>workspaces</span><span class="title-actions">${ws.length}${
+      ws.length > 0
+        ? `<button class="mini icon" id="btn-expand-all" title="${
+            allExpanded ? '收起全部' : '展开全部（只列连着 agent 的会话）'
+          }">${allExpanded ? '⇈' : '⇊'}</button>`
+        : ''
+    }<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
     ${ws
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
-        // agent 是绑在会话上的，工作区这行只报自己的事：改没改、有几个会话
-        const sub = w.dirty ? '有改动' : `${w.sessions?.count || 0} 会话`;
         const expanded = S.expanded.has(w.id);
-        const items = (w.sessions?.items || []).slice(0, 8);
-        const more = (w.sessions?.count || 0) - items.length;
+        const onlyAttached = S.attachedOnly.has(w.id);
         const current = active ? S.view.session : null;
+        const all = w.sessions?.items || [];
+        const items = sessionRows(all, { onlyAttached, current });
+        const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
+        const attached = all.filter((s) => s.attached).length;
+        // agent 是绑在会话上的，工作区这行只报自己的事：改没改、有几个会话。
+        // 只列连着的会话时顺便把比例写出来，省得以为会话丢了。
+        const sub = w.dirty
+          ? '有改动'
+          : onlyAttached
+            ? `${attached}/${w.sessions?.count || 0} 会话`
+            : `${w.sessions?.count || 0} 会话`;
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
             <span class="sub">${esc(sub)}</span>
@@ -368,6 +395,9 @@ function renderSidebar() {
                     },
                   )
                   .join('') +
+                (onlyAttached && items.length === 0
+                  ? `<div class="sess none">${all.length === 0 ? '还没有会话' : '没有连着 agent 的会话'}</div>`
+                  : '') +
                 (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
               : ''
           }`;
@@ -388,6 +418,22 @@ function renderSidebar() {
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
   `;
 
+  const expandAll = document.getElementById('btn-expand-all');
+  if (expandAll)
+    expandAll.onclick = (e) => {
+      e.stopPropagation();
+      // 一键展开时只列连着的会话：历史会话太多，全列出来反而看不见哪个在跑。
+      if (allExpanded) {
+        S.expanded.clear();
+        S.attachedOnly.clear();
+      } else {
+        for (const w of ws) {
+          S.expanded.add(w.id);
+          S.attachedOnly.add(w.id);
+        }
+      }
+      renderSidebar();
+    };
   const newBtn = document.getElementById('btn-new-ws');
   if (newBtn)
     newBtn.onclick = (e) => {
@@ -397,6 +443,7 @@ function renderSidebar() {
   for (const el of document.querySelectorAll('[data-ws]')) {
     el.onclick = () => {
       S.expanded.add(el.dataset.ws);
+      S.attachedOnly.delete(el.dataset.ws); // 手动打开就正常列全部会话
       selectWorkspace(el.dataset.ws);
     };
   }
@@ -406,6 +453,7 @@ function renderSidebar() {
       const id = el.dataset.toggle;
       if (S.expanded.has(id)) S.expanded.delete(id);
       else S.expanded.add(id);
+      S.attachedOnly.delete(id);
       renderSidebar();
     };
   }
