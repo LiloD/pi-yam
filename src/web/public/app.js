@@ -747,8 +747,7 @@ async function saveSessionName(wsId, file, name) {
   await refreshSidebarOnly();
   if (S.view.kind === 'ws' && S.view.id === wsId) {
     S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-    const el = document.getElementById('session-label');
-    if (el) el.textContent = sessionLabel();
+    paintHead();
     renderSidebar();
   }
 }
@@ -1167,13 +1166,16 @@ function renderWorkspaceShell(loading) {
     return;
   }
 
+  const title = sessionName();
+  const updated = sessionTime();
   main.innerHTML = `
     <div class="head">
-      <h1>${esc(d.id)}</h1>
+      <h1 class="title"><span class="ws">${esc(d.id)}</span>${
+        title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
+      }</h1>
       ${S.view.session ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>` : ''}
-      <span class="meta" id="session-label">${esc(sessionLabel())}</span>
-      <span class="meta">${esc(d.role)}</span>
-      <span class="meta">${esc(d.branch || '')}${d.dirty ? ' · 有改动' : ''}</span>
+      ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
+      ${d.dirty ? '<span class="meta">有改动</span>' : ''}
       <span class="spacer"></span>
       <span class="actions">
         ${
@@ -1259,8 +1261,14 @@ function banner() {
 
 // 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
 function paintHead() {
-  const label = document.getElementById('session-label');
-  if (label) label.textContent = sessionLabel();
+  const name = document.getElementById('session-name');
+  if (name) name.textContent = sessionName();
+  const when = document.getElementById('session-time');
+  if (when) {
+    const t = sessionTime();
+    when.textContent = t ? `更新于 ${t}` : '';
+    when.hidden = !t;
+  }
   const chip = document.getElementById('agent-chip');
   if (chip) {
     const on = Boolean(S.agentKey);
@@ -1289,15 +1297,26 @@ function placeholder() {
   return S.agentKey ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
 }
 
-function sessionLabel() {
-  if (!S.view.session) return S.messages.length || S.live ? '新会话' : '会话列表';
+// 头部标题：workspace / 会话名。名字优先用 session_info 里改过的，
+// 没有就拿第一句用户消息；detail 还没来得及带上这条刚开的会话时也一样。
+function sessionName() {
+  if (!S.view.session) return S.messages.length || S.live ? '新会话' : '';
   const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
-  if (s?.name) return s.name;
-  if (s) return time(s.mtime);
-  // detail 可能是这个会话落盘之前拉的：从文件名里解析时间（文件名按 UTC 存）。
+  const title = String(s?.name || s?.preview || '').replace(/\s+/g, ' ').trim();
+  if (title) return title;
+  const first = (S.messages || []).find((m) => m.role === 'user');
+  const text = first ? textOf(first.content).replace(/\s+/g, ' ').trim() : '';
+  return text ? text.slice(0, 72) : '(空会话)';
+}
+
+// 会话文件最后写入的时间；detail 还没有这条会话时从文件名里解析（文件名按 UTC 存）。
+function sessionTime() {
+  if (!S.view.session) return '';
+  const s = (S.detail?.sessionsList || []).find((x) => x.file === S.view.session);
+  if (s?.mtime) return time(s.mtime);
   const base = String(S.view.session).split(/[\\/]/).pop() || '';
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/.exec(base);
-  if (!m) return '会话';
+  if (!m) return '';
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
@@ -1892,7 +1911,8 @@ async function send() {
     S.bannerCode = null;
     if (fromOverview && r.sessionFile) {
       // 刚开出来的会话文件：头部那几个按钮（连接/断开、reload）这时候才有意义，
-      // 顺手把整个 shell 换过来。
+      // 顺手把整个 shell 换过来。detail 也重拉一次，头部才拿得到这条会话的名字和时间。
+      S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
       renderWorkspaceShell(false);
     } else {
       paintHead();

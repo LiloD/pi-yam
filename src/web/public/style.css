@@ -219,6 +219,34 @@ body.dragging {
   margin: 0;
   font-family: var(--mono);
 }
+/* workspace / 会话名：会话名可能是一整句用户输入，只留一行、尾部省略 */
+.head h1.title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(58vw, 780px);
+}
+.head h1.title > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.head h1.title .ws {
+  flex: 0 1 auto;
+}
+.head h1.title .sep {
+  flex: none;
+  overflow: visible;
+  color: var(--dim);
+}
+.head h1.title .sname {
+  flex: 0 1 auto;
+  /* 会话名常是中文句子，用界面字体比等宽字体好读 */
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-size: 15px;
+}
 .meta {
   color: var(--dim);
   font-size: 12px;
