@@ -15,10 +15,8 @@ import {
   toolBody,
   clearToolBodies,
   overviewHtml,
-  quoteShown,
-  quoteNote,
-  expandQuotes,
-  tidyQuotes,
+  quoteOf,
+  composeMessage,
 } from './render.js';
 
 const app = document.getElementById('app');
@@ -44,8 +42,9 @@ const S = {
   expanded: new Set(),
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   draft: '', // 输入框里还没发出去的内容，重绘后要还原
-  // 从消息里引用进来的段落：框里放的是截断版（shown），发送时换回全文（full）
+  // 从消息里引用进来的段落：输入框下面一块一块摆着，发送时按 markdown 引用拼在最后
   quotes: [],
+  quoteSeq: 0,
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
   editDraft: '',
@@ -832,51 +831,85 @@ function lastRect(range) {
   return range.getBoundingClientRect();
 }
 
-// 插到已有内容的后面。空行怎么摆交给 tidyQuotes——插入和发送用的是同一份规则，
-// 这里是"接在后面再理一遍"，前面没字就只剩引用，前面有字就空一行。
-// 光标放在引用之后：接着写"这段怎么理解"最自然。
+// 引用不再是 textarea 里的一段文字，而是输入框下面一个单独的小块：
+// 只占一行（多了就省略号），右边 × 去掉，点块本身跳回原文。
+// 发出去时由 composeMessage 拼在文字后面，中间空一行。
 function insertQuote(text) {
-  const ta = document.getElementById('input');
-  if (!ta) return;
-  const q = quoteShown(text);
-  S.quotes.push(q);
-  ta.value = tidyQuotes(`${ta.value}\n\n${q.shown}`, S.quotes);
-  S.draft = ta.value;
-  const end = ta.value.length;
-  ta.focus();
-  ta.setSelectionRange(end, end);
-  autoGrow(ta);
-  paintQuotes();
+  const q = quoteOf(text);
+  if (!q.line) return;
+  S.quotes.push({ ...q, id: ++S.quoteSeq });
+  renderQuotes();
+  document.getElementById('input')?.focus(); // 光标留在文字区：接着写问题就行
 }
 
-// 输入框上面那条提示。顺带把"用户已经手动删掉/改过的引用"从表里剔掉：
-// 只认还在框里的，不然发送时会拿全文把他改过的东西顶掉。
-function paintQuotes() {
-  const bar = document.getElementById('quotes');
-  if (!bar) return;
-  const ta = document.getElementById('input');
-  if (ta) S.quotes = S.quotes.filter((q) => ta.value.includes(q.shown));
-  const note = quoteNote(S.quotes);
-  bar.hidden = !note;
-  const el = document.getElementById('q-note');
-  if (el) el.textContent = note;
+function removeQuote(id) {
+  S.quotes = S.quotes.filter((q) => String(q.id) !== String(id));
+  renderQuotes();
+  document.getElementById('input')?.focus();
 }
 
-// "去掉"：把引用整段从框里拿掉（连前面为它留的空行一起），用户打的字不动
-function clearQuotes() {
-  const ta = document.getElementById('input');
-  if (!ta) return;
-  let v = ta.value;
-  for (const q of S.quotes) {
-    const at = v.indexOf(q.shown);
-    if (at >= 0) v = v.slice(0, at) + v.slice(at + q.shown.length);
+function renderQuotes() {
+  const box = document.getElementById('qlist');
+  if (!box) return;
+  box.hidden = !S.quotes.length;
+  box.innerHTML = S.quotes
+    .map(
+      (q) => `<div class="qchip" data-q="${q.id}" title="${q.rows > 1 ? `共 ${q.rows} 行，发送时带全文；` : ''}点一下跳到原文">
+        <span class="q-mark">&gt;</span>
+        <span class="q-line">${esc(q.line)}</span>
+        ${q.rows > 1 ? `<span class="q-rows">${q.rows} 行</span>` : ''}
+        <button class="q-x" title="去掉这条引用">×</button>
+      </div>`,
+    )
+    .join('');
+  for (const el of box.children) {
+    const id = el.dataset.q; // 块和它里面那个 × 用的是同一条引用的 id
+    el.onclick = () => jumpToQuote(id);
+    el.querySelector('.q-x').onclick = (e) => {
+      e.stopPropagation(); // 别顺手把"跳回原文"也触发了
+      removeQuote(id);
+    };
   }
-  v = v.replace(/\n{3,}/g, '\n\n').trim();
-  ta.value = v;
-  S.draft = v;
-  S.quotes = [];
-  autoGrow(ta);
-  paintQuotes();
+}
+
+// 点引用块跳回它来的地方：按块上那行字在对话里找最贴近的一块，滚到中间闪一下。
+// 不做 DOM 引用——消息区一直在重画（流式输出、切会话），存下来就失效了。
+function jumpToQuote(id) {
+  const q = S.quotes.find((x) => String(x.id) === String(id));
+  const tl = document.getElementById('timeline');
+  if (!q?.line || !tl) return;
+  const el = findQuoteSource(tl, q.line);
+  if (!el) return;
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  // 同一个块连着点两次也要能再闪一遍
+  el.classList.remove('hit');
+  void el.offsetWidth;
+  el.classList.add('hit');
+  setTimeout(() => el.classList.remove('hit'), 1900);
+}
+
+const HIT_CANDIDATES = 'p, li, pre, h1, h2, h3, h4, h5, h6, td, th, blockquote, summary';
+
+// 拿引用那一行的字去对话里找：命中的几块里挑文字最少的那个（最贴近原文），
+// 外层容器往往也"包含"这行字，按长度挑就自动避开了。
+function findQuoteSource(root, line) {
+  const needle = oneLine(line);
+  if (!needle) return null;
+  let best = null;
+  let bestLen = Infinity;
+  for (const el of root.querySelectorAll(HIT_CANDIDATES)) {
+    const text = oneLine(el.textContent);
+    if (text.length < needle.length || !text.includes(needle)) continue;
+    if (text.length < bestLen) {
+      best = el;
+      bestLen = text.length;
+    }
+  }
+  return best;
+}
+
+function oneLine(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim();
 }
 
 // 输入框跟着内容长：最少一行（CSS 的 min-height 兜底），超过屏幕的 45% 之后自己滚。
@@ -971,16 +1004,10 @@ function renderWorkspaceShell(loading) {
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
-      <div class="quotes" id="quotes" hidden>
-        <span class="q-tag">引用</span>
-        <span class="q-note" id="q-note"></span>
-        <button class="mini" id="q-clear" title="把引用从输入框里拿掉">去掉</button>
+      <div class="field">
+        <textarea id="input" placeholder="${placeholder()}"></textarea>
+        <div class="qlist" id="qlist" hidden></div>
       </div>
-      <textarea id="input" placeholder="${
-        S.view.session
-          ? `${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）`
-          : `输入一句话就是新开一条会话（Enter 换行，${SEND_KEY}+Enter 发送）`
-      }"></textarea>
       <div class="row">
         <span id="status"></span>
         <span class="spacer"></span>
@@ -1007,7 +1034,6 @@ function renderWorkspaceShell(loading) {
   ta.addEventListener('input', () => {
     S.draft = ta.value;
     autoGrow(ta);
-    paintQuotes(); // 用户可能刚把某段引用删了：提示条要跟着走
   });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 留给 textarea：写代码、贴日志、用输入法选词都不会误发。
@@ -1017,8 +1043,7 @@ function renderWorkspaceShell(loading) {
       send();
     }
   });
-  document.getElementById('q-clear').onclick = clearQuotes;
-  paintQuotes();
+  renderQuotes();
   autoGrow(ta);
   wireGrip(ta);
 
@@ -1058,6 +1083,13 @@ function paintHead() {
     const btn = document.getElementById('btn-reinit');
     if (btn) btn.onclick = reinitWorkspace;
   }
+}
+
+// 输入框的提示语：不在某条会话里时是在开新会话，连没连 agent 说法也不一样
+function placeholder() {
+  const send = `（Enter 换行，${SEND_KEY}+Enter 发送）`;
+  if (!S.view.session) return `输入一句话就是新开一条会话${send}`;
+  return S.agentKey ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
 }
 
 function sessionLabel() {
@@ -1632,9 +1664,8 @@ function applyDelta(e) {
 async function send() {
   const ta = document.getElementById('input');
   const raw = ta.value;
-  // 先把引用旁边的空行理顺（用户可能手改过），再把截断的样子换回全文；
-  // 用户动过的那段按他改的发。
-  const message = expandQuotes(tidyQuotes(raw, S.quotes), S.quotes).trim();
+  // 你打的字 + 下面摆着的引用，按"文字、空行、引用"拼起来
+  const message = composeMessage(raw, S.quotes);
   if (!message) return;
   const quotes = S.quotes; // 发不出去时要把引用一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
@@ -1642,7 +1673,7 @@ async function send() {
   S.draft = '';
   S.quotes = [];
   autoGrow(ta);
-  paintQuotes();
+  renderQuotes();
   S.pendingConnect = true;
   try {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
@@ -1674,13 +1705,13 @@ async function send() {
   } catch (err) {
     S.banner = err.message;
     S.bannerCode = err.code || null;
-    // 没发出去就别把用户打的东西弄丢（引用也要一起还原：还是截断版 + 全文对照）
+    // 没发出去就别把用户打的东西弄丢（引用块也一起还原）
     if (!ta.value) {
       ta.value = raw;
       S.draft = raw;
       S.quotes = quotes;
       autoGrow(ta);
-      paintQuotes();
+      renderQuotes();
     }
     paintHead();
   } finally {

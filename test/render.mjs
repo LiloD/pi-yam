@@ -15,11 +15,8 @@ import {
   toolBody,
   ago,
   overviewHtml,
-  quoteMd,
-  quoteShown,
-  expandQuotes,
-  tidyQuotes,
-  quoteNote,
+  quoteOf,
+  composeMessage,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -276,132 +273,42 @@ test('overview：ago 的口径', () => {
   assert.ok(!/天前/.test(ago(now - 60 * 24 * 3600 * 1000, now)));
 });
 
-test('quote：引用发出去是 markdown 的 blockquote，空行也占一行', () => {
-  // 空行写成 ">"，否则引用在空行处断成两段
-  assert.equal(quoteMd('a\n\nb'), '> a\n>\n> b');
-  // 选中时顺手带上的首尾空行要扔掉
-  assert.equal(quoteMd('\n\na\n\n'), '> a');
+test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', () => {
+  const q = quoteOf('\n\n第一段：这个函数做两件事。\n\n- 先读文件\n- 再算 hash\n');
+  // 发出去的是完整引用：每行加 "> "，空行写成 ">"（不写就断成两段引用）
+  assert.equal(q.full, '> 第一段：这个函数做两件事。\n>\n> - 先读文件\n> - 再算 hash');
+  // 块上只摆第一行，空白压成一个空格；多行的情况标出行数
+  assert.equal(q.line, '第一段：这个函数做两件事。');
+  assert.equal(q.rows, 4);
+
+  // 单行：也是一行，没有行数标记
+  const one = quoteOf('看一眼这里   ');
+  assert.equal(one.full, '> 看一眼这里   ');
+  assert.equal(one.line, '看一眼这里');
+  assert.equal(one.rows, 1);
+
+  // 选中时顺手带上的行内多余空白不该把块撑坏
+  assert.equal(quoteOf('a    b').line, 'a b');
   // Windows 换行也认
-  assert.equal(quoteMd('a\r\nb'), '> a\n> b');
-  // 缩进是要保留的：贴进来的多是代码和日志
-  assert.equal(quoteMd('  if (x) {\n    y();\n  }'), '>   if (x) {\n>     y();\n>   }');
+  assert.equal(quoteOf('a\r\nb').full, '> a\n> b');
+  // 缩进保留：贴进来的多是代码和日志
+  assert.equal(quoteOf('  if (x) {\n    y();\n  }').full, '>   if (x) {\n>     y();\n>   }');
 });
 
-test('quote：选得多长，框里都只摆开头，full 一分不少', () => {
-  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
-  const q = quoteShown(many);
-  assert.equal(q.truncated, true);
-  assert.equal(q.lines, 20);
-  assert.equal(q.full, quoteMd(many), 'full 必须是全文');
-  assert.equal(q.shown.split('\n').length, 3, '框里只显示三行');
-  assert.ok(q.shown.endsWith('…'), '截断要有省略号，让人看出来还有');
-  assert.ok(q.full.endsWith('第 19 行'));
-  assert.ok(!q.shown.includes('第 3 行'));
+test('quote：发出去的是"你打的字 + 空行 + 引用"，引用后面不留尾巴', () => {
+  const a = quoteOf('第一段');
+  const b = quoteOf('第二段');
 
-  // 单行特别长（一整段说明、一行日志）按字数截
-  const long = 'x'.repeat(5000);
-  const q2 = quoteShown(long);
-  assert.equal(q2.truncated, true);
-  assert.ok(q2.shown.length < 260);
-  assert.equal(q2.full.length, 5002, '全文是 "> " + 整段，一个字没少');
-
-  // emoji 不能被劈成半个码元（会变成乱码方块）
-  const q3 = quoteShown('y'.repeat(239) + '🙂🙂');
-  assert.ok(!/[\ud800-\udbff]$/.test(q3.shown), '截断点不能落在代理对中间');
-
-  // 短的就不用截，框里就是原文
-  const q4 = quoteShown('看一眼这里');
-  assert.equal(q4.truncated, false);
-  assert.equal(q4.shown, '> 看一眼这里');
-  assert.equal(q4.full, q4.shown);
-});
-
-test('quote：发送时把截断的换回全文，用户改过的按他改的来', () => {
-  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
-  const q = quoteShown(many);
-
-  // 正常情况：框里是截断版，发出去是全文
-  const box = `这段什么意思\n\n${q.shown}`;
-  const out = expandQuotes(box, [q]);
-  assert.ok(out.startsWith('这段什么意思\n\n> 第 0 行'));
-  assert.ok(out.includes('> 第 19 行'), '全文要带上，后面的行不能丢');
-  assert.ok(!out.includes('…'));
-
-  // 用户把那段删了 / 改了：匹配不上就别硬塞，按他手上的版本发
-  assert.equal(expandQuotes('这段什么意思', [q]), '这段什么意思');
-  assert.equal(expandQuotes('> 第 0 行意思…', [q]), '> 第 0 行意思…');
-
-  // 没截断的引用只是一个标记，发送时原样不动
-  const short = quoteShown('看一眼这里');
-  assert.equal(expandQuotes(short.shown, [short]), short.shown);
-
-  // 引用里有 $& 这类字符时不能被当成替换模式吃掉
-  const dollar = quoteShown(Array.from({ length: 6 }, () => 'x$&y$`z').join('\n'));
-  const out2 = expandQuotes(dollar.shown, [dollar]);
-  assert.equal(out2, dollar.full);
-  assert.ok(out2.includes('x$&y$`z'));
-
-  // 两段一模一样的引用：各自换回各自的那一份
-  const twice = `${q.shown}\n\n${q.shown}`;
-  const out3 = expandQuotes(twice, [q, q]);
-  assert.equal(out3, `${q.full}\n\n${q.full}`);
-});
-
-test('quote：提示条说清楚"框里只是开头，发的是全文"', () => {
-  assert.equal(quoteNote([]), '');
-  const short = quoteShown('看一眼这里');
-  assert.equal(quoteNote([short]), '发送时会一起带上');
-
-  const cut = quoteShown(Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n'));
-  const note = quoteNote([cut]);
-  assert.ok(note.includes('只显示开头'), '截断过的必须明说');
-  assert.ok(note.includes('20 行'), '要告诉用户原文有多长');
-  assert.ok(note.includes('发送时带全文'));
-
-  // 混着引用：只在有截断的时候说"其中 N 段"
-  assert.ok(!quoteNote([short, short]).includes('其中'));
-  assert.ok(quoteNote([short, cut]).startsWith('其中 1 段'));
-});
-
-test('quote：引用前后固定空一行，多打的空格和空行会被收掉', () => {
-  const q = quoteShown('引用正文');
-  const q2 = quoteShown('第二段引用');
-  const tidy = (v, qs = [q]) => tidyQuotes(v, qs);
-
-  // 规则 1：前面有字 -> 右端空白去掉，空一行；前面没字 -> 直接从引用开始
-  assert.equal(tidy(`先说一句   \n\n\n${q.shown}`), `先说一句\n\n${q.shown}`);
-  assert.equal(tidy(`先说一句${q.shown}`), `先说一句\n\n${q.shown}`, '贴着也不行');
-  assert.equal(tidy(`\n\n  ${q.shown}`), q.shown);
-  assert.equal(tidy(`  \n  ${q.shown}`), q.shown, '前面只有空白等于没字');
-
-  // 规则 2：后面有字 -> 空一行再接，左端空白去掉
-  assert.equal(tidy(`${q.shown}\n\n\n   后面的话`), `${q.shown}\n\n后面的话`);
-  assert.equal(tidy(`${q.shown}后面的话`), `${q.shown}\n\n后面的话`, '贴着也不行');
-
-  // 规则 3：两条引用挨着，中间只空一行
-  assert.equal(tidy(`${q.shown}\n\n\n\n${q2.shown}`, [q, q2]), `${q.shown}\n\n${q2.shown}`);
-  assert.equal(tidy(`${q.shown}${q2.shown}`, [q, q2]), `${q.shown}\n\n${q2.shown}`);
-
-  // 规则 4：引用在末尾 -> 不加任何尾巴
-  assert.equal(tidy(`${q.shown}\n\n  \n`), q.shown);
-
-  // 规则 5：两边都有字时各空一行，中间不出现两个空行，行尾不留空格
-  assert.equal(tidy(`前  ${q.shown}  后`), `前\n\n${q.shown}\n\n后`);
-
-  // 文字自己的空行不动（引用管不到用户的排版）
-  assert.equal(tidy(`第一段\n\n第二段\n${q.shown}`), `第一段\n\n第二段\n\n${q.shown}`);
-
-  // 用户把那一段改过（找不到）就一点都别动
-  const edited = '随便改了点东西  \n\n\n还在';
-  assert.equal(tidy(edited), edited);
-  assert.equal(tidy('', [q]), '');
-});
-
-test('quote：发送前先把空行理顺，再换回全文', () => {
-  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
-  const q = quoteShown(many);
-  const raw = `先问一句   \n\n\n${q.shown}\n\n\n`;
-  const message = expandQuotes(tidyQuotes(raw, [q]), [q]).trim();
-  assert.equal(message, `先问一句\n\n${q.full}`);
-  assert.ok(!message.endsWith('\n'), '末尾不留尾巴');
+  // 只有字
+  assert.equal(composeMessage('看看这个', []), '看看这个');
+  // 只有引用：直接从引用开始，前面不留空行
+  assert.equal(composeMessage('   ', [a]), '> 第一段');
+  assert.equal(composeMessage('', [a, b]), '> 第一段\n\n> 第二段');
+  // 字在前、引用在后，中间一个空行；字两头的空白收掉
+  assert.equal(composeMessage('  看看这个  \n\n', [a]), '看看这个\n\n> 第一段');
+  assert.equal(composeMessage('看看这个', [a, b]), '看看这个\n\n> 第一段\n\n> 第二段');
+  // 什么都没写：没有可发的
+  assert.equal(composeMessage('   \n\n ', []), '');
+  // 半截数据（比如老状态里没有 full 的）跳过，别往消息里塞 undefined
+  assert.equal(composeMessage('字', [{}, null, { full: '> 有' }]), '字\n\n> 有');
 });

@@ -529,22 +529,29 @@ body.row-dragging {
   user-select: none;
 }
 
+/* 文字区和引用块装在同一个框里：看起来是"一个输入框 + 贴在里面的几块引用" */
+.composer .field {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.composer .field:focus-within {
+  border-color: var(--accent);
+}
 .composer textarea {
+  display: block;
   width: 100%;
   min-height: 64px;
   resize: none;
   overflow-y: hidden;
-  background: var(--bg);
+  background: none;
   color: var(--text);
-  border: 1px solid var(--line);
+  border: none;
   border-radius: 8px;
   padding: 10px 12px;
   font: inherit;
   line-height: 1.55;
   outline: none;
-}
-.composer textarea:focus {
-  border-color: var(--accent);
 }
 .composer .row {
   display: flex;
@@ -561,40 +568,91 @@ body.row-dragging {
   font-family: var(--mono);
 }
 
-/* 输入框上方的"这段是引用"提示条：引用很长时框里只摆开头，这里说明白 */
-.composer .quotes {
+/* 引用块：一条引用占一行，再长也只占一行（CSS 省略号），全文留到发送时带上 */
+.composer .qlist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0 8px 8px;
+  /* 引用堆太多时自己滚，别把对话区挤没了 */
+  max-height: 28vh;
+  overflow-y: auto;
+}
+.composer .qlist[hidden] {
+  display: none;
+}
+.composer .qchip {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin: 0 0 6px;
-  padding: 4px 8px;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 4px 2px 8px;
   font-size: 12px;
-  color: var(--dim);
   background: #1a2030;
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  animation: qchip-in 0.12s ease-out;
 }
-.composer .quotes[hidden] {
-  display: none;
+.composer .qchip:hover {
+  border-color: var(--accent);
 }
-.composer .quotes .q-tag {
+@keyframes qchip-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+}
+.composer .qchip .q-mark {
   flex: none;
   color: var(--accent);
   font-family: var(--mono);
+}
+.composer .qchip .q-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.composer .qchip .q-rows {
+  flex: none;
+  color: var(--dim);
   font-size: 11px;
 }
-.composer .quotes .q-note {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.composer .quotes button {
+.composer .qchip .q-x {
   flex: none;
+  padding: 1px 6px;
+  line-height: 18px;
+  font-size: 13px;
+  color: var(--dim);
+  background: none;
+  border: none;
+}
+.composer .qchip .q-x:hover {
+  color: var(--err);
 }
 
 /* 在消息里拖选文字后冒出来的小菜单，位置由 app.js 按选区算 */
+/* 点引用块跳回原文时，目标块闪一下。只动 outline 的颜色，一闪就完；
+   时间留够——平滑滚动过去的路上（几百毫秒）也还看得见。 */
+.timeline .hit {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  animation: hit-flash 1.8s ease-out forwards;
+}
+@keyframes hit-flash {
+  0%,
+  20% {
+    outline-color: var(--accent);
+  }
+  100% {
+    outline-color: rgba(122, 162, 247, 0);
+  }
+}
+
 .qmenu {
   position: fixed;
   z-index: 60;
