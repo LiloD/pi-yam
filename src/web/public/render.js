@@ -137,10 +137,14 @@ function toolPart(m, ctx, ti) {
 function renderTurn(parts, turn = {}, ti = 0) {
   const out = [];
   let actions = [];
-  const flush = () => {
+  let gi = 0;
+  // running: 这一组是不是"还在跑的那组"；end: 这组结束的时间点
+  const flush = (running, end) => {
     if (!actions.length) return;
+    // key 里带组序号：一轮里可能有好几组（正文前后各一组），
+    // 只按"轮"编号会让它们撞在一起——展开一个就把同轮的全都展开了。
     out.push(
-      `<details class="actions" data-k="act:${ti}">${summaryHtml(turn)}<div class="actions-body">${actions
+      `<details class="actions" data-k="act:${ti}:${gi++}">${summaryHtml({ start: turn.start, end, running })}<div class="actions-body">${actions
         .map((a) => a.html)
         .join('')}</div></details>`,
     );
@@ -149,11 +153,13 @@ function renderTurn(parts, turn = {}, ti = 0) {
   for (const p of parts) {
     if (p.kind === 'action') actions.push(p);
     else {
-      flush();
+      // 后面又出现了正文，说明这组动作早结束了；用时算到这段正文开始为止
+      flush(false, p.at || turn.end);
       out.push(p.html);
     }
   }
-  flush();
+  // 最后留下一组：只有这一轮还在跑、而且它就是最后一组时，才算"正在运行中"
+  flush(turn.running, turn.end);
   return out;
 }
 
@@ -226,7 +232,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
       // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
       // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
       // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
-      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>` });
+      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>`, at: m.timestamp || Date.now() });
       return;
     }
     if (b.type === 'thinking') {

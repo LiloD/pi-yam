@@ -154,3 +154,36 @@ test('render：esc / textOf / formatDuration 的边角', () => {
   assert.equal(formatDuration(60), '1 分');
   assert.equal(formatDuration(61), '1 分 1 秒');
 });
+
+test('render：一轮里有多组动作时，key 不撞、且只有最后一组显示“正在运行中”', () => {
+  const t0 = Date.now();
+  const msgs = [
+    userMsg('跑一下', t0),
+    // 先思考、再给一句结论
+    assistantMsg([{ type: 'thinking', thinking: '先想一下' }, { type: 'text', text: '中间结论' }], { timestamp: t0 + 100 }),
+    // 然后又开始调工具
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 200 }),
+  ];
+
+  const running = buildTurns(msgs, null, true, md).find((t) => t.children);
+  const groups = running.children.filter((c) => c.includes('class="actions"'));
+  assert.equal(groups.length, 2, '正文前后各一组动作');
+
+  // 两组必须各有各的 key，否则展开一个会连带展开另一个
+  const keys = groups.map((g) => /data-k="([^"]+)"/.exec(g)[1]);
+  assert.equal(new Set(keys).size, 2, `两组的 key 撞了：${keys.join(', ')}`);
+
+  // 第一组后面已经有正文，说明它结束了；只有最后一组还在跑
+  assert.match(groups[0], /已完成，用时 [^<]+/);
+  assert.ok(!groups[0].includes('正在运行中'));
+  assert.match(groups[1], /正在运行中，用时 [^<]+/);
+
+  // 整轮结束后，两组都该是“已完成”
+  const done = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const doneGroups = done.children.filter((c) => c.includes('class="actions"'));
+  assert.equal(doneGroups.length, 2);
+  for (const g of doneGroups) {
+    assert.match(g, /已完成，用时 [^<]+/);
+    assert.ok(!g.includes('正在运行中'));
+  }
+});
