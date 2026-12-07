@@ -349,7 +349,7 @@ function renderSidebar() {
             allExpanded ? '收起全部（连着 agent 的会留着）' : '展开全部'
           }">${allExpanded ? '⇈' : '⇊'}</button>`
         : ''
-    }<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
+    }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span></div>
     ${ws
       .map((w) => {
         const onWs = S.view.kind === 'ws' && S.view.id === w.id;
@@ -367,7 +367,8 @@ function renderSidebar() {
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
             <span class="sub">${esc(sub)}</span>
-            <span class="caret" data-toggle="${esc(w.id)}">${expanded ? '▾' : '▸'}</span>
+            <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
+              title="${expanded ? '收起' : '展开'}"></span>
           </div>
           ${
             expanded
@@ -1394,7 +1395,7 @@ function renderDrawer() {
   el.innerHTML = `
     <div class="drawer-head">
       <span class="title">${esc(S.view.id)}</span>
-      <button id="drawer-close" title="关闭">×</button>
+      <button class="icon" id="drawer-close" title="关闭">×</button>
     </div>
     <div class="drawer-tabs">${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}</div>
     <div class="drawer-body">${body}</div>

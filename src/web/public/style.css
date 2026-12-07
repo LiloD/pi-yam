@@ -1036,10 +1036,32 @@ body.row-dragging {
 /* ---- 侧栏里的会话 ---- */
 
 .item .caret {
-  color: var(--dim);
-  font-size: 10px;
-  padding: 0 2px;
   flex: none;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--dim);
+  border-radius: 5px;
+}
+/* 折叠箭头用两条边画出来：不依赖字体里的小三角，大小和粗细都说了算 */
+.item .caret::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  border-radius: 1px;
+  transform: rotate(-45deg) translate(1px, -1px);
+  transition: transform 0.15s ease;
+}
+.item .caret.open::before {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+.item:hover .caret {
+  color: var(--text);
 }
 .sess {
   display: flex;
@@ -1097,13 +1119,20 @@ body.row-dragging {
   opacity: 0.7;
 }
 .sess .x {
+  flex: none;
+  width: 20px;
+  height: 20px;
   margin-left: auto;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: none;
   border: none;
   color: var(--dim);
-  padding: 0 4px;
   font-size: 13px;
   line-height: 1;
+  border-radius: 5px;
   opacity: 0;
 }
 .sess:hover .x {
@@ -1173,10 +1202,19 @@ button.mini {
   font-size: 13px;
   border-radius: 4px;
 }
-/* 一键展开 / 收起：双箭头比 caret 更像"整列" */
-button.mini.icon {
-  padding: 0 5px;
-  font-size: 12px;
+/* 纯图标按钮统一尺寸：20×20 的点击区、13px 的符号。
+   工具栏按钮（有边框）和行内按钮（只有 hover 反馈）共用这一套。 */
+button.mini.icon,
+button.icon {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 5px;
 }
 .form {
   padding: 18px;
