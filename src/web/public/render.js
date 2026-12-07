@@ -243,6 +243,76 @@ export function overviewHtml(items = [], now = Date.now()) {
   </div>`;
 }
 
+// ---------- 引用消息 ----------
+
+// 引用发出去就是 markdown 的 blockquote：每行前面加 "> "。
+// 空行写成 ">"——不写的话引用在空行处就断了，agent 会看成两段独立的话。
+export function quoteMd(text) {
+  return quotePrefix(quoteLines(text).join('\n'));
+}
+
+// 输入框里只摆个"样子"：选中一整段日志或一个函数的时候，全文塞进 textarea
+// 会把框撑爆、光标也没了。所以显示上截断，发送时再换回全文（见 expandQuotes）。
+export const QUOTE_SHOW_LINES = 3;
+export const QUOTE_SHOW_CHARS = 240;
+
+export function quoteShown(text) {
+  const lines = quoteLines(text);
+  const chars = lines.join('\n').length;
+  let cut = lines.length > QUOTE_SHOW_LINES;
+  let head = lines.slice(0, QUOTE_SHOW_LINES).join('\n');
+  if (head.length > QUOTE_SHOW_CHARS) {
+    head = head.slice(0, QUOTE_SHOW_CHARS);
+    // 别把 emoji 劈成两半（它占两个 UTF-16 码元）
+    if (/[\ud800-\udbff]$/.test(head)) head = head.slice(0, -1);
+    cut = true;
+  }
+  if (cut) head += '…';
+  return { full: quotePrefix(lines.join('\n')), shown: quotePrefix(head), lines: lines.length, chars, truncated: cut };
+}
+
+// 发送前把截断过的引用换回全文。用户如果动过那段（补了字、删了行）就匹配不上，
+// 那就按他手上的版本发——他改的东西不该被悄悄换掉。
+// 用 indexOf 而不是 replace：引用里出现 $& 之类时 replace 会当成模式替换，把文字吃掉。
+export function expandQuotes(text, quotes = []) {
+  let out = String(text ?? '');
+  for (const q of quotes || []) {
+    if (!q?.shown || !q.full || q.shown === q.full) continue;
+    const at = out.indexOf(q.shown);
+    if (at < 0) continue;
+    out = out.slice(0, at) + q.full + out.slice(at + q.shown.length);
+  }
+  return out;
+}
+
+// 输入框上面那条提示的文案。截断过的要明说：框里只是开头，发出去的是全文。
+// 左边那个"引用"标签已经在说"这是引用了"，所以这里不再重复段数。
+export function quoteNote(quotes = []) {
+  const list = (quotes || []).filter(Boolean);
+  if (!list.length) return '';
+  const cut = list.filter((q) => q.truncated);
+  if (!cut.length) return '发送时会一起带上';
+  const lines = cut.reduce((n, q) => n + (q.lines || 0), 0);
+  const chars = cut.reduce((n, q) => n + (q.chars || 0), 0);
+  const which = cut.length === list.length ? '' : `其中 ${cut.length} 段`;
+  return `${which}框里只显示开头（原文 ${lines} 行 / ${chars} 字），发送时带全文`;
+}
+
+// 去掉首尾空行：选中一段时经常顺手带上前后那几个空行
+function quoteLines(text) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines;
+}
+
+function quotePrefix(body) {
+  return String(body)
+    .split('\n')
+    .map((l) => (l.trim() ? `> ${l}` : '>'))
+    .join('\n');
+}
+
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
 // 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
 function toolContext(messages) {

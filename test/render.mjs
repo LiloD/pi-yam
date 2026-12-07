@@ -7,7 +7,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildTurns, formatDuration, esc, textOf, toolBody, ago, overviewHtml } from '../src/web/public/render.js';
+import {
+  buildTurns,
+  formatDuration,
+  esc,
+  textOf,
+  toolBody,
+  ago,
+  overviewHtml,
+  quoteMd,
+  quoteShown,
+  expandQuotes,
+  quoteNote,
+} from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
@@ -261,4 +273,91 @@ test('overview：ago 的口径', () => {
   assert.equal(ago(0, now), '', '没有时间就不显示');
   // 一个月以上直接给日期，别数天了
   assert.ok(!/天前/.test(ago(now - 60 * 24 * 3600 * 1000, now)));
+});
+
+test('quote：引用发出去是 markdown 的 blockquote，空行也占一行', () => {
+  // 空行写成 ">"，否则引用在空行处断成两段
+  assert.equal(quoteMd('a\n\nb'), '> a\n>\n> b');
+  // 选中时顺手带上的首尾空行要扔掉
+  assert.equal(quoteMd('\n\na\n\n'), '> a');
+  // Windows 换行也认
+  assert.equal(quoteMd('a\r\nb'), '> a\n> b');
+  // 缩进是要保留的：贴进来的多是代码和日志
+  assert.equal(quoteMd('  if (x) {\n    y();\n  }'), '>   if (x) {\n>     y();\n>   }');
+});
+
+test('quote：选得多长，框里都只摆开头，full 一分不少', () => {
+  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
+  const q = quoteShown(many);
+  assert.equal(q.truncated, true);
+  assert.equal(q.lines, 20);
+  assert.equal(q.full, quoteMd(many), 'full 必须是全文');
+  assert.equal(q.shown.split('\n').length, 3, '框里只显示三行');
+  assert.ok(q.shown.endsWith('…'), '截断要有省略号，让人看出来还有');
+  assert.ok(q.full.endsWith('第 19 行'));
+  assert.ok(!q.shown.includes('第 3 行'));
+
+  // 单行特别长（一整段说明、一行日志）按字数截
+  const long = 'x'.repeat(5000);
+  const q2 = quoteShown(long);
+  assert.equal(q2.truncated, true);
+  assert.ok(q2.shown.length < 260);
+  assert.equal(q2.full.length, 5002, '全文是 "> " + 整段，一个字没少');
+
+  // emoji 不能被劈成半个码元（会变成乱码方块）
+  const q3 = quoteShown('y'.repeat(239) + '🙂🙂');
+  assert.ok(!/[\ud800-\udbff]$/.test(q3.shown), '截断点不能落在代理对中间');
+
+  // 短的就不用截，框里就是原文
+  const q4 = quoteShown('看一眼这里');
+  assert.equal(q4.truncated, false);
+  assert.equal(q4.shown, '> 看一眼这里');
+  assert.equal(q4.full, q4.shown);
+});
+
+test('quote：发送时把截断的换回全文，用户改过的按他改的来', () => {
+  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
+  const q = quoteShown(many);
+
+  // 正常情况：框里是截断版，发出去是全文
+  const box = `这段什么意思\n\n${q.shown}`;
+  const out = expandQuotes(box, [q]);
+  assert.ok(out.startsWith('这段什么意思\n\n> 第 0 行'));
+  assert.ok(out.includes('> 第 19 行'), '全文要带上，后面的行不能丢');
+  assert.ok(!out.includes('…'));
+
+  // 用户把那段删了 / 改了：匹配不上就别硬塞，按他手上的版本发
+  assert.equal(expandQuotes('这段什么意思', [q]), '这段什么意思');
+  assert.equal(expandQuotes('> 第 0 行意思…', [q]), '> 第 0 行意思…');
+
+  // 没截断的引用只是一个标记，发送时原样不动
+  const short = quoteShown('看一眼这里');
+  assert.equal(expandQuotes(short.shown, [short]), short.shown);
+
+  // 引用里有 $& 这类字符时不能被当成替换模式吃掉
+  const dollar = quoteShown(Array.from({ length: 6 }, () => 'x$&y$`z').join('\n'));
+  const out2 = expandQuotes(dollar.shown, [dollar]);
+  assert.equal(out2, dollar.full);
+  assert.ok(out2.includes('x$&y$`z'));
+
+  // 两段一模一样的引用：各自换回各自的那一份
+  const twice = `${q.shown}\n\n${q.shown}`;
+  const out3 = expandQuotes(twice, [q, q]);
+  assert.equal(out3, `${q.full}\n\n${q.full}`);
+});
+
+test('quote：提示条说清楚"框里只是开头，发的是全文"', () => {
+  assert.equal(quoteNote([]), '');
+  const short = quoteShown('看一眼这里');
+  assert.equal(quoteNote([short]), '发送时会一起带上');
+
+  const cut = quoteShown(Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n'));
+  const note = quoteNote([cut]);
+  assert.ok(note.includes('只显示开头'), '截断过的必须明说');
+  assert.ok(note.includes('20 行'), '要告诉用户原文有多长');
+  assert.ok(note.includes('发送时带全文'));
+
+  // 混着引用：只在有截断的时候说"其中 N 段"
+  assert.ok(!quoteNote([short, short]).includes('其中'));
+  assert.ok(quoteNote([short, cut]).startsWith('其中 1 段'));
 });

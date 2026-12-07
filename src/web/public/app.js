@@ -7,7 +7,18 @@
 //   C role 的 YAML 改完立刻看到渲染结果，并能 reload 到同一个 workspace
 
 import { marked } from './vendor/marked.esm.js';
-import { esc, textOf, formatDuration, buildTurns, toolBody, clearToolBodies, overviewHtml } from './render.js';
+import {
+  esc,
+  textOf,
+  formatDuration,
+  buildTurns,
+  toolBody,
+  clearToolBodies,
+  overviewHtml,
+  quoteShown,
+  quoteNote,
+  expandQuotes,
+} from './render.js';
 
 const app = document.getElementById('app');
 
@@ -32,6 +43,8 @@ const S = {
   expanded: new Set(),
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   draft: '', // 输入框里还没发出去的内容，重绘后要还原
+  // 从消息里引用进来的段落：框里放的是截断版（shown），发送时换回全文（full）
+  quotes: [],
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
   editDraft: '',
@@ -147,6 +160,7 @@ function init() {
   build();
   restoreSideWidth();
   wireResizer();
+  wireQuoteMenu();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   connect();
   refresh();
@@ -175,6 +189,9 @@ function build() {
       </aside>
       <div class="resizer" id="resizer" title="拖动调整侧栏宽度"></div>
       <main class="main" id="main"></main>
+    </div>
+    <div class="qmenu" id="qmenu" hidden>
+      <button id="q-ref" title="把选中的这段引用到输入框">引用</button>
     </div>`;
 }
 
@@ -447,6 +464,7 @@ async function selectWorkspace(id, session) {
   S.agentKey = null;
   S.stats = null;
   S.draft = '';
+  S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
@@ -506,6 +524,7 @@ async function selectSession(file) {
   S.bannerCode = null;
   S.stats = null;
   S.draft = '';
+  S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
   try {
@@ -591,6 +610,7 @@ function newSession() {
   S.view.session = null;
   S.view.fresh = true;
   S.draft = '';
+  S.quotes = [];
   S.openDetails.clear();
   clearToolBodies();
   S.messages = [];
@@ -710,6 +730,155 @@ function sumCost(messages) {
   return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
 }
 
+// ---------- 引用消息里的一段 ----------
+
+// 消息区重绘时（流式在长、切了会话）选区下面的菜单就没意义了，先收起来
+let hideQuoteMenu = () => {};
+
+// 在对话里选中文字 → 旁边冒一个小按钮"引用" → 把那一段按 markdown 引用放进输入框。
+// 菜单只有一个，反复用；位置是 fixed，跟着选区走。
+function wireQuoteMenu() {
+  const menu = document.getElementById('qmenu');
+  const btn = document.getElementById('q-ref');
+  if (!menu || !btn) return;
+  let pointerDown = false;
+  // 点按钮会让选区塌掉，文字得在弹菜单的那一刻就取好
+  let picked = '';
+
+  const hide = () => {
+    if (!menu.hidden) menu.hidden = true;
+  };
+  hideQuoteMenu = hide;
+
+  const check = () => {
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
+    const range = sel.getRangeAt(0);
+    const tl = document.getElementById('timeline');
+    // 只在对话区里生效：会话清单、右侧抽屉、输入框里的选区都不该弹这个
+    if (!tl || !tl.contains(range.commonAncestorContainer) || !tl.querySelector('.msg')) return hide();
+    const text = selectionText(range);
+    if (!text.trim()) return hide();
+    picked = text;
+
+    // 贴在选区最后一行的下面；下面放不下就翻到上面去
+    const rect = lastRect(range);
+    menu.hidden = false;
+    const w = menu.offsetWidth;
+    const h = menu.offsetHeight;
+    const x = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - w - 8));
+    let y = rect.bottom + 6;
+    if (y + h > window.innerHeight - 8) y = Math.max(8, rect.top - h - 6);
+    menu.style.left = `${Math.round(x)}px`;
+    menu.style.top = `${Math.round(y)}px`;
+  };
+
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      pointerDown = true;
+      if (!menu.contains(e.target)) hide();
+    },
+    true,
+  );
+  // 抬手（或手势被系统取消）之后才算选完：等浏览器把选区定下来再量位置
+  const done = () => {
+    pointerDown = false;
+    setTimeout(check, 0);
+  };
+  document.addEventListener('pointerup', done, true);
+  document.addEventListener('pointercancel', done, true);
+  // 键盘选（Shift+方向键）、手机上拖选区句柄都只发 selectionchange；
+  // 鼠标按着拖的过程中不弹，否则菜单会跟着手一路抖。
+  document.addEventListener('selectionchange', () => {
+    if (!pointerDown) check();
+  });
+  document.addEventListener('scroll', hide, true); // 捕获：任何一层滚动都要收起来
+  window.addEventListener('resize', hide);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') hide();
+  });
+  // 菜单上的 pointerdown 不能把选区弄没：一来拿不到文字，二来用户看不到自己选的是哪段
+  menu.addEventListener('pointerdown', (e) => e.preventDefault());
+  btn.onclick = () => {
+    if (picked) insertQuote(picked);
+    hide();
+  };
+}
+
+// 选区里的文字。直接 range.toString() 会把块级元素之间的换行丢掉——
+// 一整段日志、一个代码块全糊成一行。所以克隆一份挂到屏幕外（有布局才有的量），
+// 让浏览器按 innerText 算好换行再拿走。
+let selHost = null;
+function selectionText(range) {
+  if (!selHost) {
+    selHost = document.createElement('div');
+    selHost.setAttribute('aria-hidden', 'true');
+    selHost.style.cssText =
+      'position:fixed;left:-9999px;top:0;width:600px;white-space:pre-wrap;visibility:hidden;pointer-events:none';
+    document.body.appendChild(selHost);
+  }
+  selHost.replaceChildren(range.cloneContents());
+  const text = selHost.innerText || selHost.textContent || '';
+  selHost.replaceChildren();
+  return text.replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '');
+}
+
+function lastRect(range) {
+  const rects = range.getClientRects();
+  const last = rects[rects.length - 1];
+  if (last && (last.width || last.height)) return last;
+  return range.getBoundingClientRect();
+}
+
+// 插到已有内容的后面，中间空一行隔开——不然引用会和用户刚打的字粘成一段。
+// 光标放在引用之后：接着写"这段怎么理解"最自然。
+function insertQuote(text) {
+  const ta = document.getElementById('input');
+  if (!ta) return;
+  const q = quoteShown(text);
+  S.quotes.push(q);
+  const cur = ta.value;
+  const sep = !cur.trim() ? '' : /\n\s*$/.test(cur) ? '\n' : '\n\n';
+  ta.value = cur + sep + q.shown;
+  S.draft = ta.value;
+  const end = ta.value.length;
+  ta.focus();
+  ta.setSelectionRange(end, end);
+  autoGrow(ta);
+  paintQuotes();
+}
+
+// 输入框上面那条提示。顺带把"用户已经手动删掉/改过的引用"从表里剔掉：
+// 只认还在框里的，不然发送时会拿全文把他改过的东西顶掉。
+function paintQuotes() {
+  const bar = document.getElementById('quotes');
+  if (!bar) return;
+  const ta = document.getElementById('input');
+  if (ta) S.quotes = S.quotes.filter((q) => ta.value.includes(q.shown));
+  const note = quoteNote(S.quotes);
+  bar.hidden = !note;
+  const el = document.getElementById('q-note');
+  if (el) el.textContent = note;
+}
+
+// "去掉"：把引用整段从框里拿掉（连前面为它留的空行一起），用户打的字不动
+function clearQuotes() {
+  const ta = document.getElementById('input');
+  if (!ta) return;
+  let v = ta.value;
+  for (const q of S.quotes) {
+    const at = v.indexOf(q.shown);
+    if (at >= 0) v = v.slice(0, at) + v.slice(at + q.shown.length);
+  }
+  v = v.replace(/\n{3,}/g, '\n\n').trim();
+  ta.value = v;
+  S.draft = v;
+  S.quotes = [];
+  autoGrow(ta);
+  paintQuotes();
+}
+
 // 输入框跟着内容长：最少一行（CSS 的 min-height 兜底），超过屏幕的 45% 之后自己滚。
 // 不能直接 height = scrollHeight：box-sizing 是 border-box，scrollHeight 不含边框，
 // 直接赋值会矮 2px，反而多出一条滚动条。
@@ -802,6 +971,11 @@ function renderWorkspaceShell(loading) {
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
+      <div class="quotes" id="quotes" hidden>
+        <span class="q-tag">引用</span>
+        <span class="q-note" id="q-note"></span>
+        <button class="mini" id="q-clear" title="把引用从输入框里拿掉">去掉</button>
+      </div>
       <textarea id="input" placeholder="${
         S.view.session
           ? `${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）`
@@ -833,6 +1007,7 @@ function renderWorkspaceShell(loading) {
   ta.addEventListener('input', () => {
     S.draft = ta.value;
     autoGrow(ta);
+    paintQuotes(); // 用户可能刚把某段引用删了：提示条要跟着走
   });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 留给 textarea：写代码、贴日志、用输入法选词都不会误发。
@@ -842,6 +1017,8 @@ function renderWorkspaceShell(loading) {
       send();
     }
   });
+  document.getElementById('q-clear').onclick = clearQuotes;
+  paintQuotes();
   autoGrow(ta);
   wireGrip(ta);
 
@@ -1102,6 +1279,8 @@ function paintLiveBlock() {
 function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
+  hideQuoteMenu();
+
   // 没选中会话、也还没有任何消息：消息区摆这个 workspace 的会话清单。
   // 刚从清单里发出第一条消息时会话文件可能还没回来，但消息已经在路上了，
   // 这时候就该切回对话，不能继续摆着清单。
@@ -1452,12 +1631,17 @@ function applyDelta(e) {
 
 async function send() {
   const ta = document.getElementById('input');
-  const message = ta.value.trim();
+  const raw = ta.value;
+  // 框里的引用是截断过的样子，发之前换回全文；用户动过的那段按他改的发。
+  const message = expandQuotes(raw, S.quotes).trim();
   if (!message) return;
+  const quotes = S.quotes; // 发不出去时要把引用一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
   ta.value = '';
   S.draft = '';
+  S.quotes = [];
   autoGrow(ta);
+  paintQuotes();
   S.pendingConnect = true;
   try {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
@@ -1489,11 +1673,13 @@ async function send() {
   } catch (err) {
     S.banner = err.message;
     S.bannerCode = err.code || null;
-    // 没发出去就别把用户打的东西弄丢
+    // 没发出去就别把用户打的东西弄丢（引用也要一起还原：还是截断版 + 全文对照）
     if (!ta.value) {
-      ta.value = message;
-      S.draft = message;
+      ta.value = raw;
+      S.draft = raw;
+      S.quotes = quotes;
       autoGrow(ta);
+      paintQuotes();
     }
     paintHead();
   } finally {
