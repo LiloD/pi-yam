@@ -1179,7 +1179,7 @@ function renderWorkspaceShell(loading) {
         S.view.session
           ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip"><span class="dot ${
               S.agentKey ? 'on' : ''
-            }" style="animation-delay:${breatheDelay()}"></span><span class="chip-text">${S.agentKey ? '已连接' : '只读'}</span></span>`
+            }" style="animation-delay:${breatheDelay()}"></span><span class="chip-text">${S.agentKey ? '已连接' : '未连接'}</span></span>`
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
@@ -1285,7 +1285,7 @@ function paintHead() {
     const dot = chip.querySelector('.dot');
     if (dot) dot.classList.toggle('on', on);
     const text = chip.querySelector('.chip-text');
-    if (text) text.textContent = on ? '已连接' : '只读';
+    if (text) text.textContent = on ? '已连接' : '未连接';
   }
   const b = document.getElementById('banner');
   if (b) {

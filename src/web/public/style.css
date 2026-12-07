@@ -253,7 +253,9 @@ body.dragging {
   white-space: nowrap;
 }
 .head h1.title .ws {
-  flex: 0 1 auto;
+  /* workspace 名是定位用的，不参与压缩；真长到 40vw 才截它 */
+  flex: 0 0 auto;
+  max-width: 40vw;
 }
 .head h1.title .sep {
   flex: none;
