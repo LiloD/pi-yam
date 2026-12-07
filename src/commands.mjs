@@ -20,6 +20,8 @@ export function paths(home) {
     roles: path.join(base, 'roles'),
     workspaces: path.join(base, 'workspaces'),
     workspace: (id) => path.join(base, 'workspaces', id),
+    // 用户粘进输入框的文件存这儿：跟 yam 的数据放一起，不进用户的仓库。
+    attachments: path.join(base, 'attachments'),
   };
 }
 
@@ -271,7 +273,9 @@ export function prepareWorkspace(wsDir, instance) {
 
   const profile = loadProfile(meta.roleFile);
   if (!sameResources(profile.resources, meta.resources)) {
-    throw new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`);
+    throw Object.assign(new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`), {
+      code: 'resources-changed',
+    });
   }
   for (const r of profile.resources) {
     const m = meta.resources.find((x) => x.id === r.id);
@@ -287,6 +291,7 @@ function writeAgents(profile, instance, wsDir) {
     role: profile.id,
     instance,
     prompt: profile.prompt,
+    append: profile.append,
     resources: profile.resources,
   });
   fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), md, 'utf8');

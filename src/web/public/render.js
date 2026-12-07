@@ -1,0 +1,480 @@
+// 消息渲染：只做"消息 -> HTML 字符串"的纯计算，不碰 DOM。
+//
+// 放在单独模块里是为了能在 Node 里直接测（app.js 一 import 就会跑 init()）。
+// markdown 解析（marked + sanitize）依赖浏览器环境，所以由 app.js 以 md 参数传进来。
+
+export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+export function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((c) => c.type === 'text').map((c) => c.text).join('');
+}
+
+const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
+const USER_CACHE = new WeakMap(); // 用户消息 -> 渲染好的 HTML（附件卡片也在里面）
+const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> { html, children }
+const TOOL_BODIES = new Map(); // 工具折叠组的 data-k -> 消息（展开时才把正文转义进去）
+
+// 懒渲染的正文：app.js 展开折叠组时按 key 取回消息
+export function toolBody(key) {
+  return TOOL_BODIES.get(key);
+}
+
+// 换会话时把登记表一起清掉，别让旧消息一直挂着
+export function clearToolBodies() {
+  TOOL_BODIES.clear();
+}
+
+// 超过这个尺寸就不进缓存：一次 1MB 的工具输出，转义结果 + 整轮 HTML 会占好几倍内存，
+// 而重新算一遍也就几毫秒——这种情况下内存比 CPU 贵。
+const CACHE_MAX = 256 * 1024;
+
+function mdFor(m, index, text, md) {
+  let slot = MD_CACHE.get(m);
+  if (!slot) MD_CACHE.set(m, (slot = { blocks: [] }));
+  if (index < 0) {
+    if (slot.text === undefined) slot.text = md(text);
+    return slot.text;
+  }
+  if (slot.blocks[index] === undefined) slot.blocks[index] = md(text);
+  return slot.blocks[index];
+}
+
+// 只取开头一小段：大输出的第一行就够做标题了，没必要为了它复制整段文本。
+function previewOf(content, n = 200) {
+  if (typeof content === 'string') return content.slice(0, n);
+  if (!Array.isArray(content)) return '';
+  for (const c of content) if (c.type === 'text' && c.text) return c.text.slice(0, n);
+  return '';
+}
+
+// 用户消息的 HTML 只跟消息本身有关，落定后不会变；每帧都重算 markdown 太浪费。
+function userHtml(msg, md) {
+  let html = USER_CACHE.get(msg);
+  if (html === undefined) {
+    html = userMessageHtml(msg.content, md);
+    if (html.length <= CACHE_MAX) USER_CACHE.set(msg, html);
+  }
+  return html;
+}
+
+export function buildTurns(messages, live, running, md) {
+  const all = live ? [...messages, live] : messages;
+  const ctx = toolContext(all);
+
+  // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
+  // 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 turnHtml，那一步有缓存。
+  const segs = [];
+  let userAt = 0;
+  let turn = null;
+  let seq = 0;
+  for (const m of all) {
+    // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
+    // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
+    if (!m || m.role === 'system' || m.role === 'custom') continue;
+    if (m.role === 'user') {
+      userAt = m.timestamp || Date.now();
+      turn = null;
+      segs.push({ kind: 'user', msg: m });
+      continue;
+    }
+    if (!turn) {
+      turn = { kind: 'turn', ti: seq++, start: userAt || m.timestamp || Date.now(), msgs: [], running: false };
+      segs.push(turn);
+    }
+    turn.msgs.push(m);
+  }
+
+  // 只有最后一轮可能还在跑：判据是整个 agent 的状态，不是"有没有 live 消息"。
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i].kind !== 'turn') continue;
+    segs[i].running = running;
+    break;
+  }
+
+  return segs.map((s) =>
+    s.kind === 'user'
+      ? { html: `<div class="msg user">${userHtml(s.msg, md)}</div>` }
+      : turnHtml(s, ctx, live, md),
+  );
+}
+
+// 一轮的 HTML。跑着的那一轮每次都变（有"用时 X 秒"和正在长的正文），不缓存；
+// 其余轮的 HTML 只跟它自己的消息有关，而消息落定后不再变，所以可以一直复用。
+function turnHtml(turn, ctx, live, md) {
+  const lastMsg = turn.msgs[turn.msgs.length - 1];
+  if (!turn.running) {
+    const hit = TURN_CACHE.get(lastMsg);
+    if (hit !== undefined) return hit;
+  }
+
+  const parts = [];
+  let end = 0;
+  for (const m of turn.msgs) {
+    const at = (m.timestamp || 0) + (m.durationMs || 0);
+    if (at > end) end = at;
+    if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti, md));
+    else parts.push(toolPart(m, ctx, turn.ti));
+  }
+
+  // children 是这一轮最外层的几个块（折叠组 / 正文），最后一轮就地更新时按块比对。
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
+  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
+  if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
+  return entry;
+}
+
+function toolPart(m, ctx, ti) {
+  // 工具开始的时间 ≈ 结果时间 - 执行耗时
+  const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
+  const call = ctx.calls.get(m.toolCallId);
+  const name = m.toolName || call?.name || 'tool';
+  const brief = call?.brief || '';
+  return {
+    kind: 'action',
+    sub: 'tool',
+    name,
+    brief,
+    label: brief ? `${name} ${brief}` : name,
+    at,
+    html: renderToolResult(m, ctx, ti),
+  };
+}
+
+// 一轮里的 action 收成一个 <details>：
+//   跑着 → 正在运行中，用时 X（不报具体在跑什么，展开自己看）
+//   跑完 → 已完成，用时 X
+function renderTurn(parts, turn = {}, ti = 0) {
+  const out = [];
+  let actions = [];
+  let gi = 0;
+  // running: 这一组是不是"还在跑的那组"；end: 这组结束的时间点
+  const flush = (running, end) => {
+    if (!actions.length) return;
+    // key 里带组序号：一轮里可能有好几组（正文前后各一组），
+    // 只按"轮"编号会让它们撞在一起——展开一个就把同轮的全都展开了。
+    out.push(
+      `<details class="actions" data-k="act:${ti}:${gi++}">${summaryHtml({ start: turn.start, end, running })}<div class="actions-body">${actions
+        .map((a) => a.html)
+        .join('')}</div></details>`,
+    );
+    actions = [];
+  };
+  for (const p of parts) {
+    if (p.kind === 'action') actions.push(p);
+    else {
+      // 后面又出现了正文，说明这组动作早结束了；用时算到这段正文开始为止
+      flush(false, p.at || turn.end);
+      out.push(p.html);
+    }
+  }
+  // 最后留下一组：只有这一轮还在跑、而且它就是最后一组时，才算"正在运行中"
+  flush(turn.running, turn.end);
+  return out;
+}
+
+function summaryHtml(turn) {
+  const start = turn.start || 0;
+  const mark = '<span class="mark"></span>';
+
+  if (turn.running) {
+    // 只报总时长。具体在跑什么命令，展开就能看到——写在标题上只会一秒一变地闪。
+    const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+    return `<summary id="live-summary" data-start="${start}">
+      <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
+    </summary>`;
+  }
+
+  const end = turn.end || start;
+  const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
+  return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
+}
+
+// 呼吸绿点的相位：整块重建时（侧栏刷新、折叠组又来一条结果）DOM 会重建，
+// 动画会从第一帧重来，看着像被掐断了一下。这里给个负的 animation-delay，
+// 让相位接着**页面自己的时间轴**走（CSS 动画就是从 performance.timeOrigin 起算的；
+// 拿 1970 年起算的 Date.now() 去取余，重建后相位会跑偏）。
+// seed 只是把同一屏的几颗点错开，别让它们整齐地一起闪。
+const RUN_CYCLE = 1.4;
+export function breatheDelay(seed = '') {
+  let h = 0;
+  const text = String(seed);
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
+  const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
+  return `-${((docTime + h / 100) % RUN_CYCLE).toFixed(2)}s`;
+}
+
+function runningDot() {
+  return `<span class="run-dot" style="animation-delay:${breatheDelay()}"></span>`;
+}
+
+export function formatDuration(sec) {
+  if (!sec) return '0 秒';
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m} 分 ${s} 秒` : `${m} 分`;
+}
+
+// 会话列表上的"多久以前"。只说个大概，不需要精确到分秒。
+export function ago(ms, now = Date.now()) {
+  if (!ms) return '';
+  const sec = Math.max(0, Math.round((now - ms) / 1000));
+  if (sec < 60) return '刚刚';
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.round(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  const day = Math.round(hour / 24);
+  if (day < 30) return `${day} 天前`;
+  return new Date(ms).toLocaleDateString();
+}
+
+// 点开一个 workspace、还没挑会话时，消息区摆的就是这张清单：
+// 这个 workspace 下有哪些会话、各自什么状态，点一条进去接着聊。
+// 也是纯字符串，方便单测（空列表、转义、状态点）。
+export function overviewHtml(items = [], now = Date.now()) {
+  const rows = (items || [])
+    .map((s) => {
+      // 标题只留一行：会话的第一句往往是贴进来的需求或日志，原样摆会把行撑得很难看
+      const oneLine = String(s.name || s.preview || '').replace(/\s+/g, ' ').trim();
+      const title = oneLine ? (oneLine.length > 72 ? `${oneLine.slice(0, 72)}…` : oneLine) : '(空会话)';
+      const bits = [];
+      if (s.messages) bits.push(`${s.messages} 条消息`);
+      const when = ago(s.mtime, now);
+      if (when) bits.push(when);
+      const state = s.streaming ? 'busy' : s.attached ? 'on' : '';
+      return `<div class="ov-row" data-ov-file="${esc(s.file)}">
+        <span class="dot ${state}" style="animation-delay:${breatheDelay(s.file)}"></span>
+        <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
+        <span class="ov-go">进入</span>
+      </div>`;
+    })
+    .join('');
+
+  return `<div class="ov">
+    <div class="ov-head"><span>这个 workspace 里的会话</span><span class="ov-n">${(items || []).length}</span></div>
+    ${rows || '<div class="ov-empty">还没有会话。在下面输入第一句话，就是新开一条。</div>'}
+    <div class="ov-tip">点一条接着聊；直接在下面输入，就是新开一条会话。</div>
+  </div>`;
+}
+
+// ---------- 引用消息 ----------
+
+// 一条引用在输入框里就是一个块：full 是发出去要用的 markdown 引用，
+// line/rows 只给块上那一行字看——块只有一行高，全文不再往 textarea 里塞，
+// 所以选多长都不会把输入框撑爆。
+export function quoteOf(text) {
+  const lines = quoteLines(text);
+  return {
+    full: quotePrefix(lines.join('\n')),
+    line: oneLine(lines[0]), // 第一行，空白压成一个空格；点这个块要跳回原文也靠它
+    rows: lines.length,
+  };
+}
+
+// 输入框里的东西是一串"段"：你打的字、引用块、附件按你摆的顺序排着（顺序就是输入顺序）。
+// 发出去时每段之间空一行，文字段两头的空白去掉——于是"字、空行、引用、空行、字"
+// 这个结构直接由你摆的位置决定，谁前谁后都不会被重排。
+export function composeMessage(segments = [], quotes = [], atts = []) {
+  const parts = [];
+  for (const seg of segments || []) {
+    if (!seg) continue;
+    if (seg.kind === 'quote') {
+      const q = (quotes || []).find((x) => x && String(x.id) === String(seg.id));
+      if (q?.full) parts.push(q.full);
+      continue;
+    }
+    // 附件发出去就是一条路径：pi 的 read 认路径，文件不用转码，会话也不会变大
+    if (seg.kind === 'att') {
+      const a = (atts || []).find((x) => x && String(x.id) === String(seg.id));
+      if (a?.path) parts.push(a.path);
+      continue;
+    }
+    const text = String(seg.text ?? '').trim();
+    if (text) parts.push(text);
+  }
+  return parts.join('\n\n');
+}
+
+// 去掉首尾空行：选中一段时经常顺手带上前后那几个空行
+function quoteLines(text) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines;
+}
+
+function quotePrefix(body) {
+  return String(body)
+    .split('\n')
+    .map((l) => (l.trim() ? `> ${l}` : '>'))
+    .join('\n');
+}
+
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+// ---------- 附件 ----------
+//
+// 附件发出去就是一条绝对路径（在 yam 的 attachments 目录下）。会话里存的就是这条路径，
+// 渲染的时候认出来，换成缩略图/文件卡片——用户不用对着裸路径发呆。
+// 目录得由 app 告诉这里：home 可能被 --home 改过，不能写死 ~/.yam。
+
+let AT_ROOT = '/.yam/attachments/';
+
+export function setAttachmentRoot(root) {
+  const r = String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (r) AT_ROOT = `${r}/`;
+}
+
+// 落盘名是 "<时间戳>-<随机>__<原名>"，显示时把前缀切掉（和服务器 storedName 对齐）
+export function displayNameOf(file) {
+  const base = String(file ?? '').split(/[\\/]/).pop() || '';
+  const m = /^\d{8}-\d{6}-[0-9a-f]{4}__(.+)$/i.exec(base);
+  return m ? m[1] : base;
+}
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+
+export function attachmentUrl(file) {
+  return `/api/attachment?path=${encodeURIComponent(file)}`;
+}
+
+// 只认"整行就是附件路径"的行。普通句子里顺嘴提到一个路径，不该被换成卡片。
+export function attachmentPathOf(line) {
+  const t = String(line ?? '').trim();
+  if (!t || /[\r\n]/.test(t)) return null;
+  // 整行得是个路径：从句首开始、只有路径（可以带空格）。句子中间顺嘴提到的路径不算。
+  if (!/^(\/|[A-Za-z]:[\\/])/.test(t)) return null;
+  return t.replace(/\\/g, '/').includes(AT_ROOT) ? t : null;
+}
+
+// 会话名/预览里不该出现附件路径：那串只是给 pi 的，人看着难受
+export function stripAttachmentPaths(text) {
+  return String(text ?? '')
+    .split('\n')
+    .filter((line) => !attachmentPathOf(line))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function attachmentCard(file) {
+  const url = attachmentUrl(file);
+  const name = displayNameOf(file);
+  if (IMAGE_EXT.test(file)) {
+    return `<figure class="att-thumb"><a href="${esc(url)}" target="_blank" rel="noreferrer"><img src="${esc(url)}" alt="${esc(name)}" loading="lazy"></a></figure>`;
+  }
+  return `<div class="att-file"><span class="att-ico">文件</span><a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(name)}</a></div>`;
+}
+
+// 用户消息：文字照旧走 markdown，附件那几行换成卡片，顺序不变
+export function userMessageHtml(content, md) {
+  const text = textOf(content);
+  const out = [];
+  let buf = [];
+  const flush = () => {
+    const block = buf.join('\n');
+    buf = [];
+    if (block.trim()) out.push(md(block));
+  };
+  for (const line of text.split('\n')) {
+    const file = attachmentPathOf(line);
+    if (file) {
+      flush();
+      out.push(attachmentCard(file));
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+  return out.join('');
+}
+
+// toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
+// 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
+function toolContext(messages) {
+  const calls = new Map();
+  const answered = new Set();
+  for (const m of messages) {
+    if (m.role === 'assistant' && Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b.type !== 'toolCall' || !b.id) continue;
+        const arg = b.arguments ?? b.input ?? {};
+        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
+        calls.set(b.id, { name: b.name || 'tool', brief: String(brief).slice(0, 160) });
+      }
+    }
+    if (m.role === 'toolResult' && m.toolCallId) answered.add(m.toolCallId);
+  }
+  return { calls, answered };
+}
+
+function renderToolResult(m, ctx, ti = 0) {
+  const call = ctx.calls.get(m.toolCallId);
+  const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
+  const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
+  TOOL_BODIES.set(key, m);
+  // 正文不在这里生成：折叠组默认收起，等用户真的展开再塞进去（大输出能省一大截）。
+  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1">
+    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
+  </details>`;
+}
+
+// 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
+// live=true 时给每个块打上 id，流式增量只重画"正在长"的那一个。
+function assistantParts(m, ctx, live = false, ti = 0, md) {
+  const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
+  const out = [];
+  blocks.forEach((b, i) => {
+    const id = live ? ` id="live-b-${i}"` : '';
+    if (b.type === 'text') {
+      if (!b.text || !b.text.trim()) return;
+      // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
+      const html = live ? md(b.text) : mdFor(m, i, b.text, md);
+      // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
+      // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
+      // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
+      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>`, at: m.timestamp || Date.now() });
+      return;
+    }
+    if (b.type === 'thinking') {
+      const t = b.thinking ?? b.text ?? '';
+      if (!t.trim()) return;
+      out.push({
+        kind: 'action',
+        sub: 'think',
+        label: '思考',
+        at: m.timestamp || Date.now(),
+        // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
+        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+      });
+      return;
+    }
+    if (b.type === 'toolCall') {
+      // 有结果的那种已经在结果行里显示了，别重复一行。
+      if (b.id && ctx.answered.has(b.id)) return;
+      const arg = b.arguments ?? b.input ?? {};
+      const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
+      const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
+      out.push({
+        kind: 'action',
+        sub: 'tool',
+        name: b.name || 'tool',
+        brief: String(brief).slice(0, 120),
+        label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
+        at: m.timestamp || Date.now(),
+        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
+      });
+    }
+  });
+  return out;
+}
+
+// 侧栏里每个 workspace 下面列哪些会话：收起之后，有 agent 连着的
+// workspace 只列连着的那几条；当前正在看的那条要留下，否则它会凭空消失。
+export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
+  const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
+  return items.filter(keep).slice(0, limit);
+}

@@ -188,6 +188,15 @@ export class AgentHub {
     return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [], live: a.live || null };
   }
 
+  // pi 自己算好的用量统计：token 总量、当前上下文占用（含 contextWindow 和百分比）。
+  async stats(key) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    const res = await a.rpc.request('get_session_stats');
+    if (!res.success) throw new Error(res.error || 'get_session_stats 失败');
+    return res.data;
+  }
+
   async prompt(key, message) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');

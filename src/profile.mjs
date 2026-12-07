@@ -23,14 +23,14 @@ export function normalizeProfile(raw, file) {
   const id = str(raw.id) || path.basename(path.dirname(file));
   if (!INSTANCE_ID_RE.test(id)) throw bad(`id 不合法（小写字母数字 . _ -）: ${id}`);
 
-  if (!Array.isArray(raw.resources) || raw.resources.length === 0) {
-    throw bad('resources 必须是非空数组');
-  }
+  // resources 可省：只写一段 prompt 的 role 也能用（没有资源就没有 worktree）。
+  const rawResources = raw.resources ?? [];
+  if (!Array.isArray(rawResources)) throw bad('resources 必须是数组');
 
   const seen = new Set();
-  const resources = raw.resources.map((r, i) => normalizeResource(r, i, file, seen));
+  const resources = rawResources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  return { id, prompt: str(raw.prompt), init: str(raw.init), resources, file };
+  return { id, prompt: str(raw.prompt), init: str(raw.init), append: str(raw.append), resources, file };
 }
 
 function normalizeResource(r, i, file, seen) {

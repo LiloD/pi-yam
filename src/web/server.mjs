@@ -16,6 +16,9 @@ import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentHub } from './agents.mjs';
+import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, isImage, isViewable } from './attachments.mjs';
+// render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
+import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -38,6 +41,7 @@ export async function serve({
   quiet = false,
 } = {}) {
   const root = path.resolve(home);
+  setAttachmentRoot(paths(root).attachments);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
@@ -92,18 +96,48 @@ export async function serve({
     }
   }
 
-  // pi 的会话目录按 cwd 编码：每个分隔符换成一个 '-'，两头各加 '--'。
+  // pi 的会话目录按 cwd 编码：先去掉开头的分隔符，再把每个 ':' '\' '/' 换成 '-'，两头加 '--'。
+  // 少了"去掉开头分隔符"这一步，POSIX 上会多出一个 '-'（---Users-…），整个目录就找不到了。
   function sessionDir(dir) {
     let real = dir;
     try {
       real = fs.realpathSync.native(dir);
     } catch {}
-    return path.join(sessionsRoot, `--${real.replace(/[:\\/]/g, '-')}--`);
+    return path.join(sessionsRoot, encodeSessionDir(real));
+  }
+
+  // 改名是往文件末尾追加一条 session_info，所以名字得看结尾；只读最后 128KB 就够。
+  function tailSessionName(file) {
+    try {
+      const size = fs.statSync(file).size;
+      const len = Math.min(size, 128 * 1024);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, size - len);
+      fs.closeSync(fd);
+      let text = buf.subarray(0, n).toString('utf8');
+      if (size > len) text = text.slice(text.indexOf('\n') + 1); // 切在半行上，丢掉
+      let name = null;
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        let e;
+        try {
+          e = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
+        if (e.type === 'session_info') name = (e.name || '').trim() || null;
+      }
+      return name;
+    } catch {
+      return null;
+    }
   }
 
   // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
   function peekSession(file) {
-    const out = { id: null, preview: '', messages: 0 };
+    const out = { id: null, preview: '', messages: 0, name: tailSessionName(file) };
     let text = '';
     try {
       const fd = fs.openSync(file, 'r');
@@ -125,7 +159,7 @@ export async function serve({
       if (e.type === 'session') out.id = e.id;
       if (e.type === 'message') {
         out.messages += 1;
-        if (!out.preview && e.message?.role === 'user') out.preview = textOf(e.message.content).slice(0, 160);
+        if (!out.preview && e.message?.role === 'user') out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
       }
     }
     return out;
@@ -198,7 +232,31 @@ export async function serve({
     });
     const sessions = listSessions(row.workspace, 12);
     const agents = hub.wsAgents(row.instance);
-    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
+    // 每条会话要知道两件事：有没有 agent 挂着、这个 agent 是不是正在干活
+    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
+    const items = sessions.items.map((s) => {
+      const a = agentOf.get(fold(s.file));
+      return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+    });
+    // 连着的会话可能在最近 12 条之外（用户接的是条老会话）：补进列表，
+    // 否则收起后"只列连着的"会把正在跑的那条藏掉。
+    const known = new Set(items.map((s) => fold(s.file)));
+    for (const a of agents) {
+      if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
+      known.add(fold(a.sessionFile));
+      let st = null;
+      try {
+        st = fs.statSync(a.sessionFile);
+      } catch {}
+      items.push({
+        file: a.sessionFile,
+        size: st?.size || 0,
+        mtime: st?.mtimeMs || 0,
+        attached: true,
+        streaming: Boolean(a.streaming),
+        ...peekSession(a.sessionFile),
+      });
+    }
     return {
       id: row.instance,
       role: row.role,
@@ -206,10 +264,7 @@ export async function serve({
       resources,
       dirty: resources.some((r) => r.dirty),
       branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
-      sessions: {
-        count: sessions.total,
-        items: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
-      },
+      sessions: { count: sessions.total, items },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       stale: meta ? null : 'meta 缺失',
       error: meta ? null : `${row.workspace} 里没有 ${META}`,
@@ -240,12 +295,15 @@ export async function serve({
     } catch {}
     const sessions = listSessions(dir);
     const agents = hub.wsAgents(id);
-    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
+    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     return {
       ...row,
       agents,
       agentsMd,
-      sessionsList: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
+      sessionsList: sessions.items.map((s) => {
+        const a = agentOf.get(fold(s.file));
+        return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+      }),
       roots: [
         { id: 'workspace', path: dir },
         ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),
@@ -317,6 +375,38 @@ export async function serve({
       cur = parent;
     }
     return { path: real, crumbs, entries, truncated: names.length > entries.length };
+  }
+
+  // 改名用的是 pi 自己的格式：往会话文件末尾追加一条 session_info。
+  // 不自己发明字段，pi 的 /name、--name 写的也是这个，下次 `pi -r` 能看到。
+  function appendSessionName(file, raw) {
+    const name = String(raw ?? '')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    const text = fs.readFileSync(file, 'utf8');
+    const lines = text.split('\n').filter((l) => l.trim());
+    // parentId 接在当前最后一个条目上，别在会话树里留一条断开的枝。
+    let parentId = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const e = JSON.parse(lines[i]);
+        if (e.id) {
+          parentId = e.id;
+          break;
+        }
+      } catch {}
+    }
+    const entry = {
+      type: 'session_info',
+      id: crypto.randomBytes(4).toString('hex'),
+      parentId,
+      timestamp: new Date().toISOString(),
+      name,
+    };
+    const prefix = text === '' || text.endsWith('\n') ? '' : '\n';
+    fs.appendFileSync(file, `${prefix}${JSON.stringify(entry)}\n`, 'utf8');
+    return name;
   }
 
   const MAX_PREVIEW = 512 * 1024;
@@ -465,7 +555,13 @@ export async function serve({
               r.resolved = r.root;
               r.isWorktree = false;
             }
-            const md = renderAgentsMd({ role: profile.id, instance: body.instance || '<id>', prompt: profile.prompt, resources: profile.resources });
+            const md = renderAgentsMd({
+              role: profile.id,
+              instance: body.instance || '<id>',
+              prompt: profile.prompt,
+              append: profile.append,
+              resources: profile.resources,
+            });
             return json(200, { ok: true, md });
           } catch (err) {
             return json(200, { ok: false, error: err.message });
@@ -489,6 +585,20 @@ export async function serve({
           }
           return json(200, { ok: true, affected });
         }
+      }
+
+      // 附件原样回给浏览器（token 在 cookie 里，<img src> 直接能用）。
+      if (req.method === 'GET' && parts[1] === 'attachment') {
+        const file = insideStore(root, url.searchParams.get('path'));
+        if (!file || !fs.existsSync(file) || !fs.statSync(file).isFile()) return json(404, { error: '附件不在了' });
+        res.writeHead(200, {
+          'content-type': mimeOf(file),
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'private, max-age=3600',
+          // 图片内联预览，别的当下载：别让粘进来的 html 在 yam 的源里跑起来
+          'content-disposition': `${isViewable(file) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(path.basename(file))}`,
+        });
+        return fs.createReadStream(file).pipe(res);
       }
 
       if (parts[1] === 'workspaces') {
@@ -522,6 +632,8 @@ export async function serve({
 
       if (parts[1] === 'ws' && parts[2]) {
         const id = decodeURIComponent(parts[2]);
+        // 所有 /api/ws/<id>/... 都从这里进：id 直接拼路径，先挡掉 ../ 这类写法
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
@@ -560,6 +672,52 @@ export async function serve({
           await hub.stop(a.key);
           return json(200, { stopped: true });
         }
+        // 按当前 role 重建这个 workspace（等价于在终端里 `yam init <role> <id>`）。
+        // 改了 role 的资源之后，AGENTS.md 和 worktree 都得跟着重来。
+        if (req.method === 'POST' && action === 'reinit') {
+          const meta = readMeta(wsDir(id));
+          if (!meta) return json(400, { error: '这个 workspace 缺 .yam.json，没法重建' });
+          await hub.stopWs(id); // 先把 agent 停掉，别让它继续握着旧目录
+          const r = init({ home: root, role: meta.role, as: id });
+          return json(200, { ok: true, rows: r.rows, id: r.instance });
+        }
+        // 用量统计：pi 的 get_session_stats，包含 contextWindow 和已用百分比。
+        if (req.method === 'GET' && action === 'stats') {
+          const key = url.searchParams.get('key') || '';
+          const a = key ? hub.agents.get(key) : hub.findFor(id, url.searchParams.get('session') || null);
+          if (!a) return json(200, { connected: false });
+          try {
+            return json(200, { connected: true, ...(await hub.stats(a.key)) });
+          } catch (err) {
+            return json(200, { connected: false, error: err.message });
+          }
+        }
+        // 粘进输入框的文件先传上来：原样落盘，回一个路径，发送时把路径拼进消息。
+        if (req.method === 'POST' && action === 'attachment') {
+          if (!fs.existsSync(wsDir(id))) return json(404, { error: `没有这个 workspace: ${id}` });
+          const buf = await readBinary(req, MAX_BYTES);
+          if (!buf.length) return json(400, { error: '附件是空的' });
+          const dir = dirFor(root, id, url.searchParams.get('session'), url.searchParams.get('draft'));
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, storedName(url.searchParams.get('name') || 'file'));
+          fs.writeFileSync(file, buf);
+          return json(200, {
+            path: file,
+            name: safeName(url.searchParams.get('name') || 'file'),
+            size: buf.length,
+            image: isImage(file),
+            url: `/api/attachment?path=${encodeURIComponent(file)}`,
+          });
+        }
+        // 发送前又把附件去掉了：把刚传的那份也删掉，别留垃圾。
+        if (req.method === 'DELETE' && action === 'attachment') {
+          const file = insideStore(root, url.searchParams.get('path'));
+          const rel = file ? path.relative(path.join(root, 'attachments'), file) : '';
+          if (!file || !rel || rel.startsWith('..') || rel.split(path.sep)[0] !== id) {
+            return json(400, { error: '不是这个 workspace 的附件' });
+          }
+          return json(200, { deleted: removeFile(root, file) });
+        }
         if (req.method === 'POST' && action === 'prompt') {
           const body = await readJson(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
@@ -574,6 +732,25 @@ export async function serve({
           const key = body.key || agentKey(id, body.session);
           return json(200, await hub.abort(key));
         }
+        // 改名：先确认这条会话没连着 agent（两边同时写一个文件会打架）。
+        if (req.method === 'POST' && action === 'rename') {
+          const body = await readJson(req);
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), body.session);
+          // 同一个文件可能一边是 realpath、一边是符号链接的写法（macOS 的 /var → /private/var）。
+          const sameFile = (a) => {
+            if (!a) return false;
+            try {
+              return fold(fs.realpathSync.native(a)) === fold(real);
+            } catch {
+              return fold(a) === fold(real);
+            }
+          };
+          const busy = hub.listByWs(id).some((a) => sameFile(a.sessionFile));
+          if (busy) return json(409, { error: '这条会话正连着 agent，先断开再改名' });
+          const name = appendSessionName(real, body.name);
+          return json(200, { ok: true, name });
+        }
         if (req.method === 'DELETE' && action === 'session') {
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
@@ -582,13 +759,18 @@ export async function serve({
           const agent = hub.listByWs(id).find((a) => a.sessionFile && fold(a.sessionFile) === fold(real));
           if (agent) await hub.stop(agent.key);
           fs.unlinkSync(real);
+          // 附件是按会话存的，会话删了它们也就没人引用了
+          const key = path.basename(real, '.jsonl');
+          if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(key)) {
+            fs.rmSync(path.join(root, 'attachments', id, key), { recursive: true, force: true });
+          }
           return json(200, { deleted: true });
         }
       }
 
       return json(404, { error: 'not found' });
     } catch (err) {
-      return json(500, { error: err.message || String(err) });
+      return json(500, { error: err.message || String(err), code: err.code || null });
     }
   }
 
@@ -658,10 +840,36 @@ export async function serve({
   return { server, url, hub, port: actualPort, token, shutdown };
 }
 
+// 必须和 pi 的 getDefaultSessionDirPath 一模一样，否则整个会话列表都是空的。
+// pi 的写法：`--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`
+export function encodeSessionDir(cwd) {
+  return `--${String(cwd).replace(/^[/\\]/, '').replace(/[:\\/]/g, '-')}--`;
+}
+
 function textOf(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) return content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
   return '';
+}
+
+// 附件是原始字节，不套 JSON/base64：浏览器直接把 File 当 body 发上来最省事。
+function readBinary(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (d) => {
+      size += d.length;
+      if (size > limit) {
+        tooBig = true;
+        chunks.length = 0; // 超了就别再攒内存，剩下的读掉丢开
+        return;
+      }
+      chunks.push(d);
+    });
+    req.on('end', () => (tooBig ? reject(new Error(`文件太大（上限 ${Math.round(limit / 1024 / 1024)}MB）`)) : resolve(Buffer.concat(chunks))));
+    req.on('error', reject);
+  });
 }
 
 function readJson(req) {
