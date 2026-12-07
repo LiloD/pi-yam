@@ -27,6 +27,7 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   editing: null, // 正在改名的会话文件
   editDraft: '',
   // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
@@ -145,6 +146,7 @@ function init() {
   build();
   restoreSideWidth();
   wireResizer();
+  S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
@@ -687,10 +689,52 @@ function autoGrow(ta) {
   if (!ta) return;
   ta.style.height = 'auto';
   const border = ta.offsetHeight - ta.clientHeight;
-  const max = Math.max(160, Math.round(window.innerHeight * 0.45));
-  const want = ta.scrollHeight + border;
-  ta.style.height = `${Math.min(want, max)}px`;
-  ta.style.overflowY = want > max ? 'auto' : 'hidden';
+  const cap = Math.max(160, Math.round(window.innerHeight * 0.45));
+  // 拖出来的高度是"基准"：内容少了就用它，内容多了照样长
+  const want = Math.max(ta.scrollHeight + border, S.inputH || 0);
+  ta.style.height = `${Math.min(want, cap)}px`;
+  ta.style.overflowY = want > cap ? 'auto' : 'hidden';
+}
+
+// 输入框高度也可以拖，逻辑和侧栏那条一样；双击复位成"完全跟着内容"。
+function wireGrip(ta) {
+  const grip = document.getElementById('grip');
+  if (!grip) return;
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+
+  grip.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = ta.offsetHeight;
+    try {
+      grip.setPointerCapture(e.pointerId);
+    } catch {}
+    document.body.classList.add('row-dragging');
+    e.preventDefault();
+  });
+
+  grip.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const cap = Math.max(160, Math.round(window.innerHeight * 0.45));
+    S.inputH = Math.max(64, Math.min(cap, Math.round(startH + (startY - e.clientY))));
+    autoGrow(ta);
+  });
+
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('row-dragging');
+    localStorage.setItem('yam-input-h', String(S.inputH || 0));
+  };
+  grip.addEventListener('pointerup', stop);
+  grip.addEventListener('pointercancel', stop);
+  grip.addEventListener('dblclick', () => {
+    S.inputH = 0;
+    localStorage.removeItem('yam-input-h');
+    autoGrow(ta);
+  });
 }
 
 function renderWorkspaceShell(loading) {
@@ -723,6 +767,7 @@ function renderWorkspaceShell(loading) {
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <div class="timeline" id="timeline"></div>
     <div class="composer">
+      <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
       <textarea id="input" placeholder="${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）"></textarea>
       <div class="row">
         <span id="status"></span>
@@ -753,6 +798,7 @@ function renderWorkspaceShell(loading) {
     }
   });
   autoGrow(ta);
+  wireGrip(ta);
 
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
   S.rendered = { count: 0, last: '', lastChildren: null };

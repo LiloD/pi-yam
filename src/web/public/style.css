@@ -376,6 +376,34 @@ details.actions[open] .sum-row .mark::before {
   padding: 10px 18px 14px;
   background: var(--bg-2);
 }
+/* 输入框上沿的拖拽条：上下拖改高度，双击复位成"跟着内容走" */
+.composer .grip {
+  height: 10px;
+  margin: -8px 0 2px;
+  position: relative;
+  cursor: row-resize;
+}
+.composer .grip::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  transform: translateX(-50%);
+  width: 36px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--line);
+  transition: background 0.12s;
+}
+.composer .grip:hover::before,
+body.row-dragging .composer .grip::before {
+  background: var(--accent);
+}
+body.row-dragging {
+  cursor: row-resize;
+  user-select: none;
+}
+
 .composer textarea {
   width: 100%;
   min-height: 64px;
