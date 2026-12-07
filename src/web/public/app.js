@@ -351,10 +351,13 @@ function renderSidebar() {
     }<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
     ${ws
       .map((w) => {
-        const active = S.view.kind === 'ws' && S.view.id === w.id;
+        const onWs = S.view.kind === 'ws' && S.view.id === w.id;
+        // 只有点 workspace 本身（进会话清单）才高亮它；看某条会话时只高亮那条，
+        // 不然两行同时亮着，分不清现在选的是谁。
+        const active = onWs && !S.view.session;
         const expanded = S.expanded.has(w.id);
         const onlyAttached = S.attachedOnly.has(w.id);
-        const current = active ? S.view.session : null;
+        const current = onWs ? S.view.session : null;
         const all = w.sessions?.items || [];
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
