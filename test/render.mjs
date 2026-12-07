@@ -329,7 +329,7 @@ test('quote：按输入的顺序拼——字、引用、字，谁先谁后都照
   assert.equal(composeMessage([text('字'), quote(99)], store), '字');
 });
 
-test('sessionRows：一键展开只列连着的会话，当前这条要留下', () => {
+test('sessionRows：收起后只列连着的会话，当前这条要留下', () => {
   const items = [
     { file: 'a', attached: true },
     { file: 'b', attached: false },
@@ -338,7 +338,7 @@ test('sessionRows：一键展开只列连着的会话，当前这条要留下', 
   ];
   assert.deepEqual(sessionRows(items).map((s) => s.file), ['a', 'b', 'c', 'd']);
   assert.deepEqual(sessionRows(items, { onlyAttached: true }).map((s) => s.file), ['a', 'c']);
-  // 正在看的那条即使没连也要留着，否则一键展开时它会消失
+  // 正在看的那条即使没连也要留着，否则收起时它会消失
   assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'd' }).map((s) => s.file), ['a', 'c', 'd']);
   assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'b' }).map((s) => s.file), ['a', 'b', 'c']);
   assert.equal(sessionRows(items, { limit: 2 }).length, 2);

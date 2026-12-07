@@ -372,8 +372,8 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
   return out;
 }
 
-// 侧栏里每个 workspace 下面列哪些会话：一键展开时只列连着 agent 的，
-// 但当前正在看的那条要留下——否则它会在展开的瞬间凭空消失。
+// 侧栏里每个 workspace 下面列哪些会话：收起之后，有 agent 连着的
+// workspace 只列连着的那几条；当前正在看的那条要留下，否则它会凭空消失。
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
   const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
   return items.filter(keep).slice(0, limit);

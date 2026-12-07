@@ -1026,8 +1026,7 @@ body.row-dragging {
   font: inherit;
   outline: none;
 }
-.sess.more,
-.sess.none {
+.sess.more {
   cursor: default;
   opacity: 0.7;
 }

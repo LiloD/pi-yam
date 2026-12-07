@@ -41,8 +41,8 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
-  // 一键展开带出来的"只列连着 agent 的会话"标记（按 workspace 粒度）。
-  // 手动展开某个 workspace 会把它去掉，回到正常列全部会话。
+  // 收起之后留下的、只列连着 agent 的会话的 workspace。
+  // 正在跑的会话不该被折起来藏掉；手动打开某个 workspace 会去掉这个标记。
   attachedOnly: new Set(),
   expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
@@ -338,13 +338,14 @@ function renderSidebar() {
     for (const w of ws) S.expanded.add(w.id);
     S.expandedReady = true;
   }
-  const allExpanded = ws.length > 0 && ws.every((w) => S.expanded.has(w.id));
+  const allExpanded =
+    ws.length > 0 && ws.every((w) => S.expanded.has(w.id) && !S.attachedOnly.has(w.id));
 
   document.getElementById('ws-list').innerHTML = `
     <div class="side-title"><span>workspaces</span><span class="title-actions">${ws.length}${
       ws.length > 0
         ? `<button class="mini icon" id="btn-expand-all" title="${
-            allExpanded ? '收起全部' : '展开全部（只列连着 agent 的会话）'
+            allExpanded ? '收起全部（连着 agent 的会留着）' : '展开全部'
           }">${allExpanded ? '⇈' : '⇊'}</button>`
         : ''
     }<button class="mini" id="btn-new-ws" title="新建 workspace">+</button></span></div>
@@ -395,9 +396,6 @@ function renderSidebar() {
                     },
                   )
                   .join('') +
-                (onlyAttached && items.length === 0
-                  ? `<div class="sess none">${all.length === 0 ? '还没有会话' : '没有连着 agent 的会话'}</div>`
-                  : '') +
                 (more > 0 ? `<div class="sess more">还有 ${more} 个…</div>` : '')
               : ''
           }`;
@@ -422,14 +420,22 @@ function renderSidebar() {
   if (expandAll)
     expandAll.onclick = (e) => {
       e.stopPropagation();
-      // 一键展开时只列连着的会话：历史会话太多，全列出来反而看不见哪个在跑。
       if (allExpanded) {
-        S.expanded.clear();
-        S.attachedOnly.clear();
+        // 收起：有 agent 连着的 workspace 留着（只列连着的那几条会话），
+        // 其余整块折起来——正在跑的会话不该被藏掉。
+        for (const w of ws) {
+          if ((w.sessions?.items || []).some((s) => s.attached)) {
+            S.attachedOnly.add(w.id);
+          } else {
+            S.expanded.delete(w.id);
+            S.attachedOnly.delete(w.id);
+          }
+        }
       } else {
+        // 展开就是全部展开：不过滤，所有 workspace 的所有会话都列出来。
         for (const w of ws) {
           S.expanded.add(w.id);
-          S.attachedOnly.add(w.id);
+          S.attachedOnly.delete(w.id);
         }
       }
       renderSidebar();

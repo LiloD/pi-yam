@@ -235,7 +235,7 @@ export async function serve({
       return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
     });
     // 连着的会话可能在最近 12 条之外（用户接的是条老会话）：补进列表，
-    // 否则侧栏"只列连着的"会把正在跑的那条藏掉。
+    // 否则收起后"只列连着的"会把正在跑的那条藏掉。
     const known = new Set(items.map((s) => fold(s.file)));
     for (const a of agents) {
       if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
