@@ -7,6 +7,7 @@
 //   C role 的 YAML 改完立刻看到渲染结果，并能 reload 到同一个 workspace
 
 import { marked } from './vendor/marked.esm.js';
+import { esc, textOf, formatDuration, buildTurns, toolBody, clearToolBodies } from './render.js';
 
 const app = document.getElementById('app');
 
@@ -41,8 +42,6 @@ const S = {
 };
 
 // ---------- 基础 ----------
-
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 async function api(path, opts = {}) {
   const headers = { 'x-yam-token': S.token || '' };
@@ -112,12 +111,6 @@ function highlightAll(root) {
       window.hljs.highlightElement(el);
     } catch {}
   }
-}
-
-function textOf(content) {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content.filter((c) => c.type === 'text').map((c) => c.text).join('');
 }
 
 // ---------- 启动 ----------
@@ -460,7 +453,7 @@ async function selectWorkspace(id, session) {
   S.stats = null;
   S.draft = '';
   S.openDetails.clear();
-  TOOL_BODIES.clear();
+  clearToolBodies();
   S.expanded.add(id);
   S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
@@ -518,7 +511,7 @@ async function selectSession(file) {
   S.stats = null;
   S.draft = '';
   S.openDetails.clear();
-  TOOL_BODIES.clear();
+  clearToolBodies();
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
@@ -602,7 +595,7 @@ function newSession() {
   S.view.fresh = true;
   S.draft = '';
   S.openDetails.clear();
-  TOOL_BODIES.clear();
+  clearToolBodies();
   S.messages = [];
   S.live = null;
   S.streaming = false;
@@ -1103,7 +1096,7 @@ function paintTimeline() {
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   // agent 还在跑（含刚发出、还没收到 agent_start）时，最后一轮显示"正在运行中"。
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
-  const turns = buildTurns(S.messages, S.live, running);
+  const turns = buildTurns(S.messages, S.live, running, md);
 
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
@@ -1179,257 +1172,15 @@ function restoreOpen(root) {
 
 // 渲染结果按消息对象缓存。消息一旦落定就不再变，没理由每来一条新消息就把历史重算一遍。
 // key 用消息对象本身（WeakMap）：换会话时旧对象自然被回收，不会串味。
-const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
-const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> { html, children }
-const TOOL_BODIES = new Map(); // 工具折叠组的 data-k -> 消息（展开时才把正文转义进去）
-
-// 超过这个尺寸就不进缓存：一次 1MB 的工具输出，转义结果 + 整轮 HTML 会占好几倍内存，
-// 而重新算一遍也就几毫秒——这种情况下内存比 CPU 贵。
-const CACHE_MAX = 256 * 1024;
-
-function mdFor(m, index, text) {
-  let slot = MD_CACHE.get(m);
-  if (!slot) MD_CACHE.set(m, (slot = { blocks: [] }));
-  if (index < 0) {
-    if (slot.text === undefined) slot.text = md(text);
-    return slot.text;
-  }
-  if (slot.blocks[index] === undefined) slot.blocks[index] = md(text);
-  return slot.blocks[index];
-}
-
-// 只取开头一小段：大输出的第一行就够做标题了，没必要为了它复制整段文本。
-function previewOf(content, n = 200) {
-  if (typeof content === 'string') return content.slice(0, n);
-  if (!Array.isArray(content)) return '';
-  for (const c of content) if (c.type === 'text' && c.text) return c.text.slice(0, n);
-  return '';
-}
-
 // 第一次展开时才把正文转义进去。折叠着的东西默认是收起的，谁也没义务提前准备好。
 function fillToolBody(d) {
   if (!d || d.dataset.lazy !== '1') return;
   delete d.dataset.lazy;
-  const m = TOOL_BODIES.get(d.dataset.k);
+  const m = toolBody(d.dataset.k);
   if (!m) return;
   d.insertAdjacentHTML('beforeend', `<pre>${esc(textOf(m.content).trim())}</pre>`);
 }
 
-function buildTurns(messages, live, running = false) {
-  const all = live ? [...messages, live] : messages;
-  const ctx = toolContext(all);
-
-  // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
-  // 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 turnHtml，那一步有缓存。
-  const segs = [];
-  let userAt = 0;
-  let turn = null;
-  let seq = 0;
-  for (const m of all) {
-    // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
-    // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
-    if (!m || m.role === 'system' || m.role === 'custom') continue;
-    if (m.role === 'user') {
-      userAt = m.timestamp || Date.now();
-      turn = null;
-      segs.push({ kind: 'user', msg: m });
-      continue;
-    }
-    if (!turn) {
-      turn = { kind: 'turn', ti: seq++, start: userAt || m.timestamp || Date.now(), msgs: [], running: false };
-      segs.push(turn);
-    }
-    turn.msgs.push(m);
-  }
-
-  // 只有最后一轮可能还在跑：判据是整个 agent 的状态，不是"有没有 live 消息"。
-  for (let i = segs.length - 1; i >= 0; i--) {
-    if (segs[i].kind !== 'turn') continue;
-    segs[i].running = running;
-    break;
-  }
-
-  return segs.map((s) =>
-    s.kind === 'user'
-      ? { html: `<div class="msg user">${mdFor(s.msg, -1, textOf(s.msg.content))}</div>` }
-      : turnHtml(s, ctx, live),
-  );
-}
-
-// 一轮的 HTML。跑着的那一轮每次都变（有"用时 X 秒"和正在长的正文），不缓存；
-// 其余轮的 HTML 只跟它自己的消息有关，而消息落定后不再变，所以可以一直复用。
-function turnHtml(turn, ctx, live) {
-  const lastMsg = turn.msgs[turn.msgs.length - 1];
-  if (!turn.running) {
-    const hit = TURN_CACHE.get(lastMsg);
-    if (hit !== undefined) return hit;
-  }
-
-  const parts = [];
-  let end = 0;
-  for (const m of turn.msgs) {
-    const at = (m.timestamp || 0) + (m.durationMs || 0);
-    if (at > end) end = at;
-    if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti));
-    else parts.push(toolPart(m, ctx, turn.ti));
-  }
-
-  // children 是这一轮最外层的几个块（折叠组 / 正文），最后一轮就地更新时按块比对。
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
-  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
-  if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
-  return entry;
-}
-
-function toolPart(m, ctx, ti) {
-  // 工具开始的时间 ≈ 结果时间 - 执行耗时
-  const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
-  const call = ctx.calls.get(m.toolCallId);
-  const name = m.toolName || call?.name || 'tool';
-  const brief = call?.brief || '';
-  return {
-    kind: 'action',
-    sub: 'tool',
-    name,
-    brief,
-    label: brief ? `${name} ${brief}` : name,
-    at,
-    html: renderToolResult(m, ctx, ti),
-  };
-}
-
-// 一轮里的 action 收成一个 <details>：
-//   跑着 → 正在运行中，用时 X（不报具体在跑什么，展开自己看）
-//   跑完 → 已完成，用时 X
-function renderTurn(parts, turn = {}, ti = 0) {
-  const out = [];
-  let actions = [];
-  const flush = () => {
-    if (!actions.length) return;
-    out.push(
-      `<details class="actions" data-k="act:${ti}">${summaryHtml(turn)}<div class="actions-body">${actions
-        .map((a) => a.html)
-        .join('')}</div></details>`,
-    );
-    actions = [];
-  };
-  for (const p of parts) {
-    if (p.kind === 'action') actions.push(p);
-    else {
-      flush();
-      out.push(p.html);
-    }
-  }
-  flush();
-  return out;
-}
-
-function summaryHtml(turn) {
-  const start = turn.start || 0;
-  const mark = '<span class="mark"></span>';
-
-  if (turn.running) {
-    // 只报总时长。具体在跑什么命令，展开就能看到——写在标题上只会一秒一变地闪。
-    const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
-    return `<summary id="live-summary" data-start="${start}">
-      <span class="sum-row">${mark}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
-    </summary>`;
-  }
-
-  const end = turn.end || start;
-  const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
-  return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
-}
-
-function formatDuration(sec) {
-  if (!sec) return '0 秒';
-  if (sec < 60) return `${sec} 秒`;
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return s ? `${m} 分 ${s} 秒` : `${m} 分`;
-}
-
-// toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
-// 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
-function toolContext(messages) {
-  const calls = new Map();
-  const answered = new Set();
-  for (const m of messages) {
-    if (m.role === 'assistant' && Array.isArray(m.content)) {
-      for (const b of m.content) {
-        if (b.type !== 'toolCall' || !b.id) continue;
-        const arg = b.arguments ?? b.input ?? {};
-        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
-        calls.set(b.id, { name: b.name || 'tool', brief: String(brief).slice(0, 160) });
-      }
-    }
-    if (m.role === 'toolResult' && m.toolCallId) answered.add(m.toolCallId);
-  }
-  return { calls, answered };
-}
-
-function renderToolResult(m, ctx, ti = 0) {
-  const call = ctx.calls.get(m.toolCallId);
-  const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
-  const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
-  TOOL_BODIES.set(key, m);
-  // 正文不在这里生成：折叠组默认收起，等用户真的展开再塞进去（大输出能省一大截）。
-  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1">
-    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
-  </details>`;
-}
-
-// 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
-// live=true 时给每个块打上 id，流式增量只重画"正在长"的那一个。
-function assistantParts(m, ctx, live = false, ti = 0) {
-  const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
-  const out = [];
-  blocks.forEach((b, i) => {
-    const id = live ? ` id="live-b-${i}"` : '';
-    if (b.type === 'text') {
-      if (!b.text || !b.text.trim()) return;
-      // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
-      const html = live ? md(b.text) : mdFor(m, i, b.text);
-      // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
-      // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
-      // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
-      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>` });
-      return;
-    }
-    if (b.type === 'thinking') {
-      const t = b.thinking ?? b.text ?? '';
-      if (!t.trim()) return;
-      out.push({
-        kind: 'action',
-        sub: 'think',
-        label: '思考',
-        at: m.timestamp || Date.now(),
-        // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
-        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
-      });
-      return;
-    }
-    if (b.type === 'toolCall') {
-      // 有结果的那种已经在结果行里显示了，别重复一行。
-      if (b.id && ctx.answered.has(b.id)) return;
-      const arg = b.arguments ?? b.input ?? {};
-      const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
-      const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
-      out.push({
-        kind: 'action',
-        sub: 'tool',
-        name: b.name || 'tool',
-        brief: String(brief).slice(0, 120),
-        label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
-        at: m.timestamp || Date.now(),
-        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
-      });
-    }
-  });
-  return out;
-}
-
-// 最近一条 assistant 回复的用量：tps 和缓存命中率都从它算。
 function lastUsage() {
   for (let i = S.messages.length - 1; i >= 0; i--) {
     const m = S.messages[i];

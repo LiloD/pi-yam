@@ -1,0 +1,156 @@
+// 消息渲染的单元测试。纯字符串计算，不碰 DOM，不用浏览器。
+//
+// 这里守的关键约定：buildTurns 返回的每个 child 必须是**一个**顶层元素。
+// 最后一轮就地更新是按 child 下标去换 DOM 的，一旦某个 child 的 HTML 展开成
+// 多个节点（比如正文没包 .md），"删掉多余节点"那一步就会吃掉后半截——
+// 之前回复只剩第一段就是这个原因。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { buildTurns, formatDuration, esc, textOf, toolBody } from '../src/web/public/render.js';
+
+// 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
+const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
+
+function topLevelCount(html) {
+  let depth = 0;
+  let count = 0;
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+    const gt = html.indexOf('>', lt);
+    if (gt < 0) break;
+    const tag = html.slice(lt, gt + 1);
+    if (!tag.startsWith('<!') && !tag.startsWith('<?')) {
+      const name = (/^<\/?([a-zA-Z][\w-]*)/.exec(tag) || [])[1]?.toLowerCase();
+      const closing = tag.startsWith('</');
+      const selfClosing = tag.endsWith('/>') || (name && VOID.has(name));
+      if (closing) depth--;
+      else {
+        if (depth === 0) count++;
+        if (!selfClosing) depth++;
+      }
+    }
+    i = gt + 1;
+  }
+  return count;
+}
+
+// 假的 markdown：一段文字渲染成多个 <p>，专门用来暴露"一个 child 展开成多个节点"
+const md = (text) => String(text).split('\n\n').map((p) => `<p>${p}</p>`).join('');
+
+const userMsg = (text, timestamp = 1) => ({ role: 'user', content: [{ type: 'text', text }], timestamp });
+const assistantMsg = (content, extra = {}) => ({ role: 'assistant', content, timestamp: 2, durationMs: 10, ...extra });
+const toolResult = (toolCallId, text, timestamp = 3) => ({
+  role: 'toolResult',
+  toolCallId,
+  toolName: 'bash',
+  content: [{ type: 'text', text }],
+  timestamp,
+  durationMs: 5,
+});
+
+test('render：每个 child 都是单个顶层元素（就地更新按块比对的前提）', () => {
+  const msgs = [
+    userMsg('看一下这个 issue'),
+    assistantMsg([
+      { type: 'thinking', thinking: '先看日志' },
+      { type: 'text', text: '第一段\n\n第二段\n\n第三段' },
+      { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'kubectl get pods' } },
+    ]),
+    toolResult('c1', 'pod ok'),
+    assistantMsg([{ type: 'text', text: '结论\n\n补充' }], { timestamp: 4, durationMs: 5 }),
+  ];
+
+  const turns = buildTurns(msgs, null, false, md);
+  const withChildren = turns.filter((t) => t.children);
+  assert.equal(withChildren.length, 1, '应该只有一轮 assistant');
+
+  const { children } = withChildren[0];
+  assert.ok(children.length >= 3, `一轮至少有 正文 + 折叠组 + 正文，实际 ${children.length}`);
+  for (const child of children) {
+    assert.equal(topLevelCount(child), 1, `一个 child 只能有一个顶层元素：${child.slice(0, 100)}`);
+  }
+  // 正文必须包 .md：裸 markdown 会展开成 <p><h2><ol>… 多个节点
+  assert.ok(children.some((c) => c.startsWith('<div class="md">')), '正文应该包在 .md 里');
+});
+
+test('render：system / custom 消息不进对话', () => {
+  const msgs = [
+    { role: 'system', content: '系统提示', timestamp: 0 },
+    { role: 'custom', content: 'ADHD MODE ACTIVE', timestamp: 0 },
+    userMsg('你好', 1),
+    { role: 'custom', content: 'watch-only mode', timestamp: 1 },
+    assistantMsg([{ type: 'text', text: '收到' }]),
+  ];
+  const html = buildTurns(msgs, null, false, md).map((t) => t.html).join('');
+  assert.ok(!html.includes('ADHD'), 'custom 消息不该出现在对话里');
+  assert.ok(!html.includes('系统提示'));
+  assert.equal(buildTurns(msgs, null, false, md).length, 2, '一个用户气泡 + 一轮回复');
+});
+
+test('render：一轮里的工具调用收进折叠组，出结果后不重复一行', () => {
+  const msgs = [
+    userMsg('跑一下'),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }]),
+    toolResult('c1', 'a.txt'),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const actions = turn.children.find((c) => c.includes('class="actions"'));
+  assert.ok(actions, '应该有折叠组');
+  assert.equal((actions.match(/class="tool/g) || []).length, 1, '同一个调用只出现一次');
+});
+
+test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
+  // 用时是按消息时间戳算的，用真实时间轴，别拿 1970 年当起点
+  const t0 = Date.now();
+  const msgs = [
+    userMsg('跑一下', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 500, durationMs: 200 }),
+  ];
+  const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.ok(!running.includes('已完成'));
+
+  const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
+  assert.match(done, /已完成，用时 [^<]+/);
+});
+
+test('render：工具正文懒渲染，HTML 里没有它、但能按 key 取回', () => {
+  const msgs = [
+    userMsg('跑一下'),
+    assistantMsg([{ type: 'toolCall', id: 'c9', name: 'bash', arguments: { command: 'ls' } }]),
+    toolResult('c9', '第一行输出\n第二行输出'),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  assert.ok(!turn.html.includes('第二行输出'), '收起的折叠组不该带正文');
+  assert.ok(turn.html.includes('data-lazy="1"'));
+  const body = toolBody('tc:c9');
+  assert.equal(body?.content?.[0]?.text, '第一行输出\n第二行输出', '展开时要能拿回原文');
+});
+
+test('render：同一批消息重复渲染结果一致（缓存不串）', () => {
+  const msgs = [userMsg('问题'), assistantMsg([{ type: 'text', text: '答案' }])];
+  const a = buildTurns(msgs, null, false, md).map((t) => t.html);
+  const b = buildTurns(msgs, null, false, md).map((t) => t.html);
+  assert.deepEqual(a, b);
+});
+
+test('render：流式中的 live 消息也算进当前轮，且带 live-b-N 锚点', () => {
+  const msgs = [userMsg('问题'), assistantMsg([{ type: 'text', text: '已完成的' }])];
+  const live = { role: 'assistant', content: [{ type: 'text', text: '正在写的' }], timestamp: 5 };
+  const turn = buildTurns(msgs, live, true, md).find((t) => t.children);
+  assert.ok(turn.html.includes('正在写的'));
+  assert.ok(turn.html.includes('id="live-b-0"'));
+});
+
+test('render：esc / textOf / formatDuration 的边角', () => {
+  assert.equal(esc('<a&b>"'), '&lt;a&amp;b&gt;&quot;');
+  assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'thinking', thinking: 'x' }, { type: 'text', text: 'b' }]), 'ab');
+  assert.equal(textOf('raw'), 'raw');
+  assert.equal(formatDuration(0), '0 秒');
+  assert.equal(formatDuration(59), '59 秒');
+  assert.equal(formatDuration(60), '1 分');
+  assert.equal(formatDuration(61), '1 分 1 秒');
+});
