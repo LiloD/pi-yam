@@ -541,6 +541,7 @@ body.row-dragging {
 /* 编辑器：contenteditable 的 div。用 pre-wrap 让换行原样保留，
    读回来（readEditor）和摆回去（renderEditor）才是同一个东西。 */
 .composer .editor {
+  position: relative;
   min-height: 64px;
   padding: 10px 12px;
   font: inherit;
@@ -551,9 +552,15 @@ body.row-dragging {
   outline: none;
   overflow-y: hidden;
 }
-/* 占位提示：只有空着时才出现 */
+/* 占位提示：只有空着时才出现。
+   必须绝对定位盖在上面——留在文字流里的话，光标就被顶到提示文字后面去了，
+   看着像"输入横线跑到提示语末尾"。 */
 .composer .editor.is-blank::before {
   content: attr(data-placeholder);
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 10px;
   color: var(--dim);
   pointer-events: none;
 }
