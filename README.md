@@ -99,6 +99,9 @@ prompt: |
 init: |
   读一遍 resources，回答：入口在哪、怎么跑测试、哪里有坑。
 
+append: |
+  回答用中文；改完跑 scripts/check.sh。
+
 resources:
   - root: ~/repos/projA
     worktree: true
@@ -123,6 +126,8 @@ resources:
 | `routing` | `<场景>` → 相对 `root` 的路径，可以写块状数组 |
 | `base` | 建 worktree 的起点，默认 `HEAD` |
 
+`append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在生成结果的最末尾——通用要求之后，不加句号、不进列表。
+
 两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt` 也能省，省略时生成「你是 X 的开发者。」
 
 ## 渲染出来的 AGENTS.md
@@ -141,6 +146,7 @@ resources:
 - 只写「项目根目录在哪」，不写 worktree / 分支——那些是实现细节，模型用不上。
 - 只读资源在路径后补一句「（只读，不要修改）」。
 - 通用要求（先读资源里的 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不进列表。
+- `append` 的内容写在通用要求之后，是整份文件的最后一段。
 
 ## workspace 与会话
 

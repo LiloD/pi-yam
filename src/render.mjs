@@ -7,12 +7,15 @@ import fs from 'node:fs';
 const RULES =
   '动手前先读资源目录里的 `AGENTS.md`（若有）和 `README`；改之前确认 `git status` 没有未提交改动。';
 
-export function renderAgentsMd({ role, instance, prompt, resources }) {
+export function renderAgentsMd({ role, instance, prompt, resources, append }) {
   const out = [`<!-- yam · role: ${role} · instance: ${instance} -->`, ''];
 
   out.push(prompt || defaultPrompt(resources), '');
   for (const r of resources) out.push(...renderResource(r));
   out.push(RULES, '');
+  // append 原样贴在最末尾：role 作者补自己的话的出口，不参与排版
+  // （不加句号、不进列表），放在通用要求之后——它是模型最后读到的东西。
+  if (append) out.push(...append.split('\n'), '');
 
   return out.join('\n');
 }

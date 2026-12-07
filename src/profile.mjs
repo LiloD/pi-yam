@@ -30,7 +30,7 @@ export function normalizeProfile(raw, file) {
   const seen = new Set();
   const resources = raw.resources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  return { id, prompt: str(raw.prompt), init: str(raw.init), resources, file };
+  return { id, prompt: str(raw.prompt), init: str(raw.init), append: str(raw.append), resources, file };
 }
 
 function normalizeResource(r, i, file, seen) {

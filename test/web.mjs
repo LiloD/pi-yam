@@ -268,11 +268,12 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const roleYaml = fs.readFileSync(roleFile, 'utf8');
   const agentsFile = path.join(wsDir, 'AGENTS.md');
   const agentsBefore = fs.readFileSync(agentsFile, 'utf8');
-  const editedYaml = roleYaml.replace('测试用。', '改过的提示。');
+  const editedYaml = roleYaml.replace('测试用。', '改过的提示。') + 'append: |\n  只在本地跑测试。\n';
   const preview = await (await post('/api/roles/preview', { yaml: editedYaml, name: 'dev' })).json();
   assert.equal(preview.ok, true);
   assert.ok(preview.md.includes('### repo'));
   assert.ok(preview.md.includes('改过的提示'), '预览该用编辑器里的内容');
+  assert.ok(preview.md.trimEnd().endsWith('只在本地跑测试。'), '预览该带上 append');
   assert.equal(fs.readFileSync(roleFile, 'utf8'), roleYaml, '预览不该改 profile.yaml');
   assert.equal(fs.readFileSync(agentsFile, 'utf8'), agentsBefore, '预览不该重写 workspace 里的 AGENTS.md');
 

@@ -278,6 +278,44 @@ test('routing 里的反斜杠统一成 /', () => {
   }
 });
 
+test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-append-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'with', [
+      'resources:',
+      '  - id: r',
+      `    root: ${root}`,
+      '    when: 任何时候',
+      'append: |',
+      '  所有回答用中文。',
+      '',
+      '  ```sh',
+      '  npm test',
+      '  ```',
+    ]);
+    const md = fs.readFileSync(path.join(init({ home, role: 'with' }).workspace, 'AGENTS.md'), 'utf8');
+    assert.ok(md.endsWith('```\n'), 'append 应原样收尾');
+    assert.match(md, /动手前先读资源目录[\s\S]*\n\n所有回答用中文。\n\n```sh\nnpm test\n```/);
+    assert.doesNotMatch(md, /\n{3,}/, '块之间只留一个空行');
+
+    // 只有空格 / 空串：和没写一样，不留尾巴
+    writeRole(home, 'blank', [
+      'resources:',
+      '  - id: r',
+      `    root: ${root}`,
+      '    when: 任何时候',
+      'append: "   "',
+    ]);
+    assert.equal(loadProfile(path.join(home, 'roles', 'blank', 'profile.yaml')).append, undefined);
+    const md2 = fs.readFileSync(path.join(init({ home, role: 'blank' }).workspace, 'AGENTS.md'), 'utf8');
+    assert.ok(md2.endsWith('没有未提交改动。\n'), '没写 append 就还是通用要求收尾');
+    assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('id 可省略：role 用目录名，resource 用路径最后一截', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-noid-'));
   try {

@@ -534,7 +534,13 @@ export async function serve({
               r.resolved = r.root;
               r.isWorktree = false;
             }
-            const md = renderAgentsMd({ role: profile.id, instance: body.instance || '<id>', prompt: profile.prompt, resources: profile.resources });
+            const md = renderAgentsMd({
+              role: profile.id,
+              instance: body.instance || '<id>',
+              prompt: profile.prompt,
+              append: profile.append,
+              resources: profile.resources,
+            });
             return json(200, { ok: true, md });
           } catch (err) {
             return json(200, { ok: false, error: err.message });

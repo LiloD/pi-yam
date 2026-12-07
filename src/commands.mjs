@@ -289,6 +289,7 @@ function writeAgents(profile, instance, wsDir) {
     role: profile.id,
     instance,
     prompt: profile.prompt,
+    append: profile.append,
     resources: profile.resources,
   });
   fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), md, 'utf8');
