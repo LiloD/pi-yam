@@ -18,7 +18,7 @@ const S = {
   messages: [],
   live: null,
   liveBlock: null,
-  rendered: { count: 0, last: '' },
+  rendered: { count: 0, last: '', lastChildren: null },
   streaming: false,
   cost: 0,
   banner: null,
@@ -131,8 +131,12 @@ function init() {
     (e) => {
       const d = e.target;
       if (!(d instanceof HTMLDetailsElement) || !d.dataset.k) return;
-      if (d.open) S.openDetails.add(d.dataset.k);
-      else S.openDetails.delete(d.dataset.k);
+      if (d.open) {
+        S.openDetails.add(d.dataset.k);
+        fillToolBody(d); // 展开的这一刻才把正文转义进来
+      } else {
+        S.openDetails.delete(d.dataset.k);
+      }
     },
     true,
   );
@@ -356,6 +360,7 @@ async function selectWorkspace(id, session) {
   S.banner = null;
   S.agentKey = null;
   S.openDetails.clear();
+  TOOL_BODIES.clear();
   S.expanded.add(id);
   S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
@@ -409,6 +414,7 @@ async function selectSession(file) {
   S.streaming = false;
   S.banner = null;
   S.openDetails.clear();
+  TOOL_BODIES.clear();
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
@@ -487,6 +493,7 @@ function newSession() {
   S.view.session = null;
   S.view.fresh = true;
   S.openDetails.clear();
+  TOOL_BODIES.clear();
   S.messages = [];
   S.live = null;
   S.streaming = false;
@@ -622,7 +629,7 @@ function renderWorkspaceShell(loading) {
   autoGrow(ta);
 
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
-  S.rendered = { count: 0, last: '' };
+  S.rendered = { count: 0, last: '', lastChildren: null };
   paintTimeline();
   paintStatus();
   paintHead();
@@ -873,7 +880,7 @@ function paintTimeline() {
 
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
-    S.rendered = { count: 0, last: '' };
+    S.rendered = { count: 0, last: '', lastChildren: null };
     return;
   }
 
@@ -881,51 +888,73 @@ function paintTimeline() {
   // 否则它会一直挂在整个对话的最上面。
   if (box.firstElementChild?.classList.contains('empty')) {
     box.innerHTML = '';
-    S.rendered = { count: 0, last: '' };
+    S.rendered = { count: 0, last: '', lastChildren: null };
   }
 
-  // 历史轮次不会变（消息只追加），所以只补新的、只换最后一轮。
-  // 整块重建会把滚动位置、展开状态和代码高亮全部推倒重来——那正是"闪"的来源。
+  // 历史轮次不会变（消息只追加），所以只补新的。最后一轮还在变，单独处理。
   const fresh = [];
   if (turns.length < S.rendered.count) {
     box.innerHTML = '';
-    S.rendered = { count: 0, last: '' };
+    S.rendered = { count: 0, last: '', lastChildren: null };
   }
   for (let i = S.rendered.count; i < turns.length - 1; i++) {
-    box.insertAdjacentHTML('beforeend', turns[i]);
+    box.insertAdjacentHTML('beforeend', turns[i].html);
     fresh.push(box.lastElementChild);
   }
 
   const last = turns[turns.length - 1];
-  if (S.rendered.last !== last || S.rendered.count !== turns.length) {
-    const node = S.rendered.count === turns.length ? box.lastElementChild : null;
-    if (node) node.outerHTML = last;
-    else box.insertAdjacentHTML('beforeend', last);
-    fresh.push(box.lastElementChild);
+  const sameNode = S.rendered.count === turns.length ? box.lastElementChild : null;
+  if (S.rendered.last !== last.html || S.rendered.count !== turns.length) {
+    if (sameNode && last.children && S.rendered.lastChildren) {
+      // 最后一轮就地更新：只换真正变了的那几块。正文块没变就不动它，
+      // 高亮、用户选中的文字、折叠状态都留得住。
+      fresh.push(...patchTurn(sameNode, last.children, S.rendered.lastChildren));
+    } else if (sameNode) {
+      sameNode.outerHTML = last.html;
+      fresh.push(box.lastElementChild);
+    } else {
+      box.insertAdjacentHTML('beforeend', last.html);
+      fresh.push(box.lastElementChild);
+    }
   }
-  S.rendered = { count: turns.length, last };
+  S.rendered = { count: turns.length, last: last.html, lastChildren: last.children || null };
 
-  // 只高亮这次新加/替换的节点，历史里的代码块保持原样
+  // 只高亮这次新加/替换的节点，没动的子块保持原样
   for (const node of fresh) highlightAll(node);
   // 折叠是用户的状态：这一轮还在跑时整块会被重建，重建后按 data-k 还原展开的组。
   restoreOpen(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
+// 用一个轮次里最外层的块做比对：上一帧没变的块原样留着，只替换变了的那几块。
+// 返回被替换/新增的节点，调用方只对它们重新做代码高亮。
+function patchTurn(node, children, prev) {
+  const changed = [];
+  for (let i = 0; i < children.length; i++) {
+    if (node.children[i] && prev[i] === children[i]) continue;
+    if (node.children[i]) node.children[i].outerHTML = children[i];
+    else node.insertAdjacentHTML('beforeend', children[i]);
+    if (node.children[i]) changed.push(node.children[i]);
+  }
+  while (node.children.length > children.length) node.lastElementChild.remove();
+  return changed;
+}
+
 // 每个 <details> 都带一个稳定的 data-k（一轮一个 key，里面的工具/思考各自一个），
-// 重画后照着这个 key 把用户展开过的重新展开。
+// 重画后照着这个 key 把用户展开过的重新展开；懒渲染的正文这时候才补上。
 function restoreOpen(root) {
   for (const d of root.querySelectorAll('details[data-k]')) {
     const want = d.dataset.k ? S.openDetails.has(d.dataset.k) : false;
     if (d.open !== want) d.open = want;
+    if (d.open) fillToolBody(d);
   }
 }
 
 // 渲染结果按消息对象缓存。消息一旦落定就不再变，没理由每来一条新消息就把历史重算一遍。
 // key 用消息对象本身（WeakMap）：换会话时旧对象自然被回收，不会串味。
 const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
-const ESC_CACHE = new WeakMap(); // 消息 -> 工具输出转义后的文本
-const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> 这一轮渲染好的 HTML
+const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> { html, children }
+const TOOL_BODIES = new Map(); // 工具折叠组的 data-k -> 消息（展开时才把正文转义进去）
 
 // 超过这个尺寸就不进缓存：一次 1MB 的工具输出，转义结果 + 整轮 HTML 会占好几倍内存，
 // 而重新算一遍也就几毫秒——这种情况下内存比 CPU 贵。
@@ -942,11 +971,21 @@ function mdFor(m, index, text) {
   return slot.blocks[index];
 }
 
-function escFor(m, text) {
-  if (text.length > CACHE_MAX) return esc(text);
-  let out = ESC_CACHE.get(m);
-  if (out === undefined) ESC_CACHE.set(m, (out = esc(text)));
-  return out;
+// 只取开头一小段：大输出的第一行就够做标题了，没必要为了它复制整段文本。
+function previewOf(content, n = 200) {
+  if (typeof content === 'string') return content.slice(0, n);
+  if (!Array.isArray(content)) return '';
+  for (const c of content) if (c.type === 'text' && c.text) return c.text.slice(0, n);
+  return '';
+}
+
+// 第一次展开时才把正文转义进去。折叠着的东西默认是收起的，谁也没义务提前准备好。
+function fillToolBody(d) {
+  if (!d || d.dataset.lazy !== '1') return;
+  delete d.dataset.lazy;
+  const m = TOOL_BODIES.get(d.dataset.k);
+  if (!m) return;
+  d.insertAdjacentHTML('beforeend', `<pre>${esc(textOf(m.content).trim())}</pre>`);
 }
 
 function buildTurns(messages, live, running = false) {
@@ -984,7 +1023,9 @@ function buildTurns(messages, live, running = false) {
   }
 
   return segs.map((s) =>
-    s.kind === 'user' ? `<div class="msg user">${mdFor(s.msg, -1, textOf(s.msg.content))}</div>` : turnHtml(s, ctx, live),
+    s.kind === 'user'
+      ? { html: `<div class="msg user">${mdFor(s.msg, -1, textOf(s.msg.content))}</div>` }
+      : turnHtml(s, ctx, live),
   );
 }
 
@@ -1006,9 +1047,11 @@ function turnHtml(turn, ctx, live) {
     else parts.push(toolPart(m, ctx, turn.ti));
   }
 
-  const html = `<div class="msg assistant turn">${renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti)}</div>`;
-  if (!turn.running && html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, html);
-  return html;
+  // children 是这一轮最外层的几个块（折叠组 / 正文），最后一轮就地更新时按块比对。
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
+  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
+  if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
+  return entry;
 }
 
 function toolPart(m, ctx, ti) {
@@ -1051,7 +1094,7 @@ function renderTurn(parts, turn = {}, ti = 0) {
     }
   }
   flush();
-  return out.join('');
+  return out;
 }
 
 function summaryHtml(turn) {
@@ -1099,13 +1142,13 @@ function toolContext(messages) {
 }
 
 function renderToolResult(m, ctx, ti = 0) {
-  const text = textOf(m.content).trim();
   const call = ctx.calls.get(m.toolCallId);
-  const label = call?.brief || text.split('\n')[0]?.slice(0, 120) || '';
+  const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
   const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
-  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}">
+  TOOL_BODIES.set(key, m);
+  // 正文不在这里生成：折叠组默认收起，等用户真的展开再塞进去（大输出能省一大截）。
+  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1">
     <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
-    <pre>${escFor(m, text)}</pre>
   </details>`;
 }
 
