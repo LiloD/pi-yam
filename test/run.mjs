@@ -316,6 +316,30 @@ test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
   }
 });
 
+test('resources 可省略：只有 prompt / append 也能 init', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-bare-'));
+  try {
+    const home = path.join(root, '.yam');
+
+    writeRole(home, 'bare', ['prompt: 帮忙整理笔记。']);
+    assert.deepEqual(loadProfile(path.join(home, 'roles', 'bare', 'profile.yaml')).resources, []);
+
+    const md = fs.readFileSync(path.join(init({ home, role: 'bare' }).workspace, 'AGENTS.md'), 'utf8');
+    assert.match(md, /帮忙整理笔记。/);
+    assert.doesNotMatch(md, /^### /m, '没有资源就不该有资源小节');
+    assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
+    assert.ok(md.endsWith('帮忙整理笔记。\n'));
+
+    // 连 prompt 都没有：用 role 名兜一句，append 仍然是最后一段
+    writeRole(home, 'bare2', ['resources: []', 'append: 收尾。']);
+    const md2 = fs.readFileSync(path.join(init({ home, role: 'bare2' }).workspace, 'AGENTS.md'), 'utf8');
+    assert.match(md2, /你是 bare2 的开发者。/);
+    assert.ok(md2.trimEnd().endsWith('收尾。'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('id 可省略：role 用目录名，resource 用路径最后一截', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-noid-'));
   try {

@@ -10,9 +10,10 @@ const RULES =
 export function renderAgentsMd({ role, instance, prompt, resources, append }) {
   const out = [`<!-- yam · role: ${role} · instance: ${instance} -->`, ''];
 
-  out.push(prompt || defaultPrompt(resources), '');
+  out.push(prompt || defaultPrompt(role, resources), '');
   for (const r of resources) out.push(...renderResource(r));
-  out.push(RULES, '');
+  // 通用要求里那句"读资源目录里的 AGENTS.md"在没有资源时无从谈起，就不写。
+  if (resources.length > 0) out.push(RULES, '');
   // append 原样贴在最末尾：role 作者补自己的话的出口，不参与排版
   // （不加句号、不进列表），放在通用要求之后——它是模型最后读到的东西。
   if (append) out.push(...append.split('\n'), '');
@@ -21,8 +22,10 @@ export function renderAgentsMd({ role, instance, prompt, resources, append }) {
 }
 
 // profile 里没写 prompt 时的通用身份，省得每次都要写一句。
-function defaultPrompt(resources) {
+function defaultPrompt(role, resources) {
   const names = resources.map((r) => r.id);
+  // 没资源时拿 role 名兜一句：至少让模型知道自己是谁。
+  if (names.length === 0) return `你是 ${role} 的开发者。`;
   if (names.length === 1) return `你是 ${names[0]} 的开发者。`;
   return `你是这些资源的开发者：${names.join('、')}。动手前先确认这次改动属于哪一个。`;
 }

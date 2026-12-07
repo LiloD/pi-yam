@@ -128,7 +128,9 @@ resources:
 
 `append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在生成结果的最末尾——通用要求之后，不加句号、不进列表。
 
-两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt` 也能省，省略时生成「你是 X 的开发者。」
+两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`init`、`append` 都能省。
+
+`resources` 也能省（或写 `resources: []`）：这时就是一个只有身份和 `append` 的 role，不建 worktree，也不写资源相关的那句通用要求。`prompt` 也省的话，身份用 role 名兜底：「你是 `<role>` 的开发者。」
 
 ## 渲染出来的 AGENTS.md
 
@@ -146,7 +148,7 @@ resources:
 - 只写「项目根目录在哪」，不写 worktree / 分支——那些是实现细节，模型用不上。
 - 只读资源在路径后补一句「（只读，不要修改）」。
 - 通用要求（先读资源里的 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不进列表。
-- `append` 的内容写在通用要求之后，是整份文件的最后一段。
+- `append` 的内容写在通用要求之后，是整份文件的最后一段；没有资源时没有那句通用要求，它直接跟在身份后面。
 
 ## workspace 与会话
 
