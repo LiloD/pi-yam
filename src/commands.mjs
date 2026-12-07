@@ -150,6 +150,12 @@ export function remove({ home, instance }) {
     removeWorktree(r.root, r.resolved);
   }
   fs.rmSync(wsDir, { recursive: true, force: true });
+  // 粘进输入框的图片/文件也存在 home 下（attachments/<id>/…），workspace 没了就没人引用了。
+  // 放在最后收：上面 worktree 那步可能抛错，那时候还不该动附件。
+  // 名字先按和 web 一样的规则过一遍，别让 `..` 把删除带到 attachments 外面去。
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(instance) && !instance.includes('..')) {
+    fs.rmSync(path.join(paths(home).attachments, instance), { recursive: true, force: true });
+  }
   return { instance, workspace: wsDir };
 }
 

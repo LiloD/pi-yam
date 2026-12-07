@@ -152,8 +152,7 @@ body.dragging {
   margin-left: 0;
 }
 
-/* 所有"活着"的绿点共用一套呼吸：连着 agent 的会话、正在跑的动作组、页头状态。
-   只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
+/* 空闲的绿点呼吸一下。只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
 @keyframes live-breathe {
   0%,
   100% {
@@ -177,46 +176,43 @@ body.dragging {
   box-shadow: 0 0 6px var(--ok);
   animation: live-breathe 1.4s ease-in-out infinite;
 }
-/* 连着 agent 并且正在干活：呼吸之外再扩散一圈，系统关了动效也还看得出来 */
-.dot.busy {
-  background: var(--ok);
-  box-shadow: 0 0 6px var(--ok);
-  position: relative;
-  animation: live-breathe 1.4s ease-in-out infinite;
+/* 连着 agent 并且正在干活：不呼吸了，换成一个真的在转的小环。
+   环分两截颜色（暗的一整圈 + 亮的一段），转起来才看得出在转。
+   .running 就一个类：侧栏的会话、会话清单、动作组标题前那颗点都用它。 */
+.dot.running {
+  /* 环比实心点看着小一圈，大一号才看得出在转 */
+  width: 9px;
+  height: 9px;
+  background: none;
+  box-shadow: none;
+  /* 底圈用同一个绿的 25% 透明：太暗了和背景分不开，太重了会盖住那段亮弧 */
+  border: 1.5px solid rgba(108, 195, 138, 0.25);
+  border-top-color: var(--ok);
+  border-right-color: var(--ok);
+  animation: live-spin 0.9s linear infinite;
 }
-.dot.busy::after {
-  content: '';
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 1px solid var(--ok);
-  animation: dot-ring 1.2s ease-out infinite;
+@keyframes live-spin {
+  to {
+    transform: rotate(1turn);
+  }
 }
-@keyframes dot-ring {
-  0% {
-    opacity: 0.9;
-    transform: scale(0.7);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.7);
-  }
+/* 侧栏 / 页头 chip 里的点本来是 6px，在跑的那颗得再大一号，否则转了个看不出来 */
+.sess .dot.running,
+.chip .dot.running {
+  width: 8px;
+  height: 8px;
+  margin-top: 4px;
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot.busy::after {
-    animation: none;
-    opacity: 0.55;
-    transform: scale(1.1);
-  }
-  /* 系统里关了动效：点还在，只是不呼吸 */
-  .dot.on,
-  .dot.busy {
+  /* 系统里关了动效。呼吸是纯装饰，停掉；但转圈是“在干活”的唯一信号 ——
+     停掉就只剩一个和空闲分不开的空心环，所以留着，只把它放慢、放柔。
+     （Windows 的“动画效果”关着时，这一支就是默认状态。） */
+  .dot.on {
     animation: none;
     opacity: 1;
   }
-  .run-dot {
-    animation: none;
-    opacity: 0.85;
+  .dot.running {
+    animation-duration: 2.4s;
   }
 }
 
@@ -323,9 +319,6 @@ body.dragging {
   max-width: 860px;
 }
 .ov-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
   color: var(--dim);
   font-size: 12px;
   margin: 2px 0 4px;
@@ -355,6 +348,7 @@ body.dragging {
   flex: 1;
 }
 .ov-title {
+  font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -372,13 +366,22 @@ body.dragging {
   opacity: 1;
 }
 .ov-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.ov-empty-title {
+  color: var(--text);
+}
+.ov-empty-tip {
   color: var(--dim);
-  padding: 10px 2px;
 }
 .ov-tip {
   color: var(--dim);
   font-size: 12px;
-  padding-top: 2px;
+  padding: 2px 0 0;
 }
 
 /* 一轮：assistant 的思考 / 工具调用 / 正文，块内 2px */
@@ -428,19 +431,14 @@ details.actions[open] .sum-row .mark::before {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 正在跑的那组：标题前面一个小绿点，慢慢呼吸。
-   只动 opacity（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
-   就一个 6px 的圆点，几十个组一起跑也感觉不到。
-   相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回第一帧。 */
-.run-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
+/* 正在跑的那组：标题前面一个字都不到的转圈点，和侧栏点同一个 .running。
+   只动 transform（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
+   就一个小圆环，几十个组一起转也感觉不到。
+   相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回 0 度。
+   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 4px，别离字太远。 */
+.sum-row > .dot {
   align-self: center;
   margin: 0 -4px;
-  background: var(--ok);
-  animation: live-breathe 1.4s ease-in-out infinite;
 }
 .actions-body {
   display: flex;
@@ -476,17 +474,17 @@ details.actions[open] .sum-row .mark::before {
 }
 /* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
    路径本身不显示——它只是给 pi 看的。 */
-.msg.user .att-thumb {
+.msg .att-thumb {
   margin: 4px 0;
 }
-.msg.user .att-thumb img {
+.msg .att-thumb img {
   display: block;
   max-width: min(100%, 420px);
   max-height: 260px;
   border-radius: 6px;
   border: 1px solid var(--line);
 }
-.msg.user .att-file {
+.msg .att-file {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -497,11 +495,11 @@ details.actions[open] .sum-row .mark::before {
   border: 1px solid var(--line);
   border-radius: 6px;
 }
-.msg.user .att-ico {
+.msg .att-ico {
   color: var(--dim);
   font-size: 11px;
 }
-.msg.user .att-file a {
+.msg .att-file a {
   color: var(--accent);
   text-decoration: none;
   overflow: hidden;
@@ -541,9 +539,30 @@ details.actions[open] .sum-row .mark::before {
 .msg p {
   margin: 6px 0;
 }
+/* 空一行 = 段落间距。两个 p 自带的 6+6px 只有半个行高，看着像"没换段"；
+   补到 ≈ 一个行高（1.55em ≈ 22px），和输入框里看到的一致。 */
+.msg p + p {
+  margin-top: 16px;
+}
 .msg ul {
   margin: 6px 0;
   padding-left: 20px;
+}
+/* markdown 里的图：走 /api/file 拿字节，所以路径可以不在附件库里。
+   限宽限高——真正的大图会撑破时间线；点开原图浏览器自己会给。 */
+.msg img {
+  display: block;
+  max-width: min(100%, 720px);
+  max-height: 480px;
+  margin: 8px 0;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-3);
+}
+/* 认不出来的 src / 加载失败的图：留一行字，别留空坑 */
+.img-alt {
+  color: var(--dim);
+  font-size: 12px;
 }
 
 .tool {

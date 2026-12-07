@@ -19,6 +19,9 @@ import {
   composeMessage,
   sessionRows,
   breatheDelay,
+  spinDelay,
+  markdownImageUrl,
+  wrapSpacedImagePaths,
   displayNameOf,
   attachmentPathOf,
   userMessageHtml,
@@ -134,7 +137,7 @@ test('render：跑着的轮次显示“正在运行中”，结束的显示“�
   assert.match(done, /已完成，用时 [^<]+/);
 });
 
-test('render：跑着的组才有呼吸圆点，相位从时钟来（整块重建也不跳回第一帧）', () => {
+test('render：跑着的组才有转圈点，相位从时钟来（整块重建也不跳回 0 度）', () => {
   const t0 = Date.now();
   const msgs = [
     userMsg('跑一下', t0),
@@ -142,12 +145,12 @@ test('render：跑着的组才有呼吸圆点，相位从时钟来（整块重�
   ];
 
   const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
-  const m = /<span class="run-dot" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
-  assert.ok(m, '跑着的组标题前面应该有个小圆点');
+  const m = /<span class="dot running" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
+  assert.ok(m, '跑着的组标题前面应该有个在转的小环');
 
-  // 相位必须在 0 ~ 1.4s 之间，否则负延迟会把动画拖到别的周期上
+  // 相位必须在 0 ~ 0.9s 之间（.dot.running 转一圈 0.9s），否则负延迟会把动画拖到别的周期上
   const phase = Number(m[1]);
-  assert.ok(phase >= 0 && phase < 1.4, `相位越界：${phase}`);
+  assert.ok(phase >= 0 && phase < 0.9, `相位越界：${phase}`);
 
   // 同一毫秒内重建两次，相位一模一样 —— 这就是"重建不跳"的前提
   const again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
@@ -155,7 +158,7 @@ test('render：跑着的组才有呼吸圆点，相位从时钟来（整块重�
   assert.ok(Math.abs(Number(m2[1]) - phase) < 0.05, '相位应该只跟时钟有关');
 
   const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
-  assert.ok(!done.includes('run-dot'), '跑完了就别再闪了');
+  assert.ok(!done.includes('running'), '跑完了就别再转了');
 });
 
 test('render：工具正文懒渲染，HTML 里没有它、但能按 key 取回', () => {
@@ -247,9 +250,9 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(html.includes('修个 bug'));
   assert.ok(html.includes('看看这个接口'));
 
-  // 状态：在跑的绿点带圆环，连着的绿点，没 agent 的灰点
+  // 状态：在跑的是转圈环，连着的是实心绿点，没 agent 的灰点
   const DOT = 'style="animation-delay:-[\\d.]+s"';
-  assert.match(html, new RegExp(`<span class="dot busy" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
+  assert.match(html, new RegExp(`<span class="dot running" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
   assert.match(html, new RegExp(`<span class="dot on" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">看看这个接口`));
   assert.match(html, new RegExp(`<span class="dot " ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">\\(空会话\\)`));
 
@@ -257,13 +260,26 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(html.includes('12 条消息 · 5 分钟前'));
   assert.ok(html.includes('3 条消息 · 3 小时前'));
   assert.ok(html.includes('刚刚'));
+
+  // 标题只报数；workspace 名字上面已经有了，不要再写一遍句子
+  assert.ok(!html.includes('这个 workspace 里的会话'));
+  assert.match(html, /<div class="ov-head"><span class="ov-n">3<\/span> 个会话<\/div>/);
+  assert.ok(html.includes('点一条接着聊'));
+
+  // 只有一条时连数都不摆，就一个孤零零的“1 个会话”没意思
+  const one = overviewHtml([items[0]], now);
+  assert.ok(!one.includes('ov-head'));
+  assert.equal((one.match(/class="ov-row"/g) || []).length, 1);
+  assert.ok(one.includes('点一条接着聊'));
 });
 
-test('overview：没有会话时给一句"直接输入就是新开一条"，标题里的标签要转义', () => {
+test('overview：没有会话时直接说"当前没有会话"，并告诉用户发一条就是新会话；标题里的标签要转义', () => {
   const empty = overviewHtml([], Date.UTC(2026, 0, 1));
   assert.ok(!empty.includes('ov-row'));
-  assert.ok(empty.includes('还没有会话'));
-  assert.ok(empty.includes('新开一条'), '得告诉用户输入框还能用');
+  assert.ok(empty.includes('当前没有会话'));
+  assert.ok(!empty.includes('ov-head'), '0 条就不摆数量了');
+  assert.ok(empty.includes('开启一条新会话'), '得告诉用户发消息就能开新会话');
+  assert.ok(!empty.includes('ov-tip'), '空状态只留一段话，不重复提示');
 
   const evil = overviewHtml([{ file: '/s/x.jsonl', name: '<img src=x onerror=alert(1)>', mtime: 0 }]);
   assert.ok(!evil.includes('<img'));
@@ -353,13 +369,19 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   assert.equal(items.length, 4, '不该改原数组');
 });
 
-test('breatheDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
+test('breatheDelay / spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
   assert.match(breatheDelay(), /^-\d+\.\d{2}s$/);
   assert.match(breatheDelay('a/file.jsonl'), /^-\d+\.\d{2}s$/);
   assert.notEqual(breatheDelay('a'), breatheDelay('b'));
-  // 相位必须在 0 ~ 1.4s 之间，否则动画会整段跳过
+  // 相位必须在 0 ~ 1.4s 之间（呼吸一圈），否则动画会整段跳过
   const sec = Number(breatheDelay('x').slice(0, -1));
   assert.ok(sec <= 0 && sec > -1.4);
+
+  // 转圈的周期跟呼吸不一样，相位也得落在转一圈的 0.9s 里，不能借呼吸的 1.4s
+  assert.match(spinDelay(), /^-\d+\.\d{2}s$/);
+  assert.notEqual(spinDelay('a'), spinDelay('b'));
+  const turn = Number(spinDelay('x').slice(0, -1));
+  assert.ok(turn <= 0 && turn > -0.9, `转圈相位越界：${turn}`);
 });
 
 test('附件：消息里存路径，显示时换成缩略图/文件卡片', () => {
@@ -390,6 +412,87 @@ test('附件：消息里存路径，显示时换成缩略图/文件卡片', () =
   const file = userMessageHtml('/Users/x/.yam/attachments/w/s/20261207-120301-ab12__app.log', md);
   assert.ok(file.includes('<div class="att-file">'));
   assert.ok(file.includes('app.log'));
+});
+
+test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt', () => {
+  // 网络图片原样给浏览器
+  assert.equal(markdownImageUrl('https://x.test/a.png'), 'https://x.test/a.png');
+  assert.equal(markdownImageUrl('blob:http://x/a'), 'blob:http://x/a');
+  assert.equal(markdownImageUrl('data:image/png;base64,AAA'), null, 'data: 由 sanitize 统一拿掉');
+
+  // 绝对路径：盘符、/ 起头的都行；空格和中文得转义
+  assert.equal(markdownImageUrl('C:\\Users\\x\\shot.png'), '/api/file?path=C%3A%2FUsers%2Fx%2Fshot.png');
+  const decoded = (u) => decodeURIComponent(u.split('?path=')[1]);
+  assert.equal(decoded(markdownImageUrl('/tmp/a b/设计稿.png')), '/tmp/a b/设计稿.png');
+
+  // 相对路径按 workspace 根拼
+  assert.equal(markdownImageUrl('./shot.png', '/work/w1'), '/api/file?path=%2Fwork%2Fw1%2F.%2Fshot.png');
+  assert.equal(markdownImageUrl('shot.png', 'C:\\work\\w1\\'), '/api/file?path=C%3A%2Fwork%2Fw1%2Fshot.png');
+  assert.equal(markdownImageUrl('shot.png'), null, '没有 cwd 就解不出相对路径');
+
+  // 查询串、片段不是文件名的一部分
+  assert.equal(markdownImageUrl('/tmp/a.png?x=1#y'), '/api/file?path=%2Ftmp%2Fa.png');
+  assert.equal(markdownImageUrl('/tmp/a%20b.png'), '/api/file?path=%2Ftmp%2Fa%20b.png');
+
+  // 这些一律不认：坏转义、陌生 scheme、UNC、空串
+  assert.equal(markdownImageUrl('/tmp/%zz.png'), null);
+  assert.equal(markdownImageUrl('javascript:alert(1)'), null);
+  assert.equal(markdownImageUrl('file:///C:/a.png'), null);
+  assert.equal(markdownImageUrl('\\\\server\\share\\a.png'), null);
+  assert.equal(markdownImageUrl(''), null);
+  // 卡片自己的 /api/attachment 别再改写（否则会变成 /api/file?path=/api/attachment）
+  assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png'), '/api/attachment?path=%2Ftmp%2Fa.png');
+  assert.equal(markdownImageUrl(null), null);
+});
+
+test('markdown 图片：带空格的绝对路径补上尖括号，别处不动', () => {
+  // Windows 用户目录、中文目录：marked 原本会把整条当文字
+  assert.equal(
+    wrapSpacedImagePaths('![](C:\\Users\\张三 Ding\\a.png)'),
+    '![](<C:\\Users\\张三 Ding\\a.png>)',
+  );
+  assert.equal(wrapSpacedImagePaths('![](/tmp/a b/c.png)'), '![](</tmp/a b/c.png>)');
+  // 一行里有前后文也认
+  assert.equal(wrapSpacedImagePaths('看图 ![](C:\\a b.png) 结束'), '看图 ![](<C:\\a b.png>) 结束');
+
+  // 这些一概不碰：围栏代码块、带 title 的、相对路径、没空格的
+  const fenced = '```md\n![](/a b/c.png)\n```\n';
+  assert.equal(wrapSpacedImagePaths(fenced), fenced);
+  const titled = '![](/a%20b.png "标题 在这里")';
+  assert.equal(wrapSpacedImagePaths(titled), titled);
+  const relative = '![](shot 1.png)';
+  assert.equal(wrapSpacedImagePaths(relative), relative);
+  const plain = '![](/tmp/a.png)';
+  assert.equal(wrapSpacedImagePaths(plain), plain);
+});
+
+test('助手消息：独占一行的附件路径也出卡片，代码块里的不动', () => {
+  const att = '/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png';
+  const msgs = [
+    userMsg('跑完了吗'),
+    assistantMsg([{ type: 'text', text: `跑完了，截图在这：\n\n${att}\n\n就这一张。` }]),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const html = turn.children[0];
+
+  // 和用户消息一样：换成缩略图卡片，路径本身不露出来
+  assert.ok(html.includes('<figure class="att-thumb">'), '助手消息里的附件路径也该出卡片');
+  assert.ok(html.includes('/api/attachment?path='));
+  assert.ok(html.includes('alt="shot.png"'));
+  assert.ok(!html.includes(att), '路径不该原样出现在 HTML 里');
+  assert.ok(html.includes('跑完了，截图在这'), '前后文照旧');
+
+  // 代码块里画的就是语法本身，不许换
+  const fenced = assistantMsg([{ type: 'text', text: `路径长这样：\n\n\`\`\`\n${att}\n\`\`\`\n` }]);
+  const code = buildTurns([userMsg('看下'), fenced], null, false, md).find((t) => t.children).children[0];
+  assert.ok(!code.includes('att-thumb'), '围栏代码块里的路径不要变成卡片');
+  assert.ok(code.includes(att));
+
+  // 不在附件库里的路径仍然只是文字（那是 /api/file 的地盘）
+  const other = assistantMsg([{ type: 'text', text: '/Users/x/Downloads/a.png' }]);
+  const plain = buildTurns([userMsg('看下'), other], null, false, md).find((t) => t.children).children[0];
+  assert.ok(!plain.includes('att-thumb'));
+  assert.ok(plain.includes('/Users/x/Downloads/a.png'));
 });
 
 test('附件：发送时按位置拼路径，和引用、文字同一个顺序', () => {

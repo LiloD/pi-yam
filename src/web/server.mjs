@@ -16,15 +16,20 @@ import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentHub } from './agents.mjs';
-import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, isImage, isViewable } from './attachments.mjs';
+import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
 // render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
+// /api/file 单次最多回这么多：给自己看的预览，不需要几个 G 的东西
+const MAX_VIEW_BYTES = 64 * 1024 * 1024;
+// 这条路由什么文件都可能回，所以一律 sandbox：就算被诱骗打开 html/svg，也跑不了脚本
+const SANDBOX_CSP = "sandbox; default-src 'none'";
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
@@ -279,6 +284,8 @@ export async function serve({
     return {
       home: root,
       pi: exe,
+      // 附件上限由服务端说了算：前端拿它来提前拦，别两边各写一个 25MB
+      maxAttachmentBytes: MAX_BYTES,
       roles: roleList(),
       workspaces: rows.map(workspaceRow),
     };
@@ -597,6 +604,51 @@ export async function serve({
           'cache-control': 'private, max-age=3600',
           // 图片内联预览，别的当下载：别让粘进来的 html 在 yam 的源里跑起来
           'content-disposition': `${isViewable(file) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(path.basename(file))}`,
+        });
+        return fs.createReadStream(file).pipe(res);
+      }
+
+      // 任意本地文件原样回给浏览器：markdown 里的 ![](path) 靠这条才看得见图。
+      //
+      // 和上面的 /api/attachment 是两件事：那条是"给模型看的"持久附件，只认附件库；
+      // 这条是"给人看的"——模型在回复里指向磁盘上哪个文件就看哪个，不去挑目录。
+      // 安全边界是：yam web 只绑 127.0.0.1 + 要 token + nosniff + CSP sandbox + 大小上限。
+      // CSP sandbox 是关键：html/图片以外的文件就算被误导打开，也不能在 yam 的源里跑脚本。
+      if (req.method === 'GET' && parts[1] === 'file') {
+        const raw = url.searchParams.get('path') || '';
+        // 只认绝对路径；UNC（\\server\share）也不收，别把网络共享卷进来
+        if (!raw || /[\u0000-\u001f\u007f]/.test(raw) || !path.isAbsolute(raw) || /^[\\/]{2}/.test(raw)) {
+          return json(400, { error: '需要绝对路径' });
+        }
+        let file;
+        let st;
+        try {
+          file = fs.realpathSync.native(raw);
+          st = fs.statSync(file);
+        } catch {
+          return json(404, { error: '文件不在了' });
+        }
+        if (!st.isFile()) return json(403, { error: '不是普通文件' });
+        if (st.size > MAX_VIEW_BYTES) return json(413, { error: '文件太大，不预览' });
+        // 版本号 = mtime + ctime + 大小：文件一改 URL 就变，浏览器不会拿旧图糊弄你。
+        // 带上 ctime 是为了盖住「同样大小、还把 mtime 写回去」那种改写
+        // （cp -p / rsync -t）—— 写回 mtime 本身就是一次元数据改动，ctime 会跟着变。
+        // 没带版本号的请求先回 302（不缓存），带版本的那份才 immutable。
+        const version = `${Math.round(st.mtimeMs)}-${Math.round(st.ctimeMs)}-${st.size}`;
+        if (url.searchParams.get('v') !== version) {
+          res.writeHead(302, {
+            location: `?${new URLSearchParams({ path: file, v: version })}`,
+            'cache-control': 'private, no-store',
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': SANDBOX_CSP,
+          });
+          return res.end();
+        }
+        res.writeHead(200, {
+          'content-type': previewTypeOf(file),
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': SANDBOX_CSP,
+          'cache-control': 'private, max-age=31536000, immutable',
         });
         return fs.createReadStream(file).pipe(res);
       }

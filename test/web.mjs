@@ -175,8 +175,17 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   // 没 token 一律 401
   assert.equal((await fetch(`${base}/api/state`)).status, 401);
 
+  // 前端模块要按 JS 的类型发：drafts.mjs 是被 app.js import 的，
+  // MIME 不对浏览器会直接拒绝执行（模块的严格 MIME 检查），整页就白了
+  const mod = await fetch(`${base}/drafts.mjs`, { headers: H });
+  assert.equal(mod.status, 200);
+  assert.match(mod.headers.get('content-type') || '', /javascript/);
+  assert.match(await mod.text(), /export function draftKeyOf/);
+
   // 空状态
   let state = await (await get('/api/state')).json();
+  // 附件上限由服务端给，前端别再写死一个 25MB
+  assert.equal(state.maxAttachmentBytes, 25 * 1024 * 1024);
   assert.deepEqual(state.workspaces, []);
   assert.equal(state.roles[0].name, 'dev');
 
@@ -434,6 +443,28 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.deepEqual(Buffer.from(await img.arrayBuffer()), bytes);
   assert.equal((await fetch(base + a.url)).status, 401);
 
+  // 附件目录里放一个指向外面的目录联接（Windows 上 mklink /J 不需要管理员权限）：
+  // 字面看还在里面，解析软链之后在外面 —— 一律不给读、也不给删。
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+  const link = path.join(path.dirname(a.path), 'escape');
+  let linked = true;
+  try {
+    fs.symlinkSync(outside, link, 'junction');
+  } catch {
+    linked = false; // 没有建软链的权限就跳过这一段
+  }
+  if (linked) {
+    const sneaky = path.join(link, 'secret.txt');
+    assert.equal((await fetch(`${base}/api/attachment?path=${encodeURIComponent(sneaky)}`, { headers: H })).status, 404);
+    assert.equal(
+      (await fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(sneaky)}`, { method: 'DELETE', headers: H })).status,
+      400,
+    );
+    assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret', '外面那份不能被动');
+  }
+
   // 新会话（还没有 session 文件）里，同一次编辑的几个文件要落在一个 draft 目录
   const draftUp = async (name) =>
     (await (
@@ -495,4 +526,153 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.equal(del.status, 200);
   assert.equal(fs.existsSync(a.path), false);
   assert.equal(fs.existsSync(path.dirname(a.path)), false, '空掉的会话目录应该收掉');
+});
+
+test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录复用、不留垃圾', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+  const post = (p, body) =>
+    fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const session = '2026-01-01T00-00-00-000Z_test.jsonl';
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03]);
+  const up = async () => {
+    const r = await fetch(
+      `${base}/api/ws/w1/attachment?name=${encodeURIComponent('logo.png')}&session=${encodeURIComponent(session)}`,
+      { method: 'POST', headers: H, body: bytes },
+    );
+    assert.equal(r.status, 200);
+    return r.json();
+  };
+  const del = (p) =>
+    fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE', headers: H });
+
+  // 粘两次同一个文件：每次都是新落盘名，谁也不会覆盖谁
+  const a1 = await up();
+  const a2 = await up();
+  assert.notEqual(a1.path, a2.path, '两次粘贴不该落到同一个文件上');
+  assert.equal(path.dirname(a1.path), path.dirname(a2.path), '同一个会话一个目录');
+  assert.equal(fs.readdirSync(path.dirname(a1.path)).length, 2);
+  assert.deepEqual(fs.readFileSync(a2.path), bytes, '内容原样');
+
+  // 点 × 删掉第一份：只有它没了
+  assert.equal((await del(a1.path)).status, 200);
+  assert.equal(fs.existsSync(a1.path), false);
+  assert.ok(fs.existsSync(a2.path), '别误删另一份');
+  // 再删一次（浏览器重试 / 双击）不该炸，也不该报成功
+  const again = await del(a1.path);
+  assert.equal(again.status, 200);
+  assert.equal((await again.json()).deleted, false, '已经不在了就别谎报删掉了');
+
+  // 再粘一次：回到同一个目录，前两份的状态不受影响
+  const a3 = await up();
+  assert.equal(path.dirname(a3.path), path.dirname(a1.path));
+  assert.equal(fs.readdirSync(path.dirname(a3.path)).length, 2, 'a2 + a3');
+
+  // 全删光，空的会话目录也要收掉（不然 attachments 下会堆一层空目录）
+  assert.equal((await del(a2.path)).status, 200);
+  assert.equal((await del(a3.path)).status, 200);
+  assert.equal(fs.existsSync(path.dirname(a1.path)), false, '空目录应该被收掉');
+
+  // 删整个 workspace：attachments/<ws> 不该留下来
+  const leftover = await up();
+  assert.ok(fs.existsSync(leftover.path));
+  assert.equal((await fetch(`${base}/api/workspaces/w1`, { method: 'DELETE', headers: H })).status, 200);
+  assert.equal(fs.existsSync(path.join(home, 'attachments', 'w1')), false, 'workspace 没了，它的附件目录也该没了');
+});
+
+test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才缓存', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  // 和附件不是一个目录：这里就是磁盘上任意一个文件
+  const shot = path.join(dir, '截图 1.png');
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x07]);
+  fs.writeFileSync(shot, bytes);
+  const url = (p, extra = '') => `${base}/api/file?path=${encodeURIComponent(p)}${extra}`;
+
+  // 鉴权同其他接口：<img src> 靠 cookie
+  assert.equal((await fetch(url(shot))).status, 401);
+
+  // 第一次不带版本号：302 到带版本的那份，且不缓存
+  const first = await fetch(url(shot), { headers: H, redirect: 'manual' });
+  assert.equal(first.status, 302, '缺版本号应该重定向');
+  assert.equal(first.headers.get('cache-control'), 'private, no-store');
+  const versioned = new URL(first.headers.get('location'), url(shot));
+
+  // 带版本那份：字节原样、类型对、只能当资源不能当页面
+  const ok = await fetch(versioned, { headers: { cookie: `yam=${srv.token}` } });
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('content-type'), /^image\/png/);
+  assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(ok.headers.get('content-security-policy'), /sandbox/);
+  assert.match(ok.headers.get('cache-control'), /immutable/);
+  assert.deepEqual(Buffer.from(await ok.arrayBuffer()), bytes);
+
+  // 浏览器不手动跟：默认跟随重定向也应该直接拿到图
+  const followed = await fetch(url(shot), { headers: H });
+  assert.equal(followed.status, 200);
+  assert.deepEqual(Buffer.from(await followed.arrayBuffer()), bytes);
+
+  // 文件一改，版本号就变 —— 否则浏览器会一直给旧图
+  fs.writeFileSync(shot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x08, 0x09]));
+  const again = new URL((await fetch(url(shot), { headers: H, redirect: 'manual' })).headers.get('location'), url(shot));
+  assert.notEqual(again.searchParams.get('v'), versioned.searchParams.get('v'));
+
+  // svg 也是图：这条路由只给人看，响应带 sandbox CSP，脚本跑不起来
+  const svg = path.join(dir, 'logo.svg');
+  fs.writeFileSync(svg, '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>');
+  const svgOk = await fetch(new URL((await fetch(url(svg), { headers: H, redirect: 'manual' })).headers.get('location'), url(svg)), { headers: H });
+  assert.match(svgOk.headers.get('content-type'), /^image\/svg\+xml/);
+  assert.match(svgOk.headers.get('content-security-policy'), /sandbox/);
+
+  // 版本号里带着 ctime：同样大小、mtime 又被写回去（cp -p / rsync -t），也得认出变了
+  const stamp = new Date(1_700_000_000_000);
+  const same = path.join(dir, 'same-size.png');
+  const versionOf = async () => {
+    const r = await fetch(url(same), { headers: H, redirect: 'manual' });
+    return new URL(r.headers.get('location'), url(same)).searchParams.get('v');
+  };
+  fs.writeFileSync(same, Buffer.from('aaaa'));
+  fs.utimesSync(same, stamp, stamp);
+  const v1 = await versionOf();
+  fs.writeFileSync(same, Buffer.from('bbbb'));
+  fs.utimesSync(same, stamp, stamp);
+  assert.equal(fs.statSync(same).size, 4);
+  assert.notEqual(await versionOf(), v1, '同大小 + 相同 mtime，也要换个版本号');
+
+  // 相对路径、目录、不存在的文件、UNC 都不行
+  assert.equal((await fetch(url('shot.png'), { headers: H })).status, 400);
+  assert.equal((await fetch(url(dir), { headers: H })).status, 403);
+  assert.equal((await fetch(url(path.join(dir, 'nope.png')), { headers: H })).status, 404);
+  assert.equal((await fetch(url('\\\\\\\\server\\share\\a.png'), { headers: H })).status, 400);
 });

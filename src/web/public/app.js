@@ -19,9 +19,13 @@ import {
   composeMessage,
   sessionRows,
   breatheDelay,
+  spinDelay,
+  markdownImageUrl,
+  wrapSpacedImagePaths,
   setAttachmentRoot,
   stripAttachmentPaths,
 } from './render.js';
+import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 
 const app = document.getElementById('app');
 
@@ -37,6 +41,7 @@ const S = {
   overview: false, // 消息区现在摆的是会话清单（没选会话）
   streaming: false,
   cost: 0,
+  maxAttachmentBytes: 0, // 服务端给的单文件上限（/api/state），0 表示还没拿到
   banner: null,
   bannerCode: null,
   roleYaml: '',
@@ -124,13 +129,47 @@ function sanitize(html) {
       el.setAttribute('rel', 'noreferrer');
     }
   }
+  fixImages(tpl.content);
   return tpl.innerHTML;
+}
+
+// markdown 里的图：能不能看由 render.js 判断（本机绝对路径 → /api/file）。
+// 认不出来的 src 直接换成一行字 —— 空着的坑不如没有。
+function fixImages(root) {
+  for (const el of root.querySelectorAll('img')) {
+    const dest = el.getAttribute('src') || '';
+    const url = markdownImageUrl(dest, S.detail?.dir);
+    if (!url) {
+      el.replaceWith(imgAlt(el));
+      continue;
+    }
+    el.setAttribute('src', url);
+    el.setAttribute('loading', 'lazy');
+    el.setAttribute('decoding', 'async');
+    el.setAttribute('referrerpolicy', 'no-referrer');
+  }
+}
+
+// 图看不了时那一行字。路径本身比“图片”两个字信息量大得多：
+// 到底是没解析出来（写错了地址）还是加载失败（文件没了 / 服务端没这条路由），一眼能分开。
+function imgAlt(el, failed = false) {
+  const alt = el.getAttribute('alt') || '';
+  let where = el.getAttribute('src') || '';
+  try {
+    const u = new URL(where, location.href);
+    if (u.pathname.endsWith('/api/file')) where = u.searchParams.get('path') || where;
+  } catch {}
+  const text = alt || where;
+  const span = document.createElement('span');
+  span.className = 'img-alt';
+  span.textContent = `[图片${failed ? '打不开' : ''}${text ? `：${text}` : ''}]`;
+  return span;
 }
 
 function md(text) {
   if (!text) return '';
   try {
-    return sanitize(marked.parse(String(text)));
+    return sanitize(marked.parse(wrapSpacedImagePaths(String(text))));
   } catch {
     return `<pre>${esc(text)}</pre>`;
   }
@@ -176,6 +215,17 @@ function init() {
     },
     true,
   );
+  // 图片加载失败的兜底：error 不冒泡，只能在捕获阶段接。
+  // 换成一行的好处是：路径拼错、文件被删，都不会在时间线里留一个空框。
+  document.addEventListener(
+    'error',
+    (e) => {
+      const el = e.target;
+      if (!(el instanceof HTMLImageElement)) return;
+      el.replaceWith(imgAlt(el, true));
+    },
+    true,
+  );
   // 记住输入框里的光标：去对话里选完字再回来插引用，得插在原来的位置
   document.addEventListener('selectionchange', () => {
     const ed = editorEl();
@@ -189,6 +239,20 @@ function init() {
   wireResizer();
   wireQuoteMenu();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
+  // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
+  // 草稿里引用的附件文件还在磁盘上，存档一删就没人认领了：顺手从服务端删掉，
+  // 否则 ~/.yam/attachments 会一年年胖下去（TTL 30 天，没人会回来找它们）。
+  for (const { key, paths } of pruneDrafts()) {
+    const wsId = key.split('\n')[0];
+    for (const p of paths) {
+      api(`/api/ws/${encodeURIComponent(wsId)}/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+  // 关页面 / 切到后台时立刻落盘：输入是防抖的，最后一句话不能丢
+  window.addEventListener('pagehide', saveDraftNow);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveDraftNow();
+  });
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
@@ -243,6 +307,7 @@ function connect() {
 // 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
 function applyState(next) {
   S.state = next;
+  S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
 }
 
@@ -400,11 +465,12 @@ function renderSidebar() {
                       }
                       // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
                       const busy = s.streaming || (current && current === s.file && S.streaming);
+                      const state = busy ? 'running' : s.attached ? 'on' : '';
                       return `<div class="sess ${current && current === s.file ? 'on' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
-                        <span class="dot ${busy ? 'busy' : s.attached ? 'on' : ''}"
-                          style="animation-delay:${breatheDelay(s.file)}"
+                        <span class="dot ${state}"
+                          style="animation-delay:${busy ? spinDelay(s.file) : breatheDelay(s.file)}"
                           title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
@@ -536,6 +602,7 @@ function renderEmpty() {
 // 点 workspace 进的是这个 workspace 的会话清单，不再顺手跳进最近一条——
 // 想看哪条自己点。清单下面照样有输入框，在那儿发消息就是新开一条会话。
 async function selectWorkspace(id, session) {
+  saveDraftNow(); // 先把当前这条的草稿存好，再换视图
   S.view = { kind: 'ws', id, session: session || null, fresh: !session };
   S.detail = null;
   S.messages = [];
@@ -546,9 +613,7 @@ async function selectWorkspace(id, session) {
   S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
-  S.draft = [];
-  S.quotes = [];
-  S.atts = [];
+  restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
@@ -600,6 +665,7 @@ async function openSession(wsId, file) {
 
 // 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
+  saveDraftNow(); // 换会话前先存好这一条的草稿
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
   S.live = null;
@@ -607,9 +673,7 @@ async function selectSession(file) {
   S.banner = null;
   S.bannerCode = null;
   S.stats = null;
-  S.draft = [];
-  S.quotes = [];
-  S.atts = [];
+  restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
   try {
@@ -692,11 +756,10 @@ async function disconnectAgent() {
 // 新会话的"状态"就是：没有选中会话、直接发消息（fresh）。
 // 现在没有单独的"新会话"按钮了，清空选择等于回到会话清单。
 function newSession() {
+  saveDraftNow(); // 回清单前把这条会话的草稿存好
   S.view.session = null;
   S.view.fresh = true;
-  S.draft = [];
-  S.quotes = [];
-  S.atts = [];
+  restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
   S.messages = [];
@@ -780,6 +843,13 @@ async function deleteSession(wsId, file) {
   }
 
   const wasCurrent = S.view.kind === 'ws' && S.view.id === wsId && S.view.session === file;
+  // 会话文件没了，它那格草稿和附件目录（服务端一并删）也就没人引用了
+  removeDraft(draftKeyOf(wsId, file));
+  if (wasCurrent) {
+    S.draft = [];
+    S.quotes = [];
+    S.atts = [];
+  }
   // 先把 state 刷一遍：清单和侧栏都是照着它画的，不刷的话刚删掉的那条还挂在那儿
   await refreshSidebarOnly();
   if (S.view.kind === 'ws' && S.view.id === wsId) {
@@ -802,6 +872,11 @@ async function deleteWorkspace() {
     return;
   }
   S.view = { kind: 'empty' };
+  // 这个 workspace 的草稿一齐清掉：附件目录服务端会跟着删，留着就是一堆坏图
+  removeDraftsOf(id);
+  S.draft = [];
+  S.quotes = [];
+  S.atts = [];
   S.detail = null;
   S.messages = [];
   S.live = null;
@@ -962,7 +1037,10 @@ function chipEl(q) {
 // 粘进来（或拖进来）的文件先传到服务端，落在 ~/.yam/attachments/<workspace>/<会话>/ 下，
 // 输入框里只放一个块；发出去的时候块变成那个路径。pi 的 read 认路径，文件不用转码。
 
-const ATT_MAX = 25 * 1024 * 1024;
+// 单文件上限由服务端 /api/state 给（attachments.mjs 的 MAX_BYTES），
+// 这里只是兜底：两边各写一份迟早会出现"前端放行、后端 413"。
+const ATT_MAX_FALLBACK = 25 * 1024 * 1024;
+const attMax = () => S.maxAttachmentBytes || ATT_MAX_FALLBACK;
 
 function newDraftKey() {
   return Math.random().toString(36).slice(2, 10);
@@ -1027,9 +1105,14 @@ function removeAttachment(id) {
   const i = S.atts.findIndex((a) => a.id === id);
   if (i < 0) return;
   const [a] = S.atts.splice(i, 1);
-  // 还没发出去就不要了：服务端那份也删掉，别留垃圾
+  // 还没发出去就不要了：服务端那份也删掉，别留垃圾。
+  // 删不掉（服务重启、权限、文件被占用）不能静悄悄地算了：这个块已经从输入框里消失，
+  // 再没有入口能删它，得让用户知道文件还在附件目录里。
   if (a?.path) {
-    api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch(() => {});
+    api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch((err) => {
+      S.banner = `附件没删掉：${a.name || '这个文件'}（${err.message}），文件可能还留在附件目录里`;
+      paintHead();
+    });
   }
   const ed = editorEl();
   ed?.querySelector(`[data-att="${id}"]`)?.remove();
@@ -1067,11 +1150,11 @@ function insertAttachment(a, range) {
 }
 
 // 原始字节直接当 body 发，不套 base64：大文件也不会先膨胀三分之一。
-async function uploadAttachment(file) {
+async function uploadAttachment(where, file) {
   const q = new URLSearchParams({ name: file.name || 'file' });
-  if (S.view.session) q.set('session', S.view.session);
-  else q.set('draft', S.draftKey);
-  const res = await fetch(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?${q}`, {
+  if (where.session) q.set('session', where.session);
+  else q.set('draft', where.draftKey);
+  const res = await fetch(`/api/ws/${encodeURIComponent(where.wsId)}/attachment?${q}`, {
     method: 'POST',
     headers: { 'x-yam-token': S.token || '' },
     body: file,
@@ -1084,23 +1167,24 @@ async function uploadAttachment(file) {
 // 一次粘几个就按顺序排：第一个落在光标处，后面的接在它后面。
 async function addAttachments(files, range) {
   const list = [...files];
-  const tooBig = list.filter((f) => f.size > ATT_MAX);
-  const ok = list.filter((f) => f.size <= ATT_MAX);
+  const max = attMax();
+  const tooBig = list.filter((f) => f.size > max);
+  const ok = list.filter((f) => f.size <= max);
   if (tooBig.length) {
-    S.banner = `附件太大（单个上限 25MB）：${tooBig.map((f) => f.name || '文件').join('、')}`;
+    S.banner = `附件太大（单个上限 ${Math.round(max / 1024 / 1024)}MB）：${tooBig.map((f) => f.name || '文件').join('、')}`;
     paintHead();
   }
   if (!ok.length) return;
   S.uploading += ok.length;
-  const viewId = S.view.id;
-  const session = S.view.session;
+  // 上传可能比切换视角慢：这一批到底属于哪一格，进来时就定下来，别用 await 后的 S.view
+  const where = { wsId: S.view.id, session: S.view.session, draftKey: S.draftKey };
   let r = range;
   for (const file of ok) {
     try {
-      const a = await uploadAttachment(file);
-      // 传的过程中切走了：这份别插到别人的输入框里，服务端那份也删掉
-      if (S.view.id !== viewId || S.view.session !== session) {
-        api(`/api/ws/${encodeURIComponent(viewId)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch(() => {});
+      const a = await uploadAttachment(where, file);
+      // 传的过程中切走了：塞回那份草稿的存档（文件已经落盘了），别删也别插到别人框里
+      if (S.view.id !== where.wsId || S.view.session !== where.session) {
+        stashAttachment(draftKeyOf(where.wsId, where.session), a, where.draftKey);
         continue;
       }
       S.atts.push(a);
@@ -1189,6 +1273,75 @@ function renderEditor() {
 function syncDraft() {
   S.draft = readEditor();
   updatePlaceholder();
+  saveDraftSoon();
+}
+
+// ---------- 草稿存档 ----------
+// 没发出去的东西不该因为切会话 / 刷新页面就没了：当前这格的状态按视图存进
+// localStorage（见 drafts.mjs），切回来时再照着摆回输入框。附件只存路径和元数据，
+// 文件本来就在 ~/.yam/attachments 下。
+
+const draftWarnings = new Set(); // 同一条提醒只说一次，别每敲一个字就盖住横幅
+
+function draftWarn(msg) {
+  if (draftWarnings.has(msg)) return;
+  draftWarnings.add(msg);
+  S.banner = msg;
+  paintHead();
+}
+
+let draftTimer = 0;
+
+function currentDraftKey() {
+  return draftKeyOf(S.view.id, S.view.session);
+}
+
+// 敲字时防抖写盘；切视图、发送、关页面时用 saveDraftNow 立刻写。
+function saveDraftSoon() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDraftNow, 400);
+}
+
+function saveDraftNow() {
+  clearTimeout(draftTimer);
+  if (S.view.kind !== 'ws' || !S.view.id) return;
+  const key = currentDraftKey();
+  if (!S.draft.length && !S.atts.length) {
+    removeDraft(key);
+    return;
+  }
+  // 只存还挂在输入框里的块：删掉的引用/附件别跟着存档一起变大
+  const qIds = new Set(S.draft.filter((s) => s.kind === 'quote').map((s) => String(s.id)));
+  const aIds = new Set(S.draft.filter((s) => s.kind === 'att').map((s) => String(s.id)));
+  const r = writeDraft(key, {
+    draft: S.draft,
+    quotes: S.quotes.filter((q) => qIds.has(String(q.id))),
+    atts: S.atts.filter((a) => aIds.has(String(a.id))),
+    draftKey: S.draftKey,
+  });
+  if (!r.ok) draftWarn('草稿存不下（浏览器不让写 localStorage），切走或刷新就没了');
+  else if (r.skipped) draftWarn('这份草稿太大，只留在当前页面：切走或刷新就没了');
+}
+
+// 进到一个视图时把存档摆回去。S.* 是“当前这格”的镜像，所以不直接拿存档里的数组。
+function restoreDraft() {
+  const d = S.view.kind === 'ws' ? readDraft(currentDraftKey()) : null;
+  S.draft = (d?.draft || []).map((s) => ({ ...s }));
+  S.quotes = (d?.quotes || []).map((q) => ({ ...q }));
+  S.atts = (d?.atts || []).map((a) => ({ ...a }));
+  if (d?.draftKey) S.draftKey = d.draftKey;
+  // 新插的引用/附件不能和存档里的撞 id
+  S.quoteSeq = Math.max(S.quoteSeq, maxId(S.quotes));
+  S.attSeq = Math.max(S.attSeq, maxId(S.atts));
+}
+
+// 附件传了一半切走了：塞回那份草稿的存档里，别删——文件已经落盘了，删了就真没了。
+function stashAttachment(key, att, draftKey) {
+  const d = readDraft(key) || { draft: [], quotes: [], atts: [], draftKey: draftKey || '' };
+  d.atts.push(att);
+  d.draft.push({ kind: 'att', id: att.id });
+  const r = writeDraft(key, d);
+  if (!r.ok || r.skipped) draftWarn('这份草稿太大，只留在当前页面：切走或刷新就没了');
 }
 
 // 占位提示：没字也没引用的时候才显示（有引用块时占位符冒在块上面很怪）
@@ -2117,6 +2270,8 @@ async function send() {
   S.draft = [];
   S.quotes = [];
   S.atts = [];
+  // 发出去的这一份不再算草稿；万一没发出去，下面的 catch 会把它还原并重新存
+  removeDraft(draftKeyOf(S.view.id, S.view.session));
   renderAtts();
   S.editorRange = null;
   updatePlaceholder();
@@ -2161,6 +2316,7 @@ async function send() {
       S.atts = atts;
       renderEditor();
       renderAtts();
+      saveDraftNow(); // 还原的这一份也立刻回存档，别等 400ms 防抖
     }
     paintHead();
   } finally {
