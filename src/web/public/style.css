@@ -130,7 +130,9 @@ body.dragging {
   background: var(--bg-3);
 }
 .item.active {
-  background: #22304a;
+  /* 比 hover 多一层蓝 + 左边一条竖线：不刺眼，但一眼能看出"选的是这行" */
+  background: linear-gradient(90deg, rgba(122, 162, 247, 0.22), rgba(122, 162, 247, 0.08));
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .item .id {
   font-family: var(--mono);
@@ -1000,8 +1002,20 @@ body.row-dragging {
   background: var(--bg-3);
 }
 .sess.on {
+  position: relative;
   color: var(--text);
-  background: #1c2740;
+  background: rgba(122, 162, 247, 0.12);
+}
+/* 缩进槽里的一条短竖线：比整行描边安静，但一眼能找到当前这条 */
+.sess.on::before {
+  content: '';
+  position: absolute;
+  left: 13px;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 .sess .t {
   flex: 1;
