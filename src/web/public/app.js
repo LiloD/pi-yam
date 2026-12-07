@@ -302,8 +302,7 @@ function renderSidebar() {
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
         const run = w.agent?.running;
-        const streaming = Boolean(w.agent?.streaming);
-        const cls = streaming ? 'run busy' : run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
+        const cls = run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
         const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
         const expanded = S.expanded.has(w.id);
         const items = (w.sessions?.items || []).slice(0, 8);
