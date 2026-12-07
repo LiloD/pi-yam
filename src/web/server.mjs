@@ -92,13 +92,14 @@ export async function serve({
     }
   }
 
-  // pi 的会话目录按 cwd 编码：每个分隔符换成一个 '-'，两头各加 '--'。
+  // pi 的会话目录按 cwd 编码：先去掉开头的分隔符，再把每个 ':' '\' '/' 换成 '-'，两头加 '--'。
+  // 少了"去掉开头分隔符"这一步，POSIX 上会多出一个 '-'（---Users-…），整个目录就找不到了。
   function sessionDir(dir) {
     let real = dir;
     try {
       real = fs.realpathSync.native(dir);
     } catch {}
-    return path.join(sessionsRoot, `--${real.replace(/[:\\/]/g, '-')}--`);
+    return path.join(sessionsRoot, encodeSessionDir(real));
   }
 
   // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
@@ -656,6 +657,12 @@ export async function serve({
 
   if (open) openBrowser(url);
   return { server, url, hub, port: actualPort, token, shutdown };
+}
+
+// 必须和 pi 的 getDefaultSessionDirPath 一模一样，否则整个会话列表都是空的。
+// pi 的写法：`--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`
+export function encodeSessionDir(cwd) {
+  return `--${String(cwd).replace(/^[/\\]/, '').replace(/[:\\/]/g, '-')}--`;
 }
 
 function textOf(content) {

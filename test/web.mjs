@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { serve } from '../src/web/server.mjs';
+import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 
@@ -37,8 +37,8 @@ function makeHome() {
   return { base, home, repo };
 }
 
-// pi 的会话目录编码：cwd 里每个分隔符换成一个 '-', 两头各加 '--'。
-const encodeCwd = (dir) => `--${fs.realpathSync.native(dir).replace(/[:\\/]/g, '-')}--`;
+// 和 pi 的编码保持一致（含"去掉开头那个分隔符"），别自己另发明一套。
+const encodeCwd = (dir) => encodeSessionDir(fs.realpathSync.native(dir));
 
 function writeSession(sessionsRoot, wsDir, lines) {
   const dir = path.join(sessionsRoot, encodeCwd(wsDir));
@@ -258,4 +258,15 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(delWs.status, 200);
   assert.equal(fs.existsSync(wsDir), false);
   assert.deepEqual((await (await get('/api/state')).json()).workspaces, []);
+});
+
+// pi 1.8 的 getDefaultSessionDirPath：
+//   `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`
+// 这里钉住字面结果：少掉"去头部斜杠"那一步会变成 ---Users-x-y--，
+// 目录名对不上，会话列表就永远是空的。
+test('会话目录名与 pi 的编码逐字一致', () => {
+  assert.equal(encodeSessionDir('/Users/x/y'), '--Users-x-y--');
+  assert.equal(encodeSessionDir('/tmp/a-b_c'), '--tmp-a-b_c--');
+  assert.equal(encodeSessionDir('C:\\Users\\x'), '--C--Users-x--');
+  assert.ok(!encodeSessionDir('/Users/x/y').startsWith('---'));
 });
