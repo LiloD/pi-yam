@@ -141,6 +141,8 @@ function init() {
     true,
   );
   build();
+  restoreSideWidth();
+  wireResizer();
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
@@ -161,11 +163,12 @@ function tickLive() {
 function build() {
   app.innerHTML = `
     <div class="layout">
-      <aside class="side">
+      <aside class="side" id="side">
         <div class="brand">yam <small>· 控制台</small></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
       </aside>
+      <div class="resizer" id="resizer" title="拖动调整侧栏宽度"></div>
       <main class="main" id="main"></main>
     </div>`;
 }
@@ -239,6 +242,49 @@ function sameLoose(a, b) {
 }
 
 // ---------- 侧栏 ----------
+
+// 侧栏宽度是用户的：拖过就记住，下次打开还是这个宽度。
+function restoreSideWidth() {
+  const w = Number(localStorage.getItem('yam-side-w'));
+  // 窗口变窄过的话，别让记住的宽度把正文挤没了
+  const max = Math.max(180, window.innerWidth - 420);
+  if (w >= 180) document.documentElement.style.setProperty('--side-w', `${Math.min(w, max)}px`);
+}
+
+function wireResizer() {
+  const bar = document.getElementById('resizer');
+  const side = document.getElementById('side');
+  if (!bar || !side) return;
+  let dragging = false;
+  let startX = 0;
+  let startW = 0;
+
+  bar.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    startX = e.clientX;
+    startW = side.getBoundingClientRect().width;
+    try {
+      bar.setPointerCapture(e.pointerId);
+    } catch {}
+    document.body.classList.add('dragging');
+    e.preventDefault();
+  });
+
+  bar.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const w = Math.max(180, Math.min(520, Math.round(startW + (e.clientX - startX))));
+    document.documentElement.style.setProperty('--side-w', `${w}px`);
+  });
+
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('dragging');
+    localStorage.setItem('yam-side-w', String(Math.round(side.getBoundingClientRect().width)));
+  };
+  bar.addEventListener('pointerup', stop);
+  bar.addEventListener('pointercancel', stop);
+}
 
 function renderSidebar() {
   const ws = S.state?.workspaces || [];
