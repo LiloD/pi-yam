@@ -302,7 +302,8 @@ function renderSidebar() {
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
         const run = w.agent?.running;
-        const cls = run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
+        // 工作区只是个汇总，不用绿点；dirty / err 还是要提示
+        const cls = w.dirty ? 'dirty' : w.error ? 'err' : '';
         const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
         const expanded = S.expanded.has(w.id);
         const items = (w.sessions?.items || []).slice(0, 8);
@@ -326,11 +327,13 @@ function renderSidebar() {
                             value="${esc(S.editDraft)}" placeholder="${esc(s.name || s.preview || '给这条会话起个名字')}" />
                         </div>`;
                       }
+                      // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
+                      const busy = s.streaming || (current && current === s.file && S.streaming);
                       return `<div class="sess ${current && current === s.file ? 'on' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
-                        <span class="dot ${s.streaming ? 'busy' : s.attached ? 'on' : ''}"
-                          title="${s.streaming ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
+                        <span class="dot ${busy ? 'busy' : s.attached ? 'on' : ''}"
+                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
                       </div>`;

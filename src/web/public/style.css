@@ -162,26 +162,35 @@ body.dragging {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
 }
-/* 连着 agent 并且正在干活：呼吸一下 */
+/* 连着 agent 并且正在干活：绿点外面扩散一圈，系统关了动效也还看得出来 */
 .dot.busy {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
-  animation: dot-pulse 1.2s ease-in-out infinite;
+  position: relative;
 }
-@keyframes dot-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
+.dot.busy::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid var(--ok);
+  animation: dot-ring 1.2s ease-out infinite;
+}
+@keyframes dot-ring {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.7);
   }
-  50% {
-    opacity: 0.4;
-    transform: scale(0.75);
+  100% {
+    opacity: 0;
+    transform: scale(1.7);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot.busy {
+  .dot.busy::after {
     animation: none;
+    opacity: 0.55;
+    transform: scale(1.1);
   }
 }
 .dot.dirty {
