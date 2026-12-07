@@ -662,28 +662,54 @@ body.row-dragging {
   }
 }
 
+/* 压在深色正文上的小菜单：托盘压暗一档把按钮衬出来，外面一圈淡蓝光晕，
+   按钮本身就是页面的蓝（和"发送"同一族）。表格、代码块上也能一眼看见。 */
 .qmenu {
   position: fixed;
   z-index: 60;
   display: flex;
   gap: 4px;
   padding: 3px;
-  background: var(--bg-3);
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  background: #141924;
+  border: 1px solid #2b3a52;
+  border-radius: 8px;
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.6),
+    0 0 0 3px rgba(122, 162, 247, 0.16);
+  animation: qmenu-in 0.1s ease-out;
 }
 .qmenu[hidden] {
   display: none;
 }
+@keyframes qmenu-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+/* 按钮按已有的 .primary 蓝来，字再淡一点提亮，和"发送"是同一族颜色 */
 .qmenu button {
-  font-size: 12px;
-  padding: 3px 10px;
-  background: none;
-  border: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  font-size: 12.5px;
+  color: #eef4ff;
+  font-weight: 500;
+  background: #32507c;
+  border: 1px solid #5b83c8;
+  border-radius: 6px;
+}
+.qmenu button::before {
+  /* 引号只是个记号，别让读屏念出来 */
+  content: '❝' / '';
+  font-size: 11px;
+  opacity: 0.85;
 }
 .qmenu button:hover {
-  background: #22304a;
+  color: #fff;
+  background: #3f5f8f;
+  border-color: #7aa2f7;
 }
 
 /* ---- role 编辑 ---- */

@@ -761,6 +761,27 @@ function wireQuoteMenu() {
   };
   hideQuoteMenu = hide;
 
+  // 浮在选区正上方、左右居中；上面放不下（选区贴顶或有一截滚出去了）才翻到下面。
+  // 选区有一部分滚出对话区时，按还能看见的那截摆，别飘到输入框上去。
+  const place = (range) => {
+    const tl = document.getElementById('timeline');
+    const view = tl ? tl.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+    const rect = range.getBoundingClientRect();
+    const top = Math.max(rect.top, view.top + 4);
+    const bottom = Math.min(rect.bottom, view.bottom - 4);
+    if (bottom - top < 6) return hide(); // 整段都滚出去了
+
+    menu.hidden = false;
+    const w = menu.offsetWidth;
+    const h = menu.offsetHeight;
+    const cx = (rect.left + rect.right) / 2;
+    menu.style.left = `${Math.round(Math.min(Math.max(8, cx - w / 2), Math.max(8, window.innerWidth - w - 8)))}px`;
+    let y = top - h - 6;
+    if (y < view.top + 4) y = bottom + 6;
+    if (y + h > window.innerHeight - 8) y = Math.max(8, window.innerHeight - h - 8);
+    menu.style.top = `${Math.round(y)}px`;
+  };
+
   const check = () => {
     const sel = document.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
@@ -771,18 +792,15 @@ function wireQuoteMenu() {
     const text = selectionText(range);
     if (!text.trim()) return hide();
     picked = text;
+    place(range);
+  };
 
-    // 浮在选区正上方、左右居中；上面实在放不下（选区贴着顶）才翻到下面
-    const rect = range.getBoundingClientRect();
-    menu.hidden = false;
-    const w = menu.offsetWidth;
-    const h = menu.offsetHeight;
-    const cx = (rect.left + rect.right) / 2;
-    const x = Math.min(Math.max(8, cx - w / 2), Math.max(8, window.innerWidth - w - 8));
-    let y = rect.top - h - 6;
-    if (y < 8) y = Math.min(rect.bottom + 6, window.innerHeight - h - 8);
-    menu.style.left = `${Math.round(x)}px`;
-    menu.style.top = `${Math.round(y)}px`;
+  // 滚动时只挪位置、不重新抽文字（抽文字要把选中的 DOM 克隆一遍，滚动里做太重）；
+  // 选区真变了会有 selectionchange，那条路才走完整的 check。
+  const reposition = () => {
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
+    if (!menu.hidden) place(sel.getRangeAt(0));
   };
 
   document.addEventListener(
@@ -805,7 +823,8 @@ function wireQuoteMenu() {
   document.addEventListener('selectionchange', () => {
     if (!pointerDown) check();
   });
-  document.addEventListener('scroll', hide, true); // 捕获：任何一层滚动都要收起来
+  // 捕获：对话区滚动、窗口滚动都算，菜单跟着选区走而不是消失
+  document.addEventListener('scroll', reposition, true);
   window.addEventListener('resize', hide);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') hide();
