@@ -18,6 +18,7 @@ import {
   quoteOf,
   composeMessage,
   sessionRows,
+  breatheDelay,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -242,9 +243,10 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(html.includes('看看这个接口'));
 
   // 状态：在跑的绿点带圆环，连着的绿点，没 agent 的灰点
-  assert.match(html, /<span class="dot busy"><\/span>\s*<span class="ov-main"><span class="ov-title">修个 bug/);
-  assert.match(html, /<span class="dot on"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/);
-  assert.match(html, /<span class="dot "><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
+  const DOT = 'style="animation-delay:-[\\d.]+s"';
+  assert.match(html, new RegExp(`<span class="dot busy" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
+  assert.match(html, new RegExp(`<span class="dot on" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">看看这个接口`));
+  assert.match(html, new RegExp(`<span class="dot " ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">\\(空会话\\)`));
 
   // 每条都带点信息量：消息条数 + 多久以前
   assert.ok(html.includes('12 条消息 · 5 分钟前'));
@@ -344,4 +346,13 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   assert.equal(sessionRows(items, { limit: 2 }).length, 2);
   assert.equal(sessionRows(undefined, { onlyAttached: true }).length, 0);
   assert.equal(items.length, 4, '不该改原数组');
+});
+
+test('breatheDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
+  assert.match(breatheDelay(), /^-\d+\.\d{2}s$/);
+  assert.match(breatheDelay('a/file.jsonl'), /^-\d+\.\d{2}s$/);
+  assert.notEqual(breatheDelay('a'), breatheDelay('b'));
+  // 相位必须在 0 ~ 1.4s 之间，否则动画会整段跳过
+  const sec = Number(breatheDelay('x').slice(0, -1));
+  assert.ok(sec <= 0 && sec > -1.4);
 });

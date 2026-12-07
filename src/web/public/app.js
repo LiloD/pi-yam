@@ -18,6 +18,7 @@ import {
   quoteOf,
   composeMessage,
   sessionRows,
+  breatheDelay,
 } from './render.js';
 
 const app = document.getElementById('app');
@@ -392,6 +393,7 @@ function renderSidebar() {
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
                         <span class="dot ${busy ? 'busy' : s.attached ? 'on' : ''}"
+                          style="animation-delay:${breatheDelay(s.file)}"
                           title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
@@ -1173,7 +1175,13 @@ function renderWorkspaceShell(loading) {
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
-      ${S.view.session ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip">${S.agentKey ? '● 已连接' : '○ 只读'}</span>` : ''}
+      ${
+        S.view.session
+          ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip"><span class="dot ${
+              S.agentKey ? 'on' : ''
+            }" style="animation-delay:${breatheDelay()}"></span><span class="chip-text">${S.agentKey ? '已连接' : '只读'}</span></span>`
+          : ''
+      }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
       ${d.dirty ? '<span class="meta">有改动</span>' : ''}
       <span class="spacer"></span>
@@ -1272,8 +1280,12 @@ function paintHead() {
   const chip = document.getElementById('agent-chip');
   if (chip) {
     const on = Boolean(S.agentKey);
-    chip.textContent = on ? '● 已连接' : S.view.session ? '○ 只读' : '○ 未连接';
     chip.classList.toggle('on', on);
+    // 只改 class / 文字，别重建节点：重建会把呼吸动画打回第一帧
+    const dot = chip.querySelector('.dot');
+    if (dot) dot.classList.toggle('on', on);
+    const text = chip.querySelector('.chip-text');
+    if (text) text.textContent = on ? '已连接' : '只读';
   }
   const b = document.getElementById('banner');
   if (b) {

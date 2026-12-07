@@ -148,6 +148,18 @@ body.dragging {
   white-space: nowrap;
 }
 
+/* 所有"活着"的绿点共用一套呼吸：连着 agent 的会话、正在跑的动作组、页头状态。
+   只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
+@keyframes live-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 .dot {
   width: 7px;
   height: 7px;
@@ -155,16 +167,18 @@ body.dragging {
   flex: none;
   background: #3a4354;
 }
-/* 连着 agent 但此刻空闲 */
+/* 连着 agent 但此刻空闲：慢慢呼吸 */
 .dot.on {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
+  animation: live-breathe 1.4s ease-in-out infinite;
 }
-/* 连着 agent 并且正在干活：绿点外面扩散一圈，系统关了动效也还看得出来 */
+/* 连着 agent 并且正在干活：呼吸之外再扩散一圈，系统关了动效也还看得出来 */
 .dot.busy {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
   position: relative;
+  animation: live-breathe 1.4s ease-in-out infinite;
 }
 .dot.busy::after {
   content: '';
@@ -191,6 +205,11 @@ body.dragging {
     transform: scale(1.1);
   }
   /* 系统里关了动效：点还在，只是不呼吸 */
+  .dot.on,
+  .dot.busy {
+    animation: none;
+    opacity: 1;
+  }
   .run-dot {
     animation: none;
     opacity: 0.85;
@@ -415,16 +434,7 @@ details.actions[open] .sum-row .mark::before {
   align-self: center;
   margin: 0 -4px;
   background: var(--ok);
-  animation: run-breathe 1.4s ease-in-out infinite;
-}
-@keyframes run-breathe {
-  0%,
-  100% {
-    opacity: 0.25;
-  }
-  50% {
-    opacity: 1;
-  }
+  animation: live-breathe 1.4s ease-in-out infinite;
 }
 .actions-body {
   display: flex;
@@ -855,6 +865,9 @@ body.row-dragging {
 }
 
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   font-family: var(--mono);
   color: var(--dim);
@@ -862,9 +875,14 @@ body.row-dragging {
   border-radius: 999px;
   padding: 1px 8px;
 }
+/* 和侧栏、动作组用同一颗呼吸绿点 */
+.chip .dot {
+  width: 6px;
+  height: 6px;
+}
 .chip.on {
-  color: var(--accent);
-  border-color: #33507f;
+  color: #9fd9b3;
+  border-color: #2f5b45;
 }
 
 .drawer {

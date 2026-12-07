@@ -180,16 +180,22 @@ function summaryHtml(turn) {
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
 }
 
-// 跑着的组标题前面那个呼吸的小绿点。动画本身写在 CSS 里（只改 opacity），
-// 这里只给个负的 animation-delay：折叠组是会整块重建的（又来一个工具结果、
-// 一条消息落定……），重建后动画会从第一帧重来，看着像被掐断了一下。
-// 相位得按**页面自己的时间轴**算（performance.timeOrigin 起算），因为 CSS 动画的
-// 时间轴就是从那儿开始的；拿 1970 年起算的 Date.now() 去取余，重建后相位会跑偏。
+// 呼吸绿点的相位：整块重建时（侧栏刷新、折叠组又来一条结果）DOM 会重建，
+// 动画会从第一帧重来，看着像被掐断了一下。这里给个负的 animation-delay，
+// 让相位接着**页面自己的时间轴**走（CSS 动画就是从 performance.timeOrigin 起算的；
+// 拿 1970 年起算的 Date.now() 去取余，重建后相位会跑偏）。
+// seed 只是把同一屏的几颗点错开，别让它们整齐地一起闪。
 const RUN_CYCLE = 1.4;
-function runningDot() {
+export function breatheDelay(seed = '') {
+  let h = 0;
+  const text = String(seed);
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
   const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
-  const phase = (docTime % RUN_CYCLE).toFixed(2);
-  return `<span class="run-dot" style="animation-delay:-${phase}s"></span>`;
+  return `-${((docTime + h / 100) % RUN_CYCLE).toFixed(2)}s`;
+}
+
+function runningDot() {
+  return `<span class="run-dot" style="animation-delay:${breatheDelay()}"></span>`;
 }
 
 export function formatDuration(sec) {
@@ -229,7 +235,7 @@ export function overviewHtml(items = [], now = Date.now()) {
       if (when) bits.push(when);
       const state = s.streaming ? 'busy' : s.attached ? 'on' : '';
       return `<div class="ov-row" data-ov-file="${esc(s.file)}">
-        <span class="dot ${state}"></span>
+        <span class="dot ${state}" style="animation-delay:${breatheDelay(s.file)}"></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>
       </div>`;
