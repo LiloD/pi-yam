@@ -188,6 +188,11 @@ body.dragging {
     opacity: 0.55;
     transform: scale(1.1);
   }
+  /* 系统里关了动效：点还在，只是不呼吸 */
+  .run-dot {
+    animation: none;
+    opacity: 0.85;
+  }
 }
 
 /* ---- 主区 ---- */
@@ -300,6 +305,29 @@ details.actions[open] .sum-row .mark::before {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 正在跑的那组：标题前面一个小绿点，慢慢呼吸。
+   只动 opacity（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
+   就一个 6px 的圆点，几十个组一起跑也感觉不到。
+   相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回第一帧。 */
+.run-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  align-self: center;
+  margin: 0 -4px;
+  background: var(--ok);
+  animation: run-breathe 1.4s ease-in-out infinite;
+}
+@keyframes run-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 .actions-body {
   display: flex;

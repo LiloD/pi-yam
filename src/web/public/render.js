@@ -171,13 +171,25 @@ function summaryHtml(turn) {
     // 只报总时长。具体在跑什么命令，展开就能看到——写在标题上只会一秒一变地闪。
     const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
     return `<summary id="live-summary" data-start="${start}">
-      <span class="sum-row">${mark}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
+      <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
   const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
+}
+
+// 跑着的组标题前面那个呼吸的小绿点。动画本身写在 CSS 里（只改 opacity），
+// 这里只给个负的 animation-delay：折叠组是会整块重建的（又来一个工具结果、
+// 一条消息落定……），重建后动画会从第一帧重来，看着像被掐断了一下。
+// 相位得按**页面自己的时间轴**算（performance.timeOrigin 起算），因为 CSS 动画的
+// 时间轴就是从那儿开始的；拿 1970 年起算的 Date.now() 去取余，重建后相位会跑偏。
+const RUN_CYCLE = 1.4;
+function runningDot() {
+  const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
+  const phase = (docTime % RUN_CYCLE).toFixed(2);
+  return `<span class="run-dot" style="animation-delay:-${phase}s"></span>`;
 }
 
 export function formatDuration(sec) {

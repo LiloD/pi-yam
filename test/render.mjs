@@ -117,6 +117,30 @@ test('render：跑着的轮次显示“正在运行中”，结束的显示“�
   assert.match(done, /已完成，用时 [^<]+/);
 });
 
+test('render：跑着的组才有呼吸圆点，相位从时钟来（整块重建也不跳回第一帧）', () => {
+  const t0 = Date.now();
+  const msgs = [
+    userMsg('跑一下', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 500, durationMs: 200 }),
+  ];
+
+  const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  const m = /<span class="run-dot" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
+  assert.ok(m, '跑着的组标题前面应该有个小圆点');
+
+  // 相位必须在 0 ~ 1.4s 之间，否则负延迟会把动画拖到别的周期上
+  const phase = Number(m[1]);
+  assert.ok(phase >= 0 && phase < 1.4, `相位越界：${phase}`);
+
+  // 同一毫秒内重建两次，相位一模一样 —— 这就是"重建不跳"的前提
+  const again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  const m2 = /animation-delay:-([\d.]+)s/.exec(again);
+  assert.ok(Math.abs(Number(m2[1]) - phase) < 0.05, '相位应该只跟时钟有关');
+
+  const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
+  assert.ok(!done.includes('run-dot'), '跑完了就别再闪了');
+});
+
 test('render：工具正文懒渲染，HTML 里没有它、但能按 key 取回', () => {
   const msgs = [
     userMsg('跑一下'),
