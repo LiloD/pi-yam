@@ -301,16 +301,13 @@ function renderSidebar() {
     ${ws
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
-        const run = w.agent?.running;
-        // 工作区只是个汇总，不用绿点；dirty / err 还是要提示
-        const cls = w.dirty ? 'dirty' : w.error ? 'err' : '';
-        const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
+        // agent 是绑在会话上的，工作区这行只报自己的事：改没改、有几个会话
+        const sub = w.dirty ? '有改动' : `${w.sessions?.count || 0} 会话`;
         const expanded = S.expanded.has(w.id);
         const items = (w.sessions?.items || []).slice(0, 8);
         const more = (w.sessions?.count || 0) - items.length;
         const current = active ? S.view.session : null;
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-            <span class="dot ${cls}"></span>
             <span class="id">${esc(w.id)}</span>
             <span class="sub">${esc(sub)}</span>
             <span class="caret" data-toggle="${esc(w.id)}">${expanded ? '▾' : '▸'}</span>
@@ -354,7 +351,6 @@ function renderSidebar() {
       .map((r) => {
         const active = S.view.kind === 'role' && S.view.name === r.name;
         return `<div class="item ${active ? 'active' : ''}" data-role="${esc(r.name)}">
-          <span class="dot ${r.error ? 'err' : ''}"></span>
           <span class="id">${esc(r.name)}</span>
           <span class="sub">${r.error ? 'yaml 错误' : `${r.resources?.length || 0} 资源`}</span>
         </div>`;

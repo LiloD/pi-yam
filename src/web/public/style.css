@@ -153,10 +153,6 @@ body.dragging {
   flex: none;
   background: #3a4354;
 }
-.dot.run {
-  background: var(--ok);
-  box-shadow: 0 0 6px var(--ok);
-}
 /* 连着 agent 但此刻空闲 */
 .dot.on {
   background: var(--ok);
@@ -192,12 +188,6 @@ body.dragging {
     opacity: 0.55;
     transform: scale(1.1);
   }
-}
-.dot.dirty {
-  background: var(--warn);
-}
-.dot.err {
-  background: var(--err);
 }
 
 /* ---- 主区 ---- */
