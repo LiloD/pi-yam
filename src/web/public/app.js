@@ -302,7 +302,8 @@ function renderSidebar() {
       .map((w) => {
         const active = S.view.kind === 'ws' && S.view.id === w.id;
         const run = w.agent?.running;
-        const cls = run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
+        const streaming = Boolean(w.agent?.streaming);
+        const cls = streaming ? 'run busy' : run ? 'run' : w.dirty ? 'dirty' : w.error ? 'err' : '';
         const sub = run && w.agent.streaming ? 'running' : w.dirty ? 'dirty' : `${w.sessions?.count || 0} 会话`;
         const expanded = S.expanded.has(w.id);
         const items = (w.sessions?.items || []).slice(0, 8);
@@ -329,7 +330,8 @@ function renderSidebar() {
                       return `<div class="sess ${current && current === s.file ? 'on' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
-                        <span class="dot ${s.attached ? 'run' : ''}"></span>
+                        <span class="dot ${s.streaming ? 'busy' : s.attached ? 'on' : ''}"
+                          title="${s.streaming ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
                       </div>`;
@@ -1313,6 +1315,7 @@ function onEvent(ev) {
   switch (ev.type) {
     case 'agent_start':
       S.streaming = true;
+      refreshSidebarOnly();
       if (S.banner) {
         S.banner = null;
         S.bannerCode = null;
@@ -1323,6 +1326,7 @@ function onEvent(ev) {
     case 'agent_settled':
       S.streaming = false;
       paintStatus();
+      refreshSidebarOnly();
       refreshStats();
       // 收尾要重绘一次：最后一轮要从未完成切成"已完成"，顺带把这一刻的代码高亮补上。
       schedulePaint();

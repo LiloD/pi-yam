@@ -157,6 +157,33 @@ body.dragging {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
 }
+/* 连着 agent 但此刻空闲 */
+.dot.on {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+}
+/* 连着 agent 并且正在干活：呼吸一下 */
+.dot.busy {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+@keyframes dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.75);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.busy {
+    animation: none;
+  }
+}
 .dot.dirty {
   background: var(--warn);
 }

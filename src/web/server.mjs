@@ -228,7 +228,8 @@ export async function serve({
     });
     const sessions = listSessions(row.workspace, 12);
     const agents = hub.wsAgents(row.instance);
-    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
+    // 每条会话要知道两件事：有没有 agent 挂着、这个 agent 是不是正在干活
+    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     return {
       id: row.instance,
       role: row.role,
@@ -238,7 +239,10 @@ export async function serve({
       branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
       sessions: {
         count: sessions.total,
-        items: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
+        items: sessions.items.map((s) => {
+          const a = agentOf.get(fold(s.file));
+          return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+        }),
       },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       stale: meta ? null : 'meta 缺失',
@@ -270,12 +274,15 @@ export async function serve({
     } catch {}
     const sessions = listSessions(dir);
     const agents = hub.wsAgents(id);
-    const attached = new Set(agents.map((a) => a.sessionFile).filter(Boolean));
+    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     return {
       ...row,
       agents,
       agentsMd,
-      sessionsList: sessions.items.map((s) => ({ ...s, attached: attached.has(s.file) })),
+      sessionsList: sessions.items.map((s) => {
+        const a = agentOf.get(fold(s.file));
+        return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+      }),
       roots: [
         { id: 'workspace', path: dir },
         ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),

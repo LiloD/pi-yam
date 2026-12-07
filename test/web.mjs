@@ -231,6 +231,14 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }] } },
   ]);
 
+  // 会话的 agent 状态：挂上去之后 attached=true、空闲时 streaming=false
+  const attachedAgent = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
+  const withAgent = await (await get('/api/ws/w1')).json();
+  const attachedItem = withAgent.sessionsList.find((s) => s.file === sessionFile);
+  assert.equal(attachedItem.attached, true);
+  assert.equal(attachedItem.streaming, false);
+  await post('/api/ws/w1/stop', { key: attachedAgent.key });
+
   const transcript = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.deepEqual(transcript.messages.map((m) => m.role), ['user', 'assistant']);
   assert.equal(transcript.messages[0].content[0].text, '你好');
