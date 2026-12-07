@@ -255,16 +255,6 @@ details.actions[open] .sum-row .mark::before {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sum-total {
-  color: var(--dim);
-  font-size: 11.5px;
-  padding-left: 15px;
-}
-.sum-rule {
-  height: 1px;
-  background: var(--line);
-  margin: 1px 0;
-}
 .actions-body {
   display: flex;
   flex-direction: column;
@@ -276,8 +266,10 @@ details.actions[open] .sum-row .mark::before {
   padding-left: 0;
 }
 
+/* 正文铺满时间线。以前卡在 900px，宽屏上右边会空掉一大块；
+   这个页面里最常见的是表格、日志、diff，窄了反而没法看。
+   用户气泡继续限宽（下面那条），一句话拉满一整行更难看。 */
 .msg {
-  max-width: 900px;
   width: 100%;
 }
 .msg.user {
@@ -366,15 +358,16 @@ details.actions[open] .sum-row .mark::before {
 }
 .composer textarea {
   width: 100%;
-  min-height: 62px;
-  max-height: 200px;
-  resize: vertical;
+  min-height: 64px;
+  resize: none;
+  overflow-y: hidden;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 12px;
   font: inherit;
+  line-height: 1.55;
   outline: none;
 }
 .composer textarea:focus {

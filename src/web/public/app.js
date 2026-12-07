@@ -18,8 +18,6 @@ const S = {
   messages: [],
   live: null,
   liveBlock: null,
-  liveActionKey: null,
-  liveActionAt: 0,
   rendered: { count: 0, last: '' },
   streaming: false,
   cost: 0,
@@ -29,6 +27,8 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
+  openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
   drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false },
@@ -54,6 +54,10 @@ const time = (ms) => {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
+
+// 发送快捷键的提示文案跟着平台走；实际判断不看这个，metaKey 和 ctrlKey 都收。
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const SEND_KEY = IS_MAC ? '⌘' : 'Ctrl';
 
 // markdown：交给 marked（vendored，见 public/vendor/README.md）。
 // 渲染结果来自模型输出，注入前过一遍白名单：去掉危险标签、on* 属性、javascript: 链接。
@@ -121,6 +125,17 @@ function init() {
     app.innerHTML = '<div class="empty">缺少 token。<br>从 `yam web` 打印的那个 URL 进入。</div>';
     return;
   }
+  // toggle 不冒泡，只能在捕获阶段接；记下用户开合过的组，重画时照原样还原。
+  document.addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target;
+      if (!(d instanceof HTMLDetailsElement) || !d.dataset.k) return;
+      if (d.open) S.openDetails.add(d.dataset.k);
+      else S.openDetails.delete(d.dataset.k);
+    },
+    true,
+  );
   build();
   connect();
   refresh();
@@ -128,15 +143,15 @@ function init() {
   setInterval(tickLive, 1_000);
 }
 
-// 跑着的那一轮，每秒只改底部那行用时，不动 DOM 结构。
+// 跑着的那一轮，每秒只改标题里的用时，不动 DOM 结构。
 function tickLive() {
-  if (!S.streaming) return;
+  if (!S.streaming && !S.pendingConnect) return;
   const el = document.getElementById('live-summary');
   if (!el) return;
   const start = Number(el.dataset.start || 0);
   if (!start) return;
   const total = document.getElementById('live-total');
-  if (total) total.textContent = `运行中，用时 ${formatDuration(Math.max(0, Math.round((Date.now() - start) / 1000)))}`;
+  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.round((Date.now() - start) / 1000)))}`;
 }
 
 function build() {
@@ -340,6 +355,7 @@ async function selectWorkspace(id, session) {
   S.cost = 0;
   S.banner = null;
   S.agentKey = null;
+  S.openDetails.clear();
   S.expanded.add(id);
   S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
   renderSidebar();
@@ -392,6 +408,7 @@ async function selectSession(file) {
   S.live = null;
   S.streaming = false;
   S.banner = null;
+  S.openDetails.clear();
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
@@ -469,6 +486,7 @@ async function disconnectAgent() {
 function newSession() {
   S.view.session = null;
   S.view.fresh = true;
+  S.openDetails.clear();
   S.messages = [];
   S.live = null;
   S.streaming = false;
@@ -529,6 +547,19 @@ function sumCost(messages) {
   return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
 }
 
+// 输入框跟着内容长：最少一行（CSS 的 min-height 兜底），超过屏幕的 45% 之后自己滚。
+// 不能直接 height = scrollHeight：box-sizing 是 border-box，scrollHeight 不含边框，
+// 直接赋值会矮 2px，反而多出一条滚动条。
+function autoGrow(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  const border = ta.offsetHeight - ta.clientHeight;
+  const max = Math.max(160, Math.round(window.innerHeight * 0.45));
+  const want = ta.scrollHeight + border;
+  ta.style.height = `${Math.min(want, max)}px`;
+  ta.style.overflowY = want > max ? 'auto' : 'hidden';
+}
+
 function renderWorkspaceShell(loading) {
   const d = S.detail;
   const main = document.getElementById('main');
@@ -559,7 +590,7 @@ function renderWorkspaceShell(loading) {
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <div class="timeline" id="timeline"></div>
     <div class="composer">
-      <textarea id="input" placeholder="${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 发送，Shift+Enter 换行）"></textarea>
+      <textarea id="input" placeholder="${S.agentKey ? '跟 agent 说点什么…' : '发消息会自动连上 agent'}（Enter 换行，${SEND_KEY}+Enter 发送）"></textarea>
       <div class="row">
         <span id="status"></span>
         <span class="spacer"></span>
@@ -579,12 +610,16 @@ function renderWorkspaceShell(loading) {
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
+  ta.addEventListener('input', () => autoGrow(ta));
   ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // 单独的 Enter 留给 textarea：写代码、贴日志、用输入法选词都不会误发。
+    // 发送走 ⌘/Ctrl+Enter——两个系统的习惯键都认，不用各记一套。
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       send();
     }
   });
+  autoGrow(ta);
 
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
   S.rendered = { count: 0, last: '' };
@@ -832,12 +867,21 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  const turns = buildTurns(S.messages, S.live);
+  // agent 还在跑（含刚发出、还没收到 agent_start）时，最后一轮显示"正在运行中"。
+  const running = S.streaming || S.pendingConnect || Boolean(S.live);
+  const turns = buildTurns(S.messages, S.live, running);
 
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
     S.rendered = { count: 0, last: '' };
     return;
+  }
+
+  // 空状态那个占位块是直接写进 box 的，出第一条消息时要先清掉，
+  // 否则它会一直挂在整个对话的最上面。
+  if (box.firstElementChild?.classList.contains('empty')) {
+    box.innerHTML = '';
+    S.rendered = { count: 0, last: '' };
   }
 
   // 历史轮次不会变（消息只追加），所以只补新的、只换最后一轮。
@@ -863,10 +907,21 @@ function paintTimeline() {
 
   // 只高亮这次新加/替换的节点，历史里的代码块保持原样
   for (const node of fresh) highlightAll(node);
+  // 折叠是用户的状态：这一轮还在跑时整块会被重建，重建后按 data-k 还原展开的组。
+  restoreOpen(box);
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-function buildTurns(messages, live) {
+// 每个 <details> 都带一个稳定的 data-k（一轮一个 key，里面的工具/思考各自一个），
+// 重画后照着这个 key 把用户展开过的重新展开。
+function restoreOpen(root) {
+  for (const d of root.querySelectorAll('details[data-k]')) {
+    const want = d.dataset.k ? S.openDetails.has(d.dataset.k) : false;
+    if (d.open !== want) d.open = want;
+  }
+}
+
+function buildTurns(messages, live, running = false) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
 
@@ -875,25 +930,32 @@ function buildTurns(messages, live) {
   const out = [];
   let turn = null;
   let userAt = 0;
+  let turnSeq = 0;
+  let lastTurn = null;
+  let lastTurnIdx = -1;
+  const assistantBlock = (t) => `<div class="msg assistant turn">${renderTurn(t.parts, t, t.ti)}</div>`;
   const flushTurn = () => {
     if (!turn) return;
-    out.push(`<div class="msg assistant turn">${renderTurn(turn.parts, turn)}</div>`);
+    lastTurn = turn;
+    lastTurnIdx = out.length;
+    out.push(assistantBlock(turn));
     turn = null;
   };
   for (const m of all) {
-    if (!m || m.role === 'system') continue;
+    // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
+    // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
+    if (!m || m.role === 'system' || m.role === 'custom') continue;
     if (m.role === 'user') {
       flushTurn();
       userAt = m.timestamp || Date.now();
       out.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
       continue;
     }
-    if (!turn) turn = { parts: [], start: userAt || m.timestamp || Date.now(), end: 0, running: false };
+    if (!turn) turn = { ti: turnSeq++, parts: [], start: userAt || m.timestamp || Date.now(), end: 0, running: false };
     const at = (m.timestamp || 0) + (m.durationMs || 0);
     if (at > turn.end) turn.end = at;
     if (m.role === 'assistant') {
-      if (m === live) turn.running = true;
-      turn.parts.push(...assistantParts(m, ctx, m === live));
+      turn.parts.push(...assistantParts(m, ctx, m === live, turn.ti));
     } else {
       // 工具开始的时间 ≈ 结果时间 - 执行耗时
       const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
@@ -907,24 +969,31 @@ function buildTurns(messages, live) {
         brief,
         label: brief ? `${name} ${brief}` : name,
         at,
-        html: renderToolResult(m, ctx),
+        html: renderToolResult(m, ctx, turn.ti),
       });
     }
   }
   flushTurn();
+
+  // 只有最后一轮可能还在跑：前面的都结束了。判据是整个 agent 的状态，
+  // 不是"有没有 live 消息"——工具执行期间没有正在写的消息，但这一轮并没结束。
+  if (running && lastTurn) {
+    lastTurn.running = true;
+    out[lastTurnIdx] = assistantBlock(lastTurn);
+  }
   return out;
 }
 
 // 一轮里的 action 收成一个 <details>：
-//   跑着 → 当前动作 / 一道细线 / 运行中，用时 X
+//   跑着 → 正在运行中，用时 X（不报具体在跑什么，展开自己看）
 //   跑完 → 已完成，用时 X
-function renderTurn(parts, turn = {}) {
+function renderTurn(parts, turn = {}, ti = 0) {
   const out = [];
   let actions = [];
   const flush = () => {
     if (!actions.length) return;
     out.push(
-      `<details class="actions">${summaryHtml(turn, actions[actions.length - 1])}<div class="actions-body">${actions
+      `<details class="actions" data-k="act:${ti}">${summaryHtml(turn)}<div class="actions-body">${actions
         .map((a) => a.html)
         .join('')}</div></details>`,
     );
@@ -941,40 +1010,21 @@ function renderTurn(parts, turn = {}) {
   return out.join('');
 }
 
-function summaryHtml(turn, last) {
+function summaryHtml(turn) {
   const start = turn.start || 0;
   const mark = '<span class="mark"></span>';
-  const now = Date.now();
-  const elapsed = (from) => (from ? Math.max(0, Math.round((now - from) / 1000)) : 0);
 
   if (turn.running) {
-    // 动作切换时从"现在"重新计时（消息时间戳只能给出消息开始时间，对工具调用不准）。
-    const key = last?.label || 'action';
-    if (S.liveActionKey !== key) {
-      S.liveActionKey = key;
-      S.liveActionAt = now;
-    }
-    const label = actionLabel(last);
-    return `<summary id="live-summary" data-start="${start}" data-label="${esc(label)}">
-      <span class="sum-row">${mark}<span class="sum-act">${esc(label)}</span></span>
-      <span class="sum-rule"></span>
-      <span class="sum-total" id="live-total">运行中，用时 ${formatDuration(elapsed(start))}</span>
+    // 只报总时长。具体在跑什么命令，展开就能看到——写在标题上只会一秒一变地闪。
+    const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+    return `<summary id="live-summary" data-start="${start}">
+      <span class="sum-row">${mark}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
   const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
-}
-
-// "正在运行命令 · Delete local branch…" 这种，比单纯一个工具名好读。
-function actionLabel(a) {
-  if (!a) return '准备中';
-  if (a.sub === 'think') return '思考中';
-  const name = a.name || 'tool';
-  const brief = a.brief || '';
-  if (name === 'bash' || name === 'powershell') return brief ? `正在运行命令 · ${brief}` : '正在运行命令';
-  return brief ? `正在使用 ${name} · ${brief}` : `正在使用 ${name}`;
 }
 
 function formatDuration(sec) {
@@ -1004,11 +1054,12 @@ function toolContext(messages) {
   return { calls, answered };
 }
 
-function renderToolResult(m, ctx) {
+function renderToolResult(m, ctx, ti = 0) {
   const text = textOf(m.content).trim();
   const call = ctx.calls.get(m.toolCallId);
   const label = call?.brief || text.split('\n')[0]?.slice(0, 120) || '';
-  return `<details class="tool ${m.isError ? 'err' : ''}">
+  const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
+  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}">
     <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
     <pre>${esc(text)}</pre>
   </details>`;
@@ -1016,7 +1067,7 @@ function renderToolResult(m, ctx) {
 
 // 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
 // live=true 时给每个块打上 id，流式增量只重画"正在长"的那一个。
-function assistantParts(m, ctx, live = false) {
+function assistantParts(m, ctx, live = false, ti = 0) {
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
   const out = [];
   blocks.forEach((b, i) => {
@@ -1035,7 +1086,8 @@ function assistantParts(m, ctx, live = false) {
         sub: 'think',
         label: '思考',
         at: m.timestamp || Date.now(),
-        html: `<details class="tool think"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+        // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
+        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
       });
       return;
     }
@@ -1052,7 +1104,7 @@ function assistantParts(m, ctx, live = false) {
         brief: String(brief).slice(0, 120),
         label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
         at: m.timestamp || Date.now(),
-        html: `<details class="tool"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
+        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
       });
     }
   });
@@ -1211,6 +1263,7 @@ async function send() {
   const message = ta.value.trim();
   if (!message) return;
   ta.value = '';
+  autoGrow(ta);
   S.pendingConnect = true;
   try {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
