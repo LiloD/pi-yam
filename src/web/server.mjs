@@ -622,6 +622,15 @@ export async function serve({
           await hub.stop(a.key);
           return json(200, { stopped: true });
         }
+        // 按当前 role 重建这个 workspace（等价于在终端里 `yam init <role> <id>`）。
+        // 改了 role 的资源之后，AGENTS.md 和 worktree 都得跟着重来。
+        if (req.method === 'POST' && action === 'reinit') {
+          const meta = readMeta(wsDir(id));
+          if (!meta) return json(400, { error: '这个 workspace 缺 .yam.json，没法重建' });
+          await hub.stopWs(id); // 先把 agent 停掉，别让它继续握着旧目录
+          const r = init({ home: root, role: meta.role, as: id });
+          return json(200, { ok: true, rows: r.rows, id: r.instance });
+        }
         // 用量统计：pi 的 get_session_stats，包含 contextWindow 和已用百分比。
         if (req.method === 'GET' && action === 'stats') {
           const key = url.searchParams.get('key') || '';
@@ -680,7 +689,7 @@ export async function serve({
 
       return json(404, { error: 'not found' });
     } catch (err) {
-      return json(500, { error: err.message || String(err) });
+      return json(500, { error: err.message || String(err), code: err.code || null });
     }
   }
 

@@ -279,3 +279,46 @@ test('会话目录名与 pi 的编码逐字一致', () => {
   assert.equal(encodeSessionDir('C:\\Users\\x'), '--C--Users-x--');
   assert.ok(!encodeSessionDir('/Users/x/y').startsWith('---'));
 });
+
+test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit 之后能继续', async (t) => {
+  const { base: dir, home, repo } = makeHome();
+  const extra = path.join(dir, 'docs');
+  fs.mkdirSync(extra, { recursive: true });
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(dir, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const call = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: body === undefined ? undefined : JSON.stringify(body) });
+
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  assert.equal((await call('/api/workspaces', { role: 'dev', id: 'w1' })).status, 200);
+
+  // 改 role：多一个资源，workspace 里的 meta 和 AGENTS.md 就过期了
+  const yaml = `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n  - id: docs\n    root: ${extra.replace(/\\/g, '/')}\n    when: 查文档\n`;
+  const saved = await (
+    await fetch(`${base}/api/roles/dev`, { method: 'PUT', headers: H, body: JSON.stringify({ yaml }) })
+  ).json();
+  assert.equal(saved.affected[0].ok, false);
+
+  const denied = await call('/api/ws/w1/start', { fresh: true });
+  assert.equal(denied.status, 500);
+  assert.equal((await denied.json()).code, 'resources-changed');
+
+  const reinit = await call('/api/ws/w1/reinit');
+  assert.equal(reinit.status, 200);
+  assert.deepEqual((await reinit.json()).rows.map((r) => r.id).sort(), ['docs', 'repo']);
+
+  assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
+});

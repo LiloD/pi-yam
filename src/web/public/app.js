@@ -22,12 +22,14 @@ const S = {
   streaming: false,
   cost: 0,
   banner: null,
+  bannerCode: null,
   roleYaml: '',
   rolePreview: '',
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
+  draft: '', // 输入框里还没发出去的内容，重绘后要还原
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
   editDraft: '',
@@ -47,7 +49,11 @@ async function api(path, opts = {}) {
   if (opts.body) headers['content-type'] = 'application/json';
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.code = data.code; // 有些错误要给出对应的操作，比如"资源变了"可以就地重建
+    throw err;
+  }
   return data;
 }
 
@@ -449,8 +455,10 @@ async function selectWorkspace(id, session) {
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
+  S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
+  S.draft = '';
   S.openDetails.clear();
   TOOL_BODIES.clear();
   S.expanded.add(id);
@@ -506,7 +514,9 @@ async function selectSession(file) {
   S.live = null;
   S.streaming = false;
   S.banner = null;
+  S.bannerCode = null;
   S.stats = null;
+  S.draft = '';
   S.openDetails.clear();
   TOOL_BODIES.clear();
   try {
@@ -542,6 +552,7 @@ async function connectAgent() {
   S.pendingConnect = true;
   try {
     S.banner = null;
+    S.bannerCode = null;
     const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
       method: 'POST',
       body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
@@ -559,6 +570,7 @@ async function connectAgent() {
     refreshStats();
   } catch (err) {
     S.banner = err.message;
+    S.bannerCode = err.code || null;
   } finally {
     S.pendingConnect = false;
   }
@@ -588,6 +600,7 @@ async function disconnectAgent() {
 function newSession() {
   S.view.session = null;
   S.view.fresh = true;
+  S.draft = '';
   S.openDetails.clear();
   TOOL_BODIES.clear();
   S.messages = [];
@@ -595,10 +608,33 @@ function newSession() {
   S.streaming = false;
   S.agentKey = null;
   S.banner = null;
+  S.bannerCode = null;
   S.cost = 0;
   renderSidebar();
   renderWorkspaceShell(false);
   document.getElementById('input')?.focus();
+}
+
+// 改了 role 的资源之后，AGENTS.md 和 worktree 都过期了；这一步等价于
+// 在终端里跑 `yam init <role> <id>`，不用切出去。
+async function reinitWorkspace() {
+  const id = S.view.id;
+  S.banner = null;
+  S.bannerCode = null;
+  paintHead();
+  try {
+    await api(`/api/ws/${encodeURIComponent(id)}/reinit`, { method: 'POST' });
+  } catch (err) {
+    S.banner = `重建失败：${err.message}`;
+    S.bannerCode = err.code || null;
+    paintHead();
+    return;
+  }
+  S.detail = await api(`/api/ws/${encodeURIComponent(id)}`).catch(() => S.detail);
+  renderWorkspaceShell(false);
+  refreshSidebarOnly();
+  // 本来就是想连上它，重建完顺手连
+  if (!S.agentKey) connectAgent();
 }
 
 // 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
@@ -794,7 +830,11 @@ function renderWorkspaceShell(loading) {
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
-  ta.addEventListener('input', () => autoGrow(ta));
+  ta.value = S.draft || '';
+  ta.addEventListener('input', () => {
+    S.draft = ta.value;
+    autoGrow(ta);
+  });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 留给 textarea：写代码、贴日志、用输入法选词都不会误发。
     // 发送走 ⌘/Ctrl+Enter——两个系统的习惯键都认，不用各记一套。
@@ -828,8 +868,16 @@ function paintHead() {
   }
   const b = document.getElementById('banner');
   if (b) {
-    b.textContent = S.banner || '';
+    b.innerHTML = S.banner
+      ? `${esc(S.banner)}${
+          S.bannerCode === 'resources-changed'
+            ? ' <button class="mini" id="btn-reinit" title="按当前 role 重建这个 workspace 的 AGENTS.md 和 worktree">重建这个 workspace</button>'
+            : ''
+        }`
+      : '';
     b.hidden = !S.banner;
+    const btn = document.getElementById('btn-reinit');
+    if (btn) btn.onclick = reinitWorkspace;
   }
 }
 
@@ -1513,6 +1561,7 @@ function onEvent(ev) {
       S.streaming = true;
       if (S.banner) {
         S.banner = null;
+        S.bannerCode = null;
         paintHead();
       }
       paintStatus();
@@ -1612,6 +1661,7 @@ async function send() {
   const message = ta.value.trim();
   if (!message) return;
   ta.value = '';
+  S.draft = '';
   autoGrow(ta);
   S.pendingConnect = true;
   try {
@@ -1631,10 +1681,18 @@ async function send() {
       S.view.fresh = false;
     }
     S.banner = null;
+    S.bannerCode = null;
     paintHead();
     refreshSidebarOnly();
   } catch (err) {
     S.banner = err.message;
+    S.bannerCode = err.code || null;
+    // 没发出去就别把用户打的东西弄丢
+    if (!ta.value) {
+      ta.value = message;
+      S.draft = message;
+      autoGrow(ta);
+    }
     paintHead();
   } finally {
     S.pendingConnect = false;
@@ -1657,6 +1715,7 @@ async function abort() {
 async function restartAgent() {
   try {
     S.banner = null;
+    S.bannerCode = null;
     S.live = null;
     const id = encodeURIComponent(S.view.id);
     const a = await api(`/api/ws/${id}/reload`, {
