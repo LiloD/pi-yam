@@ -1390,7 +1390,10 @@ function assistantParts(m, ctx, live = false, ti = 0) {
       if (!b.text || !b.text.trim()) return;
       // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
       const html = live ? md(b.text) : mdFor(m, i, b.text);
-      out.push({ kind: 'text', html: live ? `<div class="md"${id}>${html}</div>` : html });
+      // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
+      // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
+      // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
+      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>` });
       return;
     }
     if (b.type === 'thinking') {

@@ -292,6 +292,10 @@ details.actions[open] .sum-row .mark::before {
 .msg {
   width: 100%;
 }
+/* 正文外层的 .md 只是为了"一块 = 一个节点"，渲染上不参与布局 */
+.msg .md {
+  display: contents;
+}
 .msg.user {
   align-self: flex-end;
   background: #1d2a44;
