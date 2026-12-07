@@ -12,6 +12,7 @@ export function textOf(content) {
 }
 
 const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
+const USER_CACHE = new WeakMap(); // 用户消息 -> 渲染好的 HTML（附件卡片也在里面）
 const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> { html, children }
 const TOOL_BODIES = new Map(); // 工具折叠组的 data-k -> 消息（展开时才把正文转义进去）
 
@@ -46,6 +47,16 @@ function previewOf(content, n = 200) {
   if (!Array.isArray(content)) return '';
   for (const c of content) if (c.type === 'text' && c.text) return c.text.slice(0, n);
   return '';
+}
+
+// 用户消息的 HTML 只跟消息本身有关，落定后不会变；每帧都重算 markdown 太浪费。
+function userHtml(msg, md) {
+  let html = USER_CACHE.get(msg);
+  if (html === undefined) {
+    html = userMessageHtml(msg.content, md);
+    if (html.length <= CACHE_MAX) USER_CACHE.set(msg, html);
+  }
+  return html;
 }
 
 export function buildTurns(messages, live, running, md) {
@@ -84,7 +95,7 @@ export function buildTurns(messages, live, running, md) {
 
   return segs.map((s) =>
     s.kind === 'user'
-      ? { html: `<div class="msg user">${mdFor(s.msg, -1, textOf(s.msg.content), md)}</div>` }
+      ? { html: `<div class="msg user">${userHtml(s.msg, md)}</div>` }
       : turnHtml(s, ctx, live, md),
   );
 }
@@ -263,16 +274,22 @@ export function quoteOf(text) {
   };
 }
 
-// 输入框里的东西是一串"段"：你打的字和引用块按你摆的顺序排着（顺序就是输入顺序）。
+// 输入框里的东西是一串"段"：你打的字、引用块、附件按你摆的顺序排着（顺序就是输入顺序）。
 // 发出去时每段之间空一行，文字段两头的空白去掉——于是"字、空行、引用、空行、字"
 // 这个结构直接由你摆的位置决定，谁前谁后都不会被重排。
-export function composeMessage(segments = [], quotes = []) {
+export function composeMessage(segments = [], quotes = [], atts = []) {
   const parts = [];
   for (const seg of segments || []) {
     if (!seg) continue;
     if (seg.kind === 'quote') {
       const q = (quotes || []).find((x) => x && String(x.id) === String(seg.id));
       if (q?.full) parts.push(q.full);
+      continue;
+    }
+    // 附件发出去就是一条路径：pi 的 read 认路径，文件不用转码，会话也不会变大
+    if (seg.kind === 'att') {
+      const a = (atts || []).find((x) => x && String(x.id) === String(seg.id));
+      if (a?.path) parts.push(a.path);
       continue;
     }
     const text = String(seg.text ?? '').trim();
@@ -297,6 +314,83 @@ function quotePrefix(body) {
 }
 
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+// ---------- 附件 ----------
+//
+// 附件发出去就是一条绝对路径（在 yam 的 attachments 目录下）。会话里存的就是这条路径，
+// 渲染的时候认出来，换成缩略图/文件卡片——用户不用对着裸路径发呆。
+// 目录得由 app 告诉这里：home 可能被 --home 改过，不能写死 ~/.yam。
+
+let AT_ROOT = '/.yam/attachments/';
+
+export function setAttachmentRoot(root) {
+  const r = String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (r) AT_ROOT = `${r}/`;
+}
+
+// 落盘名是 "<时间戳>-<随机>__<原名>"，显示时把前缀切掉（和服务器 storedName 对齐）
+export function displayNameOf(file) {
+  const base = String(file ?? '').split(/[\\/]/).pop() || '';
+  const m = /^\d{8}-\d{6}-[0-9a-f]{4}__(.+)$/i.exec(base);
+  return m ? m[1] : base;
+}
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+
+export function attachmentUrl(file) {
+  return `/api/attachment?path=${encodeURIComponent(file)}`;
+}
+
+// 只认"整行就是附件路径"的行。普通句子里顺嘴提到一个路径，不该被换成卡片。
+export function attachmentPathOf(line) {
+  const t = String(line ?? '').trim();
+  if (!t || /[\r\n]/.test(t)) return null;
+  // 整行得是个路径：从句首开始、只有路径（可以带空格）。句子中间顺嘴提到的路径不算。
+  if (!/^(\/|[A-Za-z]:[\\/])/.test(t)) return null;
+  return t.replace(/\\/g, '/').includes(AT_ROOT) ? t : null;
+}
+
+// 会话名/预览里不该出现附件路径：那串只是给 pi 的，人看着难受
+export function stripAttachmentPaths(text) {
+  return String(text ?? '')
+    .split('\n')
+    .filter((line) => !attachmentPathOf(line))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function attachmentCard(file) {
+  const url = attachmentUrl(file);
+  const name = displayNameOf(file);
+  if (IMAGE_EXT.test(file)) {
+    return `<figure class="att-thumb"><a href="${esc(url)}" target="_blank" rel="noreferrer"><img src="${esc(url)}" alt="${esc(name)}" loading="lazy"></a></figure>`;
+  }
+  return `<div class="att-file"><span class="att-ico">文件</span><a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(name)}</a></div>`;
+}
+
+// 用户消息：文字照旧走 markdown，附件那几行换成卡片，顺序不变
+export function userMessageHtml(content, md) {
+  const text = textOf(content);
+  const out = [];
+  let buf = [];
+  const flush = () => {
+    const block = buf.join('\n');
+    buf = [];
+    if (block.trim()) out.push(md(block));
+  };
+  for (const line of text.split('\n')) {
+    const file = attachmentPathOf(line);
+    if (file) {
+      flush();
+      out.push(attachmentCard(file));
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+  return out.join('');
+}
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
 // 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。

@@ -388,3 +388,111 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   assert.equal(hit.attached, true);
   await post('/api/ws/w1/stop', { key: started.key });
 });
+
+test('web：附件原样落盘、能预览能删，且只碰 attachments 目录', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) =>
+    fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  assert.equal(created.instance, 'w1');
+
+  // 上传：原始字节直接当 body，不套 base64
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
+  const session = '2026-01-01T00-00-00-000Z_test.jsonl';
+  const up = await fetch(
+    `${base}/api/ws/w1/attachment?name=${encodeURIComponent('截图 1.png')}&session=${encodeURIComponent(session)}`,
+    { method: 'POST', headers: H, body: bytes },
+  );
+  assert.equal(up.status, 200);
+  const a = await up.json();
+  assert.equal(a.name, '截图 1.png', '原名给人看');
+  assert.equal(a.size, bytes.length);
+  assert.equal(a.image, true);
+  assert.ok(a.path.startsWith(path.join(home, 'attachments', 'w1', '2026-01-01T00-00-00-000Z_test') + path.sep), a.path);
+  assert.deepEqual(fs.readFileSync(a.path), bytes, '落盘的就是原文件');
+
+  // 预览：<img> 走 cookie，不带头也行；没 token 一律 401
+  const img = await fetch(base + a.url, { headers: { cookie: `yam=${srv.token}` } });
+  assert.equal(img.status, 200);
+  assert.match(img.headers.get('content-type'), /^image\/png/);
+  assert.deepEqual(Buffer.from(await img.arrayBuffer()), bytes);
+  assert.equal((await fetch(base + a.url)).status, 401);
+
+  // 新会话（还没有 session 文件）里，同一次编辑的几个文件要落在一个 draft 目录
+  const draftUp = async (name) =>
+    (await (
+      await fetch(`${base}/api/ws/w1/attachment?name=${encodeURIComponent(name)}&draft=abcd1234`, {
+        method: 'POST',
+        headers: H,
+        body: Buffer.from('x'),
+      })
+    ).json());
+  const d1 = await draftUp('a.png');
+  const d2 = await draftUp('b.log');
+  assert.equal(path.dirname(d1.path), path.dirname(d2.path), '同一个 draft 应该共用一个目录');
+  assert.match(path.basename(path.dirname(d1.path)), /^draft-abcd1234$/);
+
+  // 非图片当下载：别让粘进来的 html 在 yam 的源里跑起来
+  const html = await fetch(`${base}/api/ws/w1/attachment?name=x.html`, { method: 'POST', headers: H, body: Buffer.from('<script>1</script>') });
+  const h = await html.json();
+  const served = await fetch(base + h.url, { headers: H });
+  assert.match(served.headers.get('content-type'), /application\/octet-stream/);
+  assert.match(served.headers.get('content-disposition'), /^attachment/);
+
+  // 日志/文本内联显示，点一下就是预览而不是下载
+  const log = await (
+    await fetch(`${base}/api/ws/w1/attachment?name=x.log`, { method: 'POST', headers: H, body: Buffer.from('boom') })
+  ).json();
+  const logServed = await fetch(base + log.url, { headers: H });
+  assert.match(logServed.headers.get('content-type'), /^text\/plain/);
+  assert.match(logServed.headers.get('content-disposition'), /^inline/);
+
+  // 别的 workspace 删不了；目录外的路径也读不到
+  const wrong = await fetch(`${base}/api/ws/w9/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
+  assert.equal(wrong.status, 400);
+  assert.ok(fs.existsSync(a.path));
+  for (const p of [path.join(home, 'roles', 'dev', 'profile.yaml'), `${home}/attachments/../../etc/passwd`]) {
+    assert.equal((await fetch(`${base}/api/attachment?path=${encodeURIComponent(p)}`, { headers: H })).status, 404, p);
+  }
+
+  // 删会话时，按会话存的附件一起删
+  const sfile = writeSession(path.join(dir, 'sessions'), created.workspace, [
+    { type: 'session', version: 3, id: 's9', timestamp: new Date().toISOString(), cwd: created.workspace },
+  ]);
+  const sstem = path.basename(sfile, '.jsonl');
+  const attached = await (
+    await fetch(`${base}/api/ws/w1/attachment?name=gone.png&session=${encodeURIComponent(sfile)}`, {
+      method: 'POST',
+      headers: H,
+      body: Buffer.from('png'),
+    })
+  ).json();
+  assert.ok(attached.path.includes(`${path.sep}${sstem}${path.sep}`));
+  assert.equal(
+    (await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sfile)}`, { method: 'DELETE', headers: H })).status,
+    200,
+  );
+  assert.equal(fs.existsSync(path.dirname(attached.path)), false, '会话没了，附件目录也该没了');
+
+  // 删掉：文件没了，空目录也收掉
+  const del = await fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
+  assert.equal(del.status, 200);
+  assert.equal(fs.existsSync(a.path), false);
+  assert.equal(fs.existsSync(path.dirname(a.path)), false, '空掉的会话目录应该收掉');
+});

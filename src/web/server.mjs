@@ -16,6 +16,9 @@ import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentHub } from './agents.mjs';
+import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, isImage, isViewable } from './attachments.mjs';
+// render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
+import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -38,6 +41,7 @@ export async function serve({
   quiet = false,
 } = {}) {
   const root = path.resolve(home);
+  setAttachmentRoot(paths(root).attachments);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
@@ -155,7 +159,7 @@ export async function serve({
       if (e.type === 'session') out.id = e.id;
       if (e.type === 'message') {
         out.messages += 1;
-        if (!out.preview && e.message?.role === 'user') out.preview = textOf(e.message.content).slice(0, 160);
+        if (!out.preview && e.message?.role === 'user') out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
       }
     }
     return out;
@@ -583,6 +587,20 @@ export async function serve({
         }
       }
 
+      // 附件原样回给浏览器（token 在 cookie 里，<img src> 直接能用）。
+      if (req.method === 'GET' && parts[1] === 'attachment') {
+        const file = insideStore(root, url.searchParams.get('path'));
+        if (!file || !fs.existsSync(file) || !fs.statSync(file).isFile()) return json(404, { error: '附件不在了' });
+        res.writeHead(200, {
+          'content-type': mimeOf(file),
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'private, max-age=3600',
+          // 图片内联预览，别的当下载：别让粘进来的 html 在 yam 的源里跑起来
+          'content-disposition': `${isViewable(file) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(path.basename(file))}`,
+        });
+        return fs.createReadStream(file).pipe(res);
+      }
+
       if (parts[1] === 'workspaces') {
         if (req.method === 'GET' && parts[2] === 'suggest') {
           const role = url.searchParams.get('role');
@@ -614,6 +632,8 @@ export async function serve({
 
       if (parts[1] === 'ws' && parts[2]) {
         const id = decodeURIComponent(parts[2]);
+        // 所有 /api/ws/<id>/... 都从这里进：id 直接拼路径，先挡掉 ../ 这类写法
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
@@ -672,6 +692,32 @@ export async function serve({
             return json(200, { connected: false, error: err.message });
           }
         }
+        // 粘进输入框的文件先传上来：原样落盘，回一个路径，发送时把路径拼进消息。
+        if (req.method === 'POST' && action === 'attachment') {
+          if (!fs.existsSync(wsDir(id))) return json(404, { error: `没有这个 workspace: ${id}` });
+          const buf = await readBinary(req, MAX_BYTES);
+          if (!buf.length) return json(400, { error: '附件是空的' });
+          const dir = dirFor(root, id, url.searchParams.get('session'), url.searchParams.get('draft'));
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, storedName(url.searchParams.get('name') || 'file'));
+          fs.writeFileSync(file, buf);
+          return json(200, {
+            path: file,
+            name: safeName(url.searchParams.get('name') || 'file'),
+            size: buf.length,
+            image: isImage(file),
+            url: `/api/attachment?path=${encodeURIComponent(file)}`,
+          });
+        }
+        // 发送前又把附件去掉了：把刚传的那份也删掉，别留垃圾。
+        if (req.method === 'DELETE' && action === 'attachment') {
+          const file = insideStore(root, url.searchParams.get('path'));
+          const rel = file ? path.relative(path.join(root, 'attachments'), file) : '';
+          if (!file || !rel || rel.startsWith('..') || rel.split(path.sep)[0] !== id) {
+            return json(400, { error: '不是这个 workspace 的附件' });
+          }
+          return json(200, { deleted: removeFile(root, file) });
+        }
         if (req.method === 'POST' && action === 'prompt') {
           const body = await readJson(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
@@ -713,6 +759,11 @@ export async function serve({
           const agent = hub.listByWs(id).find((a) => a.sessionFile && fold(a.sessionFile) === fold(real));
           if (agent) await hub.stop(agent.key);
           fs.unlinkSync(real);
+          // 附件是按会话存的，会话删了它们也就没人引用了
+          const key = path.basename(real, '.jsonl');
+          if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(key)) {
+            fs.rmSync(path.join(root, 'attachments', id, key), { recursive: true, force: true });
+          }
           return json(200, { deleted: true });
         }
       }
@@ -799,6 +850,26 @@ function textOf(content) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) return content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
   return '';
+}
+
+// 附件是原始字节，不套 JSON/base64：浏览器直接把 File 当 body 发上来最省事。
+function readBinary(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (d) => {
+      size += d.length;
+      if (size > limit) {
+        tooBig = true;
+        chunks.length = 0; // 超了就别再攒内存，剩下的读掉丢开
+        return;
+      }
+      chunks.push(d);
+    });
+    req.on('end', () => (tooBig ? reject(new Error(`文件太大（上限 ${Math.round(limit / 1024 / 1024)}MB）`)) : resolve(Buffer.concat(chunks))));
+    req.on('error', reject);
+  });
 }
 
 function readJson(req) {

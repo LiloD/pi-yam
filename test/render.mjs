@@ -19,6 +19,11 @@ import {
   composeMessage,
   sessionRows,
   breatheDelay,
+  displayNameOf,
+  attachmentPathOf,
+  userMessageHtml,
+  setAttachmentRoot,
+  stripAttachmentPaths,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -355,4 +360,62 @@ test('breatheDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
   // 相位必须在 0 ~ 1.4s 之间，否则动画会整段跳过
   const sec = Number(breatheDelay('x').slice(0, -1));
   assert.ok(sec <= 0 && sec > -1.4);
+});
+
+test('附件：消息里存路径，显示时换成缩略图/文件卡片', () => {
+  // 落盘名前面的时间戳和随机串不给人看
+  assert.equal(displayNameOf('/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png'), 'shot.png');
+  assert.equal(displayNameOf('/x/.yam/attachments/w/s/20261207-120301-ab12__设计稿 2.webp'), '设计稿 2.webp');
+  assert.equal(displayNameOf('plain.txt'), 'plain.txt');
+
+  // 只认 attachments 目录里的整行路径
+  assert.equal(attachmentPathOf('/Users/x/.yam/attachments/w/s/a.png'), '/Users/x/.yam/attachments/w/s/a.png');
+  assert.equal(attachmentPathOf('  /Users/x/.yam/attachments/w/s/a.png  '), '/Users/x/.yam/attachments/w/s/a.png');
+  assert.equal(attachmentPathOf('/Users/x/Downloads/a.png'), null);
+  assert.equal(attachmentPathOf('看看 /Users/x/.yam/attachments/w/s/a.png 这个'), null, '句子里的路径不换卡片');
+
+  // --home 改过也能认
+  setAttachmentRoot('/tmp/yam-home/attachments');
+  assert.equal(attachmentPathOf('/tmp/yam-home/attachments/w/s/a.png'), '/tmp/yam-home/attachments/w/s/a.png');
+  setAttachmentRoot('/Users/x/.yam/attachments');
+
+  // 图片和文件的卡片长得不一样；路径本身不出现在 HTML 里
+  const md = (t) => `<p>${t}</p>`;
+  const img = userMessageHtml('看看这个\n\n/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png', md);
+  assert.ok(img.includes('<p>看看这个'));
+  assert.ok(img.includes('<figure class="att-thumb">'));
+  assert.ok(img.includes('/api/attachment?path='));
+  assert.ok(img.includes('alt="shot.png"'), '给人看的是原名，不是落盘名');
+
+  const file = userMessageHtml('/Users/x/.yam/attachments/w/s/20261207-120301-ab12__app.log', md);
+  assert.ok(file.includes('<div class="att-file">'));
+  assert.ok(file.includes('app.log'));
+});
+
+test('附件：发送时按位置拼路径，和引用、文字同一个顺序', () => {
+  const q = { id: 1, ...quoteOf('原文') };
+  const a = { id: 7, path: '/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png' };
+  const text = (t) => ({ kind: 'text', text: t });
+  const quote = (id) => ({ kind: 'quote', id });
+  const att = (id) => ({ kind: 'att', id });
+
+  assert.equal(composeMessage([text('看看'), att(7)], [q], [a]), `看看\n\n${a.path}`);
+  assert.equal(composeMessage([att(7), text('这里有问题')], [q], [a]), `${a.path}\n\n这里有问题`);
+  assert.equal(
+    composeMessage([text('图'), att(7), quote(1)], [q], [a]),
+    `图\n\n${a.path}\n\n> 原文`,
+  );
+  // 附件不在库里（被删了）就跳过，别塞 undefined
+  assert.equal(composeMessage([att(9)], [], [a]), '');
+  // 只有附件也能发
+  assert.equal(composeMessage([att(7)], [], [a]), a.path);
+});
+
+test('附件：会话名/预览里不带附件路径', () => {
+  const pathA = '/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png';
+  assert.equal(stripAttachmentPaths(`看看这个\n\n${pathA}`), '看看这个');
+  assert.equal(stripAttachmentPaths(`${pathA}\n\n${pathA}`), '');
+  // 普通文字里的路径不动：只有整行是路径才当附件
+  assert.equal(stripAttachmentPaths('错误在 /Users/x/app.js 第 3 行'), '错误在 /Users/x/app.js 第 3 行');
+  assert.equal(stripAttachmentPaths('看看\n\n\n\n后面'), '看看\n\n后面');
 });

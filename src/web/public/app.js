@@ -19,6 +19,8 @@ import {
   composeMessage,
   sessionRows,
   breatheDelay,
+  setAttachmentRoot,
+  stripAttachmentPaths,
 } from './render.js';
 
 const app = document.getElementById('app');
@@ -55,6 +57,12 @@ const S = {
   // 引用块的内容（full 是发送用的 markdown 原文），draft 里只放 id
   quotes: [],
   quoteSeq: 0,
+  // 粘进来的文件和图片。draft 里只放 id，路径和缩略图都在这里。
+  atts: [],
+  attSeq: 0,
+  // 还没落到某条会话上的附件放一个草稿目录；同一次编辑里的几个文件要用同一个
+  draftKey: newDraftKey(),
+  uploading: 0, // 还有几个附件在传：传完之前别让消息发出去
   editorRange: null, // 编辑器里最后的光标位置（去对话里选完字再回来，光标不能丢）
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
@@ -232,9 +240,15 @@ function connect() {
   S.es = es;
 }
 
+// 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
+function applyState(next) {
+  S.state = next;
+  setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
+}
+
 async function refresh() {
   try {
-    S.state = await api('/api/state');
+    applyState(await api('/api/state'));
     renderSidebar();
     if (S.view.kind === 'empty') renderEmpty();
   } catch (err) {
@@ -244,7 +258,7 @@ async function refresh() {
 
 async function refreshSidebarOnly() {
   try {
-    S.state = await api('/api/state');
+    applyState(await api('/api/state'));
     renderSidebar();
     await catchUpAttach();
     await refreshTranscriptIfIdle();
@@ -534,6 +548,7 @@ async function selectWorkspace(id, session) {
   S.stats = null;
   S.draft = [];
   S.quotes = [];
+  S.atts = [];
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
@@ -594,6 +609,7 @@ async function selectSession(file) {
   S.stats = null;
   S.draft = [];
   S.quotes = [];
+  S.atts = [];
   S.openDetails.clear();
   clearToolBodies();
   try {
@@ -680,6 +696,7 @@ function newSession() {
   S.view.fresh = true;
   S.draft = [];
   S.quotes = [];
+  S.atts = [];
   S.openDetails.clear();
   clearToolBodies();
   S.messages = [];
@@ -940,6 +957,165 @@ function chipEl(q) {
   return el;
 }
 
+// ---------- 附件 ----------
+//
+// 粘进来（或拖进来）的文件先传到服务端，落在 ~/.yam/attachments/<workspace>/<会话>/ 下，
+// 输入框里只放一个块；发出去的时候块变成那个路径。pi 的 read 认路径，文件不用转码。
+
+const ATT_MAX = 25 * 1024 * 1024;
+
+function newDraftKey() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+const sizeText = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`;
+  if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+  return `${v} B`;
+};
+
+const extOf = (name) => (/\.[A-Za-z0-9]+$/.exec(String(name || ''))?.[0] || '').slice(1).toUpperCase();
+
+// 图片给缩略图，别的给一个"扩展名"方块——比一个通用图标更好认。
+function attThumb(a, size) {
+  if (a.image) return `<img class="a-thumb" src="${esc(a.url)}" alt="" style="width:${size}px;height:${size}px">`;
+  return `<span class="a-ext" style="width:${size}px;height:${size}px">${esc(extOf(a.name).slice(0, 4) || '文件')}</span>`;
+}
+
+function wireAtt(el, a) {
+  el.querySelector('.a-x').onclick = (e) => {
+    e.stopPropagation(); // 别顺手把"打开"也触发了
+    removeAttachment(a.id);
+  };
+  el.onclick = () => window.open(a.url, '_blank', 'noopener');
+}
+
+// 输入框里的块：一行，和引用块长得像，但多一个缩略图。位置就是你粘贴时的光标位置。
+function attChipEl(a) {
+  const el = document.createElement('span');
+  el.className = 'achip';
+  el.contentEditable = 'false';
+  el.dataset.att = String(a.id);
+  el.title = `${a.name}\n点一下在新标签页里打开`;
+  el.innerHTML = `${attThumb(a, 20)}<span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span><button class="a-x" title="去掉这个附件">×</button>`;
+  wireAtt(el, a);
+  return el;
+}
+
+// 输入框上方那条：按粘贴顺序排，图片能直接看到缩略图
+function attCardHtml(a) {
+  return `<span class="acard" data-att="${a.id}" title="${esc(a.name)}，点一下打开">
+    ${attThumb(a, 34)}
+    <span class="a-meta"><span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span></span>
+    <button class="a-x" title="去掉这个附件">×</button>
+  </span>`;
+}
+
+function renderAtts() {
+  const box = document.getElementById('atts');
+  if (!box) return;
+  box.hidden = !S.atts.length;
+  box.innerHTML = S.atts.map(attCardHtml).join('');
+  for (const el of box.querySelectorAll('[data-att]')) {
+    const a = S.atts.find((x) => String(x.id) === el.dataset.att);
+    if (a) wireAtt(el, a);
+  }
+}
+
+function removeAttachment(id) {
+  const i = S.atts.findIndex((a) => a.id === id);
+  if (i < 0) return;
+  const [a] = S.atts.splice(i, 1);
+  // 还没发出去就不要了：服务端那份也删掉，别留垃圾
+  if (a?.path) {
+    api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch(() => {});
+  }
+  const ed = editorEl();
+  ed?.querySelector(`[data-att="${id}"]`)?.remove();
+  if (ed && !ed.textContent.trim() && !ed.querySelector('[data-q]') && !ed.querySelector('[data-att]')) ed.replaceChildren();
+  syncDraft();
+  autoGrow(ed);
+  renderAtts();
+  ed?.focus();
+}
+
+// 插在光标处（没有光标就接在最后），和引用块一样要垫一个 <br>，光标才停得住。
+function insertAttachment(a, range) {
+  const root = editorEl();
+  if (!root) return;
+  const chip = attChipEl(a);
+  const r = range && root.contains(range.startContainer) ? range : caretRange(root);
+  if (r) {
+    r.deleteContents();
+    r.insertNode(chip);
+  } else {
+    root.append(chip);
+  }
+  const next = chip.nextSibling;
+  if (!next || (next.nodeType === Node.TEXT_NODE && !next.data)) {
+    next?.remove();
+    chip.after(document.createElement('br'));
+  }
+  root.focus();
+  const after = document.createRange();
+  after.setStartAfter(chip);
+  after.collapse(true);
+  setCaret(root, after);
+  syncDraft();
+  autoGrow(root);
+}
+
+// 原始字节直接当 body 发，不套 base64：大文件也不会先膨胀三分之一。
+async function uploadAttachment(file) {
+  const q = new URLSearchParams({ name: file.name || 'file' });
+  if (S.view.session) q.set('session', S.view.session);
+  else q.set('draft', S.draftKey);
+  const res = await fetch(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?${q}`, {
+    method: 'POST',
+    headers: { 'x-yam-token': S.token || '' },
+    body: file,
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return { ...data, id: ++S.attSeq };
+}
+
+// 一次粘几个就按顺序排：第一个落在光标处，后面的接在它后面。
+async function addAttachments(files, range) {
+  const list = [...files];
+  const tooBig = list.filter((f) => f.size > ATT_MAX);
+  const ok = list.filter((f) => f.size <= ATT_MAX);
+  if (tooBig.length) {
+    S.banner = `附件太大（单个上限 25MB）：${tooBig.map((f) => f.name || '文件').join('、')}`;
+    paintHead();
+  }
+  if (!ok.length) return;
+  S.uploading += ok.length;
+  const viewId = S.view.id;
+  const session = S.view.session;
+  let r = range;
+  for (const file of ok) {
+    try {
+      const a = await uploadAttachment(file);
+      // 传的过程中切走了：这份别插到别人的输入框里，服务端那份也删掉
+      if (S.view.id !== viewId || S.view.session !== session) {
+        api(`/api/ws/${encodeURIComponent(viewId)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch(() => {});
+        continue;
+      }
+      S.atts.push(a);
+      insertAttachment(a, r);
+      r = null; // 后面几个接在上一个后面，顺序才是粘贴的顺序
+      renderAtts();
+    } catch (err) {
+      S.banner = `附件没传上去：${err.message}`;
+      paintHead();
+    } finally {
+      S.uploading--;
+    }
+  }
+}
+
 // 把编辑器读成一串"段"：文字和引用块按 DOM 里的先后顺序排好，这就是发言顺序。
 // 块级元素和 <br> 都算换行——浏览器按 Enter 时造出来的结构千奇百怪，读回来要一致。
 function readEditor() {
@@ -965,6 +1141,11 @@ function readEditor() {
       if (child.dataset?.q) {
         flush();
         segs.push({ kind: 'quote', id: Number(child.dataset.q) });
+        continue;
+      }
+      if (child.dataset?.att) {
+        flush();
+        segs.push({ kind: 'att', id: Number(child.dataset.att) });
         continue;
       }
       if (child.tagName === 'BR') {
@@ -993,6 +1174,11 @@ function renderEditor() {
       if (q) el.append(chipEl(q));
       continue;
     }
+    if (seg.kind === 'att') {
+      const a = S.atts.find((x) => x.id === seg.id);
+      if (a) el.append(attChipEl(a));
+      continue;
+    }
     if (seg.text) el.append(document.createTextNode(seg.text));
   }
   S.editorRange = null;
@@ -1010,7 +1196,7 @@ function updatePlaceholder() {
   const el = editorEl();
   if (!el) return;
   // 类名别用 .empty：那是消息区空状态的样式（居中、灰字），会把占位提示也带歪
-  el.classList.toggle('is-blank', !el.querySelector('[data-q]') && !(el.textContent || '').trim());
+  el.classList.toggle('is-blank', !el.querySelector('[data-q]') && !el.querySelector('[data-att]') && !(el.textContent || '').trim());
 }
 
 // 光标在哪：编辑器里有就用它，没有（刚去对话里选完字）就用上次记下的位置，都行就接在最后
@@ -1201,6 +1387,7 @@ function renderWorkspaceShell(loading) {
     <div class="timeline" id="timeline"></div>
     <div class="composer">
       <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
+      <div class="atts" id="atts" hidden></div>
       <div class="field">
         <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
       </div>
@@ -1239,8 +1426,15 @@ function renderWorkspaceShell(loading) {
       send();
     }
   });
-  // 只收纯文本：粘进来的 HTML 会把"字 + 引用块"这个结构搅乱
+  // 粘贴：剪贴板里有文件就当成附件，否则按纯文本插进来（HTML 会把"字 + 引用块"搅乱）。
   ta.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) {
+      e.preventDefault();
+      // 上传要等，先把此刻的光标位置存下来，传完还插在这儿
+      addAttachments(files, caretRange(ta)?.cloneRange() || null);
+      return;
+    }
     e.preventDefault();
     const text = e.clipboardData?.getData('text/plain') ?? '';
     if (!text) return;
@@ -1249,7 +1443,25 @@ function renderWorkspaceShell(loading) {
     updatePlaceholder();
     autoGrow(ta);
   });
+  // 拖进来也一样：文件落到松手时那个位置
+  const field = ta.closest('.field');
+  field.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    field.classList.add('dropping');
+  });
+  field.addEventListener('dragleave', () => field.classList.remove('dropping'));
+  field.addEventListener('drop', (e) => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    field.classList.remove('dropping');
+    // 拖进来的位置：有 range 就插在那儿，没有就接在最后
+    const r = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+    addAttachments(files, r && ta.contains(r.startContainer) ? r : null);
+  });
   renderEditor();
+  renderAtts();
   autoGrow(ta);
   wireGrip(ta);
 
@@ -1316,7 +1528,7 @@ function sessionName() {
   const title = String(s?.name || s?.preview || '').replace(/\s+/g, ' ').trim();
   if (title) return title;
   const first = (S.messages || []).find((m) => m.role === 'user');
-  const text = first ? textOf(first.content).replace(/\s+/g, ' ').trim() : '';
+  const text = first ? stripAttachmentPaths(textOf(first.content)).replace(/\s+/g, ' ').trim() : '';
   return text ? text.slice(0, 72) : '(空会话)';
 }
 
@@ -1889,15 +2101,23 @@ function applyDelta(e) {
 // ---------- 动作 ----------
 
 async function send() {
+  if (S.uploading) {
+    S.banner = '附件还在传，传完再发';
+    paintHead();
+    return;
+  }
   const ta = document.getElementById('input');
-  const draft = readEditor(); // 你打的字和引用块，按你摆的顺序
-  const message = composeMessage(draft, S.quotes);
+  const draft = readEditor(); // 你打的字、引用和附件，按你摆的顺序
+  const atts = S.atts;
+  const message = composeMessage(draft, S.quotes, atts);
   if (!message) return;
-  const quotes = S.quotes; // 发不出去时要把引用一起还原
+  const quotes = S.quotes; // 发不出去时要把引用和附件一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
   ta.replaceChildren();
   S.draft = [];
   S.quotes = [];
+  S.atts = [];
+  renderAtts();
   S.editorRange = null;
   updatePlaceholder();
   autoGrow(ta);
@@ -1914,6 +2134,7 @@ async function send() {
       }),
     });
     if (r.key) S.agentKey = r.key;
+    if (fromOverview) S.draftKey = newDraftKey();
     if (r.sessionFile) {
       S.view.session = r.sessionFile;
       S.view.fresh = false;
@@ -1933,11 +2154,13 @@ async function send() {
   } catch (err) {
     S.banner = err.message;
     S.bannerCode = err.code || null;
-    // 没发出去就别把用户打的东西弄丢（引用块也一起还原）
+    // 没发出去就别把用户打的东西弄丢（引用块和附件也一起还原）
     if (!readEditor().length) {
       S.draft = draft;
       S.quotes = quotes;
+      S.atts = atts;
       renderEditor();
+      renderAtts();
     }
     paintHead();
   } finally {
@@ -2131,7 +2354,7 @@ async function createWorkspace() {
       method: 'POST',
       body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined }),
     });
-    S.state = await api('/api/state');
+    applyState(await api('/api/state'));
     S.expanded.add(r.instance);
     await selectWorkspace(r.instance);
   } catch (err) {

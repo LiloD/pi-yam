@@ -474,6 +474,40 @@ details.actions[open] .sum-row .mark::before {
 .msg.user .who {
   display: none;
 }
+/* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
+   路径本身不显示——它只是给 pi 看的。 */
+.msg.user .att-thumb {
+  margin: 4px 0;
+}
+.msg.user .att-thumb img {
+  display: block;
+  max-width: min(100%, 420px);
+  max-height: 260px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+}
+.msg.user .att-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.msg.user .att-ico {
+  color: var(--dim);
+  font-size: 11px;
+}
+.msg.user .att-file a {
+  color: var(--accent);
+  text-decoration: none;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .msg.assistant .who {
   color: var(--accent);
 }
@@ -668,6 +702,142 @@ body.row-dragging {
 }
 .composer .qchip .q-x:hover {
   color: var(--err);
+}
+
+
+/* 输入框里的一行附件块：缩略图 + 文件名 + 大小。和引用块一样是 contenteditable=false，
+   光标进不去，前后都能接着打字。 */
+.composer .achip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0;
+  padding: 2px 4px 2px 6px;
+  font-size: 12px;
+  background: #1a2030;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ok);
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+  animation: qchip-in 0.12s ease-out;
+}
+.composer .achip:hover {
+  border-color: var(--ok);
+}
+.composer .achip .a-thumb {
+  flex: none;
+  object-fit: cover;
+  border-radius: 3px;
+  background: var(--bg-3);
+}
+.composer .achip .a-ext {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  background: var(--bg-3);
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 8px;
+  letter-spacing: 0.02em;
+}
+.composer .achip .a-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.composer .achip .a-x {
+  margin-left: auto; /* 块是整行的，× 推到最右边 */
+}
+.composer .achip .a-size {
+  flex: none;
+  color: var(--dim);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+.composer .achip .a-x,
+.composer .acard .a-x {
+  flex: none;
+  padding: 1px 6px;
+  line-height: 18px;
+  font-size: 13px;
+  color: var(--dim);
+  background: none;
+  border: none;
+}
+.composer .achip .a-x:hover,
+.composer .acard .a-x:hover {
+  color: var(--err);
+}
+
+/* 输入框上方那一条：按粘贴顺序排，图片直接给缩略图。
+   它的作用是"看清楚贴了什么"，输入框里的块才决定"插在哪句话旁边"。 */
+.composer .atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 0 8px;
+}
+.composer .atts[hidden] {
+  display: none;
+}
+.composer .acard {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 260px;
+  padding: 3px 4px 3px 5px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+}
+.composer .acard:hover {
+  border-color: var(--ok);
+}
+.composer .acard .a-thumb,
+.composer .acard .a-ext {
+  flex: none;
+  border-radius: 4px;
+  object-fit: cover;
+  background: var(--bg);
+}
+.composer .acard .a-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+.composer .acard .a-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.composer .acard .a-name {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.composer .acard .a-size {
+  font-size: 10px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+/* 拖着文件停在输入框上：给个落点提示 */
+.composer .field.dropping {
+  border-color: var(--ok);
+  background: #16211c;
 }
 
 .composer .row {

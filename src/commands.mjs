@@ -20,6 +20,8 @@ export function paths(home) {
     roles: path.join(base, 'roles'),
     workspaces: path.join(base, 'workspaces'),
     workspace: (id) => path.join(base, 'workspaces', id),
+    // 用户粘进输入框的文件存这儿：跟 yam 的数据放一起，不进用户的仓库。
+    attachments: path.join(base, 'attachments'),
   };
 }
 
