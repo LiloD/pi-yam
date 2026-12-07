@@ -622,6 +622,17 @@ export async function serve({
           await hub.stop(a.key);
           return json(200, { stopped: true });
         }
+        // 用量统计：pi 的 get_session_stats，包含 contextWindow 和已用百分比。
+        if (req.method === 'GET' && action === 'stats') {
+          const key = url.searchParams.get('key') || '';
+          const a = key ? hub.agents.get(key) : hub.findFor(id, url.searchParams.get('session') || null);
+          if (!a) return json(200, { connected: false });
+          try {
+            return json(200, { connected: true, ...(await hub.stats(a.key)) });
+          } catch (err) {
+            return json(200, { connected: false, error: err.message });
+          }
+        }
         if (req.method === 'POST' && action === 'prompt') {
           const body = await readJson(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });

@@ -28,6 +28,7 @@ const S = {
   roleAffected: null,
   expanded: new Set(),
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
+  stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
   editing: null, // 正在改名的会话文件
   editDraft: '',
   // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
@@ -449,6 +450,7 @@ async function selectWorkspace(id, session) {
   S.cost = 0;
   S.banner = null;
   S.agentKey = null;
+  S.stats = null;
   S.openDetails.clear();
   TOOL_BODIES.clear();
   S.expanded.add(id);
@@ -490,6 +492,7 @@ async function attachSnapshot(file) {
   if (S.detail) {
     S.detail.agents = [snap, ...(S.detail.agents || []).filter((a) => a.key !== snap.key)];
   }
+  refreshStats();
 }
 
 async function openSession(wsId, file) {
@@ -503,6 +506,7 @@ async function selectSession(file) {
   S.live = null;
   S.streaming = false;
   S.banner = null;
+  S.stats = null;
   S.openDetails.clear();
   TOOL_BODIES.clear();
   try {
@@ -552,6 +556,7 @@ async function connectAgent() {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
+    refreshStats();
   } catch (err) {
     S.banner = err.message;
   } finally {
@@ -563,6 +568,7 @@ async function connectAgent() {
 
 async function disconnectAgent() {
   const key = S.agentKey;
+  S.stats = null;
   try {
     await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, {
       method: 'POST',
@@ -1372,18 +1378,92 @@ function assistantParts(m, ctx, live = false, ti = 0) {
   return out;
 }
 
+// 最近一条 assistant 回复的用量：tps 和缓存命中率都从它算。
+function lastUsage() {
+  for (let i = S.messages.length - 1; i >= 0; i--) {
+    const m = S.messages[i];
+    if (m.role === 'assistant' && m.usage) return m;
+  }
+  return null;
+}
+
+function replyTps() {
+  const m = lastUsage();
+  const sec = (m?.durationMs || 0) / 1000;
+  const out = m?.usage?.output || 0;
+  if (!sec || !out) return null;
+  return Math.round(out / sec);
+}
+
+// 缓存命中率 = 缓存读到的 prompt tokens / prompt 总量（含新读的和写缓存的）。
+function cacheHit() {
+  const u = lastUsage()?.usage;
+  if (!u) return null;
+  const prompt = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+  if (!prompt) return null;
+  return Math.round(((u.cacheRead || 0) / prompt) * 100);
+}
+
 function paintStatus() {
   const st = document.getElementById('status');
   if (st) {
     const a = (S.detail?.agents || []).find((x) => x.key === S.agentKey);
-    st.textContent = S.agentKey
-      ? `${a?.model || '已连接'}${S.streaming ? ' · 正在回复…' : ''}`
-      : '只读预览 · 发消息或点「连接 agent」才会启动 pi';
+    const bits = [];
+    let title = '';
+    const m = lastUsage();
+    if (S.agentKey) {
+      // detail 里的 agent 可能是刚起的、还没刷新到；消息自带的 model 也能用
+      const modelName = a?.model || (m?.model ? `${m.provider || ''}/${m.model}`.replace(/^\//, '') : null);
+      bits.push(modelName || '已连接');
+      if (S.streaming) bits.push('正在回复…');
+      const tps = replyTps();
+      if (tps) {
+        bits.push(`${tps} tok/s`);
+        title += `最近一次回复：${m.usage.output} tokens / ${(m.durationMs / 1000).toFixed(2)}s = ${tps} tok/s\n`;
+      }
+      const hit = cacheHit();
+      if (hit !== null) {
+        bits.push(`缓存 ${hit}%`);
+        const u = m.usage;
+        title += `缓存命中：${u.cacheRead} / ${(u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0)} prompt tokens\n`;
+      }
+      const ctx = S.stats?.contextUsage;
+      if (ctx && typeof ctx.percent === 'number') {
+        bits.push(`上下文 ${Math.round(ctx.percent)}%`);
+        title += `上下文：${ctx.tokens} / ${ctx.contextWindow} tokens`;
+      }
+    } else {
+      // 只读看历史时没有 agent，上下文占用拿不到；tps 和缓存命中可以从消息里算
+      bits.push('只读预览');
+      const tps = replyTps();
+      if (tps) bits.push(`${tps} tok/s`);
+      const hit = cacheHit();
+      if (hit !== null) bits.push(`缓存 ${hit}%`);
+      if (bits.length === 1) bits.push('发消息或点「连接 agent」才会启动 pi');
+    }
+    st.textContent = bits.join(' · ');
+    st.title = title.trim();
   }
   const cost = document.getElementById('cost');
   if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
   const abort = document.getElementById('btn-abort');
   if (abort) abort.disabled = !S.streaming;
+}
+
+// 用量统计是 pi 算的（含 compaction 之后的上下文估计），单独拉一次。
+async function refreshStats() {
+  if (!S.agentKey || S.view.kind !== 'ws') {
+    S.stats = null;
+    paintStatus();
+    return;
+  }
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/stats?key=${encodeURIComponent(S.agentKey)}`);
+    S.stats = r.connected ? r : null;
+  } catch {
+    S.stats = null;
+  }
+  paintStatus();
 }
 
 // ---------- agent 事件 ----------
@@ -1440,6 +1520,7 @@ function onEvent(ev) {
     case 'agent_settled':
       S.streaming = false;
       paintStatus();
+      refreshStats();
       // 收尾要重绘一次：最后一轮要从未完成切成"已完成"，顺带把这一刻的代码高亮补上。
       schedulePaint();
       break;
@@ -1466,6 +1547,7 @@ function onEvent(ev) {
       if (msg.role === 'assistant') S.cost += msg.usage?.cost?.total || 0;
       schedulePaint();
       paintStatus();
+      if (msg.role === 'assistant') refreshStats();
       break;
     }
     case 'agent_exit':
@@ -1479,6 +1561,7 @@ function onEvent(ev) {
       if (S.agentKey === ev.key) {
         S.agentKey = null;
         S.streaming = false;
+        S.stats = null;
       }
       if (ev.type === 'agent_exit') {
         const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
@@ -1495,6 +1578,7 @@ function onEvent(ev) {
       if (S.agentKey === ev.key) {
         S.agentKey = null;
         S.streaming = false;
+        S.stats = null;
         S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
       }
       paintHead();

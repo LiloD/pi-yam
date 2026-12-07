@@ -218,6 +218,11 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   state = await (await get('/api/state')).json();
   assert.equal(state.workspaces[0].agent.count, 1);
 
+  // 用量统计：pi 的 get_session_stats 原样透传（上下文占用靠它）
+  const stats = await (await get(`/api/ws/w1/stats?key=${encodeURIComponent(started.key)}`)).json();
+  assert.equal(stats.connected, true);
+  assert.equal(stats.contextUsage.contextWindow, 1000);
+
   // 写一份 pi 的会话文件，验证只读渲染（system 不出现、活动分支按 parent 链走）
   const sessionFile = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
@@ -245,6 +250,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(stopped.stopped, true);
   state = await (await get('/api/state')).json();
   assert.equal(state.workspaces[0].agent.count, 0);
+
+  // 断开之后统计接口就是 connected: false，不再报错
+  const noStats = await (await get(`/api/ws/w1/stats?key=${encodeURIComponent(started.key)}`)).json();
+  assert.equal(noStats.connected, false);
 
   // role 预览
   const roleYaml = fs.readFileSync(path.join(home, 'roles', 'dev', 'profile.yaml'), 'utf8');

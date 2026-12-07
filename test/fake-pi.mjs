@@ -39,6 +39,26 @@ function handle(cmd) {
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
 
+    case 'get_session_stats':
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_session_stats',
+        success: true,
+        data: {
+          sessionFile,
+          sessionId: 'fake-session',
+          userMessages: 1,
+          assistantMessages: 1,
+          toolCalls: 0,
+          toolResults: 0,
+          totalMessages: messages.length,
+          tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
+          cost: 0.0001,
+          contextUsage: { tokens: 15, contextWindow: 1000, percent: 1.5 },
+        },
+      });
+
     case 'prompt': {
       out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
 
