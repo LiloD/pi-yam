@@ -921,67 +921,111 @@ function restoreOpen(root) {
   }
 }
 
+// 渲染结果按消息对象缓存。消息一旦落定就不再变，没理由每来一条新消息就把历史重算一遍。
+// key 用消息对象本身（WeakMap）：换会话时旧对象自然被回收，不会串味。
+const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
+const ESC_CACHE = new WeakMap(); // 消息 -> 工具输出转义后的文本
+const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> 这一轮渲染好的 HTML
+
+// 超过这个尺寸就不进缓存：一次 1MB 的工具输出，转义结果 + 整轮 HTML 会占好几倍内存，
+// 而重新算一遍也就几毫秒——这种情况下内存比 CPU 贵。
+const CACHE_MAX = 256 * 1024;
+
+function mdFor(m, index, text) {
+  let slot = MD_CACHE.get(m);
+  if (!slot) MD_CACHE.set(m, (slot = { blocks: [] }));
+  if (index < 0) {
+    if (slot.text === undefined) slot.text = md(text);
+    return slot.text;
+  }
+  if (slot.blocks[index] === undefined) slot.blocks[index] = md(text);
+  return slot.blocks[index];
+}
+
+function escFor(m, text) {
+  if (text.length > CACHE_MAX) return esc(text);
+  let out = ESC_CACHE.get(m);
+  if (out === undefined) ESC_CACHE.set(m, (out = esc(text)));
+  return out;
+}
+
 function buildTurns(messages, live, running = false) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
 
   // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
-  // 一轮里的思考和工具调用全部收进一个默认折叠的组，屏幕上只留正文。
-  const out = [];
-  let turn = null;
+  // 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 turnHtml，那一步有缓存。
+  const segs = [];
   let userAt = 0;
-  let turnSeq = 0;
-  let lastTurn = null;
-  let lastTurnIdx = -1;
-  const assistantBlock = (t) => `<div class="msg assistant turn">${renderTurn(t.parts, t, t.ti)}</div>`;
-  const flushTurn = () => {
-    if (!turn) return;
-    lastTurn = turn;
-    lastTurnIdx = out.length;
-    out.push(assistantBlock(turn));
-    turn = null;
-  };
+  let turn = null;
+  let seq = 0;
   for (const m of all) {
     // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
     // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
     if (!m || m.role === 'system' || m.role === 'custom') continue;
     if (m.role === 'user') {
-      flushTurn();
       userAt = m.timestamp || Date.now();
-      out.push(`<div class="msg user">${md(textOf(m.content))}</div>`);
+      turn = null;
+      segs.push({ kind: 'user', msg: m });
       continue;
     }
-    if (!turn) turn = { ti: turnSeq++, parts: [], start: userAt || m.timestamp || Date.now(), end: 0, running: false };
-    const at = (m.timestamp || 0) + (m.durationMs || 0);
-    if (at > turn.end) turn.end = at;
-    if (m.role === 'assistant') {
-      turn.parts.push(...assistantParts(m, ctx, m === live, turn.ti));
-    } else {
-      // 工具开始的时间 ≈ 结果时间 - 执行耗时
-      const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
-      const call = ctx.calls.get(m.toolCallId);
-      const name = m.toolName || call?.name || 'tool';
-      const brief = call?.brief || '';
-      turn.parts.push({
-        kind: 'action',
-        sub: 'tool',
-        name,
-        brief,
-        label: brief ? `${name} ${brief}` : name,
-        at,
-        html: renderToolResult(m, ctx, turn.ti),
-      });
+    if (!turn) {
+      turn = { kind: 'turn', ti: seq++, start: userAt || m.timestamp || Date.now(), msgs: [], running: false };
+      segs.push(turn);
     }
+    turn.msgs.push(m);
   }
-  flushTurn();
 
-  // 只有最后一轮可能还在跑：前面的都结束了。判据是整个 agent 的状态，
-  // 不是"有没有 live 消息"——工具执行期间没有正在写的消息，但这一轮并没结束。
-  if (running && lastTurn) {
-    lastTurn.running = true;
-    out[lastTurnIdx] = assistantBlock(lastTurn);
+  // 只有最后一轮可能还在跑：判据是整个 agent 的状态，不是"有没有 live 消息"。
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i].kind !== 'turn') continue;
+    segs[i].running = running;
+    break;
   }
-  return out;
+
+  return segs.map((s) =>
+    s.kind === 'user' ? `<div class="msg user">${mdFor(s.msg, -1, textOf(s.msg.content))}</div>` : turnHtml(s, ctx, live),
+  );
+}
+
+// 一轮的 HTML。跑着的那一轮每次都变（有"用时 X 秒"和正在长的正文），不缓存；
+// 其余轮的 HTML 只跟它自己的消息有关，而消息落定后不再变，所以可以一直复用。
+function turnHtml(turn, ctx, live) {
+  const lastMsg = turn.msgs[turn.msgs.length - 1];
+  if (!turn.running) {
+    const hit = TURN_CACHE.get(lastMsg);
+    if (hit !== undefined) return hit;
+  }
+
+  const parts = [];
+  let end = 0;
+  for (const m of turn.msgs) {
+    const at = (m.timestamp || 0) + (m.durationMs || 0);
+    if (at > end) end = at;
+    if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti));
+    else parts.push(toolPart(m, ctx, turn.ti));
+  }
+
+  const html = `<div class="msg assistant turn">${renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti)}</div>`;
+  if (!turn.running && html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, html);
+  return html;
+}
+
+function toolPart(m, ctx, ti) {
+  // 工具开始的时间 ≈ 结果时间 - 执行耗时
+  const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
+  const call = ctx.calls.get(m.toolCallId);
+  const name = m.toolName || call?.name || 'tool';
+  const brief = call?.brief || '';
+  return {
+    kind: 'action',
+    sub: 'tool',
+    name,
+    brief,
+    label: brief ? `${name} ${brief}` : name,
+    at,
+    html: renderToolResult(m, ctx, ti),
+  };
 }
 
 // 一轮里的 action 收成一个 <details>：
@@ -1061,7 +1105,7 @@ function renderToolResult(m, ctx, ti = 0) {
   const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
   return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}">
     <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
-    <pre>${esc(text)}</pre>
+    <pre>${escFor(m, text)}</pre>
   </details>`;
 }
 
@@ -1074,7 +1118,8 @@ function assistantParts(m, ctx, live = false, ti = 0) {
     const id = live ? ` id="live-b-${i}"` : '';
     if (b.type === 'text') {
       if (!b.text || !b.text.trim()) return;
-      const html = md(b.text);
+      // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
+      const html = live ? md(b.text) : mdFor(m, i, b.text);
       out.push({ kind: 'text', html: live ? `<div class="md"${id}>${html}</div>` : html });
       return;
     }
@@ -1179,6 +1224,8 @@ function onEvent(ev) {
     case 'agent_settled':
       S.streaming = false;
       paintStatus();
+      // 收尾要重绘一次：最后一轮要从未完成切成"已完成"，顺带把这一刻的代码高亮补上。
+      schedulePaint();
       break;
     case 'message_start':
       if (ev.message?.role === 'assistant') {
@@ -1223,6 +1270,7 @@ function onEvent(ev) {
       }
       paintHead();
       paintStatus();
+      schedulePaint();
       refreshSidebarOnly();
       break;
     }
@@ -1235,6 +1283,7 @@ function onEvent(ev) {
       }
       paintHead();
       paintStatus();
+      schedulePaint();
       refreshSidebarOnly();
       break;
   }
