@@ -38,6 +38,12 @@ export function isViewable(file) {
   return isImage(file) || TEXT_EXT.has(extOf(file));
 }
 
+// /api/file 专用：那条只给人看、响应带 sandbox CSP，所以 svg 可以当图片给。
+// 附件那条不给（走 mimeOf）：它是下载通道，宁可让浏览器存下来再打开。
+export function previewTypeOf(file) {
+  return extOf(file) === '.svg' ? 'image/svg+xml' : mimeOf(file);
+}
+
 export function mimeOf(file) {
   const ext = extOf(file);
   return INLINE_IMAGE.get(ext) || (TEXT_EXT.has(ext) ? 'text/plain; charset=utf-8' : 'application/octet-stream');
@@ -80,12 +86,35 @@ export function dirFor(home, ws, session, draft) {
   return path.join(base, `draft-${tag}`);
 }
 
-// 只认 attachments 目录里面的路径，别的一律不碰（防 ../ 和软链之外的越界）。
+const inside = (base, file) => {
+  const rel = path.relative(base, file);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+const tryReal = (p) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return null;
+  }
+};
+
+// 只认 attachments 目录里面的路径，别的一律不碰。
+// 比两遍：字面路径（文件还没落盘时也能判）、解析软链后的真实路径
+// （Windows 上 `mklink /J` 建的目录联接不需要管理员权限，字面看着在里面，其实指到外面去了）。
+// 对外仍然返回字面路径：下游的 relative/删除/读取都按用户看到的那个路径来。
 export function insideStore(home, target) {
   const base = path.resolve(home, 'attachments');
   const file = path.resolve(String(target || ''));
-  const rel = path.relative(base, file);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  if (!inside(base, file)) return null;
+  // 文件（或整个会话目录）已经不在了：没有东西可读可删，别报越界，
+  // 交给调用方按"没找到 / 没删到"处理 —— 重复删除、先删会话再删附件都会走到这儿。
+  const realBase = tryReal(base);
+  const realFile = tryReal(file);
+  if (!realBase || !realFile) return file;
+  // 两个都解析成真实路径再比：Windows 的 8.3 短名、macOS 的 /var → /private/var
+  // 都靠这一步对齐，否则正常文件会被误判成越界。
+  if (!inside(realBase, realFile)) return null;
   return file;
 }
 

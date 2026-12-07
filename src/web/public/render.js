@@ -34,10 +34,10 @@ function mdFor(m, index, text, md) {
   let slot = MD_CACHE.get(m);
   if (!slot) MD_CACHE.set(m, (slot = { blocks: [] }));
   if (index < 0) {
-    if (slot.text === undefined) slot.text = md(text);
+    if (slot.text === undefined) slot.text = textWithAttachments(text, md);
     return slot.text;
   }
-  if (slot.blocks[index] === undefined) slot.blocks[index] = md(text);
+  if (slot.blocks[index] === undefined) slot.blocks[index] = textWithAttachments(text, md);
   return slot.blocks[index];
 }
 
@@ -191,22 +191,34 @@ function summaryHtml(turn) {
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
 }
 
-// 呼吸绿点的相位：整块重建时（侧栏刷新、折叠组又来一条结果）DOM 会重建，
-// 动画会从第一帧重来，看着像被掐断了一下。这里给个负的 animation-delay，
-// 让相位接着**页面自己的时间轴**走（CSS 动画就是从 performance.timeOrigin 起算的；
-// 拿 1970 年起算的 Date.now() 去取余，重建后相位会跑偏）。
-// seed 只是把同一屏的几颗点错开，别让它们整齐地一起闪。
-const RUN_CYCLE = 1.4;
-export function breatheDelay(seed = '') {
+// 两种动画的长度（毫秒级差别都会看出来，写在一处方便对照 style.css）：
+// 空闲的 .dot.on 呼吸 1.4s，在跑的 .dot.running 转一圈 0.9s；
+// 系统关了动效时那把转圈放慢到 2.4s（style.css 的 reduce 分支），相位也得跟着换周期。
+const BREATHE_CYCLE = 1.4;
+const SPIN_CYCLE = 0.9;
+const SPIN_CYCLE_REDUCED = 2.4;
+
+// 动画的相位：整块重建时（侧栏刷新、折叠组又来一条结果）DOM 会重建，
+// 动画会从第一帧重来，看着像被掐断了一下；转圈尤其明显，会跳回 0 度。
+// 这里给个负的 animation-delay，让相位接着**页面自己的时间轴**走
+// （CSS 动画就是从 performance.timeOrigin 起算的；拿 1970 年起算的 Date.now() 去取余，
+// 重建后相位会跑偏）。seed 只是把同一屏的几颗点错开，别让它们整齐地一起闪、一起转。
+export function phaseDelay(seed = '', cycle = BREATHE_CYCLE) {
   let h = 0;
   const text = String(seed);
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
   const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
-  return `-${((docTime + h / 100) % RUN_CYCLE).toFixed(2)}s`;
+  return `-${((docTime + h / 100) % cycle).toFixed(2)}s`;
 }
 
+// 空闲的绿点：呼吸
+export const breatheDelay = (seed = '') => phaseDelay(seed, BREATHE_CYCLE);
+// 正在干活的绿点：转圈（系统关了动效时 CSS 会换成慢速的那一档）
+const prefersReducedMotion = () => Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+export const spinDelay = (seed = '') => phaseDelay(seed, prefersReducedMotion() ? SPIN_CYCLE_REDUCED : SPIN_CYCLE);
+
 function runningDot() {
-  return `<span class="run-dot" style="animation-delay:${breatheDelay()}"></span>`;
+  return `<span class="dot running" style="animation-delay:${spinDelay()}"></span>`;
 }
 
 export function formatDuration(sec) {
@@ -235,7 +247,8 @@ export function ago(ms, now = Date.now()) {
 // 这个 workspace 下有哪些会话、各自什么状态，点一条进去接着聊。
 // 也是纯字符串，方便单测（空列表、转义、状态点）。
 export function overviewHtml(items = [], now = Date.now()) {
-  const rows = (items || [])
+  const list = items || [];
+  const rows = list
     .map((s) => {
       // 标题只留一行：会话的第一句往往是贴进来的需求或日志，原样摆会把行撑得很难看
       const oneLine = String(s.name || s.preview || '').replace(/\s+/g, ' ').trim();
@@ -244,19 +257,37 @@ export function overviewHtml(items = [], now = Date.now()) {
       if (s.messages) bits.push(`${s.messages} 条消息`);
       const when = ago(s.mtime, now);
       if (when) bits.push(when);
-      const state = s.streaming ? 'busy' : s.attached ? 'on' : '';
+      const state = s.streaming ? 'running' : s.attached ? 'on' : '';
+      const delay = s.streaming ? spinDelay(s.file) : breatheDelay(s.file);
       return `<div class="ov-row" data-ov-file="${esc(s.file)}">
-        <span class="dot ${state}" style="animation-delay:${breatheDelay(s.file)}"></span>
+        <span class="dot ${state}" style="animation-delay:${delay}"></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>
       </div>`;
     })
     .join('');
 
+  // 没有会话时不摆清单的样子：一句状态 + 一句怎么开始，同一档字号、同一条左边线。
+  // 也不显示数量，0 条本身没什么可看的。
+  if (!rows) {
+    return `<div class="ov">
+      <div class="ov-empty">
+        <div class="ov-empty-title">当前没有会话</div>
+        <div class="ov-empty-tip">在下面发送一条消息，就开启一条新会话。</div>
+      </div>
+    </div>`;
+  }
+
+  // 标题只需要说“几条”：workspace 名字就在上面，再写一遍“这个 workspace 里的会话”
+  // 就是一句废话。只有一条时连数都不用摆，直接把那条列出来。
+  const head = list.length > 1
+    ? `<div class="ov-head"><span class="ov-n">${list.length}</span> 个会话</div>`
+    : '';
+
   return `<div class="ov">
-    <div class="ov-head"><span>这个 workspace 里的会话</span><span class="ov-n">${(items || []).length}</span></div>
-    ${rows || '<div class="ov-empty">还没有会话。在下面输入第一句话，就是新开一条。</div>'}
-    <div class="ov-tip">点一条接着聊；直接在下面输入，就是新开一条会话。</div>
+    ${head}
+    ${rows}
+    <div class="ov-tip">点一条接着聊，或在下面直接输入开新会话。</div>
   </div>`;
 }
 
@@ -341,6 +372,70 @@ export function attachmentUrl(file) {
   return `/api/attachment?path=${encodeURIComponent(file)}`;
 }
 
+// markdown 里的图片 src → 浏览器真能拉到的 URL。
+//
+// 和附件不是一回事：附件是给模型看的（只存在 attachments 里），这条只是让"给人看的图"
+// 能显示，所以任意本机绝对路径都行 —— 服务端 /api/file 那边有大小上限和 CSP sandbox 托底。
+// 解不出来的返回 null，调用方就退化成 alt 文字：浏览器里一个碎图比一行字难看得多。
+// 不认 data:：sanitize 那边对 href/src 一律拿掉 data:（防 XSS / 防撑爆 DOM）
+const REMOTE_IMG = /^(?:https?|blob):/i;
+const SCHEME_LIKE = /^[a-z][a-z\d+.-]*:/i;
+const WINDOWS_DRIVE = /^[a-z]:[/\\]/i;
+
+export function markdownImageUrl(dest, cwd) {
+  const raw = String(dest ?? '').trim();
+  if (!raw) return null;
+  // 已经是 yam 自己的路由（比如附件卡片里的 /api/attachment）：原样放行。
+  // 不然会被当成本机路径改写成 /api/file?path=/api/attachment —— 好端端一个卡片变成碎图。
+  if (raw.startsWith('/api/')) return raw;
+  // 查询串、片段不是文件名的一部分
+  const cut = raw.search(/[?#]/);
+  let p;
+  try {
+    p = decodeURIComponent(cut === -1 ? raw : raw.slice(0, cut));
+  } catch {
+    return null; // 坏的百分号转义不指向任何文件
+  }
+  if (!p || /[\u0000-\u001f\u007f]/.test(p)) return null;
+  if (REMOTE_IMG.test(p)) return p;
+  const drive = WINDOWS_DRIVE.test(p);
+  // 除了 Windows 盘符，别的 scheme（javascript:、file: …）一律不认
+  if (!drive && SCHEME_LIKE.test(p)) return null;
+  p = p.replace(/\\/g, '/');
+  if (!drive) {
+    if (p.startsWith('//')) return null; // UNC 共享不在预览范围内
+    if (!p.startsWith('/')) {
+      // 相对路径按当前 workspace 根拼（模型常写 ./shot.png）
+      const base = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (!base) return null;
+      p = `${base}/${p}`;
+    }
+  }
+  return `/api/file?path=${encodeURIComponent(p)}`;
+}
+
+// markdown 的图片目标里只要有空格，marked 就当语法错，整条变文字：
+//   ![](C:\Users\张三 Ding\shot.png)   →   字面量
+// 而带空格的绝对路径恰恰是最常见的那种（用户目录里带空格、中文）。
+// 这里只给"确定是本机绝对路径、且没带 title、不在 code fence 里"的目标补上尖括号，
+// 其它一概不碰：真正的 markdown 语法错就让它继续是文字。
+const SPACED_IMAGE = /(!\[[^\]]*\]\()((?:[A-Za-z]:[\\/]|\/)[^)"'\n]*[ \t][^)"'\n]*)\)/g;
+
+export function wrapSpacedImagePaths(text) {
+  let fenced = false;
+  return String(text ?? '')
+    .split('\n')
+    .map((line) => {
+      // 围栏代码块里的内容原样留着：那里画的就是语法本身
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        fenced = !fenced;
+        return line;
+      }
+      return fenced ? line : line.replace(SPACED_IMAGE, '$1<$2>)');
+    })
+    .join('\n');
+}
+
 // 只认"整行就是附件路径"的行。普通句子里顺嘴提到一个路径，不该被换成卡片。
 export function attachmentPathOf(line) {
   const t = String(line ?? '').trim();
@@ -369,18 +464,27 @@ export function attachmentCard(file) {
   return `<div class="att-file"><span class="att-ico">文件</span><a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(name)}</a></div>`;
 }
 
-// 用户消息：文字照旧走 markdown，附件那几行换成卡片，顺序不变
-export function userMessageHtml(content, md) {
-  const text = textOf(content);
+// 正文：文字照旧走 markdown，"独占一行的附件路径"换成卡片，顺序不变。
+// 用户消息和助手消息用同一条规则——两边都可能是"发出去的就是路径"（用户的粘贴、
+// agent 把截图存到附件库后再提一句），看的人不该因为谁写的而看到不一样的东西。
+// 代码围栏里画的是语法本身，里面的路径不动。
+export function textWithAttachments(text, md) {
   const out = [];
   let buf = [];
+  let fenced = false;
   const flush = () => {
     const block = buf.join('\n');
     buf = [];
     if (block.trim()) out.push(md(block));
   };
-  for (const line of text.split('\n')) {
-    const file = attachmentPathOf(line);
+  for (const line of String(text ?? '').split('\n')) {
+    // 围栏行本身还是要留在正文里，交给 markdown 自己配成代码块
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      buf.push(line);
+      continue;
+    }
+    const file = fenced ? null : attachmentPathOf(line);
     if (file) {
       flush();
       out.push(attachmentCard(file));
@@ -390,6 +494,11 @@ export function userMessageHtml(content, md) {
   }
   flush();
   return out.join('');
+}
+
+// 用户消息：整段 content 里所有文字块拼起来再扫（附件路径就是单独一行）
+export function userMessageHtml(content, md) {
+  return textWithAttachments(textOf(content), md);
 }
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
@@ -432,7 +541,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
     if (b.type === 'text') {
       if (!b.text || !b.text.trim()) return;
       // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
-      const html = live ? md(b.text) : mdFor(m, i, b.text, md);
+      const html = live ? textWithAttachments(b.text, md) : mdFor(m, i, b.text, md);
       // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
       // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
       // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
