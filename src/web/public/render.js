@@ -276,13 +276,55 @@ export function quoteShown(text) {
 // 用 indexOf 而不是 replace：引用里出现 $& 之类时 replace 会当成模式替换，把文字吃掉。
 export function expandQuotes(text, quotes = []) {
   let out = String(text ?? '');
-  for (const q of quotes || []) {
-    if (!q?.shown || !q.full || q.shown === q.full) continue;
-    const at = out.indexOf(q.shown);
-    if (at < 0) continue;
-    out = out.slice(0, at) + q.full + out.slice(at + q.shown.length);
+  const hits = findQuotes(out, quotes).filter((h) => h.q.full && h.q.shown !== h.q.full);
+  // 从后往前换：这样前面的下标不会被后面的替换撑动
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    out = out.slice(0, h.at) + h.q.full + out.slice(h.end);
   }
   return out;
+}
+
+// 引用和前后文字之间固定隔一个空行：
+//   前面有字 -> 去掉它右端的空白再空一行；前面没字 -> 直接从引用开始，不留空行
+//   后面有字 -> 空一行再接上，后面的左端空白去掉；引用在末尾 -> 不留尾巴
+//   两条引用挨着 -> 中间也只空一行
+// 用户多打的空格和空行就被这几条一起收掉了，不会出现两个空行或行尾空格。
+// 插入时和发送前用的是同一份规则，所以框里手动改乱的位置，发出去之前也会被理顺。
+export function tidyQuotes(text, quotes = []) {
+  const src = String(text ?? '');
+  const hits = findQuotes(src, quotes);
+  if (!hits.length) return src;
+
+  // 切成"文字 / 引用 / 文字 / 引用 …"交替的段
+  const parts = [];
+  let at = 0;
+  for (const h of hits) {
+    if (h.at > at) parts.push({ quote: false, value: src.slice(at, h.at) });
+    parts.push({ quote: true, value: src.slice(h.at, h.end) });
+    at = h.end;
+  }
+  if (at < src.length) parts.push({ quote: false, value: src.slice(at) });
+
+  // 文字段两头的空白交给 join 的空行来管；只剩空白的段直接扔掉，
+  // 于是"前面没字""引用在末尾""两条引用挨着"这三种情况自然就对了。
+  const kept = parts.map((p) => (p.quote ? p.value : p.value.trim())).filter(Boolean);
+  return kept.join('\n\n');
+}
+
+// 在框里按顺序找出每段引用的位置。同一段引用引用两次时，各找各的那一份，
+// 后面的引用不会钻进前一段里面去。用户动过的（补了字、删了行）就找不到，会被跳过。
+function findQuotes(text, quotes = []) {
+  const hits = [];
+  for (const q of quotes || []) {
+    if (!q?.shown) continue;
+    const len = q.shown.length;
+    let at = text.indexOf(q.shown);
+    while (at >= 0 && hits.some((h) => at < h.end && at + len > h.at)) at = text.indexOf(q.shown, at + 1);
+    if (at < 0) continue;
+    hits.push({ q, at, end: at + len });
+  }
+  return hits.sort((a, b) => a.at - b.at);
 }
 
 // 输入框上面那条提示的文案。截断过的要明说：框里只是开头，发出去的是全文。

@@ -18,6 +18,7 @@ import {
   quoteShown,
   quoteNote,
   expandQuotes,
+  tidyQuotes,
 } from './render.js';
 
 const app = document.getElementById('app');
@@ -831,16 +832,15 @@ function lastRect(range) {
   return range.getBoundingClientRect();
 }
 
-// 插到已有内容的后面，中间空一行隔开——不然引用会和用户刚打的字粘成一段。
+// 插到已有内容的后面。空行怎么摆交给 tidyQuotes——插入和发送用的是同一份规则，
+// 这里是"接在后面再理一遍"，前面没字就只剩引用，前面有字就空一行。
 // 光标放在引用之后：接着写"这段怎么理解"最自然。
 function insertQuote(text) {
   const ta = document.getElementById('input');
   if (!ta) return;
   const q = quoteShown(text);
   S.quotes.push(q);
-  const cur = ta.value;
-  const sep = !cur.trim() ? '' : /\n\s*$/.test(cur) ? '\n' : '\n\n';
-  ta.value = cur + sep + q.shown;
+  ta.value = tidyQuotes(`${ta.value}\n\n${q.shown}`, S.quotes);
   S.draft = ta.value;
   const end = ta.value.length;
   ta.focus();
@@ -1632,8 +1632,9 @@ function applyDelta(e) {
 async function send() {
   const ta = document.getElementById('input');
   const raw = ta.value;
-  // 框里的引用是截断过的样子，发之前换回全文；用户动过的那段按他改的发。
-  const message = expandQuotes(raw, S.quotes).trim();
+  // 先把引用旁边的空行理顺（用户可能手改过），再把截断的样子换回全文；
+  // 用户动过的那段按他改的发。
+  const message = expandQuotes(tidyQuotes(raw, S.quotes), S.quotes).trim();
   if (!message) return;
   const quotes = S.quotes; // 发不出去时要把引用一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句

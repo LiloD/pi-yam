@@ -18,6 +18,7 @@ import {
   quoteMd,
   quoteShown,
   expandQuotes,
+  tidyQuotes,
   quoteNote,
 } from '../src/web/public/render.js';
 
@@ -360,4 +361,47 @@ test('quote：提示条说清楚"框里只是开头，发的是全文"', () => {
   // 混着引用：只在有截断的时候说"其中 N 段"
   assert.ok(!quoteNote([short, short]).includes('其中'));
   assert.ok(quoteNote([short, cut]).startsWith('其中 1 段'));
+});
+
+test('quote：引用前后固定空一行，多打的空格和空行会被收掉', () => {
+  const q = quoteShown('引用正文');
+  const q2 = quoteShown('第二段引用');
+  const tidy = (v, qs = [q]) => tidyQuotes(v, qs);
+
+  // 规则 1：前面有字 -> 右端空白去掉，空一行；前面没字 -> 直接从引用开始
+  assert.equal(tidy(`先说一句   \n\n\n${q.shown}`), `先说一句\n\n${q.shown}`);
+  assert.equal(tidy(`先说一句${q.shown}`), `先说一句\n\n${q.shown}`, '贴着也不行');
+  assert.equal(tidy(`\n\n  ${q.shown}`), q.shown);
+  assert.equal(tidy(`  \n  ${q.shown}`), q.shown, '前面只有空白等于没字');
+
+  // 规则 2：后面有字 -> 空一行再接，左端空白去掉
+  assert.equal(tidy(`${q.shown}\n\n\n   后面的话`), `${q.shown}\n\n后面的话`);
+  assert.equal(tidy(`${q.shown}后面的话`), `${q.shown}\n\n后面的话`, '贴着也不行');
+
+  // 规则 3：两条引用挨着，中间只空一行
+  assert.equal(tidy(`${q.shown}\n\n\n\n${q2.shown}`, [q, q2]), `${q.shown}\n\n${q2.shown}`);
+  assert.equal(tidy(`${q.shown}${q2.shown}`, [q, q2]), `${q.shown}\n\n${q2.shown}`);
+
+  // 规则 4：引用在末尾 -> 不加任何尾巴
+  assert.equal(tidy(`${q.shown}\n\n  \n`), q.shown);
+
+  // 规则 5：两边都有字时各空一行，中间不出现两个空行，行尾不留空格
+  assert.equal(tidy(`前  ${q.shown}  后`), `前\n\n${q.shown}\n\n后`);
+
+  // 文字自己的空行不动（引用管不到用户的排版）
+  assert.equal(tidy(`第一段\n\n第二段\n${q.shown}`), `第一段\n\n第二段\n\n${q.shown}`);
+
+  // 用户把那一段改过（找不到）就一点都别动
+  const edited = '随便改了点东西  \n\n\n还在';
+  assert.equal(tidy(edited), edited);
+  assert.equal(tidy('', [q]), '');
+});
+
+test('quote：发送前先把空行理顺，再换回全文', () => {
+  const many = Array.from({ length: 20 }, (_, i) => `第 ${i} 行`).join('\n');
+  const q = quoteShown(many);
+  const raw = `先问一句   \n\n\n${q.shown}\n\n\n`;
+  const message = expandQuotes(tidyQuotes(raw, [q]), [q]).trim();
+  assert.equal(message, `先问一句\n\n${q.full}`);
+  assert.ok(!message.endsWith('\n'), '末尾不留尾巴');
 });
