@@ -473,7 +473,9 @@ details.actions[open] .sum-row .mark::before {
   border-left: 2px solid var(--line);
   padding: 2px 0 2px 10px;
   margin: 6px 0;
-  white-space: pre-wrap;
+  /* 这里千万别写 white-space: pre-wrap：<details> 的正文是拼出来的 HTML，
+     summary 和 pre 之间那几个换行/缩进的空白文字节点会变成真的空行
+     （展开后就多出几十像素的空白）。正文自己的换行由 pre 负责。 */
   word-break: break-word;
 }
 .tool .name {
