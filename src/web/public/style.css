@@ -1334,6 +1334,8 @@ body.row-dragging {
 /* ---- 侧栏里的会话 ---- */
 
 .item .caret {
+  /* 侧栏不再有 .sub 占位，箭头自己顶到右边 */
+  margin-left: auto;
   flex: none;
   width: 20px;
   height: 20px;

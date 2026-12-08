@@ -13,7 +13,6 @@ import { fileURLToPath } from 'node:url';
 import { list, paths, prepareWorkspace, workspaceDrift, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderAgentsMd } from '../render.mjs';
-import { tryGit, isDirty } from '../git.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentHub } from './agents.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
@@ -111,11 +110,12 @@ export async function serve({
     return path.join(sessionsRoot, encodeSessionDir(real));
   }
 
-  // 改名是往文件末尾追加一条 session_info，所以名字得看结尾；只读最后 128KB 就够。
+  // 改名是往文件末尾追加一条 session_info，所以名字得看结尾；一条记录才一百多字节，
+  // 只读最后 32KB 就能盖住几千次改名（之前读 128KB，多得没道理）。
   function tailSessionName(file) {
     try {
       const size = fs.statSync(file).size;
-      const len = Math.min(size, 128 * 1024);
+      const len = Math.min(size, 32 * 1024);
       const fd = fs.openSync(file, 'r');
       const buf = Buffer.alloc(len);
       const n = fs.readSync(fd, buf, 0, len, size - len);
@@ -197,14 +197,6 @@ export async function serve({
     };
   }
 
-  function gitInfo(dir) {
-    const branch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD'], dir);
-    return {
-      branch: branch.ok ? branch.out : null,
-      dirty: isDirty(dir),
-    };
-  }
-
   function roleList() {
     const dirs = paths(root).roles;
     let names = [];
@@ -229,13 +221,16 @@ export async function serve({
     });
   }
 
-  function workspaceRow(row) {
+  // sessionLimit：要列几条会话。工作区列表（/api/state）只要最近几条，
+  // 进了某个工作区要看得更远，所以让它由调用方决定，不要扫两遍。
+  function workspaceRow(row, sessionLimit = 12) {
     const meta = readMeta(row.workspace);
-    const resources = (meta?.resources || []).map((r) => {
-      const g = gitInfo(r.resolved || r.root);
-      return { id: r.id, path: r.resolved || r.root, worktree: Boolean(r.worktree), ...g };
-    });
-    const sessions = listSessions(row.workspace, 12);
+    const resources = (meta?.resources || []).map((r) => ({
+      id: r.id,
+      path: r.resolved || r.root,
+      worktree: Boolean(r.worktree),
+    }));
+    const sessions = listSessions(row.workspace, sessionLimit);
     const agents = hub.wsAgents(row.instance);
     // 每条会话要知道两件事：有没有 agent 挂着、这个 agent 是不是正在干活
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
@@ -243,7 +238,7 @@ export async function serve({
       const a = agentOf.get(fold(s.file));
       return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
     });
-    // 连着的会话可能在最近 12 条之外（用户接的是条老会话）：补进列表，
+    // 连着的会话可能落在这批之外（用户接的是条老会话）：补进列表，
     // 否则收起后"只列连着的"会把正在跑的那条藏掉。
     const known = new Set(items.map((s) => fold(s.file)));
     for (const a of agents) {
@@ -267,8 +262,6 @@ export async function serve({
       role: row.role,
       dir: row.workspace,
       resources,
-      dirty: resources.some((r) => r.dirty),
-      branch: resources.find((r) => r.worktree)?.branch || resources[0]?.branch || null,
       sessions: { count: sessions.total, items },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       stale: meta ? null : 'meta 缺失',
@@ -287,7 +280,9 @@ export async function serve({
       // 附件上限由服务端说了算：前端拿它来提前拦，别两边各写一个 25MB
       maxAttachmentBytes: MAX_BYTES,
       roles: roleList(),
-      workspaces: rows.map(workspaceRow),
+      // 注意别写成 rows.map(workspaceRow)：数组的 map 会把下标当第二个参数传进去，
+      // 而第二个参数是「要列几条会话」，第 0 个 workspace 就变成 0 条了。
+      workspaces: rows.map((row) => workspaceRow(row)),
     };
   }
 
@@ -295,25 +290,17 @@ export async function serve({
     const dir = wsDir(id);
     if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
     const meta = readMeta(dir);
-    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir });
-    let agentsMd = null;
-    try {
-      agentsMd = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
-    } catch {}
-    const sessions = listSessions(dir);
+    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
     const agents = hub.wsAgents(id);
-    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     return {
       ...row,
       agents,
-      agentsMd,
+      // AGENTS.md 不在这里读：切会话用不上它，等真点开抽屉再走 /file 接口取。
       // role 的资源改了之后，这个工作区里记下的（以及 AGENTS.md、worktree）都已经过期。
       // 前端拿它直接摆一个「重建」按钮，不用等下一次 action 失败才发现。
       stale: workspaceDrift(dir, id),
-      sessionsList: sessions.items.map((s) => {
-        const a = agentOf.get(fold(s.file));
-        return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
-      }),
+      // 直接复用上面那次扫描的结果（已经带好 attached / streaming），不再单独扫一遍。
+      sessionsList: row.sessions.items,
       roots: [
         { id: 'workspace', path: dir },
         ...(meta?.resources || []).map((r) => ({ id: r.id, path: r.resolved || r.root })),

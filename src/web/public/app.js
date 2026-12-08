@@ -79,7 +79,7 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
-  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false },
+  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined },
 };
 
 // ---------- 基础 ----------
@@ -480,11 +480,8 @@ function renderSidebar() {
         const all = w.sessions?.items || [];
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        // 只在真有话要说时占位：计数一律不写，侧栏越安静越好
-        const sub = w.dirty ? '有改动' : '';
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
-            <span class="sub">${esc(sub)}</span>
             <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
               title="${expanded ? '收起' : '展开'}"></span>
           </div>
@@ -654,7 +651,7 @@ async function selectWorkspace(id, session) {
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
-  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
+  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined };
   renderSidebar();
   renderWorkspaceShell(true);
 
@@ -1637,7 +1634,6 @@ function renderWorkspaceShell(loading) {
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
-      ${d.dirty ? '<span class="meta">有改动</span>' : ''}
       <span class="spacer"></span>
       <span class="actions">
         ${
@@ -1850,6 +1846,20 @@ function toggleDrawer(tab) {
     const root = S.detail?.roots?.find((r) => r.id !== 'workspace')?.path || S.detail?.roots?.[0]?.path;
     if (root) return loadTree(root);
   }
+  // AGENTS.md 也是一样：真打开这个页签才去读，没看过就不读（切会话时也不需要）。
+  if (S.drawer.open && tab === 'agents' && S.drawer.agentsMd === undefined) return loadAgentsMd();
+  renderDrawer();
+}
+
+async function loadAgentsMd() {
+  const dir = String(S.detail?.dir || '').replace(/[\\/]+$/, '');
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(`${dir}/AGENTS.md`)}`);
+    S.drawer.agentsMd = r.binary ? '' : r.text;
+  } catch {
+    // 没有这个文件（或读不了）：当成空的，页面上的说法和以前一样。
+    S.drawer.agentsMd = '';
+  }
   renderDrawer();
 }
 
@@ -1942,7 +1952,8 @@ async function openInOs(p) {
 }
 
 function renderAgentsView() {
-  const text = S.detail?.agentsMd;
+  const text = S.drawer.agentsMd;
+  if (text === undefined) return '<div class="empty">读取中…</div>';
   if (!text) return '<div class="empty">这个 workspace 里没有 AGENTS.md</div>';
   return `<div class="preview">${md(text)}</div>`;
 }
@@ -2507,6 +2518,7 @@ async function restartAgent() {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     // AGENTS.md 变了，抽屉里那份也要跟着更新；顺带刷新 agents 列表
+    S.drawer.agentsMd = undefined;
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
     refreshSidebarOnly();
     renderWorkspaceShell(false);

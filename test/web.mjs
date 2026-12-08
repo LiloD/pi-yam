@@ -206,7 +206,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  assert.ok(detail.agentsMd.includes('### repo'));
+  // AGENTS.md 不再跟着详情接口返回，改成真打开抽屉时走文件接口读
+  assert.equal(detail.agentsMd, undefined);
+  const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
+  assert.ok(agentsMd.text.includes('### repo'));
 
   // 文件浏览限定在 workspace / 资源根内
   const outside = path.join(home, '..', 'outside.txt');
@@ -253,14 +256,21 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(transcript.messages[0].content[0].text, '你好');
 
   const withSession = await (await get('/api/ws/w1')).json();
-  assert.equal(withSession.sessionsList.length, 1);
-  assert.equal(withSession.sessionsList[0].preview, '你好');
+  // 回归：/api/state 里的会话列表不能被数组下标影响。
+  // 以前写成 rows.map(workspaceRow) 时，下标当了「要几条会话」，第 0 个 workspace 拿到 0 条，
+  // 磁盘上的会话一条都列不出来（只剩假 pi 补进来的那条）。
+  const stateNow = await (await get('/api/state')).json();
+  const w1State = stateNow.workspaces.find((w) => w.id === 'w1');
+  assert.ok(w1State.sessions.items.some((s) => s.file === sessionFile), 'state 里要列出磁盘上的会话');
+  // 注意这里不查长度：假 pi 上报的 sessionFile 是个不存在的路径（/fake/session.jsonl），
+  // 而已连接的会话会被补进列表，所以长度不是 1。真 pi 一定给真实文件，不会多出这条。
+  assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
 
   // 删会话：文件真的没了，列表跟着空
   const delSession = await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sessionFile)}`, { method: 'DELETE', headers: H });
   assert.equal(delSession.status, 200);
   assert.equal(fs.existsSync(sessionFile), false);
-  assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.length, 0);
+  assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
 
   // 断开
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
