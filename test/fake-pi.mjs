@@ -6,6 +6,8 @@
 
 let buf = '';
 let messages = [];
+let streaming = false; // 正在跑（'slow' 那条不自己收尾，等 abort）
+let steering = []; // 等在这轮后面发的“插入”消息（只有文本）
 
 const argv = process.argv.slice(2);
 const sessionArg = argv.indexOf('--session');
@@ -60,19 +62,46 @@ function handle(cmd) {
       });
 
     case 'prompt': {
+      // pi 的规矩：正在跑的时候必须说清楚这条是插入还是等结束，否则直接拒。
+      if (streaming && !cmd.streamingBehavior) {
+        return out({
+          id: cmd.id,
+          type: 'response',
+          command: 'prompt',
+          success: false,
+          error: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+        });
+      }
+      if (streaming) {
+        // 先改队列再回应（pi 也是先排队、后回 preflight 的结果）
+        steering.push(cmd.message);
+        out({ type: 'queue_update', steering: [...steering], followUp: [] });
+        out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'queued' } });
+        return;
+      }
+
       out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
 
       const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
-      const assistant = {
-        role: 'assistant',
-        content: [{ type: 'text', text: `echo: ${cmd.message}` }],
-        usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
-        timestamp: Date.now(),
-      };
-
       out({ type: 'agent_start' });
       out({ type: 'message_start', message: user });
       out({ type: 'message_end', message: user });
+      messages = messages.concat(user);
+
+      // 'slow' 不自己结束：留着“正在跑”的状态给 abort 用
+      if (cmd.message === 'slow') {
+        streaming = true;
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
+        return;
+      }
+
+      const assistant = {
+        role: 'assistant',
+        content: [{ type: 'text', text: `echo: ${cmd.message}` }],
+        stopReason: 'stop',
+        usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+        timestamp: Date.now(),
+      };
       out({ type: 'message_start', message: { ...assistant, content: [] } });
       out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'echo: ' } });
       out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message } });
@@ -80,12 +109,36 @@ function handle(cmd) {
       out({ type: 'agent_end', messages, willRetry: false });
       out({ type: 'agent_settled', aborted: false });
 
-      messages = messages.concat(user, assistant);
+      messages = messages.concat(assistant);
       return;
     }
 
-    case 'abort':
+    case 'clear_queue': {
+      const cleared = { steering: [...steering], followUp: [] };
+      steering = [];
+      out({ id: cmd.id, type: 'response', command: 'clear_queue', success: true, data: cleared });
+      out({ type: 'queue_update', steering: [], followUp: [] });
+      return;
+    }
+
+    case 'abort': {
+      if (!streaming) return out({ id: cmd.id, type: 'response', command: 'abort', success: true });
+      // 真的中止：这一轮收成一条 stopReason=aborted 的消息，和 pi 一样。
+      // 事件先发、响应后发（pi 也是等会话真的空下来才回应）。
+      const assistant = {
+        role: 'assistant',
+        content: [{ type: 'text', text: '' }],
+        stopReason: 'aborted',
+        usage: { input: 0, output: 0, totalTokens: 0, cost: { total: 0 } },
+        timestamp: Date.now(),
+      };
+      streaming = false;
+      out({ type: 'message_end', message: assistant });
+      out({ type: 'agent_end', messages, willRetry: false });
+      out({ type: 'agent_settled', aborted: true });
+      messages = messages.concat(assistant);
       return out({ id: cmd.id, type: 'response', command: 'abort', success: true });
+    }
 
     default:
       return out({ id: cmd.id, type: 'response', command: cmd.type, success: false, error: `假 pi 不支持 ${cmd.type}` });

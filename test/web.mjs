@@ -146,6 +146,37 @@ test('agents：按 (workspace, session) 复用，fresh 每次新建', async () =
   }
 });
 
+test('agents：跑着的时候发消息是插入（steer），中止把队列一并摘下来', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
+    // 'slow' 让假 pi 停在“正在跑”的状态，不自己收尾
+    const first = await hub.prompt(a.key, 'slow');
+    assert.equal(first.disposition, 'started');
+
+    // 跑着的时候再发一条：pi 只接受指明了 streamingBehavior 的，否则整个拒。
+    // 这里能拿到 queued，就说明 yam 确实按“插入”发出去了。
+    const queued = await hub.prompt(a.key, '插一句');
+    assert.equal(queued.disposition, 'queued');
+    const update = events.find((e) => e.type === 'queue_update' && e.steering.length === 1);
+    assert.ok(update, '排队后要有 queue_update，前端靠它摆“已插入”的气泡');
+
+    // 中止：先摘队列再停（不摘的话 pi 会接着发它们，等于没停）；
+    // 摘下来的字要交回前端，放回输入框。
+    const cleared = await hub.abort(a.key);
+    assert.deepEqual(cleared.steering, ['插一句']);
+    assert.equal(hub.agents.get(a.key)?.streaming, false);
+
+    // 中止的那一轮收成一条 stopReason=aborted 的消息，前端据此标“已被主动终止”
+    const snap = await hub.snapshotOf(a.key);
+    assert.equal(snap.messages.at(-1).stopReason, 'aborted');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
 // ---- HTTP ----
 
 test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {

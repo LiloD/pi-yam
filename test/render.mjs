@@ -25,6 +25,7 @@ import {
   displayNameOf,
   attachmentPathOf,
   userMessageHtml,
+  queuedHtml,
   setAttachmentRoot,
   stripAttachmentPaths,
 } from '../src/web/public/render.js';
@@ -187,6 +188,29 @@ test('render：流式中的 live 消息也算进当前轮，且带 live-b-N 锚�
   const turn = buildTurns(msgs, live, true, md).find((t) => t.children);
   assert.ok(turn.html.includes('正在写的'));
   assert.ok(turn.html.includes('id="live-b-0"'));
+});
+
+test('render：被中止的那一轮在时间流里标“已被主动终止”', () => {
+  // pi 中止时会把这一轮收成一条 stopReason=aborted 的 assistant 消息，正文通常是空的
+  const aborted = assistantMsg([{ type: 'text', text: '' }], { stopReason: 'aborted' });
+  const turn = buildTurns([userMsg('跑个长任务'), aborted], null, false, md).find((t) => t.children);
+  assert.match(turn.html, /已被主动终止/);
+  // 提示也是一个独立块（就地更新按块比对，不能被当成别的东西换掉）
+  const notice = turn.children.find((c) => c.includes('notice abort'));
+  assert.ok(notice, '中止提示应该是一个块');
+  assert.equal(topLevelCount(notice), 1);
+
+  // 正常收尾的一轮不该有这条提示
+  const done = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '答' }], { stopReason: 'stop' })], null, false, md);
+  assert.ok(!done.map((t) => t.html).join('').includes('已被主动终止'));
+});
+
+test('render：插进去还没发出去的消息，气泡加一行说明', () => {
+  const html = queuedHtml(['插一句', '  ', ''], md);
+  assert.equal((html.match(/class="msg user queued"/g) || []).length, 1, '空字符串不该摆一个空气泡');
+  assert.match(html, /已插入/);
+  assert.match(html, /<p>插一句<\/p>/);
+  assert.equal(queuedHtml([], md), '', '队列空时什么都不摆');
 });
 
 test('render：esc / textOf / formatDuration 的边角', () => {

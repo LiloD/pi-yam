@@ -84,6 +84,23 @@ button.primary {
 button.danger {
   border-color: #5c2a2e;
 }
+/* 中止只在“正在跑”的时候能点。不可用时得看着就是死的（灰字、没红边），
+   能点时得一眼看到（实心暗红 + 红字），否则和旁边的“发送”分不出谁此刻可用。 */
+button.danger:disabled {
+  opacity: 0.3;
+  color: var(--dim);
+  border-color: var(--line);
+}
+button.danger:not(:disabled) {
+  color: #ffb3b8;
+  background: #3a1d22;
+  border-color: #8d3a42;
+}
+button.danger:not(:disabled):hover {
+  color: #ffd7da;
+  background: #4a2329;
+  border-color: #ff6b74;
+}
 
 .layout {
   display: flex;
@@ -506,6 +523,33 @@ details.actions[open] .sum-row .mark::before {
 }
 .msg.user .who {
   display: none;
+}
+/* 插进去但还没轮到发送的消息：气泡长得和普通用户消息一样，只是淡一点，
+   上面一行说明它其实还在 pi 的队列里排着。 */
+.msg.user.queued {
+  opacity: 0.75;
+  border-style: dashed;
+}
+.queued-tip {
+  font-size: 11px;
+  color: var(--dim);
+  margin-bottom: 4px;
+}
+.queued-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* 时间流里的提示行：中止这类"不是消息、但必须看得见"的事。
+   一轮里它是 .turn 的最后一个子块，所以自己不适弹到右边。 */
+.notice {
+  font-size: 12px;
+  color: var(--dim);
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  padding: 3px 10px;
+  align-self: flex-start;
+  margin: 2px 0;
 }
 /* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
    路径本身不显示——它只是给 pi 看的。 */

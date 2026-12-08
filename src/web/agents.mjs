@@ -197,11 +197,14 @@ export class AgentHub {
     return res.data;
   }
 
+  // 跑着的时候再发一条，就是"插进去"（pi 的 steer）：等当前这轮的工具调完，
+  // 在下次请求模型之前发出去。pi 只在真的 streaming 时看这个字段，空闲时忽略，
+  // 所以一律带上——省得因为本地 streaming 状态慢了一拍就把消息打回去。
   async prompt(key, message) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
     a.lastAt = Date.now();
-    const res = await a.rpc.request('prompt', { message });
+    const res = await a.rpc.request('prompt', { message, streamingBehavior: 'steer' });
     if (!res.success) throw new Error(res.error || 'prompt 失败');
     return res.data;
   }
@@ -210,9 +213,13 @@ export class AgentHub {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
     a.lastAt = Date.now();
+    // 中止只该停住当前这一轮。队列里还排着"插入"的消息时 pi 会接着发它们，
+    // 那就等于没停——先把队列摘出来交给前端放回输入框，再中止。
+    const cleared = await a.rpc.request('clear_queue').catch(() => null);
     const res = await a.rpc.request('abort');
     if (!res.success) throw new Error(res.error || 'abort 失败');
-    return res.data;
+    const data = cleared?.success ? cleared.data || {} : {};
+    return { steering: data.steering || [], followUp: data.followUp || [] };
   }
 
   async stop(key) {

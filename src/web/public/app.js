@@ -12,6 +12,7 @@ import {
   textOf,
   formatDuration,
   buildTurns,
+  queuedHtml,
   toolBody,
   clearToolBodies,
   overviewHtml,
@@ -79,6 +80,9 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
+  // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
+  // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
+  queue: { steering: [], followUp: [] },
   drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined },
 };
 
@@ -647,6 +651,7 @@ async function selectWorkspace(id, session) {
   S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
+  clearQueued();
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
@@ -824,6 +829,7 @@ function newSession() {
   S.live = null;
   S.streaming = false;
   S.agentKey = null;
+  clearQueued();
   S.banner = null;
   S.bannerCode = null;
   S.cost = 0;
@@ -948,6 +954,11 @@ async function deleteWorkspace() {
 
 function sumCost(messages) {
   return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
+}
+
+// pi 的排队队列是跟着那条连接走的：换会话、连接断了，本地这份也就没意义了。
+function clearQueued() {
+  S.queue = { steering: [], followUp: [] };
 }
 
 // ---------- 引用消息里的一段 ----------
@@ -2062,6 +2073,8 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
+  // “已插入、还没发出去”那段是贴在时间流末尾的，不属于任何一轮：每次都先摘掉，最后按 S.queue 重摆。
+  box.querySelector(':scope > .queued-list')?.remove();
 
   // 没选中会话、也还没有任何消息：消息区摆这个 workspace 的会话清单。
   // 刚从清单里发出第一条消息时会话文件可能还没回来，但消息已经在路上了，
@@ -2083,6 +2096,8 @@ function paintTimeline() {
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
     S.rendered = { count: 0, last: '', lastChildren: null };
+    paintInserted(box);
+    if (S.follow) pinToBottom(box);
     return;
   }
 
@@ -2127,7 +2142,16 @@ function paintTimeline() {
     highlightAll(node);
     restoreOpen(node);
   }
+  paintInserted(box);
   if (S.follow) pinToBottom(box);
+}
+
+// pi 的 steer 队列：这些消息已经交给 pi 了，但还在等这一轮结束。
+// 摆的时间流末尾就是它们将来真出现的位置；发出去之后 queue_update 会把它们从队列里拿掉。
+function paintInserted(box) {
+  const html = queuedHtml(S.queue?.steering || [], md);
+  if (!html) return;
+  box.insertAdjacentHTML('beforeend', `<div class="queued-list">${html}</div>`);
 }
 
 // 会话清单：HTML 由 render.js 拼（纯字符串、可单测），这里只负责数据来源和点击。
@@ -2254,7 +2278,11 @@ function paintStatus() {
   const cost = document.getElementById('cost');
   if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
   const abort = document.getElementById('btn-abort');
-  if (abort) abort.disabled = !S.streaming;
+  if (abort) {
+    abort.disabled = !S.streaming;
+    // 点不动的时候把原因写出来，别让人猜
+    abort.title = S.streaming ? '中止当前这一轮；还排着的插入消息会退回输入框' : 'agent 正在运行时才能中止';
+  }
 }
 
 // 用量统计是 pi 算的（含 compaction 之后的上下文估计），单独拉一次。
@@ -2360,6 +2388,11 @@ function onEvent(ev) {
       if (msg.role === 'assistant') refreshStats();
       break;
     }
+    case 'queue_update':
+      // 插队消息的“到底还排不排着”只能听 pi 的：它交给模型的那一刻会把队列改短。
+      S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+      schedulePaint();
+      break;
     case 'agent_exit':
     case 'agent_stopped': {
       const agents = S.detail?.agents || [];
@@ -2372,6 +2405,7 @@ function onEvent(ev) {
         S.agentKey = null;
         S.streaming = false;
         S.stats = null;
+        clearQueued();
       }
       if (ev.type === 'agent_exit') {
         const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
@@ -2389,6 +2423,7 @@ function onEvent(ev) {
         S.agentKey = null;
         S.streaming = false;
         S.stats = null;
+        clearQueued();
         S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
       }
       paintHead();
@@ -2492,10 +2527,21 @@ async function send() {
 
 async function abort() {
   try {
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
       method: 'POST',
       body: JSON.stringify({ key: S.agentKey || undefined, session: S.view.session || undefined }),
     });
+    // 中止会把还排着的“插入”消息一并摘走（不摘的话 pi 会接着发它们，等于没停）。
+    // 那些字是用户打的，得放回输入框，不能默默丢。
+    const back = [...(r?.steering || []), ...(r?.followUp || [])];
+    if (back.length) {
+      S.draft = readEditor();
+      S.draft = [{ kind: 'text', text: `${back.join('\n\n')}\n` }, ...S.draft];
+      renderEditor();
+      saveDraftNow();
+    }
+    clearQueued();
+    schedulePaint();
   } catch (err) {
     S.banner = err.message;
     paintHead();
