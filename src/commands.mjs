@@ -277,12 +277,10 @@ export function prepareWorkspace(wsDir, instance) {
     };
   }
 
+  const drift = workspaceDrift(wsDir, instance);
+  if (drift) throw Object.assign(new Error(drift.error), { code: drift.code });
+
   const profile = loadProfile(meta.roleFile);
-  if (!sameResources(profile.resources, meta.resources)) {
-    throw Object.assign(new Error(`role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`), {
-      code: 'resources-changed',
-    });
-  }
   for (const r of profile.resources) {
     const m = meta.resources.find((x) => x.id === r.id);
     r.resolved = m.resolved;
@@ -290,6 +288,26 @@ export function prepareWorkspace(wsDir, instance) {
   }
   writeAgents(profile, instance, wsDir);
   return { meta, profile };
+}
+
+// 只读检查：工作区里记下的资源，和 role 现在的配置还对得上吗？
+// 对得上返回 null；对不上返回 { code, error }——和直接跑 up 时会抛的那个错误是同一句话，
+// 只是不写任何文件。web 拿它决定要不要在页面上摆一个「重建」按钮。
+// role 文件不见了 / 读坏了不算「资源变了」（那种情况 up 只是警告并沿用手上的 AGENTS.md），返回 null。
+export function workspaceDrift(wsDir, instance) {
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta || !meta.roleFile || !fs.existsSync(meta.roleFile)) return null;
+  let profile;
+  try {
+    profile = loadProfile(meta.roleFile);
+  } catch {
+    return null;
+  }
+  if (sameResources(profile.resources, meta.resources)) return null;
+  return {
+    code: 'resources-changed',
+    error: `role 的资源变了，先跑 \`yam init ${meta.role} ${instance}\` 再 up`,
+  };
 }
 
 function writeAgents(profile, instance, wsDir) {

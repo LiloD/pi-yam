@@ -1,4 +1,6 @@
 :root {
+  /* 声明深色：不然浏览器按浅色画原生控件，深色页面上会冒出一条浅灰滚动条 */
+  color-scheme: dark;
   --bg: #0f1115;
   --bg-2: #151922;
   --bg-3: #1b2130;
@@ -14,6 +16,36 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* ---- 滚动条 ---- */
+/* 细胶囊：轨道透明，滑块半透明，hover 亮一档。
+   宽度 6px + 透明 border 2px + background-clip，真正看得见的滑块只有 2px ——
+   一条发丝细线，又不像 scrollbar-width:none 那样完全看不见滚动位置。
+   Firefox 走另一套属性，两套并存不冲突。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(136, 146, 164, 0.35) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(136, 146, 164, 0.3);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(136, 146, 164, 0.55);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 html,
@@ -180,13 +212,13 @@ body.dragging {
    环分两截颜色（暗的一整圈 + 亮的一段），转起来才看得出在转。
    .running 就一个类：侧栏的会话、会话清单、动作组标题前那颗点都用它。 */
 .dot.running {
-  /* 环比实心点看着小一圈，大一号才看得出在转 */
-  width: 9px;
-  height: 9px;
+  /* 环比实心点看着小一圈，得比字再大一点才看得出在转：11px ≈ 12px 等宽字的一个字高 */
+  width: 11px;
+  height: 11px;
   background: none;
   box-shadow: none;
   /* 底圈用同一个绿的 25% 透明：太暗了和背景分不开，太重了会盖住那段亮弧 */
-  border: 1.5px solid rgba(108, 195, 138, 0.25);
+  border: 2px solid rgba(108, 195, 138, 0.25);
   border-top-color: var(--ok);
   border-right-color: var(--ok);
   animation: live-spin 0.9s linear infinite;
@@ -196,12 +228,15 @@ body.dragging {
     transform: rotate(1turn);
   }
 }
-/* 侧栏 / 页头 chip 里的点本来是 6px，在跑的那颗得再大一号，否则转了个看不出来 */
+/* 侧栏 / 页头 chip 里的点本来是 6px，在跑的那颗得再大一号，否则转了个看不出来。
+   占位保持 6px：两侧各收 2px，环往外长，文字列一个像素都不动。
+   （别再写 margin-top 去顶：这两个容器都是居中排的，margin-top 会把环压偏。） */
 .sess .dot.running,
-.chip .dot.running {
-  width: 8px;
-  height: 8px;
-  margin-top: 4px;
+.chip .dot.running,
+.ov-row .dot.running {
+  width: 10px;
+  height: 10px;
+  margin: 0 -2px;
 }
 @media (prefers-reduced-motion: reduce) {
   /* 系统里关了动效。呼吸是纯装饰，停掉；但转圈是“在干活”的唯一信号 ——
@@ -435,10 +470,10 @@ details.actions[open] .sum-row .mark::before {
    只动 transform（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
    就一个小圆环，几十个组一起转也感觉不到。
    相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回 0 度。
-   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 4px，别离字太远。 */
+   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 3px，别离字太远。 */
 .sum-row > .dot {
   align-self: center;
-  margin: 0 -4px;
+  margin: 0 -3px;
 }
 .actions-body {
   display: flex;
@@ -640,10 +675,15 @@ body.row-dragging {
   border-color: var(--accent);
 }
 /* 编辑器：contenteditable 的 div。用 pre-wrap 让换行原样保留，
-   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。 */
+   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。
+   高度全交给 CSS：div 天然跟着内容长高，min-height 是下限（拖出来的高度），
+   max-height 是上限，到上限就在框里滚。
+   不要再用 JS 量 scrollHeight —— 量之前必须先塌回 auto，那一瞬间的中间态
+   会让 Firefox 当真，贴底时敲第一个字，时间线就跳一截。 */
 .composer .editor {
   position: relative;
-  min-height: 64px;
+  min-height: var(--input-h, 64px);
+  max-height: max(160px, 45vh);
   padding: 10px 12px;
   font: inherit;
   line-height: 1.55;
@@ -651,7 +691,7 @@ body.row-dragging {
   overflow-wrap: anywhere;
   color: var(--text);
   outline: none;
-  overflow-y: hidden;
+  overflow-y: auto;
 }
 /* 占位提示：只有空着时才出现。
    必须绝对定位盖在上面——留在文字流里的话，光标就被顶到提示文字后面去了，
@@ -1252,8 +1292,11 @@ body.row-dragging {
 .item:hover .caret {
   color: var(--text);
 }
+/* 居中排：点、标题、删除按钮共处一行，行高由 .x 的 20px 撑起来，
+   所以别再用 margin-top 去估点的位置。 */
 .sess {
   display: flex;
+  align-items: center;
   gap: 8px;
   padding: 3px 8px 3px 24px;
   font-size: 11.5px;
@@ -1290,7 +1333,6 @@ body.row-dragging {
 .sess .dot {
   width: 6px;
   height: 6px;
-  margin-top: 5px;
 }
 .sess input.rename {
   flex: 1;

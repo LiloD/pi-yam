@@ -308,26 +308,40 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   const { base: dir, home, repo } = makeHome();
   const extra = path.join(dir, 'docs');
   fs.mkdirSync(extra, { recursive: true });
+  const sessionsRoot = path.join(dir, 'pi-sessions');
   const srv = await serve({
     home,
     port: 0,
     open: false,
     pi: FAKE,
     idleMs: 0,
-    sessionRoot: path.join(dir, 'pi-sessions'),
+    sessionRoot: sessionsRoot,
     handleSignals: false,
     quiet: true,
   });
   const base = `http://127.0.0.1:${srv.port}`;
   const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
   const call = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: body === undefined ? undefined : JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
 
   t.after(async () => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
   });
 
-  assert.equal((await call('/api/workspaces', { role: 'dev', id: 'w1' })).status, 200);
+  const made = await (await call('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = made.workspace;
+
+  // 先有一条带内容的会话：改了 role 之后，前端靠它把历史留在屏幕上
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '改一下 role' }] } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '改完跑 init' }] } },
+  ]);
+
+  // 迁移之前 agent 还挂着（现实里就是这种情形）：reinit 得先把它停掉再重建
+  assert.equal((await call('/api/ws/w1/start', {})).status, 200);
+  assert.equal(srv.hub.wsAgents('w1').length, 1);
 
   // 改 role：多一个资源，workspace 里的 meta 和 AGENTS.md 就过期了
   const yaml = `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n  - id: docs\n    root: ${extra.replace(/\\/g, '/')}\n    when: 查文档\n`;
@@ -336,6 +350,15 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   ).json();
   assert.equal(saved.affected[0].ok, false);
 
+  // 打开 workspace 就该看到“要重建”，不用等某个动作失败
+  const staleDetail = await (await get('/api/ws/w1')).json();
+  assert.equal(staleDetail.stale?.code, 'resources-changed');
+  assert.match(staleDetail.stale.error, /yam init dev w1/);
+
+  // 迁移期间历史仍然读得出来：agent 最后给的操作提示不该从屏幕上消失
+  const hist = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
+  assert.equal(hist.messages.at(-1).content[0].text, '改完跑 init');
+
   const denied = await call('/api/ws/w1/start', { fresh: true });
   assert.equal(denied.status, 500);
   assert.equal((await denied.json()).code, 'resources-changed');
@@ -343,6 +366,10 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   const reinit = await call('/api/ws/w1/reinit');
   assert.equal(reinit.status, 200);
   assert.deepEqual((await reinit.json()).rows.map((r) => r.id).sort(), ['docs', 'repo']);
+  assert.equal(srv.hub.wsAgents('w1').length, 0, 'reinit 要先把握着旧目录的 agent 停掉');
+
+  // 重建完就没事了：detail 不再报 stale
+  assert.equal((await (await get('/api/ws/w1')).json()).stale, null);
 
   assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
 });
@@ -665,6 +692,9 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   fs.writeFileSync(same, Buffer.from('aaaa'));
   fs.utimesSync(same, stamp, stamp);
   const v1 = await versionOf();
+  // 版本号里的 ctime 是毫秒精度（见 server.mjs 的 version）：两次写落在同一毫秒里，
+  // ctime 会被 round 抹平，这条断言就会假失败。隔开几毫秒再写，测的才是“改写能认出来”。
+  await new Promise((r) => setTimeout(r, 5));
   fs.writeFileSync(same, Buffer.from('bbbb'));
   fs.utimesSync(same, stamp, stamp);
   assert.equal(fs.statSync(same).size, 4);

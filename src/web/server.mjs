@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { list, paths, prepareWorkspace, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, workspaceDrift, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderAgentsMd } from '../render.mjs';
 import { tryGit, isDirty } from '../git.mjs';
@@ -307,6 +307,9 @@ export async function serve({
       ...row,
       agents,
       agentsMd,
+      // role 的资源改了之后，这个工作区里记下的（以及 AGENTS.md、worktree）都已经过期。
+      // 前端拿它直接摆一个「重建」按钮，不用等下一次 action 失败才发现。
+      stale: workspaceDrift(dir, id),
       sessionsList: sessions.items.map((s) => {
         const a = agentOf.get(fold(s.file));
         return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
