@@ -27,10 +27,63 @@ import {
   stripAttachmentPaths,
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
+import { readSeen, writeSeen, isUnread, trackSeen as advanceSeen } from './unread.mjs';
 
 const app = document.getElementById('app');
 
+// ---------- 未读 ----------
+//
+// 规则本身在 unread.mjs（纯函数、可单测）；这里只管"我在不在看"和存盘。
+// 未读 = 我在别处的时候 agent 给了新产出：记下每条会话我最后看到的修改时间，
+// 比它新、而且此刻不在跑的就算有未读。记在浏览器本地是因为"这条会话我看没
+// 看过"是这台机器上的事，不该写进 workspace 里。
+
+// 页面可见、而且正停在这条会话上，才算我此刻在看着它。
+// 窗口切到后台就当我没在看：后台跑完的东西，回来还得我点一下才算看过。
+function watching(file) {
+  if (!file || S.view.kind !== 'ws' || S.view.session !== file) return false;
+  return document.visibilityState !== 'hidden';
+}
+
+// 每拿到一份新的会话列表就过一遍，把"我看到的进度"往前推一格。
+function trackSeen() {
+  let dirty = false;
+  for (const w of S.state?.workspaces || []) {
+    if (advanceSeen(S.seen, w.sessions?.items || [], watching, S.watched)) dirty = true;
+  }
+  if (dirty) writeSeen(S.seen);
+}
+
+function markSeen(file, mtime) {
+  if (!file || !mtime || S.seen[file] === mtime) return;
+  S.seen[file] = mtime;
+  writeSeen(S.seen);
+}
+
+// 会话对象上补一个 unread：渲染那边只负责摆，不负责算。
+function withUnread(items = []) {
+  return (items || []).map((s) => ({ ...s, unread: isUnread(S.seen, s) }));
+}
+
+// 点了哪条就是看过了：把它记到当前这个位置。
+function markSessionSeen(file) {
+  if (!file) return;
+  // 点了就算"我在看"，不用再等一轮刷新才认
+  S.watched[file] = watching(file);
+  // detail 是切入会话时刚取的那份，比侧栏每 15 秒刷一次的 state 新，优先用它。
+  // 记低了会先闪一下未读，等下轮 refresh 才追平。
+  const d = (S.detail?.sessionsList || []).find((x) => x.file === file);
+  if (d) return markSeen(file, d.mtime);
+  for (const w of S.state?.workspaces || []) {
+    const s = (w.sessions?.items || []).find((x) => x.file === file);
+    if (s) return markSeen(file, s.mtime);
+  }
+}
+
 const S = {
+  seen: readSeen(), // 每条会话我最后看到的 mtime
+  // 上一轮刷新时我是不是正看着某条会话（未读判定要的是"一直在看"，不是"此刻在看"）
+  watched: {},
   token: sessionStorage.getItem('yam-token') || null,
   state: null,
   view: { kind: 'empty' },
@@ -350,6 +403,7 @@ function applyState(next) {
   S.state = next;
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
+  trackSeen();
 }
 
 async function refresh() {
@@ -481,7 +535,7 @@ function renderSidebar() {
         const expanded = S.expanded.has(w.id);
         const onlyAttached = S.attachedOnly.has(w.id);
         const current = onWs ? S.view.session : null;
-        const all = w.sessions?.items || [];
+        const all = withUnread(w.sessions?.items || []);
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
@@ -504,12 +558,13 @@ function renderSidebar() {
                       // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
                       const busy = s.streaming || (current && current === s.file && S.streaming);
                       const state = busy ? 'running' : s.attached ? 'on' : '';
-                      return `<div class="sess ${current && current === s.file ? 'on' : ''}"
+                      const here = current && current === s.file;
+                      return `<div class="sess ${here ? 'on' : ''}${s.unread ? ' unread' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
                         <span class="dot ${state}"
                           style="animation-delay:${busy ? spinDelay(s.file) : breatheDelay(s.file)}"
-                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
+                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
                       </div>`;
@@ -682,6 +737,7 @@ async function selectWorkspace(id, session) {
   } catch (err) {
     showError(err);
   }
+  if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
 }
@@ -743,6 +799,7 @@ async function selectSession(file) {
     await viewHistory(file);
   }
   S.cost = sumCost(S.messages);
+  markSessionSeen(file);
   renderSidebar();
   renderWorkspaceShell(false);
 }
@@ -2167,7 +2224,7 @@ function paintOverview(box) {
 // 清单要最新的一份：state 每 15 秒刷一次、agent 状态变了也会刷，比 detail 新。
 function overviewSessions() {
   const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
-  return w?.sessions?.items || S.detail?.sessionsList || [];
+  return withUnread(w?.sessions?.items || S.detail?.sessionsList || []);
 }
 
 // 用一个轮次里最外层的块做比对：上一帧没变的块原样留着，只替换变了的那几块。

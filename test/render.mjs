@@ -297,6 +297,24 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(one.includes('点一条接着聊'));
 });
 
+test('overview：有未读的会话挂一个 unread 类，颜色交给 CSS 换', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const items = [
+    { file: '/s/a.jsonl', name: '跑完还没看', mtime: now - 60_000, unread: true },
+    { file: '/s/b.jsonl', name: '看过了', mtime: now - 120_000, unread: false },
+  ];
+  const html = overviewHtml(items, now);
+
+  // 只有未读那条多一个类；标记落在行首那颗点上，由 CSS 拦颜色
+  assert.match(html, /class="ov-row unread" data-ov-file="\/s\/a\.jsonl"/);
+  assert.match(html, /class="ov-row" data-ov-file="\/s\/b\.jsonl"/);
+  assert.ok(!html.includes('unread-mark'), '不要行尾的小方块');
+
+  // 没传 unread 的老数据不能凭空长出标记来
+  const plain = overviewHtml([{ file: '/s/c.jsonl', mtime: now }], now);
+  assert.ok(!plain.includes('unread'));
+});
+
 test('overview：没有会话时直接说"当前没有会话"，并告诉用户发一条就是新会话；标题里的标签要转义', () => {
   const empty = overviewHtml([], Date.UTC(2026, 0, 1));
   assert.ok(!empty.includes('ov-row'));

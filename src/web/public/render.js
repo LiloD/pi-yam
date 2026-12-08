@@ -264,7 +264,7 @@ export function overviewHtml(items = [], now = Date.now()) {
       if (when) bits.push(when);
       const state = s.streaming ? 'running' : s.attached ? 'on' : '';
       const delay = s.streaming ? spinDelay(s.file) : breatheDelay(s.file);
-      return `<div class="ov-row" data-ov-file="${esc(s.file)}">
+      return `<div class="ov-row${s.unread ? ' unread' : ''}" data-ov-file="${esc(s.file)}">
         <span class="dot ${state}" style="animation-delay:${delay}"></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>

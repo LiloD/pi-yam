@@ -11,6 +11,8 @@
   --ok: #6cc38a;
   --warn: #e0af68;
   --err: #f07178;
+  /* 有未读产出的那颗点：暖橙，和"连着但空闲"的绿拉开距离，又不像红那么像出错 */
+  --unread: #ff9e64;
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
 }
 
@@ -245,12 +247,16 @@ body.dragging {
     transform: rotate(1turn);
   }
 }
-/* 侧栏 / 页头 chip 里的点本来是 6px，在跑的那颗得再大一号，否则转了个看不出来。
-   占位保持 6px：两侧各收 2px，环往外长，文字列一个像素都不动。
-   （别再写 margin-top 去顶：这两个容器都是居中排的，margin-top 会把环压偏。） */
+/* 在跑的那颗环比实心点再大一号，否则转了个看不出来。
+   占位保持和实心点一样宽（两侧各收 2px），环往外长，文字列一个像素都不动。
+   （别再写 margin-top 去顶：这几个容器都是居中排的，margin-top 会把环压偏。） */
 .sess .dot.running,
-.chip .dot.running,
 .ov-row .dot.running {
+  width: 12px;
+  height: 12px;
+  margin: 0 -2px;
+}
+.chip .dot.running {
   width: 10px;
   height: 10px;
   margin: 0 -2px;
@@ -1445,9 +1451,10 @@ body.row-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sess .dot {
-  width: 6px;
-  height: 6px;
+.sess .dot,
+.ov-row .dot {
+  width: 8px;
+  height: 8px;
 }
 .sess input.rename {
   flex: 1;
@@ -1486,6 +1493,20 @@ body.row-dragging {
 }
 .sess .x:hover {
   color: var(--err);
+}
+/* 有未读产出：把前面的圆点染成橙色（该呼吸的还在呼吸），标题也提亮。
+   不用行尾的标记——侧栏一行很短，贴在右边的那颗小方块太容易被略过。
+   正在跑的那条不会同时是未读（跑着的时候不算最终产出），所以这里放心
+   只认 :not(.running)，转圈环不会被染成实心块。 */
+.sess.unread .dot:not(.running),
+.ov-row.unread .dot:not(.running) {
+  background: var(--unread);
+  box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
+}
+.sess.unread .t,
+.ov-row.unread .ov-title {
+  color: var(--text);
+  font-weight: 600;
 }
 
 /* ---- 折叠起来的思考 / 工具调用 ---- */
