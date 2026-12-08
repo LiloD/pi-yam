@@ -475,7 +475,6 @@ details.actions > summary {
   list-style: none;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 12px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -495,8 +494,9 @@ details.actions > summary::-webkit-details-marker {
 details.actions[open] .sum-row .mark::before {
   content: '▾';
 }
+/* 动作组的标题行：这一组是过程，比正文退一档，和工具名用同一个灰。 */
 .sum-act {
-  color: var(--text);
+  color: var(--dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -667,7 +667,6 @@ details.actions[open] .sum-row .mark::before {
 
 .tool {
   font-family: var(--mono);
-  font-size: 12px;
   color: var(--dim);
   border-left: 2px solid var(--line);
   padding: 2px 0 2px 10px;
@@ -1611,7 +1610,6 @@ details.tool > summary {
   list-style: none;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
