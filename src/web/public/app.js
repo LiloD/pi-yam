@@ -136,6 +136,7 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
+  lightboxFrom: null, // 打开图片预览前焦点在哪儿，关掉之后放回去
   // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
   // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
   queue: { steering: [], followUp: [] },
@@ -329,6 +330,7 @@ function init() {
   wireResizer();
   wireQuoteMenu();
   wireFollow();
+  wireLightbox();
   // banner 里的「重建」按钮跟着 banner 一起重绘，节点每次都换：挂在 #main 上委托一次就够。
   document.getElementById('main')?.addEventListener('click', (e) => {
     if (!(e.target instanceof Element)) return;
@@ -380,6 +382,11 @@ function build() {
     </div>
     <div class="qmenu" id="qmenu" hidden>
       <button id="q-ref" title="把选中的这段引用到输入框">引用</button>
+    </div>
+    <div class="lightbox" id="lightbox" hidden>
+      <img alt="" />
+      <button class="lightbox-close" title="关闭（Esc）">×</button>
+      <div class="lightbox-name" hidden></div>
     </div>`;
 }
 
@@ -1210,7 +1217,71 @@ function wireAtt(el, a) {
     e.stopPropagation(); // 别顺手把"打开"也触发了
     removeAttachment(a.id);
   };
-  el.onclick = () => window.open(a.url, '_blank', 'noopener');
+  el.onclick = () => {
+    // 图片就地看；别的文件还是交给浏览器（PDF、文本这些在这里没法预览）
+    const img = el.querySelector('img');
+    if (img) openLightbox(img.getAttribute('src'), a.name);
+    else window.open(a.url, '_blank', 'noopener');
+  };
+}
+
+// ---------- 图片预览 ----------
+//
+// 消息里的图（markdown 写的、以及粘贴上传的附件缩略图）点一下就在当前页面看，
+// 不再开新标签页：看完还得切回来，来回几次就找不着刚才看到哪儿了。
+
+function lightboxEl() {
+  return document.getElementById('lightbox');
+}
+
+function openLightbox(src, name) {
+  const box = lightboxEl();
+  if (!box || !src) return;
+  const img = box.querySelector('img');
+  img.setAttribute('src', src);
+  img.setAttribute('alt', name || '');
+  const label = box.querySelector('.lightbox-name');
+  label.textContent = name || '';
+  label.hidden = !name;
+  box.hidden = false;
+  // 关掉之后把焦点放回原处：一路用键盘按下来，回来不会原地迷路
+  S.lightboxFrom = document.activeElement;
+  box.querySelector('.lightbox-close').focus();
+}
+
+function closeLightbox() {
+  const box = lightboxEl();
+  if (!box || box.hidden) return;
+  box.hidden = true;
+  // src 不留在那儿：关着的时候它还会诈着解码好的位图
+  box.querySelector('img').removeAttribute('src');
+  const from = S.lightboxFrom;
+  S.lightboxFrom = null;
+  if (from && typeof from.focus === 'function') from.focus();
+}
+
+function wireLightbox() {
+  const box = lightboxEl();
+  if (!box) return;
+  // 点哪儿都关：进来看图就是为了看一眼，再回头去找关闭按钮就慢了
+  box.addEventListener('click', closeLightbox);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || box.hidden) return;
+    e.preventDefault();
+    closeLightbox();
+  });
+  // 消息里的图：附件缩略图外面包着 <a target="_blank">，默认行为得先按掉，
+  // 否则预览弹出的同时还会开一个新标签页。
+  document.addEventListener(
+    'click',
+    (e) => {
+      const img = e.target instanceof Element ? e.target.closest('.msg img') : null;
+      if (!img) return;
+      e.preventDefault();
+      openLightbox(img.getAttribute('src'), img.getAttribute('alt'));
+    },
+    true,
+  );
 }
 
 // 输入框里的块：一行，和引用块长得像，但多一个缩略图。位置就是你粘贴时的光标位置。
@@ -1219,7 +1290,7 @@ function attChipEl(a) {
   el.className = 'achip';
   el.contentEditable = 'false';
   el.dataset.att = String(a.id);
-  el.title = `${a.name}\n点一下在新标签页里打开`;
+  el.title = `${a.name}\n点一下打开`;
   el.innerHTML = `${attThumb(a, 20)}<span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span><button class="a-x" title="去掉这个附件">×</button>`;
   wireAtt(el, a);
   return el;
