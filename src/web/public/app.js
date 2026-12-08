@@ -777,7 +777,6 @@ async function openSession(wsId, file) {
 // 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
   saveDraftNow(); // 换会话前先存好这一条的草稿
-  S.follow = true; // 切进一条会话，从最新的那条开始看
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
   S.live = null;
@@ -1665,12 +1664,50 @@ function stuckToBottom(box) {
 // 那一次必须对上号忽略掉——否则一贴底就被当成"用户在看历史"，之后再也不跟随了。
 let pinnedTop = null; // 我们刚设过的 scrollTop，下一帧的 scroll 事件拿来对账
 
+// 每条会话离开时停在哪，再进来就回哪：贴着底的就还贴底，滚上去看历史的就回那个位置。
+// 只记在内存里，刷新页面等于第一次进来（从最新的一条开始看）。
+const scrollMemo = new Map(); // 视图 key -> { top, follow }
+const timelineKeys = new WeakMap(); // timeline 元素 -> 它当时属于哪个视图
+
+const viewKey = () => `${S.view.id}\u0000${S.view.session || ''}`;
+
 function pinToBottom(box) {
   if (!box) return;
   const before = box.scrollTop;
   box.scrollTop = box.scrollHeight; // 想设多大都行，浏览器会夹到最大值
   // 位置真变了才会有 scroll 事件；没变就别留一个过期的账
   pinnedTop = box.scrollTop === before ? null : box.scrollTop;
+  // 贴底也是"离开时的位置"：发过消息、看过最新之后再进来，还是从最新的看。
+  const key = timelineKeys.get(box);
+  if (key) scrollMemo.set(key, { top: box.scrollTop, follow: true });
+}
+
+// timeline 每次都是 renderWorkspaceShell 新建的，把它的归属记在元素自己身上：
+// 切换过程中旧元素的 scroll 事件还可能会冒出来，不能拿"现在的视图"去记。
+function bindTimeline(box) {
+  if (!box) return;
+  timelineKeys.set(box, viewKey());
+  pinnedTop = null; // 上一个 timeline 的账不能记到新的头上
+}
+
+function rememberScroll(tl) {
+  const key = timelineKeys.get(tl);
+  if (!key) return;
+  scrollMemo.set(key, { top: tl.scrollTop, follow: S.follow });
+}
+
+// 进一条会话时决定要不要跟最新：没来过就贴底，来过就按离开时的意图来。
+function restoreFollow() {
+  const memo = scrollMemo.get(viewKey());
+  S.follow = memo ? memo.follow : true;
+}
+
+// 用户滚上去看历史的那种情况：回到离开时的位置。贴底的那种交给 pinToBottom。
+function restoreScroll(box) {
+  if (S.follow) return;
+  const memo = scrollMemo.get(viewKey());
+  if (!memo) return;
+  box.scrollTop = memo.top;
 }
 
 // 用户自己动了时间线 → 按落点重算意图（滚回底部就恢复跟随）。
@@ -1684,6 +1721,7 @@ function wireFollow() {
       pinnedTop = null; // 只对一次账
       if (expected !== null && Math.abs(tl.scrollTop - expected) <= 2) return; // 是我们贴的底
       S.follow = stuckToBottom(tl);
+      rememberScroll(tl); // 记住用户此刻停在哪，下次进来好回到这里
     },
     true,
   );
@@ -1883,6 +1921,8 @@ function renderWorkspaceShell(loading) {
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
   S.rendered = { count: 0, last: '', lastChildren: null };
   S.overview = false;
+  bindTimeline(document.getElementById('timeline'));
+  restoreFollow(); // 上次离开时贴着底就还贴底，滚上去看历史就回原位置
   paintTimeline();
   paintStatus();
   paintHead();
@@ -2229,6 +2269,7 @@ function paintTimeline() {
     S.rendered = { count: 0, last: '', lastChildren: null };
     paintInserted(box);
     if (S.follow) pinToBottom(box);
+    else restoreScroll(box);
     return;
   }
 
@@ -2275,6 +2316,7 @@ function paintTimeline() {
   }
   paintInserted(box);
   if (S.follow) pinToBottom(box);
+  else restoreScroll(box);
 }
 
 // pi 的 steer 队列：这些消息已经交给 pi 了，但还在等这一轮结束。
@@ -2293,6 +2335,8 @@ function paintOverview(box) {
   for (const el of box.querySelectorAll('[data-ov-file]')) {
     el.onclick = () => selectSession(el.dataset.ovFile);
   }
+  if (S.follow) pinToBottom(box);
+  else restoreScroll(box);
 }
 
 // 清单要最新的一份：state 每 15 秒刷一次、agent 状态变了也会刷，比 detail 新。
