@@ -12,6 +12,7 @@ import {
   textOf,
   formatDuration,
   buildTurns,
+  queuedHtml,
   toolBody,
   clearToolBodies,
   overviewHtml,
@@ -26,10 +27,66 @@ import {
   stripAttachmentPaths,
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
+import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 
 const app = document.getElementById('app');
 
+// ---------- 未读 ----------
+//
+// 规则本身在 unread.mjs（纯函数、可单测）；这里只管"我在不在看"和存盘。
+// 未读 = 我在别处的时候 agent 给了新产出：记下每条会话我最后看到的修改时间，
+// 比它新、而且此刻不在跑的就算有未读。记在浏览器本地是因为"这条会话我看没
+// 看过"是这台机器上的事，不该写进 workspace 里。
+
+// 页面可见、而且正停在这条会话上，才算我此刻在看着它。
+// 窗口切到后台就当我没在看：后台跑完的东西，回来还得我点一下才算看过。
+function watching(file) {
+  if (!file || S.view.kind !== 'ws' || S.view.session !== file) return false;
+  return document.visibilityState !== 'hidden';
+}
+
+// 每拿到一份新的会话列表就过一遍：把"我看到的进度"往前推一格，
+// 顺手把一周没动过的记录清掉。
+function trackSeen() {
+  const items = [];
+  for (const w of S.state?.workspaces || []) {
+    for (const s of w.sessions?.items || []) items.push(s);
+  }
+  let dirty = advanceSeen(S.seen, items, watching, S.watched);
+  if (pruneSeen(S.seen, items)) dirty = true;
+  if (dirty) writeSeen(S.seen);
+}
+
+function markSeen(file, mtime) {
+  if (!file || !mtime || S.seen[file] === mtime) return;
+  S.seen[file] = mtime;
+  writeSeen(S.seen);
+}
+
+// 会话对象上补一个 unread：渲染那边只负责摆，不负责算。
+function withUnread(items = []) {
+  return (items || []).map((s) => ({ ...s, unread: isUnread(S.seen, s) }));
+}
+
+// 点了哪条就是看过了：把它记到当前这个位置。
+function markSessionSeen(file) {
+  if (!file) return;
+  // 点了就算"我在看"，不用再等一轮刷新才认
+  S.watched[file] = watching(file);
+  // detail 是切入会话时刚取的那份，比侧栏每 15 秒刷一次的 state 新，优先用它。
+  // 记低了会先闪一下未读，等下轮 refresh 才追平。
+  const d = (S.detail?.sessionsList || []).find((x) => x.file === file);
+  if (d) return markSeen(file, d.mtime);
+  for (const w of S.state?.workspaces || []) {
+    const s = (w.sessions?.items || []).find((x) => x.file === file);
+    if (s) return markSeen(file, s.mtime);
+  }
+}
+
 const S = {
+  seen: readSeen(), // 每条会话我最后看到的 mtime
+  // 上一轮刷新时我是不是正看着某条会话（未读判定要的是"一直在看"，不是"此刻在看"）
+  watched: {},
   token: sessionStorage.getItem('yam-token') || null,
   state: null,
   view: { kind: 'empty' },
@@ -56,6 +113,9 @@ const S = {
   attachedOnly: new Set(),
   expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
+  // 时间线跟不跟随最新消息（意图，不是几何）：发消息、切会话置 true，
+  // 用户自己滚上去看历史就置 false。见 pinToBottom / wireFollow。
+  follow: true,
   // 输入框里还没发出去的内容，按顺序记成"段"：[{kind:'text',text},{kind:'quote',id}…]
   // 重绘后照这个摆回去，发送时也照这个拼——顺序就是用户打字的顺序
   draft: [],
@@ -76,7 +136,11 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
-  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false },
+  lightboxFrom: null, // 打开图片预览前焦点在哪儿，关掉之后放回去
+  // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
+  // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
+  queue: { steering: [], followUp: [] },
+  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined },
 };
 
 // ---------- 基础 ----------
@@ -102,9 +166,10 @@ const time = (ms) => {
 };
 const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
 
-// 发送快捷键的提示文案跟着平台走；实际判断不看这个，metaKey 和 ctrlKey 都收。
-const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-const SEND_KEY = IS_MAC ? '⌘' : 'Ctrl';
+// 发送快捷键所有平台统一 Ctrl+Enter（macOS 上也用 Ctrl，不再区分 ⌘）。
+// ⌘+Enter 仍然收：Firefox 系浏览器在 macOS 上会把 Ctrl+Enter 抢成右键菜单，
+// 那是条退路（见下面 contextmenu 那段）。提示文案只说 Ctrl，不用记两套。
+const SEND_KEY = 'Ctrl';
 
 // markdown：交给 marked（vendored，见 public/vendor/README.md）。
 // 渲染结果来自模型输出，注入前过一遍白名单：去掉危险标签、on* 属性、javascript: 链接。
@@ -175,6 +240,19 @@ function md(text) {
   }
 }
 
+// 把一段源码转成带颜色的 HTML。highlight.js 的输出只有它自己生成的 span（源文本已转义），
+// 可以直接塞进 innerHTML；语言没注册或解析失败就退回纯转义。
+function highlightSource(code, language) {
+  const src = String(code ?? '');
+  const hljs = window.hljs;
+  if (!hljs || !hljs.getLanguage(language)) return esc(src);
+  try {
+    return hljs.highlight(src, { language }).value;
+  } catch {
+    return esc(src);
+  }
+}
+
 // 代码高亮只在"不再流式"的时候做：每个 delta 都重排一遍太浪费。
 function highlightAll(root) {
   if (!root || !window.hljs) return;
@@ -226,6 +304,19 @@ function init() {
     },
     true,
   );
+  // 消息里的图片没有写宽高（尺寸要等文件到了才知道），加载完会把下面的内容顶下去。
+  // 图片加载不会触发 scroll，所以能不能补一次贴底看的是"跟随意图"（S.follow），
+  // 那是滚动时由用户自己的动作决定的。
+  document.addEventListener(
+    'load',
+    (e) => {
+      const el = e.target;
+      if (!(el instanceof HTMLImageElement) || !S.follow) return;
+      const tl = document.getElementById('timeline');
+      if (tl && tl.contains(el)) tl.scrollTop = tl.scrollHeight;
+    },
+    true,
+  );
   // 记住输入框里的光标：去对话里选完字再回来插引用，得插在原来的位置
   document.addEventListener('selectionchange', () => {
     const ed = editorEl();
@@ -238,6 +329,14 @@ function init() {
   restoreSideWidth();
   wireResizer();
   wireQuoteMenu();
+  wireFollow();
+  wireLightbox();
+  // banner 里的「重建」按钮跟着 banner 一起重绘，节点每次都换：挂在 #main 上委托一次就够。
+  document.getElementById('main')?.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('[data-reinit]')) reinitWorkspace();
+    else if (e.target.closest('[data-reinit-role]')) reinitAffected();
+  });
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
   // 草稿里引用的附件文件还在磁盘上，存档一删就没人认领了：顺手从服务端删掉，
@@ -274,7 +373,7 @@ function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand">yam <small>· 控制台</small></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" />yam <small>· 控制台</small></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
       </aside>
@@ -283,6 +382,11 @@ function build() {
     </div>
     <div class="qmenu" id="qmenu" hidden>
       <button id="q-ref" title="把选中的这段引用到输入框">引用</button>
+    </div>
+    <div class="lightbox" id="lightbox" hidden>
+      <img alt="" />
+      <button class="lightbox-close" title="关闭（Esc）">×</button>
+      <div class="lightbox-name" hidden></div>
     </div>`;
 }
 
@@ -309,6 +413,7 @@ function applyState(next) {
   S.state = next;
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
+  trackSeen();
 }
 
 async function refresh() {
@@ -440,14 +545,11 @@ function renderSidebar() {
         const expanded = S.expanded.has(w.id);
         const onlyAttached = S.attachedOnly.has(w.id);
         const current = onWs ? S.view.session : null;
-        const all = w.sessions?.items || [];
+        const all = withUnread(w.sessions?.items || []);
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        // 只在真有话要说时占位：计数一律不写，侧栏越安静越好
-        const sub = w.dirty ? '有改动' : '';
         return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
-            <span class="sub">${esc(sub)}</span>
             <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
               title="${expanded ? '收起' : '展开'}"></span>
           </div>
@@ -466,12 +568,13 @@ function renderSidebar() {
                       // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
                       const busy = s.streaming || (current && current === s.file && S.streaming);
                       const state = busy ? 'running' : s.attached ? 'on' : '';
-                      return `<div class="sess ${current && current === s.file ? 'on' : ''}"
+                      const here = current && current === s.file;
+                      return `<div class="sess ${here ? 'on' : ''}${s.unread ? ' unread' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
                         <span class="dot ${state}"
                           style="animation-delay:${busy ? spinDelay(s.file) : breatheDelay(s.file)}"
-                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}"></span>
+                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
                       </div>`;
@@ -613,11 +716,12 @@ async function selectWorkspace(id, session) {
   S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
+  clearQueued();
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
-  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false };
+  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined };
   renderSidebar();
   renderWorkspaceShell(true);
 
@@ -627,16 +731,23 @@ async function selectWorkspace(id, session) {
     const target = session || null;
     S.view.session = target;
     const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
-    S.agentKey = attached?.key || null;
-    if (target) {
-      if (attached) await attachSnapshot(target);
-      else await loadTranscript(target);
+    if (S.detail.stale) {
+      // 配置过期了：服务端会拒绝起 agent，所以别去连，只把历史读出来给用户看
+      markStale();
+      if (target) await viewHistory(target);
+    } else {
+      S.agentKey = attached?.key || null;
+      if (target) {
+        if (attached) await attachSnapshot(target);
+        else await loadTranscript(target);
+      }
+      S.streaming = Boolean(attached?.streaming);
     }
-    S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
   } catch (err) {
-    S.banner = err.message;
+    showError(err);
   }
+  if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
 }
@@ -666,6 +777,7 @@ async function openSession(wsId, file) {
 // 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
   saveDraftNow(); // 换会话前先存好这一条的草稿
+  S.follow = true; // 切进一条会话，从最新的那条开始看
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
   S.live = null;
@@ -680,19 +792,38 @@ async function selectSession(file) {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
   const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
-  S.agentKey = attached?.key || null;
+  const stale = S.detail?.stale || null;
+  S.agentKey = stale ? null : attached?.key || null;
   try {
-    // 连着的会话走快照：能拿到正在写的那条消息，切回来不会停在半句上
-    if (attached) await attachSnapshot(file);
+    if (stale) {
+      // 配置过期：agent 起不来，但会话文件还在。先把之前的对话读出来——
+      // 里面可能有 agent 最后给的操作提示，不能让人对着一块空白。
+      markStale();
+      await viewHistory(file);
+    } else if (attached) await attachSnapshot(file);
     else await loadTranscript(file);
   } catch (err) {
-    S.banner = err.message;
-    S.messages = [];
-    S.live = null;
+    // 连不上也退回只读历史：以前这里会把 S.messages 清空，等于把用户
+    // 之前看到的东西全弄丢了（包括 agent 说的最后一段话）。
+    showError(err);
+    await viewHistory(file);
   }
   S.cost = sumCost(S.messages);
+  markSessionSeen(file);
   renderSidebar();
   renderWorkspaceShell(false);
+}
+
+// 只读一份会话文件。读不到就空着并说明原因：宁可空，也别留一条不知道哪来的旧对话。
+async function viewHistory(file) {
+  S.live = null;
+  S.streaming = false;
+  try {
+    await loadTranscript(file);
+  } catch (err) {
+    S.messages = [];
+    if (!S.banner) showError(err);
+  }
 }
 
 async function loadTranscript(file) {
@@ -726,8 +857,7 @@ async function connectAgent() {
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
     refreshStats();
   } catch (err) {
-    S.banner = err.message;
-    S.bannerCode = err.code || null;
+    showError(err);
   } finally {
     S.pendingConnect = false;
   }
@@ -766,6 +896,7 @@ function newSession() {
   S.live = null;
   S.streaming = false;
   S.agentKey = null;
+  clearQueued();
   S.banner = null;
   S.bannerCode = null;
   S.cost = 0;
@@ -784,8 +915,10 @@ async function reinitWorkspace() {
   try {
     await api(`/api/ws/${encodeURIComponent(id)}/reinit`, { method: 'POST' });
   } catch (err) {
+    // 重建本身失败（比如 worktree 还有未提交改动）：把服务端说的原因原样摆出来，
+    // 但不再挂「重建」按钮——再点一次还是同一句话。
     S.banner = `重建失败：${err.message}`;
-    S.bannerCode = err.code || null;
+    S.bannerCode = null;
     paintHead();
     return;
   }
@@ -890,6 +1023,11 @@ function sumCost(messages) {
   return messages.reduce((n, m) => n + (m.role === 'assistant' ? m.usage?.cost?.total || 0 : 0), 0);
 }
 
+// pi 的排队队列是跟着那条连接走的：换会话、连接断了，本地这份也就没意义了。
+function clearQueued() {
+  S.queue = { steering: [], followUp: [] };
+}
+
 // ---------- 引用消息里的一段 ----------
 
 // 消息区重绘时（流式在长、切了会话）选区下面的菜单就没意义了，先收起来
@@ -904,9 +1042,21 @@ function wireQuoteMenu() {
   let pointerDown = false;
   // 点按钮会让选区塌掉，文字得在弹菜单的那一刻就取好
   let picked = '';
+  // 菜单尺寸是固定的（就一个按钮）：显示出来量一次就记住，
+  // 否则每次定位都是"写完 hidden 立刻读 offsetWidth"，白白多一次整页重排。
+  let menuW = 0;
+  let menuH = 0;
+  const measureMenu = () => {
+    if (menuW) return;
+    menuW = menu.offsetWidth;
+    menuH = menu.offsetHeight;
+  };
 
   const hide = () => {
     if (!menu.hidden) menu.hidden = true;
+    // 下次弹出来重新量一次：字体/样式真变了也不会用错尺寸
+    menuW = 0;
+    menuH = 0;
   };
   hideQuoteMenu = hide;
 
@@ -921,8 +1071,9 @@ function wireQuoteMenu() {
     if (bottom - top < 6) return hide(); // 整段都滚出去了
 
     menu.hidden = false;
-    const w = menu.offsetWidth;
-    const h = menu.offsetHeight;
+    measureMenu();
+    const w = menuW;
+    const h = menuH;
     const cx = (rect.left + rect.right) / 2;
     menu.style.left = `${Math.round(Math.min(Math.max(8, cx - w / 2), Math.max(8, window.innerWidth - w - 8)))}px`;
     let y = top - h - 6;
@@ -1066,7 +1217,71 @@ function wireAtt(el, a) {
     e.stopPropagation(); // 别顺手把"打开"也触发了
     removeAttachment(a.id);
   };
-  el.onclick = () => window.open(a.url, '_blank', 'noopener');
+  el.onclick = () => {
+    // 图片就地看；别的文件还是交给浏览器（PDF、文本这些在这里没法预览）
+    const img = el.querySelector('img');
+    if (img) openLightbox(img.getAttribute('src'), a.name);
+    else window.open(a.url, '_blank', 'noopener');
+  };
+}
+
+// ---------- 图片预览 ----------
+//
+// 消息里的图（markdown 写的、以及粘贴上传的附件缩略图）点一下就在当前页面看，
+// 不再开新标签页：看完还得切回来，来回几次就找不着刚才看到哪儿了。
+
+function lightboxEl() {
+  return document.getElementById('lightbox');
+}
+
+function openLightbox(src, name) {
+  const box = lightboxEl();
+  if (!box || !src) return;
+  const img = box.querySelector('img');
+  img.setAttribute('src', src);
+  img.setAttribute('alt', name || '');
+  const label = box.querySelector('.lightbox-name');
+  label.textContent = name || '';
+  label.hidden = !name;
+  box.hidden = false;
+  // 关掉之后把焦点放回原处：一路用键盘按下来，回来不会原地迷路
+  S.lightboxFrom = document.activeElement;
+  box.querySelector('.lightbox-close').focus();
+}
+
+function closeLightbox() {
+  const box = lightboxEl();
+  if (!box || box.hidden) return;
+  box.hidden = true;
+  // src 不留在那儿：关着的时候它还会诈着解码好的位图
+  box.querySelector('img').removeAttribute('src');
+  const from = S.lightboxFrom;
+  S.lightboxFrom = null;
+  if (from && typeof from.focus === 'function') from.focus();
+}
+
+function wireLightbox() {
+  const box = lightboxEl();
+  if (!box) return;
+  // 点哪儿都关：进来看图就是为了看一眼，再回头去找关闭按钮就慢了
+  box.addEventListener('click', closeLightbox);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || box.hidden) return;
+    e.preventDefault();
+    closeLightbox();
+  });
+  // 消息里的图：附件缩略图外面包着 <a target="_blank">，默认行为得先按掉，
+  // 否则预览弹出的同时还会开一个新标签页。
+  document.addEventListener(
+    'click',
+    (e) => {
+      const img = e.target instanceof Element ? e.target.closest('.msg img') : null;
+      if (!img) return;
+      e.preventDefault();
+      openLightbox(img.getAttribute('src'), img.getAttribute('alt'));
+    },
+    true,
+  );
 }
 
 // 输入框里的块：一行，和引用块长得像，但多一个缩略图。位置就是你粘贴时的光标位置。
@@ -1075,7 +1290,7 @@ function attChipEl(a) {
   el.className = 'achip';
   el.contentEditable = 'false';
   el.dataset.att = String(a.id);
-  el.title = `${a.name}\n点一下在新标签页里打开`;
+  el.title = `${a.name}\n点一下打开`;
   el.innerHTML = `${attThumb(a, 20)}<span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span><button class="a-x" title="去掉这个附件">×</button>`;
   wireAtt(el, a);
   return el;
@@ -1118,7 +1333,6 @@ function removeAttachment(id) {
   ed?.querySelector(`[data-att="${id}"]`)?.remove();
   if (ed && !ed.textContent.trim() && !ed.querySelector('[data-q]') && !ed.querySelector('[data-att]')) ed.replaceChildren();
   syncDraft();
-  autoGrow(ed);
   renderAtts();
   ed?.focus();
 }
@@ -1146,7 +1360,6 @@ function insertAttachment(a, range) {
   after.collapse(true);
   setCaret(root, after);
   syncDraft();
-  autoGrow(root);
 }
 
 // 原始字节直接当 body 发，不套 base64：大文件也不会先膨胀三分之一。
@@ -1267,7 +1480,6 @@ function renderEditor() {
   }
   S.editorRange = null;
   syncDraft();
-  autoGrow(el);
 }
 
 function syncDraft() {
@@ -1400,7 +1612,6 @@ function insertQuote(text) {
   after.collapse(true);
   setCaret(root, after);
   syncDraft();
-  autoGrow(root);
 }
 
 // 点引用块跳回它来的地方：按块上那行字在对话里找最贴近的一块，滚到中间闪一下。
@@ -1441,16 +1652,60 @@ function findQuoteSource(root, line) {
 
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
-// 输入框跟着内容长：最少一行（CSS 的 min-height 兜底），超过屏幕的 45% 之后自己滚。
-// 编辑器是个 div（里面还要摆引用块，textarea 做不到），边框在 .field 上，这里只量内容。
-function autoGrow(el) {
-  if (!el) return;
-  el.style.height = 'auto';
-  const cap = Math.max(160, Math.round(window.innerHeight * 0.45));
-  // 拖出来的高度是"基准"：内容少了就用它，内容多了照样长
-  const want = Math.max(el.scrollHeight, S.inputH || 0);
-  el.style.height = `${Math.min(want, cap)}px`;
-  el.style.overflowY = want > cap ? 'auto' : 'hidden';
+// 时间线是不是贴着底：只看几何。要不要跟随最新消息是另一件事，在 S.follow 里。
+const FOLLOW_SLACK = 80;
+function stuckToBottom(box) {
+  return Boolean(box) && box.scrollHeight - box.scrollTop - box.clientHeight < FOLLOW_SLACK;
+}
+
+// 时间线跟不跟随最新消息：S.follow 是意图，不是几何。
+//   true  = 跟着最新的走（发消息、重绘、流式输出都自动拉到底）
+//   false = 用户自己滚上去看历史了，别再动他
+// 关键：只有用户自己的滚动才能改意图。我们自己贴底也会产生一次 scroll 事件，
+// 那一次必须对上号忽略掉——否则一贴底就被当成"用户在看历史"，之后再也不跟随了。
+let pinnedTop = null; // 我们刚设过的 scrollTop，下一帧的 scroll 事件拿来对账
+
+function pinToBottom(box) {
+  if (!box) return;
+  const before = box.scrollTop;
+  box.scrollTop = box.scrollHeight; // 想设多大都行，浏览器会夹到最大值
+  // 位置真变了才会有 scroll 事件；没变就别留一个过期的账
+  pinnedTop = box.scrollTop === before ? null : box.scrollTop;
+}
+
+// 用户自己动了时间线 → 按落点重算意图（滚回底部就恢复跟随）。
+function wireFollow() {
+  document.addEventListener(
+    'scroll',
+    (e) => {
+      const tl = e.target;
+      if (!(tl instanceof HTMLElement) || tl.id !== 'timeline') return;
+      const expected = pinnedTop;
+      pinnedTop = null; // 只对一次账
+      if (expected !== null && Math.abs(tl.scrollTop - expected) <= 2) return; // 是我们贴的底
+      S.follow = stuckToBottom(tl);
+    },
+    true,
+  );
+  // 滚轮往上推的那一刻就停：等 scroll 事件会晚一两帧，流式输出时能明显感觉到被拽
+  document.addEventListener(
+    'wheel',
+    (e) => {
+      const tl = document.getElementById('timeline');
+      if (tl && tl.contains(e.target) && e.deltaY < 0) S.follow = false;
+    },
+    { capture: true, passive: true },
+  );
+}
+
+// 输入框的高度全交给 CSS（.composer .editor 的 min-height / max-height / overflow-y）：
+// 内容多高就多高，超过上限在框里滚，拖出来的高度只是下限。
+// 以前这里每次按键都要先 height:'auto' 再读 scrollHeight——那一瞬间输入框会塌回 min-height，
+// composer 矮一截、时间线跟着高一截，Firefox 会当真，贴底的位置就此丢了。不量就不会有这事。
+function applyInputH(composer = document.querySelector('.composer')) {
+  if (!composer) return;
+  if (S.inputH > 0) composer.style.setProperty('--input-h', `${S.inputH}px`);
+  else composer.style.removeProperty('--input-h');
 }
 
 // 输入框高度也可以拖，逻辑和侧栏那条一样；双击复位成"完全跟着内容"。
@@ -1476,7 +1731,7 @@ function wireGrip(ta) {
     if (!dragging) return;
     const cap = Math.max(160, Math.round(window.innerHeight * 0.45));
     S.inputH = Math.max(64, Math.min(cap, Math.round(startH + (startY - e.clientY))));
-    autoGrow(ta);
+    applyInputH(ta.closest('.composer'));
   });
 
   const stop = () => {
@@ -1490,7 +1745,7 @@ function wireGrip(ta) {
   grip.addEventListener('dblclick', () => {
     S.inputH = 0;
     localStorage.removeItem('yam-input-h');
-    autoGrow(ta);
+    applyInputH(ta.closest('.composer'));
   });
 }
 
@@ -1521,7 +1776,6 @@ function renderWorkspaceShell(loading) {
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
-      ${d.dirty ? '<span class="meta">有改动</span>' : ''}
       <span class="spacer"></span>
       <span class="actions">
         ${
@@ -1569,15 +1823,24 @@ function renderWorkspaceShell(loading) {
   ta.addEventListener('input', () => {
     S.draft = readEditor();
     updatePlaceholder();
-    autoGrow(ta);
   });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 只是换行：写代码、贴日志、用输入法选词都不会误发。
-    // 发送走 ⌘/Ctrl+Enter——两个系统的习惯键都认，不用各记一套。
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    // 发送走 Ctrl+Enter，所有系统一致。
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       send();
     }
+  });
+  // Firefox 系浏览器（macOS 上的 Firefox / Zen 之类）把 Ctrl+Enter 当成了"打开右键菜单"：
+  // Enter 那个 keydown 根本到不了页面，页面上收到的只有一个 Control 的 keydown，
+  // 外加一个 contextmenu——而且这个 contextmenu 里连 ctrlKey 都是 false（修饰键被剥掉了），
+  // 所以只能看按键号：真的右键（含 macOS 上习惯的 Ctrl+点击）是 button === 2，放行；
+  // 其余（键盘触发的菜单）就是刚才那下 Ctrl+Enter，直接发。
+  ta.addEventListener('contextmenu', (e) => {
+    if (e.button === 2) return;
+    e.preventDefault();
+    send();
   });
   // 粘贴：剪贴板里有文件就当成附件，否则按纯文本插进来（HTML 会把"字 + 引用块"搅乱）。
   ta.addEventListener('paste', (e) => {
@@ -1594,7 +1857,6 @@ function renderWorkspaceShell(loading) {
     document.execCommand('insertText', false, text);
     S.draft = readEditor();
     updatePlaceholder();
-    autoGrow(ta);
   });
   // 拖进来也一样：文件落到松手时那个位置
   const field = ta.closest('.field');
@@ -1615,7 +1877,7 @@ function renderWorkspaceShell(loading) {
   });
   renderEditor();
   renderAtts();
-  autoGrow(ta);
+  applyInputH(ta.closest('.composer'));
   wireGrip(ta);
 
   // shell 重绘了，timeline 是新的空节点，增量状态要跟着重置
@@ -1628,7 +1890,33 @@ function renderWorkspaceShell(loading) {
 }
 
 function banner() {
-  return S.banner ? `<div class="banner">${esc(S.banner)}</div>` : '';
+  return S.banner ? `<div class="banner">${bannerInner()}</div>` : '';
+}
+
+// role 的资源变了以后，这个 workspace 的 AGENTS.md 和 worktree 都过期了：服务端起 agent 时
+// 会拒绝（错误码 resources-changed）。页面上能就地重建，所以文案直接说“点重建”，
+// 别让人去终端里抄一行 yam init。
+const STALE_HINT =
+  'role 的资源变了：这个 workspace 的 AGENTS.md 和 worktree 还是旧配置。重建一次就按新配置重来，会话记录不会丢。';
+
+function markStale() {
+  S.banner = STALE_HINT;
+  S.bannerCode = 'resources-changed';
+}
+
+// 服务端给的错误统一从这里落进 banner：能就地修的那类（资源变了）换成带按钮的说法。
+function showError(err) {
+  S.banner = err?.code === 'resources-changed' ? STALE_HINT : err?.message || String(err);
+  S.bannerCode = err?.code || null;
+}
+
+function bannerInner() {
+  if (!S.banner) return '';
+  const btn =
+    S.bannerCode === 'resources-changed'
+      ? ' <button class="mini" data-reinit title="按当前 role 重建这个 workspace 的 AGENTS.md 和 worktree">立即重建</button>'
+      : '';
+  return `${esc(S.banner)}${btn}`;
 }
 
 // 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
@@ -1653,16 +1941,8 @@ function paintHead() {
   }
   const b = document.getElementById('banner');
   if (b) {
-    b.innerHTML = S.banner
-      ? `${esc(S.banner)}${
-          S.bannerCode === 'resources-changed'
-            ? ' <button class="mini" id="btn-reinit" title="按当前 role 重建这个 workspace 的 AGENTS.md 和 worktree">重建这个 workspace</button>'
-            : ''
-        }`
-      : '';
+    b.innerHTML = bannerInner();
     b.hidden = !S.banner;
-    const btn = document.getElementById('btn-reinit');
-    if (btn) btn.onclick = reinitWorkspace;
   }
 }
 
@@ -1707,6 +1987,20 @@ function toggleDrawer(tab) {
     // 真正想翻的是仓库。
     const root = S.detail?.roots?.find((r) => r.id !== 'workspace')?.path || S.detail?.roots?.[0]?.path;
     if (root) return loadTree(root);
+  }
+  // AGENTS.md 也是一样：真打开这个页签才去读，没看过就不读（切会话时也不需要）。
+  if (S.drawer.open && tab === 'agents' && S.drawer.agentsMd === undefined) return loadAgentsMd();
+  renderDrawer();
+}
+
+async function loadAgentsMd() {
+  const dir = String(S.detail?.dir || '').replace(/[\\/]+$/, '');
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(`${dir}/AGENTS.md`)}`);
+    S.drawer.agentsMd = r.binary ? '' : r.text;
+  } catch {
+    // 没有这个文件（或读不了）：当成空的，页面上的说法和以前一样。
+    S.drawer.agentsMd = '';
   }
   renderDrawer();
 }
@@ -1800,7 +2094,8 @@ async function openInOs(p) {
 }
 
 function renderAgentsView() {
-  const text = S.detail?.agentsMd;
+  const text = S.drawer.agentsMd;
+  if (text === undefined) return '<div class="empty">读取中…</div>';
   if (!text) return '<div class="empty">这个 workspace 里没有 AGENTS.md</div>';
   return `<div class="preview">${md(text)}</div>`;
 }
@@ -1866,7 +2161,12 @@ function schedulePaint(onlyLive = false) {
     const only = paintOnlyLive;
     paintQueued = false;
     paintOnlyLive = false;
-    if (only && paintLiveBlock()) return;
+    if (only && paintLiveBlock()) {
+      // 流式输出时只改正在长的那一块，不走 paintTimeline——但贴底也得跟上，
+      // 否则新内容一律在底部往下长，视图就停在原地了。
+      if (S.follow) pinToBottom(document.getElementById('timeline'));
+      return;
+    }
     paintTimeline();
   });
 }
@@ -1904,6 +2204,8 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
+  // “已插入、还没发出去”那段是贴在时间流末尾的，不属于任何一轮：每次都先摘掉，最后按 S.queue 重摆。
+  box.querySelector(':scope > .queued-list')?.remove();
 
   // 没选中会话、也还没有任何消息：消息区摆这个 workspace 的会话清单。
   // 刚从清单里发出第一条消息时会话文件可能还没回来，但消息已经在路上了，
@@ -1918,14 +2220,15 @@ function paintTimeline() {
     box.innerHTML = '';
     S.rendered = { count: 0, last: '', lastChildren: null };
   }
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  // agent 还在跑（含刚发出、还没收到 agent_start）时，最后一轮显示"正在运行中"。
+  // 重绘后要不要跟到最新：看意图，不看当前离底多远（后者会被图片加载、输入框高度这些拉动）
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
   const turns = buildTurns(S.messages, S.live, running, md);
 
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
     S.rendered = { count: 0, last: '', lastChildren: null };
+    paintInserted(box);
+    if (S.follow) pinToBottom(box);
     return;
   }
 
@@ -1964,11 +2267,22 @@ function paintTimeline() {
   }
   S.rendered = { count: turns.length, last: last.html, lastChildren: last.children || null };
 
-  // 只高亮这次新加/替换的节点，没动的子块保持原样
-  for (const node of fresh) highlightAll(node);
-  // 折叠是用户的状态：这一轮还在跑时整块会被重建，重建后按 data-k 还原展开的组。
-  restoreOpen(box);
-  if (nearBottom) box.scrollTop = box.scrollHeight;
+  // 只处理这次新加/替换的节点：高亮要重新做，折叠状态也要按 data-k 还原（这一轮还在跑时
+  // 整块会被重建）。历史块不会自己变——用户点开一个组走的是 toggle 事件，不靠重绘。
+  for (const node of fresh) {
+    highlightAll(node);
+    restoreOpen(node);
+  }
+  paintInserted(box);
+  if (S.follow) pinToBottom(box);
+}
+
+// pi 的 steer 队列：这些消息已经交给 pi 了，但还在等这一轮结束。
+// 摆的时间流末尾就是它们将来真出现的位置；发出去之后 queue_update 会把它们从队列里拿掉。
+function paintInserted(box) {
+  const html = queuedHtml(S.queue?.steering || [], md);
+  if (!html) return;
+  box.insertAdjacentHTML('beforeend', `<div class="queued-list">${html}</div>`);
 }
 
 // 会话清单：HTML 由 render.js 拼（纯字符串、可单测），这里只负责数据来源和点击。
@@ -1984,7 +2298,7 @@ function paintOverview(box) {
 // 清单要最新的一份：state 每 15 秒刷一次、agent 状态变了也会刷，比 detail 新。
 function overviewSessions() {
   const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
-  return w?.sessions?.items || S.detail?.sessionsList || [];
+  return withUnread(w?.sessions?.items || S.detail?.sessionsList || []);
 }
 
 // 用一个轮次里最外层的块做比对：上一帧没变的块原样留着，只替换变了的那几块。
@@ -2003,8 +2317,13 @@ function patchTurn(node, children, prev) {
 
 // 每个 <details> 都带一个稳定的 data-k（一轮一个 key，里面的工具/思考各自一个），
 // 重画后照着这个 key 把用户展开过的重新展开；懒渲染的正文这时候才补上。
+// root 本身也可能是那个 <details>（一轮的动作组就是顶层节点），所以自己也要算进来，
+// 否则传入的是刚重建的那个组时，它的展开状态就丢了。
 function restoreOpen(root) {
-  for (const d of root.querySelectorAll('details[data-k]')) {
+  if (!root) return;
+  const groups = root.matches?.('details[data-k]') ? [root] : [];
+  groups.push(...root.querySelectorAll('details[data-k]'));
+  for (const d of groups) {
     const want = d.dataset.k ? S.openDetails.has(d.dataset.k) : false;
     if (d.open !== want) d.open = want;
     if (d.open) fillToolBody(d);
@@ -2090,7 +2409,11 @@ function paintStatus() {
   const cost = document.getElementById('cost');
   if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
   const abort = document.getElementById('btn-abort');
-  if (abort) abort.disabled = !S.streaming;
+  if (abort) {
+    abort.disabled = !S.streaming;
+    // 点不动的时候把原因写出来，别让人猜
+    abort.title = S.streaming ? '中止当前这一轮；还排着的插入消息会退回输入框' : 'agent 正在运行时才能中止';
+  }
 }
 
 // 用量统计是 pi 算的（含 compaction 之后的上下文估计），单独拉一次。
@@ -2196,6 +2519,11 @@ function onEvent(ev) {
       if (msg.role === 'assistant') refreshStats();
       break;
     }
+    case 'queue_update':
+      // 插队消息的“到底还排不排着”只能听 pi 的：它交给模型的那一刻会把队列改短。
+      S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+      schedulePaint();
+      break;
     case 'agent_exit':
     case 'agent_stopped': {
       const agents = S.detail?.agents || [];
@@ -2208,6 +2536,7 @@ function onEvent(ev) {
         S.agentKey = null;
         S.streaming = false;
         S.stats = null;
+        clearQueued();
       }
       if (ev.type === 'agent_exit') {
         const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
@@ -2225,6 +2554,7 @@ function onEvent(ev) {
         S.agentKey = null;
         S.streaming = false;
         S.stats = null;
+        clearQueued();
         S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
       }
       paintHead();
@@ -2264,6 +2594,10 @@ async function send() {
   const atts = S.atts;
   const message = composeMessage(draft, S.quotes, atts);
   if (!message) return;
+  // 发了消息就回到最新：不管用户此刻在时间线的哪个位置。
+  // 先贴一次底（立刻有反应，新消息就长在底部），没发成功也不会把人留在半路。
+  S.follow = true;
+  pinToBottom(document.getElementById('timeline'));
   const quotes = S.quotes; // 发不出去时要把引用和附件一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
   ta.replaceChildren();
@@ -2275,7 +2609,6 @@ async function send() {
   renderAtts();
   S.editorRange = null;
   updatePlaceholder();
-  autoGrow(ta);
   S.pendingConnect = true;
   try {
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
@@ -2307,8 +2640,7 @@ async function send() {
     }
     refreshSidebarOnly();
   } catch (err) {
-    S.banner = err.message;
-    S.bannerCode = err.code || null;
+    showError(err);
     // 没发出去就别把用户打的东西弄丢（引用块和附件也一起还原）
     if (!readEditor().length) {
       S.draft = draft;
@@ -2326,10 +2658,21 @@ async function send() {
 
 async function abort() {
   try {
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/abort`, {
       method: 'POST',
       body: JSON.stringify({ key: S.agentKey || undefined, session: S.view.session || undefined }),
     });
+    // 中止会把还排着的“插入”消息一并摘走（不摘的话 pi 会接着发它们，等于没停）。
+    // 那些字是用户打的，得放回输入框，不能默默丢。
+    const back = [...(r?.steering || []), ...(r?.followUp || [])];
+    if (back.length) {
+      S.draft = readEditor();
+      S.draft = [{ kind: 'text', text: `${back.join('\n\n')}\n` }, ...S.draft];
+      renderEditor();
+      saveDraftNow();
+    }
+    clearQueued();
+    schedulePaint();
   } catch (err) {
     S.banner = err.message;
     paintHead();
@@ -2352,11 +2695,12 @@ async function restartAgent() {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     // AGENTS.md 变了，抽屉里那份也要跟着更新；顺带刷新 agents 列表
+    S.drawer.agentsMd = undefined;
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
     refreshSidebarOnly();
     renderWorkspaceShell(false);
   } catch (err) {
-    S.banner = err.message;
+    showError(err);
     renderWorkspaceShell(false);
   }
 }
@@ -2542,6 +2886,46 @@ async function selectRole(name) {
   }
 }
 
+// role 页左边的 YAML 编辑器实例。每次重绘都换一个（旧节点跟着 innerHTML 一起扔掉）。
+let roleEditor = null;
+
+// 挂编辑器：CodeMirror 没加载出来（vendor 缺了 / 脚本报错）就退回裸 textarea，
+// 体验差一点，但至少还能改。
+function mountRoleEditor(ta) {
+  if (!window.CodeMirror) {
+    ta.addEventListener('input', () => {
+      S.roleYaml = ta.value;
+      clearTimeout(ta._previewTimer);
+      ta._previewTimer = setTimeout(preview, 350);
+    });
+    return null;
+  }
+
+  const cm = window.CodeMirror.fromTextArea(ta, {
+    mode: 'yaml',
+    theme: 'yam',
+    lineNumbers: true,
+    lineWrapping: true,
+    indentUnit: 2,
+    tabSize: 2,
+    autoCloseBrackets: true,
+    matchBrackets: true,
+    styleActiveLine: true,
+    // 保存：CodeMirror 里按下不弹浏览器的"另存网页"
+    extraKeys: { 'Ctrl-S': saveRole, 'Cmd-S': saveRole },
+  });
+
+  cm.on('change', () => {
+    S.roleYaml = cm.getValue();
+    clearTimeout(cm._previewTimer);
+    cm._previewTimer = setTimeout(preview, 350);
+  });
+  // 容器是 flex 撑开的：窗口或分栏一变就让 CodeMirror 重新量一遍换行位置。
+  // 观察它自己的 wrapper，页面切走（节点被替换）后自动失效，不用手动断开。
+  new ResizeObserver(() => cm.refresh()).observe(cm.getWrapperElement());
+  return cm;
+}
+
 function renderRole() {
   document.getElementById('main').innerHTML = `
     <div class="head">
@@ -2567,11 +2951,7 @@ function renderRole() {
 
   const ta = document.getElementById('role-yaml');
   ta.value = S.roleYaml;
-  ta.addEventListener('input', () => {
-    S.roleYaml = ta.value;
-    clearTimeout(ta._t);
-    ta._t = setTimeout(preview, 350);
-  });
+  roleEditor = mountRoleEditor(ta);
   document.getElementById('btn-save').onclick = saveRole;
   paintRolePreview();
 }
@@ -2595,17 +2975,42 @@ async function preview() {
 
 function paintRolePreview() {
   const mdEl = document.getElementById('role-md');
-  if (mdEl) mdEl.textContent = S.rolePreview;
+  if (mdEl) mdEl.innerHTML = highlightSource(S.rolePreview, 'markdown');
   const st = document.getElementById('role-status');
   if (!st) return;
   if (S.roleError) {
     st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
   } else {
-    const affected = S.roleAffected
-      ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（需要重新 init）'}`).join('、')}`
+    const bad = (S.roleAffected || []).filter((a) => !a.ok);
+    const affected = S.roleAffected?.length
+      ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（资源变了，要重建）'}`).join('、')}`
       : '';
-    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
+    st.innerHTML =
+      `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>` +
+      (bad.length
+        ? ` <button class="mini" data-reinit-role title="按这份新配置重建它们的 AGENTS.md 和 worktree；会话记录不动">重建这 ${bad.length} 个 workspace</button>`
+        : '');
   }
+}
+
+// role 的资源改了：这些 workspace 都得按新配置重建一次（等价于终端里的 yam init）。
+// 挂着的 agent 会先被停掉，会话记录本身就躺在磁盘上，不会丢。
+async function reinitAffected() {
+  const bad = (S.roleAffected || []).filter((a) => !a.ok);
+  const done = new Set();
+  const failed = [];
+  for (const a of bad) {
+    try {
+      await api(`/api/ws/${encodeURIComponent(a.id)}/reinit`, { method: 'POST' });
+      done.add(a.id);
+    } catch (err) {
+      failed.push(`${a.id}：${err.message}`);
+    }
+  }
+  S.roleAffected = (S.roleAffected || []).map((a) => (done.has(a.id) ? { ...a, ok: true } : a));
+  S.roleError = failed.length ? `没重建成功：${failed.join('；')}` : null;
+  paintRolePreview();
+  refreshSidebarOnly();
 }
 
 async function saveRole() {

@@ -146,6 +146,37 @@ test('agents：按 (workspace, session) 复用，fresh 每次新建', async () =
   }
 });
 
+test('agents：跑着的时候发消息是插入（steer），中止把队列一并摘下来', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
+    // 'slow' 让假 pi 停在“正在跑”的状态，不自己收尾
+    const first = await hub.prompt(a.key, 'slow');
+    assert.equal(first.disposition, 'started');
+
+    // 跑着的时候再发一条：pi 只接受指明了 streamingBehavior 的，否则整个拒。
+    // 这里能拿到 queued，就说明 yam 确实按“插入”发出去了。
+    const queued = await hub.prompt(a.key, '插一句');
+    assert.equal(queued.disposition, 'queued');
+    const update = events.find((e) => e.type === 'queue_update' && e.steering.length === 1);
+    assert.ok(update, '排队后要有 queue_update，前端靠它摆“已插入”的气泡');
+
+    // 中止：先摘队列再停（不摘的话 pi 会接着发它们，等于没停）；
+    // 摘下来的字要交回前端，放回输入框。
+    const cleared = await hub.abort(a.key);
+    assert.deepEqual(cleared.steering, ['插一句']);
+    assert.equal(hub.agents.get(a.key)?.streaming, false);
+
+    // 中止的那一轮收成一条 stopReason=aborted 的消息，前端据此标“已被主动终止”
+    const snap = await hub.snapshotOf(a.key);
+    assert.equal(snap.messages.at(-1).stopReason, 'aborted');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
 // ---- HTTP ----
 
 test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {
@@ -206,7 +237,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  assert.ok(detail.agentsMd.includes('### repo'));
+  // AGENTS.md 不再跟着详情接口返回，改成真打开抽屉时走文件接口读
+  assert.equal(detail.agentsMd, undefined);
+  const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
+  assert.ok(agentsMd.text.includes('### repo'));
 
   // 文件浏览限定在 workspace / 资源根内
   const outside = path.join(home, '..', 'outside.txt');
@@ -253,14 +287,21 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(transcript.messages[0].content[0].text, '你好');
 
   const withSession = await (await get('/api/ws/w1')).json();
-  assert.equal(withSession.sessionsList.length, 1);
-  assert.equal(withSession.sessionsList[0].preview, '你好');
+  // 回归：/api/state 里的会话列表不能被数组下标影响。
+  // 以前写成 rows.map(workspaceRow) 时，下标当了「要几条会话」，第 0 个 workspace 拿到 0 条，
+  // 磁盘上的会话一条都列不出来（只剩假 pi 补进来的那条）。
+  const stateNow = await (await get('/api/state')).json();
+  const w1State = stateNow.workspaces.find((w) => w.id === 'w1');
+  assert.ok(w1State.sessions.items.some((s) => s.file === sessionFile), 'state 里要列出磁盘上的会话');
+  // 注意这里不查长度：假 pi 上报的 sessionFile 是个不存在的路径（/fake/session.jsonl），
+  // 而已连接的会话会被补进列表，所以长度不是 1。真 pi 一定给真实文件，不会多出这条。
+  assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
 
   // 删会话：文件真的没了，列表跟着空
   const delSession = await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sessionFile)}`, { method: 'DELETE', headers: H });
   assert.equal(delSession.status, 200);
   assert.equal(fs.existsSync(sessionFile), false);
-  assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.length, 0);
+  assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
 
   // 断开
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
@@ -308,26 +349,40 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   const { base: dir, home, repo } = makeHome();
   const extra = path.join(dir, 'docs');
   fs.mkdirSync(extra, { recursive: true });
+  const sessionsRoot = path.join(dir, 'pi-sessions');
   const srv = await serve({
     home,
     port: 0,
     open: false,
     pi: FAKE,
     idleMs: 0,
-    sessionRoot: path.join(dir, 'pi-sessions'),
+    sessionRoot: sessionsRoot,
     handleSignals: false,
     quiet: true,
   });
   const base = `http://127.0.0.1:${srv.port}`;
   const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
   const call = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: body === undefined ? undefined : JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
 
   t.after(async () => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
   });
 
-  assert.equal((await call('/api/workspaces', { role: 'dev', id: 'w1' })).status, 200);
+  const made = await (await call('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = made.workspace;
+
+  // 先有一条带内容的会话：改了 role 之后，前端靠它把历史留在屏幕上
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '改一下 role' }] } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '改完跑 init' }] } },
+  ]);
+
+  // 迁移之前 agent 还挂着（现实里就是这种情形）：reinit 得先把它停掉再重建
+  assert.equal((await call('/api/ws/w1/start', {})).status, 200);
+  assert.equal(srv.hub.wsAgents('w1').length, 1);
 
   // 改 role：多一个资源，workspace 里的 meta 和 AGENTS.md 就过期了
   const yaml = `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n  - id: docs\n    root: ${extra.replace(/\\/g, '/')}\n    when: 查文档\n`;
@@ -336,6 +391,15 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   ).json();
   assert.equal(saved.affected[0].ok, false);
 
+  // 打开 workspace 就该看到“要重建”，不用等某个动作失败
+  const staleDetail = await (await get('/api/ws/w1')).json();
+  assert.equal(staleDetail.stale?.code, 'resources-changed');
+  assert.match(staleDetail.stale.error, /yam init dev w1/);
+
+  // 迁移期间历史仍然读得出来：agent 最后给的操作提示不该从屏幕上消失
+  const hist = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
+  assert.equal(hist.messages.at(-1).content[0].text, '改完跑 init');
+
   const denied = await call('/api/ws/w1/start', { fresh: true });
   assert.equal(denied.status, 500);
   assert.equal((await denied.json()).code, 'resources-changed');
@@ -343,6 +407,10 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   const reinit = await call('/api/ws/w1/reinit');
   assert.equal(reinit.status, 200);
   assert.deepEqual((await reinit.json()).rows.map((r) => r.id).sort(), ['docs', 'repo']);
+  assert.equal(srv.hub.wsAgents('w1').length, 0, 'reinit 要先把握着旧目录的 agent 停掉');
+
+  // 重建完就没事了：detail 不再报 stale
+  assert.equal((await (await get('/api/ws/w1')).json()).stale, null);
 
   assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
 });
@@ -665,6 +733,9 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   fs.writeFileSync(same, Buffer.from('aaaa'));
   fs.utimesSync(same, stamp, stamp);
   const v1 = await versionOf();
+  // 版本号里的 ctime 是毫秒精度（见 server.mjs 的 version）：两次写落在同一毫秒里，
+  // ctime 会被 round 抹平，这条断言就会假失败。隔开几毫秒再写，测的才是“改写能认出来”。
+  await new Promise((r) => setTimeout(r, 5));
   fs.writeFileSync(same, Buffer.from('bbbb'));
   fs.utimesSync(same, stamp, stamp);
   assert.equal(fs.statSync(same).size, 4);

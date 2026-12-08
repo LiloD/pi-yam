@@ -59,6 +59,8 @@ function userHtml(msg, md) {
   return html;
 }
 
+const ABORT_NOTICE = '<div class="notice abort">本轮已被主动终止</div>';
+
 export function buildTurns(messages, live, running, md) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
@@ -120,6 +122,9 @@ function turnHtml(turn, ctx, live, md) {
 
   // children 是这一轮最外层的几个块（折叠组 / 正文），最后一轮就地更新时按块比对。
   const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
+  // 用户点了中止：pi 会把这一轮收成一条 stopReason=aborted 的 assistant 消息（也写进会话文件），
+  // 正文通常是空的。时间流里得留个记号，否则看起来像模型自己无缘无故停住了。
+  if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
   const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
   if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
   return entry;
@@ -259,7 +264,7 @@ export function overviewHtml(items = [], now = Date.now()) {
       if (when) bits.push(when);
       const state = s.streaming ? 'running' : s.attached ? 'on' : '';
       const delay = s.streaming ? spinDelay(s.file) : breatheDelay(s.file);
-      return `<div class="ov-row" data-ov-file="${esc(s.file)}">
+      return `<div class="ov-row${s.unread ? ' unread' : ''}" data-ov-file="${esc(s.file)}">
         <span class="dot ${state}" style="animation-delay:${delay}"></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>
@@ -499,6 +504,21 @@ export function textWithAttachments(text, md) {
 // 用户消息：整段 content 里所有文字块拼起来再扫（附件路径就是单独一行）
 export function userMessageHtml(content, md) {
   return textWithAttachments(textOf(content), md);
+}
+
+// 插进去但还没轮到发送的消息（pi 的 steer 队列）：正文照用户消息渲染，
+// 上面加一句说明它现在只是排着，还没发给模型。
+export function queuedHtml(texts = [], md) {
+  return texts
+    .filter((t) => typeof t === 'string' && t.trim())
+    .map(
+      (t) =>
+        `<div class="msg user queued"><div class="queued-tip">已插入，等这一轮结束后发送</div>${userMessageHtml(
+          [{ type: 'text', text: t }],
+          md,
+        )}</div>`,
+    )
+    .join('');
 }
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：

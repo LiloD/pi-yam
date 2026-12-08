@@ -25,6 +25,7 @@ import {
   displayNameOf,
   attachmentPathOf,
   userMessageHtml,
+  queuedHtml,
   setAttachmentRoot,
   stripAttachmentPaths,
 } from '../src/web/public/render.js';
@@ -189,6 +190,29 @@ test('render：流式中的 live 消息也算进当前轮，且带 live-b-N 锚�
   assert.ok(turn.html.includes('id="live-b-0"'));
 });
 
+test('render：被中止的那一轮在时间流里标“已被主动终止”', () => {
+  // pi 中止时会把这一轮收成一条 stopReason=aborted 的 assistant 消息，正文通常是空的
+  const aborted = assistantMsg([{ type: 'text', text: '' }], { stopReason: 'aborted' });
+  const turn = buildTurns([userMsg('跑个长任务'), aborted], null, false, md).find((t) => t.children);
+  assert.match(turn.html, /已被主动终止/);
+  // 提示也是一个独立块（就地更新按块比对，不能被当成别的东西换掉）
+  const notice = turn.children.find((c) => c.includes('notice abort'));
+  assert.ok(notice, '中止提示应该是一个块');
+  assert.equal(topLevelCount(notice), 1);
+
+  // 正常收尾的一轮不该有这条提示
+  const done = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '答' }], { stopReason: 'stop' })], null, false, md);
+  assert.ok(!done.map((t) => t.html).join('').includes('已被主动终止'));
+});
+
+test('render：插进去还没发出去的消息，气泡加一行说明', () => {
+  const html = queuedHtml(['插一句', '  ', ''], md);
+  assert.equal((html.match(/class="msg user queued"/g) || []).length, 1, '空字符串不该摆一个空气泡');
+  assert.match(html, /已插入/);
+  assert.match(html, /<p>插一句<\/p>/);
+  assert.equal(queuedHtml([], md), '', '队列空时什么都不摆');
+});
+
 test('render：esc / textOf / formatDuration 的边角', () => {
   assert.equal(esc('<a&b>"'), '&lt;a&amp;b&gt;&quot;');
   assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'thinking', thinking: 'x' }, { type: 'text', text: 'b' }]), 'ab');
@@ -271,6 +295,24 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(!one.includes('ov-head'));
   assert.equal((one.match(/class="ov-row"/g) || []).length, 1);
   assert.ok(one.includes('点一条接着聊'));
+});
+
+test('overview：有未读的会话挂一个 unread 类，颜色交给 CSS 换', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const items = [
+    { file: '/s/a.jsonl', name: '跑完还没看', mtime: now - 60_000, unread: true },
+    { file: '/s/b.jsonl', name: '看过了', mtime: now - 120_000, unread: false },
+  ];
+  const html = overviewHtml(items, now);
+
+  // 只有未读那条多一个类；标记落在行首那颗点上，由 CSS 拦颜色
+  assert.match(html, /class="ov-row unread" data-ov-file="\/s\/a\.jsonl"/);
+  assert.match(html, /class="ov-row" data-ov-file="\/s\/b\.jsonl"/);
+  assert.ok(!html.includes('unread-mark'), '不要行尾的小方块');
+
+  // 没传 unread 的老数据不能凭空长出标记来
+  const plain = overviewHtml([{ file: '/s/c.jsonl', mtime: now }], now);
+  assert.ok(!plain.includes('unread'));
 });
 
 test('overview：没有会话时直接说"当前没有会话"，并告诉用户发一条就是新会话；标题里的标签要转义', () => {

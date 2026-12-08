@@ -1,19 +1,55 @@
 :root {
-  --bg: #0f1115;
-  --bg-2: #151922;
-  --bg-3: #1b2130;
-  --line: #262d3b;
-  --text: #d7dce6;
-  --dim: #8892a4;
+  /* 声明深色：不然浏览器按浅色画原生控件，深色页面上会冒出一条浅灰滚动条 */
+  color-scheme: dark;
+  --bg: #181818;
+  --bg-2: #202020;
+  --bg-3: #333333;
+  --line: #474747;
+  /* 侧栏比内容区亮一档：导航得能站出来，又不至于抢内容区 */
+  --side: #242424;
+  --text: #e8e8e8;
+  --dim: #9b9b9b;
   --accent: #7aa2f7;
   --ok: #6cc38a;
   --warn: #e0af68;
   --err: #f07178;
+  /* 有未读产出的那颗点：暖橙，和"连着但空闲"的绿拉开距离，又不像红那么像出错 */
+  --unread: #ff9e64;
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* ---- 滚动条 ---- */
+/* 细胶囊：轨道透明，滑块半透明，hover 亮一档。
+   宽度 6px + 透明 border 2px + background-clip，真正看得见的滑块只有 2px ——
+   一条发丝细线，又不像 scrollbar-width:none 那样完全看不见滚动位置。
+   Firefox 走另一套属性，两套并存不冲突。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(150, 150, 150, 0.35) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(150, 150, 150, 0.3);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(150, 150, 150, 0.55);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 html,
@@ -52,6 +88,23 @@ button.primary {
 button.danger {
   border-color: #5c2a2e;
 }
+/* 中止只在“正在跑”的时候能点。不可用时得看着就是死的（灰字、没红边），
+   能点时得一眼看到（实心暗红 + 红字），否则和旁边的“发送”分不出谁此刻可用。 */
+button.danger:disabled {
+  opacity: 0.3;
+  color: var(--dim);
+  border-color: var(--line);
+}
+button.danger:not(:disabled) {
+  color: #ffb3b8;
+  background: #3a1d22;
+  border-color: #8d3a42;
+}
+button.danger:not(:disabled):hover {
+  color: #ffd7da;
+  background: #4a2329;
+  border-color: #ff6b74;
+}
 
 .layout {
   display: flex;
@@ -64,7 +117,7 @@ button.danger {
   width: var(--side-w, 260px);
   flex: none;
   border-right: 1px solid var(--line);
-  background: var(--bg-2);
+  background: var(--side);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -94,6 +147,16 @@ body.dragging {
   padding: 14px 16px 10px;
   font-weight: 600;
   letter-spacing: 0.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brand-logo {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: block;
 }
 .brand small {
   color: var(--dim);
@@ -163,12 +226,13 @@ body.dragging {
   }
 }
 
+/* 焦点与运行状态的那颗空心点：灰一点，别在中性灰背景上发蓝 */
 .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex: none;
-  background: #3a4354;
+  background: #4a4a4a;
 }
 /* 连着 agent 但此刻空闲：慢慢呼吸 */
 .dot.on {
@@ -180,13 +244,13 @@ body.dragging {
    环分两截颜色（暗的一整圈 + 亮的一段），转起来才看得出在转。
    .running 就一个类：侧栏的会话、会话清单、动作组标题前那颗点都用它。 */
 .dot.running {
-  /* 环比实心点看着小一圈，大一号才看得出在转 */
-  width: 9px;
-  height: 9px;
+  /* 环比实心点看着小一圈，得比字再大一点才看得出在转：11px ≈ 12px 等宽字的一个字高 */
+  width: 11px;
+  height: 11px;
   background: none;
   box-shadow: none;
   /* 底圈用同一个绿的 25% 透明：太暗了和背景分不开，太重了会盖住那段亮弧 */
-  border: 1.5px solid rgba(108, 195, 138, 0.25);
+  border: 2px solid rgba(108, 195, 138, 0.25);
   border-top-color: var(--ok);
   border-right-color: var(--ok);
   animation: live-spin 0.9s linear infinite;
@@ -196,12 +260,19 @@ body.dragging {
     transform: rotate(1turn);
   }
 }
-/* 侧栏 / 页头 chip 里的点本来是 6px，在跑的那颗得再大一号，否则转了个看不出来 */
+/* 在跑的那颗环比实心点再大一号，否则转了个看不出来。
+   占位保持和实心点一样宽（两侧各收 2px），环往外长，文字列一个像素都不动。
+   （别再写 margin-top 去顶：这几个容器都是居中排的，margin-top 会把环压偏。） */
 .sess .dot.running,
+.ov-row .dot.running {
+  width: 12px;
+  height: 12px;
+  margin: 0 -2px;
+}
 .chip .dot.running {
-  width: 8px;
-  height: 8px;
-  margin-top: 4px;
+  width: 10px;
+  height: 10px;
+  margin: 0 -2px;
 }
 @media (prefers-reduced-motion: reduce) {
   /* 系统里关了动效。呼吸是纯装饰，停掉；但转圈是“在干活”的唯一信号 ——
@@ -223,6 +294,8 @@ body.dragging {
   min-width: 0;
   display: flex;
   flex-direction: column;
+  /* 比侧栏暗一档：内容区是长时间待着的地方，亮度降下来眼睛轻一点 */
+  background: var(--bg-2);
 }
 
 .head {
@@ -331,13 +404,14 @@ body.dragging {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  background: var(--bg-2);
+  /* 比主区亮一档：清单里的每一行是能点的卡片，不能和底色糊成一片 */
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-radius: 8px;
   cursor: pointer;
 }
 .ov-row:hover {
-  background: var(--bg-3);
+  background: #3a3a3a;
   border-color: var(--accent);
 }
 .ov-main {
@@ -394,10 +468,16 @@ body.dragging {
   margin: 0;
 }
 
-/* 一轮里的思考 + 工具调用，整体折叠 */
+/* 一轮里的思考 + 工具调用，整体折叠。
+   这一组是「过程的记录」，正文才是「结果」，级别靠缩进和左边一条细竖线拉开。
+   不另外铺底色：在主区上铺一层暗色就成了一个凸起来的色块，反而比正文抢眼。
+   展开了里面的代码块自己会形成一个凹槽，那时候才需要底色。
+   左边那条竖线用 --bg-3 而不是 --line：它比内容区亮一档就够看出来了。 */
 details.actions {
-  border-left: 2px solid var(--line);
-  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--bg-3);
+  background: transparent;
+  border-radius: 0 6px 6px 0;
+  padding: 5px 10px;
   margin: 2px 0;
 }
 details.actions > summary {
@@ -405,7 +485,6 @@ details.actions > summary {
   list-style: none;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 12px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -425,8 +504,9 @@ details.actions > summary::-webkit-details-marker {
 details.actions[open] .sum-row .mark::before {
   content: '▾';
 }
+/* 动作组的标题行：这一组是过程，比正文退一档，和工具名用同一个灰。 */
 .sum-act {
-  color: var(--text);
+  color: var(--dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -435,10 +515,10 @@ details.actions[open] .sum-row .mark::before {
    只动 transform（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
    就一个小圆环，几十个组一起转也感觉不到。
    相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回 0 度。
-   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 4px，别离字太远。 */
+   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 3px，别离字太远。 */
 .sum-row > .dot {
   align-self: center;
-  margin: 0 -4px;
+  margin: 0 -3px;
 }
 .actions-body {
   display: flex;
@@ -463,14 +543,41 @@ details.actions[open] .sum-row .mark::before {
 }
 .msg.user {
   align-self: flex-end;
-  background: #1d2a44;
-  border: 1px solid #2b3d61;
+  background: #2b3340;
+  border: 1px solid #3d4757;
   border-radius: 8px;
   padding: 8px 12px;
   max-width: 70%;
 }
 .msg.user .who {
   display: none;
+}
+/* 插进去但还没轮到发送的消息：气泡长得和普通用户消息一样，只是淡一点，
+   上面一行说明它其实还在 pi 的队列里排着。 */
+.msg.user.queued {
+  opacity: 0.75;
+  border-style: dashed;
+}
+.queued-tip {
+  font-size: 11px;
+  color: var(--dim);
+  margin-bottom: 4px;
+}
+.queued-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* 时间流里的提示行：中止这类"不是消息、但必须看得见"的事。
+   一轮里它是 .turn 的最后一个子块，所以自己不适弹到右边。 */
+.notice {
+  font-size: 12px;
+  color: var(--dim);
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  padding: 3px 10px;
+  align-self: flex-start;
+  margin: 2px 0;
 }
 /* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
    路径本身不显示——它只是给 pi 看的。 */
@@ -516,7 +623,8 @@ details.actions[open] .sum-row .mark::before {
   margin-bottom: 2px;
 }
 .msg pre {
-  background: #0b0d12;
+  /* 比主区深一档：代码块是嵌在正文里的凹槽 */
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 10px 12px;
@@ -528,7 +636,7 @@ details.actions[open] .sum-row .mark::before {
 .msg code {
   font-family: var(--mono);
   font-size: 12.5px;
-  background: #1a2030;
+  background: var(--bg-3);
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -558,6 +666,8 @@ details.actions[open] .sum-row .mark::before {
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--bg-3);
+  /* 点一下是就地预览，不是新开一页 */
+  cursor: zoom-out;
 }
 /* 认不出来的 src / 加载失败的图：留一行字，别留空坑 */
 .img-alt {
@@ -567,7 +677,6 @@ details.actions[open] .sum-row .mark::before {
 
 .tool {
   font-family: var(--mono);
-  font-size: 12px;
   color: var(--dim);
   border-left: 2px solid var(--line);
   padding: 2px 0 2px 10px;
@@ -640,10 +749,15 @@ body.row-dragging {
   border-color: var(--accent);
 }
 /* 编辑器：contenteditable 的 div。用 pre-wrap 让换行原样保留，
-   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。 */
+   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。
+   高度全交给 CSS：div 天然跟着内容长高，min-height 是下限（拖出来的高度），
+   max-height 是上限，到上限就在框里滚。
+   不要再用 JS 量 scrollHeight —— 量之前必须先塌回 auto，那一瞬间的中间态
+   会让 Firefox 当真，贴底时敲第一个字，时间线就跳一截。 */
 .composer .editor {
   position: relative;
-  min-height: 64px;
+  min-height: var(--input-h, 64px);
+  max-height: max(160px, 45vh);
   padding: 10px 12px;
   font: inherit;
   line-height: 1.55;
@@ -651,7 +765,7 @@ body.row-dragging {
   overflow-wrap: anywhere;
   color: var(--text);
   outline: none;
-  overflow-y: hidden;
+  overflow-y: auto;
 }
 /* 占位提示：只有空着时才出现。
    必须绝对定位盖在上面——留在文字流里的话，光标就被顶到提示文字后面去了，
@@ -675,7 +789,7 @@ body.row-dragging {
   margin: 3px 0;
   padding: 2px 4px 2px 8px;
   font-size: 12px;
-  background: #1a2030;
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   border-radius: 5px;
@@ -733,7 +847,7 @@ body.row-dragging {
   margin: 3px 0;
   padding: 2px 4px 2px 6px;
   font-size: 12px;
-  background: #1a2030;
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-left: 3px solid var(--ok);
   border-radius: 5px;
@@ -907,8 +1021,8 @@ body.row-dragging {
   display: flex;
   gap: 4px;
   padding: 3px;
-  background: #141924;
-  border: 1px solid #2b3a52;
+  background: #242424;
+  border: 1px solid #404040;
   border-radius: 8px;
   box-shadow:
     0 10px 26px rgba(0, 0, 0, 0.6),
@@ -942,6 +1056,81 @@ body.row-dragging {
   content: '❝' / '';
   font-size: 11px;
   opacity: 0.85;
+}
+
+/* 图片预览：整页压暗，图居中，点哪儿都关。
+   z-index 比 qmenu 高一档，压在它上面。 */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 8, 8, 0.92);
+  cursor: zoom-out;
+  /* 滚轮到底：别让背后那条时间线跟着动 */
+  overscroll-behavior: contain;
+  animation: lightbox-in 0.12s ease-out;
+}
+.lightbox[hidden] {
+  display: none;
+}
+@keyframes lightbox-in {
+  from {
+    opacity: 0;
+  }
+}
+.lightbox img {
+  max-width: 92vw;
+  max-height: 86vh;
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--bg-2);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+  /* 拖一下别把图片拖出个半透明的影子 */
+  -webkit-user-drag: none;
+}
+.lightbox-close {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 17px;
+  line-height: 1;
+  color: var(--text);
+  background: rgba(42, 42, 42, 0.9);
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  cursor: pointer;
+}
+.lightbox-close:hover {
+  border-color: var(--accent);
+}
+/* 文件名：压在底部，不知道名字时不占位置 */
+.lightbox-name {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 14px;
+  padding: 0 20px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.lightbox-name[hidden] {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lightbox {
+    animation: none;
+  }
 }
 .qmenu button:hover {
   color: #fff;
@@ -986,6 +1175,75 @@ body.row-dragging {
   font-size: 12.5px;
   line-height: 1.6;
 }
+/* role 页左边的 YAML 编辑器：CodeMirror 撑满左边那栏。
+   它的滚动区是绝对定位的，外层 .CodeMirror 的高度得由 flex 给死，不能是 CodeMirror 默认的 300px。 */
+.role-edit .CodeMirror {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.role-edit .CodeMirror-scroll {
+  position: absolute;
+  inset: 0;
+  min-height: 0;
+}
+
+/* 主题：和会话里代码块用的 github-dark 一套颜色，切过来不跳。 */
+.cm-s-yam .CodeMirror-gutters {
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+}
+.cm-s-yam .CodeMirror-linenumber {
+  color: #5e5e5e;
+}
+.cm-s-yam .CodeMirror-cursor {
+  border-left: 1px solid var(--accent);
+}
+.cm-s-yam .CodeMirror-selected {
+  background: rgba(122, 162, 247, 0.18);
+}
+.cm-s-yam.CodeMirror-focused .CodeMirror-selected {
+  background: rgba(122, 162, 247, 0.28);
+}
+.cm-s-yam .CodeMirror-activeline-background {
+  background: rgba(255, 255, 255, 0.028);
+}
+.cm-s-yam .CodeMirror-matchingbracket {
+  color: var(--ok) !important;
+}
+.cm-s-yam .CodeMirror-nonmatchingbracket {
+  color: var(--err) !important;
+}
+/* YAML 的 token：键名（atom）、值（string / number / keyword）、标点（meta）分开上色 */
+.cm-s-yam .cm-atom,
+.cm-s-yam .cm-number {
+  color: #79c0ff;
+}
+.cm-s-yam .cm-string {
+  color: #a5d6ff;
+}
+.cm-s-yam .cm-keyword {
+  color: #ff7b72;
+}
+.cm-s-yam .cm-comment {
+  color: #8a8a8a;
+  font-style: italic;
+}
+.cm-s-yam .cm-meta {
+  color: #8a8a8a;
+}
+.cm-s-yam .cm-variable-2 {
+  color: #d2a8ff;
+}
+.cm-s-yam .cm-def {
+  color: #8a8a8a;
+}
+
 .preview {
   flex: 1;
   overflow: auto;
@@ -996,7 +1254,7 @@ body.row-dragging {
   white-space: pre-wrap;
   font-family: var(--mono);
   font-size: 12.5px;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 .role-status {
   padding: 8px 14px;
@@ -1037,7 +1295,7 @@ body.row-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 
 /* ---- 右侧抽屉 ---- */
@@ -1214,7 +1472,7 @@ body.row-dragging {
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 .more {
   color: var(--dim);
@@ -1225,6 +1483,8 @@ body.row-dragging {
 /* ---- 侧栏里的会话 ---- */
 
 .item .caret {
+  /* 侧栏不再有 .sub 占位，箭头自己顶到右边 */
+  margin-left: auto;
   flex: none;
   width: 20px;
   height: 20px;
@@ -1252,8 +1512,11 @@ body.row-dragging {
 .item:hover .caret {
   color: var(--text);
 }
+/* 居中排：点、标题、删除按钮共处一行，行高由 .x 的 20px 撑起来，
+   所以别再用 margin-top 去估点的位置。 */
 .sess {
   display: flex;
+  align-items: center;
   gap: 8px;
   padding: 3px 8px 3px 24px;
   font-size: 11.5px;
@@ -1287,10 +1550,10 @@ body.row-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sess .dot {
-  width: 6px;
-  height: 6px;
-  margin-top: 5px;
+.sess .dot,
+.ov-row .dot {
+  width: 8px;
+  height: 8px;
 }
 .sess input.rename {
   flex: 1;
@@ -1330,11 +1593,25 @@ body.row-dragging {
 .sess .x:hover {
   color: var(--err);
 }
+/* 有未读产出：把前面的圆点染成橙色（该呼吸的还在呼吸），标题也提亮。
+   不用行尾的标记——侧栏一行很短，贴在右边的那颗小方块太容易被略过。
+   正在跑的那条不会同时是未读（跑着的时候不算最终产出），所以这里放心
+   只认 :not(.running)，转圈环不会被染成实心块。 */
+.sess.unread .dot:not(.running),
+.ov-row.unread .dot:not(.running) {
+  background: var(--unread);
+  box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
+}
+.sess.unread .t,
+.ov-row.unread .ov-title {
+  color: var(--text);
+  font-weight: 600;
+}
 
 /* ---- 折叠起来的思考 / 工具调用 ---- */
 
 details.tool {
-  border-left: 2px solid var(--line);
+  border-left: 2px solid var(--bg-3);
   padding: 2px 0 2px 10px;
   margin: 2px 0;
 }
@@ -1343,7 +1620,6 @@ details.tool > summary {
   list-style: none;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1360,7 +1636,7 @@ details.tool[open] > summary::before {
 }
 details.tool > pre {
   margin: 6px 0 2px;
-  background: #0b0d12;
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 8px 10px;
@@ -1525,7 +1801,7 @@ button.icon {
   margin: 3px 0;
 }
 .msg strong {
-  color: #e6ebf5;
+  color: #f2f2f2;
 }
 .msg blockquote {
   margin: 8px 0;
@@ -1568,7 +1844,10 @@ button.icon {
   padding: 0;
 }
 .hljs {
+  /* 插件自带的是 GitHub Dark：底色比我们的代码块还黑一档，字色也偏蓝。
+     底色交给我们自己那层，未着色的文本跟着主题走；token 颜色不动。 */
   background: transparent !important;
+  color: #dcdcdc;
 }
 .preview h1,
 .preview h2,
@@ -1585,7 +1864,7 @@ button.icon {
   margin: 3px 0;
 }
 .preview code {
-  background: #1a2030;
+  background: var(--bg-3);
   padding: 1px 5px;
   border-radius: 4px;
   font-family: var(--mono);
