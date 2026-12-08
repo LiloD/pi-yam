@@ -37,6 +37,28 @@ export function writeSeen(seen, storage = defaultStorage()) {
   } catch {}
 }
 
+// 记录里那个时间超过一周的就不留了。
+//
+// 但当前列表里还在的会话一律不动：它们的记录刚刚或马上就会派上用场，删了
+// 下一轮又被当成"从没记过"直接当成已读，一来一回每 15 秒白写一次盘，而且
+// 删掉的那一瞬间正好可能吞掉一次未读。只有掉出列表、一周内也没再出现过的，
+// 才算真的用不上了。
+export const SEEN_TTL = 7 * 24 * 3600 * 1000;
+
+// items 是当前列表里的会话。返回是否有变化，变了才写盘。
+export function pruneSeen(seen, items, now = Date.now(), ttl = SEEN_TTL) {
+  const live = new Set();
+  for (const s of items || []) if (s?.file) live.add(s.file);
+  let removed = false;
+  for (const file of Object.keys(seen || {})) {
+    if (live.has(file)) continue; // 还在列表里，留着
+    if (now - (Number(seen[file]) || 0) <= ttl) continue; // 还不到期
+    delete seen[file];
+    removed = true;
+  }
+  return removed;
+}
+
 // 未读只认最终的产出：还在跑的会话不算未读。
 // 从没记过的会话也算已读，不然第一次打开就满屏都是未读，反而看不出哪里是新的。
 export function isUnread(seen, s) {

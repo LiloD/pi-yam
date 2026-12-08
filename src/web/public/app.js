@@ -27,7 +27,7 @@ import {
   stripAttachmentPaths,
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
-import { readSeen, writeSeen, isUnread, trackSeen as advanceSeen } from './unread.mjs';
+import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 
 const app = document.getElementById('app');
 
@@ -45,12 +45,15 @@ function watching(file) {
   return document.visibilityState !== 'hidden';
 }
 
-// 每拿到一份新的会话列表就过一遍，把"我看到的进度"往前推一格。
+// 每拿到一份新的会话列表就过一遍：把"我看到的进度"往前推一格，
+// 顺手把一周没动过的记录清掉。
 function trackSeen() {
-  let dirty = false;
+  const items = [];
   for (const w of S.state?.workspaces || []) {
-    if (advanceSeen(S.seen, w.sessions?.items || [], watching, S.watched)) dirty = true;
+    for (const s of w.sessions?.items || []) items.push(s);
   }
+  let dirty = advanceSeen(S.seen, items, watching, S.watched);
+  if (pruneSeen(S.seen, items)) dirty = true;
   if (dirty) writeSeen(S.seen);
 }
 

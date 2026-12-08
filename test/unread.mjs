@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readSeen, writeSeen, isUnread, trackSeen } from '../src/web/public/unread.mjs';
+import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen } from '../src/web/public/unread.mjs';
 
 function fakeStorage() {
   const box = new Map();
@@ -110,6 +110,37 @@ test('trackSeen：看着它在跑的那段时间不往前推，跑完才推', ()
 test('trackSeen：没有 mtime / 没有文件的条目直接跳过', () => {
   const seen = {};
   trackSeen(seen, [{ file: '', mtime: 100 }, { file: '/s/a.jsonl', mtime: 0 }, null], () => true, {});
+  assert.deepEqual(seen, {});
+});
+
+test('pruneSeen：掉出列表一周后的记录清掉', () => {
+  const now = 100 * 24 * 3600_000;
+  const day = 24 * 3600_000;
+  const seen = {
+    '/s/gone-old.jsonl': now - 8 * day,
+    '/s/gone-fresh.jsonl': now - 6 * day,
+  };
+  assert.equal(pruneSeen(seen, [], now), true);
+  assert.deepEqual(Object.keys(seen), ['/s/gone-fresh.jsonl']);
+});
+
+test('pruneSeen：还在列表里的会话，多老都不动', () => {
+  const now = 100 * 24 * 3600_000;
+  const seen = { '/s/a.jsonl': now - 60 * 24 * 3600_000 };
+  assert.equal(pruneSeen(seen, [{ file: '/s/a.jsonl', mtime: seen['/s/a.jsonl'] }], now), false);
+  assert.equal(seen['/s/a.jsonl'], now - 60 * 24 * 3600_000);
+});
+
+test('pruneSeen：没东西可清就别说"有变化"', () => {
+  const now = 100 * 24 * 3600_000;
+  assert.equal(pruneSeen({ '/s/a.jsonl': now }, [], now), false);
+  assert.equal(pruneSeen({}, [], now), false);
+});
+
+test('pruneSeen：值不成数的坏记录，只要不在列表里且过期就清掉', () => {
+  const now = 100 * 24 * 3600_000;
+  const seen = { '/s/a.jsonl': 0, '/s/b.jsonl': null };
+  assert.equal(pruneSeen(seen, [], now), true);
   assert.deepEqual(seen, {});
 });
 
