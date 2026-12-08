@@ -147,6 +147,16 @@ body.dragging {
   padding: 14px 16px 10px;
   font-weight: 600;
   letter-spacing: 0.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brand-logo {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: block;
 }
 .brand small {
   color: var(--dim);

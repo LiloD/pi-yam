@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="yam">
+  <title>yam</title>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#E0654E"/>
+      <stop offset="1" stop-color="#E68674"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#g)"/>
+  <!-- 图形包围盒在画布中居中：左右留白 95，上下留白 96.5 -->
+  <path d="M256,96.5 L400,174.5 L256,252.5 L112,174.5 Z" fill="#FFFFFF"/>
+  <g stroke="#FFFFFF" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M112,248.5 L256,326.5 L400,248.5"/>
+    <path d="M112,320.5 L256,398.5 L400,320.5"/>
+  </g>
+</svg>

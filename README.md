@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="yam" width="72" height="72">
+
 # yam
 
 Pi 之上的角色与资源层。

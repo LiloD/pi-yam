@@ -373,7 +373,7 @@ function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand">yam <small>· 控制台</small></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" />yam <small>· 控制台</small></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
       </aside>
