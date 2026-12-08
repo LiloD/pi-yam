@@ -1026,6 +1026,75 @@ body.row-dragging {
   font-size: 12.5px;
   line-height: 1.6;
 }
+/* role 页左边的 YAML 编辑器：CodeMirror 撑满左边那栏。
+   它的滚动区是绝对定位的，外层 .CodeMirror 的高度得由 flex 给死，不能是 CodeMirror 默认的 300px。 */
+.role-edit .CodeMirror {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.role-edit .CodeMirror-scroll {
+  position: absolute;
+  inset: 0;
+  min-height: 0;
+}
+
+/* 主题：和会话里代码块用的 github-dark 一套颜色，切过来不跳。 */
+.cm-s-yam .CodeMirror-gutters {
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+}
+.cm-s-yam .CodeMirror-linenumber {
+  color: #4b5568;
+}
+.cm-s-yam .CodeMirror-cursor {
+  border-left: 1px solid var(--accent);
+}
+.cm-s-yam .CodeMirror-selected {
+  background: rgba(122, 162, 247, 0.18);
+}
+.cm-s-yam.CodeMirror-focused .CodeMirror-selected {
+  background: rgba(122, 162, 247, 0.28);
+}
+.cm-s-yam .CodeMirror-activeline-background {
+  background: rgba(255, 255, 255, 0.028);
+}
+.cm-s-yam .CodeMirror-matchingbracket {
+  color: var(--ok) !important;
+}
+.cm-s-yam .CodeMirror-nonmatchingbracket {
+  color: var(--err) !important;
+}
+/* YAML 的 token：键名（atom）、值（string / number / keyword）、标点（meta）分开上色 */
+.cm-s-yam .cm-atom,
+.cm-s-yam .cm-number {
+  color: #79c0ff;
+}
+.cm-s-yam .cm-string {
+  color: #a5d6ff;
+}
+.cm-s-yam .cm-keyword {
+  color: #ff7b72;
+}
+.cm-s-yam .cm-comment {
+  color: #8b949e;
+  font-style: italic;
+}
+.cm-s-yam .cm-meta {
+  color: #8b949e;
+}
+.cm-s-yam .cm-variable-2 {
+  color: #d2a8ff;
+}
+.cm-s-yam .cm-def {
+  color: #8b949e;
+}
+
 .preview {
   flex: 1;
   overflow: auto;

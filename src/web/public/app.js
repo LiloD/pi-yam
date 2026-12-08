@@ -106,6 +106,8 @@ const time = (ms) => {
 const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
 
 // 发送快捷键所有平台统一 Ctrl+Enter（macOS 上也用 Ctrl，不再区分 ⌘）。
+// ⌘+Enter 仍然收：Firefox 系浏览器在 macOS 上会把 Ctrl+Enter 抢成右键菜单，
+// 那是条退路（见下面 contextmenu 那段）。提示文案只说 Ctrl，不用记两套。
 const SEND_KEY = 'Ctrl';
 
 // markdown：交给 marked（vendored，见 public/vendor/README.md）。
@@ -174,6 +176,19 @@ function md(text) {
     return sanitize(marked.parse(wrapSpacedImagePaths(String(text))));
   } catch {
     return `<pre>${esc(text)}</pre>`;
+  }
+}
+
+// 把一段源码转成带颜色的 HTML。highlight.js 的输出只有它自己生成的 span（源文本已转义），
+// 可以直接塞进 innerHTML；语言没注册或解析失败就退回纯转义。
+function highlightSource(code, language) {
+  const src = String(code ?? '');
+  const hljs = window.hljs;
+  if (!hljs || !hljs.getLanguage(language)) return esc(src);
+  try {
+    return hljs.highlight(src, { language }).value;
+  } catch {
+    return esc(src);
   }
 }
 
@@ -1674,10 +1689,20 @@ function renderWorkspaceShell(loading) {
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 只是换行：写代码、贴日志、用输入法选词都不会误发。
     // 发送走 Ctrl+Enter，所有系统一致。
-    if (e.key === 'Enter' && e.ctrlKey) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       send();
     }
+  });
+  // Firefox 系浏览器（macOS 上的 Firefox / Zen 之类）把 Ctrl+Enter 当成了"打开右键菜单"：
+  // Enter 那个 keydown 根本到不了页面，页面上收到的只有一个 Control 的 keydown，
+  // 外加一个 contextmenu——而且这个 contextmenu 里连 ctrlKey 都是 false（修饰键被剥掉了），
+  // 所以只能看按键号：真的右键（含 macOS 上习惯的 Ctrl+点击）是 button === 2，放行；
+  // 其余（键盘触发的菜单）就是刚才那下 Ctrl+Enter，直接发。
+  ta.addEventListener('contextmenu', (e) => {
+    if (e.button === 2) return;
+    e.preventDefault();
+    send();
   });
   // 粘贴：剪贴板里有文件就当成附件，否则按纯文本插进来（HTML 会把"字 + 引用块"搅乱）。
   ta.addEventListener('paste', (e) => {
@@ -2672,6 +2697,46 @@ async function selectRole(name) {
   }
 }
 
+// role 页左边的 YAML 编辑器实例。每次重绘都换一个（旧节点跟着 innerHTML 一起扔掉）。
+let roleEditor = null;
+
+// 挂编辑器：CodeMirror 没加载出来（vendor 缺了 / 脚本报错）就退回裸 textarea，
+// 体验差一点，但至少还能改。
+function mountRoleEditor(ta) {
+  if (!window.CodeMirror) {
+    ta.addEventListener('input', () => {
+      S.roleYaml = ta.value;
+      clearTimeout(ta._previewTimer);
+      ta._previewTimer = setTimeout(preview, 350);
+    });
+    return null;
+  }
+
+  const cm = window.CodeMirror.fromTextArea(ta, {
+    mode: 'yaml',
+    theme: 'yam',
+    lineNumbers: true,
+    lineWrapping: true,
+    indentUnit: 2,
+    tabSize: 2,
+    autoCloseBrackets: true,
+    matchBrackets: true,
+    styleActiveLine: true,
+    // 保存：CodeMirror 里按下不弹浏览器的"另存网页"
+    extraKeys: { 'Ctrl-S': saveRole, 'Cmd-S': saveRole },
+  });
+
+  cm.on('change', () => {
+    S.roleYaml = cm.getValue();
+    clearTimeout(cm._previewTimer);
+    cm._previewTimer = setTimeout(preview, 350);
+  });
+  // 容器是 flex 撑开的：窗口或分栏一变就让 CodeMirror 重新量一遍换行位置。
+  // 观察它自己的 wrapper，页面切走（节点被替换）后自动失效，不用手动断开。
+  new ResizeObserver(() => cm.refresh()).observe(cm.getWrapperElement());
+  return cm;
+}
+
 function renderRole() {
   document.getElementById('main').innerHTML = `
     <div class="head">
@@ -2697,11 +2762,7 @@ function renderRole() {
 
   const ta = document.getElementById('role-yaml');
   ta.value = S.roleYaml;
-  ta.addEventListener('input', () => {
-    S.roleYaml = ta.value;
-    clearTimeout(ta._t);
-    ta._t = setTimeout(preview, 350);
-  });
+  roleEditor = mountRoleEditor(ta);
   document.getElementById('btn-save').onclick = saveRole;
   paintRolePreview();
 }
@@ -2725,14 +2786,14 @@ async function preview() {
 
 function paintRolePreview() {
   const mdEl = document.getElementById('role-md');
-  if (mdEl) mdEl.textContent = S.rolePreview;
+  if (mdEl) mdEl.innerHTML = highlightSource(S.rolePreview, 'markdown');
   const st = document.getElementById('role-status');
   if (!st) return;
   if (S.roleError) {
     st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
   } else {
     const bad = (S.roleAffected || []).filter((a) => !a.ok);
-    const affected = S.roleAffected
+    const affected = S.roleAffected?.length
       ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（资源变了，要重建）'}`).join('、')}`
       : '';
     st.innerHTML =

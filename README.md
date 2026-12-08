@@ -186,7 +186,7 @@ yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
 
 它管的是 **yam 的对象**：
 
-- **role**：左边 YAML、右边实时渲染，保存后立刻重渲染这个 role 下所有 workspace 的 AGENTS.md
+- **role**：左边 YAML 编辑器（行号、语法高亮、括号自动闭合，`Ctrl+S` 等同「保存并应用」）、右边实时渲染这个 role 下所有 workspace 的 AGENTS.md（Markdown 源码带高亮），保存后立刻重渲染
 - **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，worktree 脏会拒
 - **重建**：改了 role 的资源之后（多一个、少一个、路径变了、worktree 开关变了），这个 role 下的 workspace 就过期了——AGENTS.md 和 worktree 还是旧配置。打开它就有一条提示和「立即重建」，点一下等于在终端里跑 `yam init <role> <id>`；role 页面保存后也会直接给一个「重建这 N 个 workspace」。重建只重写 AGENTS.md、重做 worktree，会话记录不动，之前 agent 说过的话照样读得出来
 - **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点 workspace 先在消息区列出它的所有会话，点一条只读查看，直接在下面对话框里输入就是新开一条。绿点表示这条会话正连着 agent（空闲时慢慢呼吸，干活时转圈）
