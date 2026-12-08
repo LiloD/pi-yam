@@ -458,10 +458,16 @@ body.dragging {
   margin: 0;
 }
 
-/* 一轮里的思考 + 工具调用，整体折叠 */
+/* 一轮里的思考 + 工具调用，整体折叠。
+   这一组是「过程的记录」，正文才是「结果」，级别靠缩进和左边一条细竖线拉开。
+   不另外铺底色：在主区上铺一层暗色就成了一个凸起来的色块，反而比正文抢眼。
+   展开了里面的代码块自己会形成一个凹槽，那时候才需要底色。
+   左边那条竖线用 --bg-3 而不是 --line：它比内容区亮一档就够看出来了。 */
 details.actions {
-  border-left: 2px solid var(--line);
-  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--bg-3);
+  background: transparent;
+  border-radius: 0 6px 6px 0;
+  padding: 5px 10px;
   margin: 2px 0;
 }
 details.actions > summary {
@@ -1596,7 +1602,7 @@ body.row-dragging {
 /* ---- 折叠起来的思考 / 工具调用 ---- */
 
 details.tool {
-  border-left: 2px solid var(--line);
+  border-left: 2px solid var(--bg-3);
   padding: 2px 0 2px 10px;
   margin: 2px 0;
 }
