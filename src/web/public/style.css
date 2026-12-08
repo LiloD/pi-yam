@@ -1,12 +1,14 @@
 :root {
   /* 声明深色：不然浏览器按浅色画原生控件，深色页面上会冒出一条浅灰滚动条 */
   color-scheme: dark;
-  --bg: #0f1115;
-  --bg-2: #151922;
-  --bg-3: #1b2130;
-  --line: #262d3b;
-  --text: #d7dce6;
-  --dim: #8892a4;
+  --bg: #181818;
+  --bg-2: #202020;
+  --bg-3: #333333;
+  --line: #474747;
+  /* 侧栏比内容区亮一档：导航得能站出来，又不至于抢内容区 */
+  --side: #242424;
+  --text: #e8e8e8;
+  --dim: #9b9b9b;
   --accent: #7aa2f7;
   --ok: #6cc38a;
   --warn: #e0af68;
@@ -27,7 +29,7 @@
    Firefox 走另一套属性，两套并存不冲突。 */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(136, 146, 164, 0.35) transparent;
+  scrollbar-color: rgba(150, 150, 150, 0.35) transparent;
 }
 *::-webkit-scrollbar {
   width: 6px;
@@ -37,13 +39,13 @@
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgba(136, 146, 164, 0.3);
+  background: rgba(150, 150, 150, 0.3);
   border: 2px solid transparent;
   background-clip: content-box;
   border-radius: 999px;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: rgba(136, 146, 164, 0.55);
+  background: rgba(150, 150, 150, 0.55);
   background-clip: content-box;
 }
 *::-webkit-scrollbar-corner {
@@ -115,7 +117,7 @@ button.danger:not(:disabled):hover {
   width: var(--side-w, 260px);
   flex: none;
   border-right: 1px solid var(--line);
-  background: var(--bg-2);
+  background: var(--side);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -214,12 +216,13 @@ body.dragging {
   }
 }
 
+/* 焦点与运行状态的那颗空心点：灰一点，别在中性灰背景上发蓝 */
 .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   flex: none;
-  background: #3a4354;
+  background: #4a4a4a;
 }
 /* 连着 agent 但此刻空闲：慢慢呼吸 */
 .dot.on {
@@ -281,6 +284,8 @@ body.dragging {
   min-width: 0;
   display: flex;
   flex-direction: column;
+  /* 比侧栏暗一档：内容区是长时间待着的地方，亮度降下来眼睛轻一点 */
+  background: var(--bg-2);
 }
 
 .head {
@@ -389,13 +394,14 @@ body.dragging {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  background: var(--bg-2);
+  /* 比主区亮一档：清单里的每一行是能点的卡片，不能和底色糊成一片 */
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-radius: 8px;
   cursor: pointer;
 }
 .ov-row:hover {
-  background: var(--bg-3);
+  background: #3a3a3a;
   border-color: var(--accent);
 }
 .ov-main {
@@ -521,8 +527,8 @@ details.actions[open] .sum-row .mark::before {
 }
 .msg.user {
   align-self: flex-end;
-  background: #1d2a44;
-  border: 1px solid #2b3d61;
+  background: #2b3340;
+  border: 1px solid #3d4757;
   border-radius: 8px;
   padding: 8px 12px;
   max-width: 70%;
@@ -601,7 +607,8 @@ details.actions[open] .sum-row .mark::before {
   margin-bottom: 2px;
 }
 .msg pre {
-  background: #0b0d12;
+  /* 比主区深一档：代码块是嵌在正文里的凹槽 */
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 10px 12px;
@@ -613,7 +620,7 @@ details.actions[open] .sum-row .mark::before {
 .msg code {
   font-family: var(--mono);
   font-size: 12.5px;
-  background: #1a2030;
+  background: var(--bg-3);
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -767,7 +774,7 @@ body.row-dragging {
   margin: 3px 0;
   padding: 2px 4px 2px 8px;
   font-size: 12px;
-  background: #1a2030;
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   border-radius: 5px;
@@ -825,7 +832,7 @@ body.row-dragging {
   margin: 3px 0;
   padding: 2px 4px 2px 6px;
   font-size: 12px;
-  background: #1a2030;
+  background: var(--bg-3);
   border: 1px solid var(--line);
   border-left: 3px solid var(--ok);
   border-radius: 5px;
@@ -999,8 +1006,8 @@ body.row-dragging {
   display: flex;
   gap: 4px;
   padding: 3px;
-  background: #141924;
-  border: 1px solid #2b3a52;
+  background: #242424;
+  border: 1px solid #404040;
   border-radius: 8px;
   box-shadow:
     0 10px 26px rgba(0, 0, 0, 0.6),
@@ -1045,7 +1052,7 @@ body.row-dragging {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(8, 10, 14, 0.9);
+  background: rgba(8, 8, 8, 0.92);
   cursor: zoom-out;
   /* 滚轮到底：别让背后那条时间线跟着动 */
   overscroll-behavior: contain;
@@ -1079,7 +1086,7 @@ body.row-dragging {
   font-size: 17px;
   line-height: 1;
   color: var(--text);
-  background: rgba(30, 36, 48, 0.85);
+  background: rgba(42, 42, 42, 0.9);
   border: 1px solid var(--line);
   border-radius: 50%;
   cursor: pointer;
@@ -1177,7 +1184,7 @@ body.row-dragging {
   border-right: 1px solid var(--line);
 }
 .cm-s-yam .CodeMirror-linenumber {
-  color: #4b5568;
+  color: #5e5e5e;
 }
 .cm-s-yam .CodeMirror-cursor {
   border-left: 1px solid var(--accent);
@@ -1209,17 +1216,17 @@ body.row-dragging {
   color: #ff7b72;
 }
 .cm-s-yam .cm-comment {
-  color: #8b949e;
+  color: #8a8a8a;
   font-style: italic;
 }
 .cm-s-yam .cm-meta {
-  color: #8b949e;
+  color: #8a8a8a;
 }
 .cm-s-yam .cm-variable-2 {
   color: #d2a8ff;
 }
 .cm-s-yam .cm-def {
-  color: #8b949e;
+  color: #8a8a8a;
 }
 
 .preview {
@@ -1232,7 +1239,7 @@ body.row-dragging {
   white-space: pre-wrap;
   font-family: var(--mono);
   font-size: 12.5px;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 .role-status {
   padding: 8px 14px;
@@ -1273,7 +1280,7 @@ body.row-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 
 /* ---- 右侧抽屉 ---- */
@@ -1450,7 +1457,7 @@ body.row-dragging {
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #b9c3d4;
+  color: #c6c6c6;
 }
 .more {
   color: var(--dim);
@@ -1615,7 +1622,7 @@ details.tool[open] > summary::before {
 }
 details.tool > pre {
   margin: 6px 0 2px;
-  background: #0b0d12;
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 8px 10px;
@@ -1780,7 +1787,7 @@ button.icon {
   margin: 3px 0;
 }
 .msg strong {
-  color: #e6ebf5;
+  color: #f2f2f2;
 }
 .msg blockquote {
   margin: 8px 0;
@@ -1823,7 +1830,10 @@ button.icon {
   padding: 0;
 }
 .hljs {
+  /* 插件自带的是 GitHub Dark：底色比我们的代码块还黑一档，字色也偏蓝。
+     底色交给我们自己那层，未着色的文本跟着主题走；token 颜色不动。 */
   background: transparent !important;
+  color: #dcdcdc;
 }
 .preview h1,
 .preview h2,
@@ -1840,7 +1850,7 @@ button.icon {
   margin: 3px 0;
 }
 .preview code {
-  background: #1a2030;
+  background: var(--bg-3);
   padding: 1px 5px;
   border-radius: 4px;
   font-family: var(--mono);
