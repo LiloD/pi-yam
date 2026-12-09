@@ -95,6 +95,9 @@ const S = {
   live: null,
   liveBlock: null,
   rendered: { count: 0, last: '', lastChildren: null },
+  // 上一次写进 DOM 的侧栏 HTML（已抹掉动画相位）。侧栏是整块重建的，内容没变就别碰：
+  // 重建会让悬停提示消失、节点的动画回到第一帧，看起来就像侧栏在抖。
+  sideHtml: { ws: '', roles: '' },
   overview: false, // 消息区现在摆的是会话清单（没选会话）
   streaming: false,
   cost: 0,
@@ -513,6 +516,17 @@ function wireResizer() {
   bar.addEventListener('pointercancel', stop);
 }
 
+// dot 的 animation-delay 是故意每次都变的（见 render.js 的 phaseDelay：让重建后的相位
+// 接着页面时间轴走），拿它去比较就永远不相等。比较前抹掉值，只比「结构」。
+const stripDelay = (html) => html.replace(/animation-delay:[^;"]*/g, 'animation-delay:');
+
+function setSideHtml(key, id, html) {
+  const sig = stripDelay(html);
+  if (S.sideHtml[key] === sig) return;
+  S.sideHtml[key] = sig;
+  document.getElementById(id).innerHTML = html;
+}
+
 function renderSidebar() {
   // 改名时的输入框是用户正在敲的东西，别被 15 秒一次的刷新或 agent 事件冲掉。
   if (S.editing && document.querySelector('.sess input.rename')) return;
@@ -528,7 +542,7 @@ function renderSidebar() {
   // 顶部按钮的状态只由它自己改：点单个 workspace 的箭头不该让它跟着变
   const allFolded = S.allFolded && ws.length > 0;
 
-  document.getElementById('ws-list').innerHTML = `
+  setSideHtml('ws', 'ws-list', `
     <div class="side-title"><span>workspaces</span><span class="title-actions">${
       ws.length > 0
         ? `<button class="mini icon" id="btn-expand-all" title="${
@@ -586,9 +600,9 @@ function renderSidebar() {
           }`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-  `;
+  `);
 
-  document.getElementById('role-list').innerHTML = `
+  setSideHtml('roles', 'role-list', `
     <div class="side-title"><span>roles</span></div>
     ${roles
       .map((r) => {
@@ -599,7 +613,7 @@ function renderSidebar() {
         </div>`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-  `;
+  `);
 
   const expandAll = document.getElementById('btn-expand-all');
   if (expandAll)
