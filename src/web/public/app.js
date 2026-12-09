@@ -709,7 +709,7 @@ function wireWsDrag() {
     const from = blocks.indexOf(block);
     if (from < 0 || blocks.length < 2) return;
     const scroll0 = list.scrollTop;
-    // 几何换算成“内容坐标”（加 scroll0）：之后容器怎么滚都不跟着漂
+    // scroll0 就是“按下那一刻”的值，整个拖动过程不再更新：paint 里的滚动补偿靠它当基准。
     drag = {
       block,
       blocks,
@@ -729,6 +729,7 @@ function wireWsDrag() {
 
   // 几何只在两处量：按下时（决定要不要开拖）和真拖起来的那一下（会话收起来了，块矮了）。
   // 之后全程不读布局，只写 transform。
+  // 这里的 scroll0 故意不加当下最新的 scrollTop：两块用了同一个偏移量，比大小的时候自然消掉。
   function measure(d) {
     const rects = d.blocks.map((b) => b.getBoundingClientRect());
     d.centers = rects.map((r) => r.top + r.height / 2 + d.scroll0);
@@ -737,7 +738,10 @@ function wireWsDrag() {
 
   // 拖动中：被拖的那块跟手，其余的按需要上下让一格。只写 transform，不碰布局、不碰 DOM 结构。
   function paint() {
-    const dy = drag.y - drag.startY;
+    // 位移要算上“这段时间里容器滚了多少”：
+    //  · 拎起来那一刻块会收起，内容变矮，滚动条被夹回去——不算这一项，块就和光标脱开、跳一下；
+    //  · 自动滚的时候光标不动、内容在走，算了块才跟着光标走，落点也跟着走。
+    const dy = drag.y - drag.startY + (list.scrollTop - drag.scroll0);
     drag.ins = dropIndex(drag.centers, drag.from, drag.centers[drag.from] + dy);
     drag.block.style.transform = `translateY(${dy}px)`;
     for (let i = 0; i < drag.blocks.length; i++) {
@@ -766,8 +770,6 @@ function wireWsDrag() {
     'pointermove',
     (e) => {
       if (!drag || e.pointerId !== drag.pointerId) return;
-      // 在窗口外松手：pointerup 收不到，靠"按键已经放了"补一刀，不然侧栏会一直停在被拖住的状态
-      if (drag.started && e.buttons === 0) return finish(false);
       drag.y = e.clientY;
       if (!drag.started) {
         if (Math.abs(drag.y - drag.startY) < DRAG_SLOP) return;
@@ -818,6 +820,9 @@ function wireWsDrag() {
   window.addEventListener('pointercancel', (e) => {
     if (drag && e.pointerId === drag.pointerId) finish(false);
   });
+  // 窗口失焦（Cmd-Tab 切走、或者松手落在窗口外面）时 pointerup 收不到：
+  // 不兜这一下，wsDragging 就一直为真，侧栏会冻在拖拽态里直到刷新。
+  window.addEventListener('blur', () => finish(false));
 }
 
 // ---------- 主区 ----------
