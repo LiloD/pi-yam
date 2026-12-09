@@ -4,6 +4,8 @@
 //
 // 支持的参数：--session <file>（只影响上报的 sessionFile），其余忽略。
 
+import fs from 'node:fs';
+
 let buf = '';
 let messages = [];
 let streaming = false; // 正在跑（'slow' 那条不自己收尾，等 abort）
@@ -40,6 +42,27 @@ function handle(cmd) {
 
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
+
+    case 'set_session_name': {
+      // 真 pi 会往会话文件末尾追加一条 session_info，这里照做：测试要能看出
+      // 名字到底是 pi 写的还是 yam 自己写的。
+      try {
+        if (fs.existsSync(sessionFile)) {
+          fs.appendFileSync(
+            sessionFile,
+            `${JSON.stringify({
+              type: 'session_info',
+              id: `n${Date.now()}`,
+              parentId: null,
+              timestamp: new Date().toISOString(),
+              name: cmd.name,
+            })}\n`,
+            'utf8',
+          );
+        }
+      } catch {}
+      return out({ id: cmd.id, type: 'response', command: 'set_session_name', success: true, data: { sessionName: cmd.name } });
+    }
 
     case 'get_session_stats':
       return out({

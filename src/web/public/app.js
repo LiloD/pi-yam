@@ -28,6 +28,7 @@ import {
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
+import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 
 const app = document.getElementById('app');
 
@@ -95,12 +96,14 @@ const S = {
   live: null,
   liveBlock: null,
   rendered: { count: 0, last: '', lastChildren: null },
+  // 上一次写进 DOM 的侧栏 HTML（已抹掉动画相位）。侧栏是整块重建的，内容没变就别碰：
+  // 重建会让悬停提示消失、节点的动画回到第一帧，看起来就像侧栏在抖。
+  sideHtml: { ws: '', roles: '' },
   overview: false, // 消息区现在摆的是会话清单（没选会话）
   streaming: false,
   cost: 0,
   maxAttachmentBytes: 0, // 服务端给的单文件上限（/api/state），0 表示还没拿到
   banner: null,
-  bannerCode: null,
   roleYaml: '',
   rolePreview: '',
   roleError: null,
@@ -112,6 +115,11 @@ const S = {
   // 正在跑的会话不该被折起来藏掉；手动打开某个 workspace 会去掉这个标记。
   attachedOnly: new Set(),
   expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
+  // 正在拖 workspace 排顺序：这期间侧栏不重建（重建会把拖着的节点换掉），
+  // 攒到最后松手再画一遍。见 wireWsDrag。
+  wsDragging: false,
+  // 拖完后的 200ms 里，那次多余的 click 不算“点进来”（见 wireWsDrag 的 finish）
+  wsDragEndAt: 0,
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   // 时间线跟不跟随最新消息（意图，不是几何）：发消息、切会话置 true，
   // 用户自己滚上去看历史就置 false。见 pinToBottom / wireFollow。
@@ -130,8 +138,6 @@ const S = {
   uploading: 0, // 还有几个附件在传：传完之前别让消息发出去
   editorRange: null, // 编辑器里最后的光标位置（去对话里选完字再回来，光标不能丢）
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
-  editing: null, // 正在改名的会话文件
-  editDraft: '',
   // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
   openDetails: new Set(),
   agentKey: null,
@@ -331,12 +337,7 @@ function init() {
   wireQuoteMenu();
   wireFollow();
   wireLightbox();
-  // banner 里的「重建」按钮跟着 banner 一起重绘，节点每次都换：挂在 #main 上委托一次就够。
-  document.getElementById('main')?.addEventListener('click', (e) => {
-    if (!(e.target instanceof Element)) return;
-    if (e.target.closest('[data-reinit]')) reinitWorkspace();
-    else if (e.target.closest('[data-reinit-role]')) reinitAffected();
-  });
+  wireWsDrag();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
   // 草稿里引用的附件文件还在磁盘上，存档一删就没人认领了：顺手从服务端删掉，
@@ -366,7 +367,8 @@ function tickLive() {
   const start = Number(el.dataset.start || 0);
   if (!start) return;
   const total = document.getElementById('live-total');
-  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.round((Date.now() - start) / 1000)))}`;
+  // 和 render.js 的 summaryHtml 保持一致：向上取整，否则会和首屏渲染的秒数来回跳。
+  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
 }
 
 function build() {
@@ -411,6 +413,9 @@ function connect() {
 // 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
 function applyState(next) {
   S.state = next;
+  // 侧栏顺序以浏览器本地记的为准；没记过的（刚建的）接在后面，保持服务端顺序。
+  // 在这里排一次，后面谁读 S.state.workspaces 都已经是排好的。
+  next.workspaces = applyOrder(next.workspaces || [], readOrder());
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
   trackSeen();
@@ -513,9 +518,20 @@ function wireResizer() {
   bar.addEventListener('pointercancel', stop);
 }
 
+// dot 的 animation-delay 是故意每次都变的（见 render.js 的 phaseDelay：让重建后的相位
+// 接着页面时间轴走），拿它去比较就永远不相等。比较前抹掉值，只比「结构」。
+const stripDelay = (html) => html.replace(/animation-delay:[^;"]*/g, 'animation-delay:');
+
+function setSideHtml(key, id, html) {
+  const sig = stripDelay(html);
+  if (S.sideHtml[key] === sig) return;
+  S.sideHtml[key] = sig;
+  document.getElementById(id).innerHTML = html;
+}
+
 function renderSidebar() {
-  // 改名时的输入框是用户正在敲的东西，别被 15 秒一次的刷新或 agent 事件冲掉。
-  if (S.editing && document.querySelector('.sess input.rename')) return;
+  // 正在拖排序：整块都不重建（重建会把手里拖着的节点换掉），松手时统一画一遍。
+  if (S.wsDragging) return;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
 
@@ -528,7 +544,7 @@ function renderSidebar() {
   // 顶部按钮的状态只由它自己改：点单个 workspace 的箭头不该让它跟着变
   const allFolded = S.allFolded && ws.length > 0;
 
-  document.getElementById('ws-list').innerHTML = `
+  setSideHtml('ws', 'ws-list', `
     <div class="side-title"><span>workspaces</span><span class="title-actions">${
       ws.length > 0
         ? `<button class="mini icon" id="btn-expand-all" title="${
@@ -548,7 +564,9 @@ function renderSidebar() {
         const all = withUnread(w.sessions?.items || []);
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
+        // 每个 workspace 连它下面展开的会话包成一个块：拖动时整块一起走。
+        return `<div class="ws-block" data-block="${esc(w.id)}">
+          <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
             <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
               title="${expanded ? '收起' : '展开'}"></span>
@@ -558,13 +576,6 @@ function renderSidebar() {
               ? items
                   .map(
                     (s) => {
-                      if (S.editing === s.file) {
-                        return `<div class="sess editing">
-                          <span class="dot"></span>
-                          <input class="rename" data-ws="${esc(w.id)}" data-file="${esc(s.file)}"
-                            value="${esc(S.editDraft)}" placeholder="${esc(s.name || s.preview || '给这条会话起个名字')}" />
-                        </div>`;
-                      }
                       // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
                       const busy = s.streaming || (current && current === s.file && S.streaming);
                       const state = busy ? 'running' : s.attached ? 'on' : '';
@@ -583,12 +594,12 @@ function renderSidebar() {
                   .join('') +
                 (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
               : ''
-          }`;
+          }</div>`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-  `;
+  `);
 
-  document.getElementById('role-list').innerHTML = `
+  setSideHtml('roles', 'role-list', `
     <div class="side-title"><span>roles</span></div>
     ${roles
       .map((r) => {
@@ -599,7 +610,7 @@ function renderSidebar() {
         </div>`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-  `;
+  `);
 
   const expandAll = document.getElementById('btn-expand-all');
   if (expandAll)
@@ -635,6 +646,8 @@ function renderSidebar() {
     };
   for (const el of document.querySelectorAll('[data-ws]')) {
     el.onclick = () => {
+      // 刚拖完的那一下不算是“点进来”
+      if (Date.now() < S.wsDragEndAt) return;
       S.expanded.add(el.dataset.ws);
       S.attachedOnly.delete(el.dataset.ws); // 手动打开就正常列全部会话
       selectWorkspace(el.dataset.ws);
@@ -659,29 +672,6 @@ function renderSidebar() {
       startRename(el.dataset.sessWs, el.dataset.sessFile);
     };
   }
-  const input = document.querySelector('.sess input.rename');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    input.oninput = () => {
-      S.editDraft = input.value;
-    };
-    // 点输入框本身不该顺带把这条会话重新打开一次
-    input.onclick = (e) => e.stopPropagation();
-    input.onmousedown = (e) => e.stopPropagation();
-    input.onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        saveSessionName(input.dataset.ws, input.dataset.file, input.value);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        cancelRename();
-      }
-    };
-    input.onblur = () => {
-      if (S.editing) cancelRename();
-    };
-  }
   for (const el of document.querySelectorAll('[data-del-sess-file]')) {
     el.onclick = (e) => {
       e.stopPropagation();
@@ -689,6 +679,150 @@ function renderSidebar() {
     };
   }
   for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+}
+
+// ---------- 侧栏 workspace 拖拽排序 ----------
+//
+// 只有一个目标：顺。所以拖动期间不重建侧栏（renderSidebar 见到 wsDragging 直接回，
+// 已经拿到的新 state 松手时再画），也不读布局：块的尺寸和位置在按下时量一次，之后全靠
+// transform 摆位，合成器线程就能跑完一帧。松手时落数据、重建一次——那时画面已经是最终
+// 的样子，所以看不到跳。顺序存在浏览器本地（见 ws-order.mjs），服务端一行不改。
+
+const DRAG_SLOP = 4; // 小于这个位移还算“点了一下”：点 workspace 是要进会话清单的
+const DRAG_EDGE = 36; // 拖到离上下边这么近就开始滚
+const DRAG_SCROLL_MAX = 14; // 自动滚每帧最多滚多少像素
+
+function wireWsDrag() {
+  const list = document.getElementById('ws-list');
+  if (!list) return;
+  let drag = null;
+
+  list.addEventListener('pointerdown', (e) => {
+    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
+    // 只认“workspace 那一行”：它下面那堆会话行也能拖就乱了
+    const row = e.target.closest('.item[data-ws]');
+    const block = row?.closest('.ws-block');
+    if (!block) return;
+    // 箭头和删除按钮自己有点击语义，不当拖动把手
+    if (e.target.closest('button, [data-toggle]')) return;
+    const blocks = [...list.querySelectorAll('.ws-block')];
+    const from = blocks.indexOf(block);
+    if (from < 0 || blocks.length < 2) return;
+    const scroll0 = list.scrollTop;
+    // scroll0 就是“按下那一刻”的值，整个拖动过程不再更新：paint 里的滚动补偿靠它当基准。
+    drag = {
+      block,
+      blocks,
+      from,
+      ins: from,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      y: e.clientY,
+      scroll0,
+      centers: [],
+      height: 0,
+      started: false,
+      raf: 0,
+    };
+    measure(drag);
+  });
+
+  // 几何只在两处量：按下时（决定要不要开拖）和真拖起来的那一下（会话收起来了，块矮了）。
+  // 之后全程不读布局，只写 transform。
+  // 这里的 scroll0 故意不加当下最新的 scrollTop：两块用了同一个偏移量，比大小的时候自然消掉。
+  function measure(d) {
+    const rects = d.blocks.map((b) => b.getBoundingClientRect());
+    d.centers = rects.map((r) => r.top + r.height / 2 + d.scroll0);
+    d.height = rects[d.from].height;
+  }
+
+  // 拖动中：被拖的那块跟手，其余的按需要上下让一格。只写 transform，不碰布局、不碰 DOM 结构。
+  function paint() {
+    // 位移要算上“这段时间里容器滚了多少”：
+    //  · 拎起来那一刻块会收起，内容变矮，滚动条被夹回去——不算这一项，块就和光标脱开、跳一下；
+    //  · 自动滚的时候光标不动、内容在走，算了块才跟着光标走，落点也跟着走。
+    const dy = drag.y - drag.startY + (list.scrollTop - drag.scroll0);
+    drag.ins = dropIndex(drag.centers, drag.from, drag.centers[drag.from] + dy);
+    drag.block.style.transform = `translateY(${dy}px)`;
+    for (let i = 0; i < drag.blocks.length; i++) {
+      if (i === drag.from) continue;
+      const shift = shiftOf(i, drag.from, drag.ins, drag.height);
+      drag.blocks[i].style.transform = shift ? `translateY(${shift}px)` : '';
+    }
+  }
+
+  // 拖到边上自己滚：不然要挪到列表另一头就没法拖了。
+  function autoScroll() {
+    if (!drag?.started) return;
+    drag.raf = requestAnimationFrame(autoScroll);
+    const box = list.getBoundingClientRect();
+    let v = 0;
+    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
+    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
+    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
+    if (!v) return;
+    const before = list.scrollTop;
+    list.scrollTop = before + v;
+    if (list.scrollTop !== before) paint();
+  }
+
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      drag.y = e.clientY;
+      if (!drag.started) {
+        if (Math.abs(drag.y - drag.startY) < DRAG_SLOP) return;
+        drag.started = true;
+        S.wsDragging = true;
+        // 一拎起来就把自己收起（见 CSS：.ws-block.dragging 里不显会话行）。
+        // 拖着一整屏会话去换位置看不清落点，矮成一个标题行就清楚了；松手时照旧展开。
+        drag.block.classList.add('dragging');
+        document.body.classList.add('ws-dragging');
+        measure(drag); // 块矮了，落点和让位的距离都得按新的重算
+        drag.raf = requestAnimationFrame(autoScroll);
+      }
+      e.preventDefault();
+      paint();
+    },
+    { passive: false },
+  );
+
+  function finish(commit) {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (d.raf) cancelAnimationFrame(d.raf);
+    document.body.classList.remove('ws-dragging');
+    d.block.classList.remove('dragging');
+    // 临时 transform 和“重建侧栏”在同一个任务里做完，中间不会有一帧跳回旧位置的画面
+    for (const b of d.blocks) b.style.transform = '';
+    S.wsDragging = false;
+    if (!d.started) return; // 只是点了一下，后面的 click 照常走
+    // 拖完松手浏览器还会补一个 click：那是“进这个 workspace”，得按掉
+    S.wsDragEndAt = Date.now() + 200;
+    if (commit) {
+      const next = reorder(
+        d.blocks.map((b) => b.dataset.block),
+        d.from,
+        d.ins,
+      );
+      writeOrder(next);
+      if (S.state) S.state.workspaces = applyOrder(S.state.workspaces || [], next);
+    }
+    renderSidebar();
+  }
+
+  window.addEventListener('pointerup', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(true);
+  });
+  // 触摸时浏览器会把手势抢去滚页面：这时候什么都不落，原样退回去
+  window.addEventListener('pointercancel', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(false);
+  });
+  // 窗口失焦（Cmd-Tab 切走、或者松手落在窗口外面）时 pointerup 收不到：
+  // 不兜这一下，wsDragging 就一直为真，侧栏会冻在拖拽态里直到刷新。
+  window.addEventListener('blur', () => finish(false));
 }
 
 // ---------- 主区 ----------
@@ -713,7 +847,6 @@ async function selectWorkspace(id, session) {
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
-  S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
   clearQueued();
@@ -731,18 +864,12 @@ async function selectWorkspace(id, session) {
     const target = session || null;
     S.view.session = target;
     const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
-    if (S.detail.stale) {
-      // 配置过期了：服务端会拒绝起 agent，所以别去连，只把历史读出来给用户看
-      markStale();
-      if (target) await viewHistory(target);
-    } else {
-      S.agentKey = attached?.key || null;
-      if (target) {
-        if (attached) await attachSnapshot(target);
-        else await loadTranscript(target);
-      }
-      S.streaming = Boolean(attached?.streaming);
+    S.agentKey = attached?.key || null;
+    if (target) {
+      if (attached) await attachSnapshot(target);
+      else await loadTranscript(target);
     }
+    S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
   } catch (err) {
     showError(err);
@@ -782,7 +909,6 @@ async function selectSession(file) {
   S.live = null;
   S.streaming = false;
   S.banner = null;
-  S.bannerCode = null;
   S.stats = null;
   restoreDraft();
   S.openDetails.clear();
@@ -791,15 +917,9 @@ async function selectSession(file) {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
   const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
-  const stale = S.detail?.stale || null;
-  S.agentKey = stale ? null : attached?.key || null;
+  S.agentKey = attached?.key || null;
   try {
-    if (stale) {
-      // 配置过期：agent 起不来，但会话文件还在。先把之前的对话读出来——
-      // 里面可能有 agent 最后给的操作提示，不能让人对着一块空白。
-      markStale();
-      await viewHistory(file);
-    } else if (attached) await attachSnapshot(file);
+    if (attached) await attachSnapshot(file);
     else await loadTranscript(file);
   } catch (err) {
     // 连不上也退回只读历史：以前这里会把 S.messages 清空，等于把用户
@@ -839,7 +959,6 @@ async function connectAgent() {
   S.pendingConnect = true;
   try {
     S.banner = null;
-    S.bannerCode = null;
     const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
       method: 'POST',
       body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
@@ -897,64 +1016,98 @@ function newSession() {
   S.agentKey = null;
   clearQueued();
   S.banner = null;
-  S.bannerCode = null;
   S.cost = 0;
   renderSidebar();
   renderWorkspaceShell(false);
   document.getElementById('input')?.focus();
 }
 
-// 改了 role 的资源之后，AGENTS.md 和 worktree 都过期了；这一步等价于
-// 在终端里跑 `yam init <role> <id>`，不用切出去。
-async function reinitWorkspace() {
-  const id = S.view.id;
-  S.banner = null;
-  S.bannerCode = null;
-  paintHead();
-  try {
-    await api(`/api/ws/${encodeURIComponent(id)}/reinit`, { method: 'POST' });
-  } catch (err) {
-    // 重建本身失败（比如 worktree 还有未提交改动）：把服务端说的原因原样摆出来，
-    // 但不再挂「重建」按钮——再点一次还是同一句话。
-    S.banner = `重建失败：${err.message}`;
-    S.bannerCode = null;
-    paintHead();
-    return;
-  }
-  S.detail = await api(`/api/ws/${encodeURIComponent(id)}`).catch(() => S.detail);
-  renderWorkspaceShell(false);
-  refreshSidebarOnly();
-  // 本来就是想连上它，重建完顺手连（停在会话清单上就别连了，那儿没有对象可连）
-  if (!S.agentKey && S.view.session) connectAgent();
+// 双击会话名 → 弹窗改名。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
+//
+// 弹窗浮在 body 上而不是侧栏里：侧栏每 15 秒会拿着新数据重绘一次，就地编辑得专门
+// 避开它，而弹窗根本不在那棵子树里。
+function openModal({ title, body = '', value = null, placeholder = '', okText = '确定', cancelText = '取消' }) {
+  return new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <form class="modal-card">
+        ${title ? `<div class="modal-head">
+          <span class="modal-title">${esc(title)}</span>
+          <button type="button" class="modal-x" title="关闭">×</button>
+        </div>` : ''}
+        ${body ? `<div class="modal-body">${esc(body).replace(/\n/g, '<br>')}</div>` : ''}
+        ${
+          value === null
+            ? ''
+            : `<input class="modal-input" value="${esc(value)}" placeholder="${esc(placeholder)}"
+                autocomplete="off" spellcheck="false" />`
+        }
+        <div class="modal-actions">
+          ${cancelText === null ? '' : `<button type="button" class="cancel">${esc(cancelText)}</button>`}
+          <button type="submit" class="primary">${esc(okText)}</button>
+        </div>
+      </form>`;
+    document.body.appendChild(el);
+
+    const input = el.querySelector('.modal-input');
+    // 关掉的时候把输入框里的字也带出去，调用方不用再回 DOM 里捞
+    const done = (ok) => {
+      const got = input ? input.value : null;
+      el.remove();
+      resolve({ ok, value: got });
+    };
+    el.querySelector('.modal-x')?.addEventListener('click', () => done(false));
+    el.querySelector('.cancel')?.addEventListener('click', () => done(false));
+    // 点卡片外面才关；按在卡片里、松到外面不算
+    el.onmousedown = (e) => {
+      if (e.target === el) done(false);
+    };
+    el.onkeydown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        done(false);
+      }
+    };
+    el.querySelector('form').onsubmit = (e) => {
+      e.preventDefault();
+      done(true);
+    };
+    if (input) {
+      input.focus();
+      input.select(); // 名字通常整段换掉，别让人先删一遍
+    } else {
+      el.querySelector('button.primary').focus();
+    }
+  });
 }
 
-// 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
-function startRename(wsId, file) {
+// confirm / alert 的替身，样式和改名弹窗一致。
+const confirmModal = async (title, body = '', okText = '确定') => (await openModal({ title, body, okText })).ok;
+const alertModal = async (body, title = '出错了') => {
+  await openModal({ title, body, okText: '确定', cancelText: null });
+};
+
+async function startRename(wsId, file) {
   const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
-  S.editing = file;
-  S.editDraft = s?.name || '';
-  renderSidebar();
-}
-
-function cancelRename() {
-  if (!S.editing) return;
-  S.editing = null;
-  S.editDraft = '';
-  renderSidebar();
+  const { ok, value } = await openModal({
+    title: '重命名会话',
+    // 只有改过名的才预填；从没起过名的不抢着把第一句话写成名字，放在 placeholder 里当提示
+    value: s?.name || '',
+    placeholder: s?.preview || '给这条会话起个名字',
+    okText: '重命名',
+  });
+  if (ok) await saveSessionName(wsId, file, value);
 }
 
 async function saveSessionName(wsId, file, name) {
-  if (!S.editing) return;
-  S.editing = null;
-  S.editDraft = '';
-  renderSidebar();
   try {
     await api(`/api/ws/${encodeURIComponent(wsId)}/rename`, {
       method: 'POST',
       body: JSON.stringify({ session: file, name }),
     });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '改名失败');
     return;
   }
   await refreshSidebarOnly();
@@ -966,11 +1119,11 @@ async function saveSessionName(wsId, file, name) {
 }
 
 async function deleteSession(wsId, file) {
-  if (!confirm('删除这条会话？\n文件会从 pi 的会话目录里删掉，不能恢复。')) return;
+  if (!(await confirmModal('删除这条会话？', '文件会从 pi 的会话目录里删掉，不能恢复。', '删除'))) return;
   try {
     await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '删除失败');
     return;
   }
 
@@ -996,11 +1149,18 @@ async function deleteSession(wsId, file) {
 
 async function deleteWorkspace() {
   const id = S.view.id;
-  if (!confirm(`删除 workspace "${id}"？\n\nworktree 里有未提交改动会被拒绝。\npi 的会话不会被删。`)) return;
+  if (
+    !(await confirmModal(
+      '删除 workspace？',
+      `"${id}" 整个目录会删掉，里面没提交的改动也跟着没。\npi 的会话不会被删。`,
+      '删除',
+    ))
+  )
+    return;
   try {
     await api(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '删除失败');
     return;
   }
   S.view = { kind: 'empty' };
@@ -1933,30 +2093,13 @@ function banner() {
   return S.banner ? `<div class="banner">${bannerInner()}</div>` : '';
 }
 
-// role 的资源变了以后，这个 workspace 的 AGENTS.md 和 worktree 都过期了：服务端起 agent 时
-// 会拒绝（错误码 resources-changed）。页面上能就地重建，所以文案直接说“点重建”，
-// 别让人去终端里抄一行 yam init。
-const STALE_HINT =
-  'role 的资源变了：这个 workspace 的 AGENTS.md 和 worktree 还是旧配置。重建一次就按新配置重来，会话记录不会丢。';
-
-function markStale() {
-  S.banner = STALE_HINT;
-  S.bannerCode = 'resources-changed';
-}
-
-// 服务端给的错误统一从这里落进 banner：能就地修的那类（资源变了）换成带按钮的说法。
+// 服务端给的错误统一从这里落进 banner。
 function showError(err) {
-  S.banner = err?.code === 'resources-changed' ? STALE_HINT : err?.message || String(err);
-  S.bannerCode = err?.code || null;
+  S.banner = err?.message || String(err);
 }
 
 function bannerInner() {
-  if (!S.banner) return '';
-  const btn =
-    S.bannerCode === 'resources-changed'
-      ? ' <button class="mini" data-reinit title="按当前 role 重建这个 workspace 的 AGENTS.md 和 worktree">立即重建</button>'
-      : '';
-  return `${esc(S.banner)}${btn}`;
+  return S.banner ? esc(S.banner) : '';
 }
 
 // 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
@@ -2524,7 +2667,6 @@ function onEvent(ev) {
       refreshSidebarOnly();
       if (S.banner) {
         S.banner = null;
-        S.bannerCode = null;
         paintHead();
       }
       paintStatus();
@@ -2672,7 +2814,6 @@ async function send() {
       S.view.fresh = false;
     }
     S.banner = null;
-    S.bannerCode = null;
     if (fromOverview && r.sessionFile) {
       // 刚开出来的会话文件：头部那几个按钮（连接/断开、reload）这时候才有意义，
       // 顺手把整个 shell 换过来。detail 也重拉一次，头部才拿得到这条会话的名字和时间。
@@ -2727,7 +2868,6 @@ async function abort() {
 async function restartAgent() {
   try {
     S.banner = null;
-    S.bannerCode = null;
     S.live = null;
     const id = encodeURIComponent(S.view.id);
     const a = await api(`/api/ws/${id}/reload`, {
@@ -2862,10 +3002,9 @@ function paintNewPreview() {
   box.innerHTML =
     role.resources
       .map((r) => {
-        const target = r.worktree ? `${wsDir}${sep}${r.id}` : r.root;
-        const kind = r.worktree ? '<span class="badge wt">worktree</span>' : '<span class="badge">就地</span>';
+        const target = r.root;
         const ok = r.exists ? '<span class="badge ok">存在</span>' : '<span class="badge bad">不存在</span>';
-        return `<div class="row"><span class="id">${esc(r.id)}</span>${kind}${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
+        return `<div class="row"><span class="id">${esc(r.id)}</span>${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
       })
       .join('') +
     `<div class="row"><span class="id">AGENTS.md</span><span class="root">${esc(wsDir + sep + 'AGENTS.md')}</span></div>`;
@@ -2891,7 +3030,7 @@ async function createWorkspace() {
   newWs.busy = true;
   paintNewPreview();
   const st = document.getElementById('new-status');
-  if (st) st.textContent = '创建中…（要建 worktree 的话会慢一点）';
+  if (st) st.textContent = '创建中…';
 
   try {
     const r = await api('/api/workspaces', {
@@ -3025,36 +3164,9 @@ function paintRolePreview() {
   if (S.roleError) {
     st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
   } else {
-    const bad = (S.roleAffected || []).filter((a) => !a.ok);
-    const affected = S.roleAffected?.length
-      ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（资源变了，要重建）'}`).join('、')}`
-      : '';
-    st.innerHTML =
-      `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>` +
-      (bad.length
-        ? ` <button class="mini" data-reinit-role title="按这份新配置重建它们的 AGENTS.md 和 worktree；会话记录不动">重建这 ${bad.length} 个 workspace</button>`
-        : '');
+    const affected = S.roleAffected?.length ? ` · 已应用到 ${S.roleAffected.map((a) => a.id).join('、')}` : '';
+    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
   }
-}
-
-// role 的资源改了：这些 workspace 都得按新配置重建一次（等价于终端里的 yam init）。
-// 挂着的 agent 会先被停掉，会话记录本身就躺在磁盘上，不会丢。
-async function reinitAffected() {
-  const bad = (S.roleAffected || []).filter((a) => !a.ok);
-  const done = new Set();
-  const failed = [];
-  for (const a of bad) {
-    try {
-      await api(`/api/ws/${encodeURIComponent(a.id)}/reinit`, { method: 'POST' });
-      done.add(a.id);
-    } catch (err) {
-      failed.push(`${a.id}：${err.message}`);
-    }
-  }
-  S.roleAffected = (S.roleAffected || []).map((a) => (done.has(a.id) ? { ...a, ok: true } : a));
-  S.roleError = failed.length ? `没重建成功：${failed.join('；')}` : null;
-  paintRolePreview();
-  refreshSidebarOnly();
 }
 
 async function saveRole() {

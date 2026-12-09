@@ -185,14 +185,15 @@ function summaryHtml(turn) {
 
   if (turn.running) {
     // 只报总时长。具体在跑什么命令，展开就能看到——写在标题上只会一秒一变地闪。
-    const elapsed = start ? Math.max(0, Math.round((Date.now() - start) / 1000)) : 0;
+    // 秒数一律向上取整，免得“用时”比实际短（跑着的这轮实时刷新也照同一规则，不来回跳）。
+    const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
     return `<summary id="live-summary" data-start="${start}">
       <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
-  const total = start ? Math.max(0, Math.round((end - start) / 1000)) : 0;
+  const total = start ? Math.max(0, Math.ceil((end - start) / 1000)) : 0;
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
 }
 

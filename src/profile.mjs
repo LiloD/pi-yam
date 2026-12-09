@@ -23,7 +23,7 @@ export function normalizeProfile(raw, file) {
   const id = str(raw.id) || path.basename(path.dirname(file));
   if (!INSTANCE_ID_RE.test(id)) throw bad(`id 不合法（小写字母数字 . _ -）: ${id}`);
 
-  // resources 可省：只写一段 prompt 的 role 也能用（没有资源就没有 worktree）。
+  // resources 可省：只写一段 prompt 的 role 也能用。
   const rawResources = raw.resources ?? [];
   if (!Array.isArray(rawResources)) throw bad('resources 必须是数组');
 
@@ -55,9 +55,6 @@ function normalizeResource(r, i, file, seen) {
   const readOnly = r.read_only ?? false;
   if (typeof readOnly !== 'boolean') throw bad('read_only 必须是 true / false');
 
-  const worktree = r.worktree ?? false;
-  if (typeof worktree !== 'boolean') throw bad('worktree 必须是 true / false');
-
   const when = str(r.when);
   if (!when) throw bad('when 必填（触发条件）');
 
@@ -65,10 +62,8 @@ function normalizeResource(r, i, file, seen) {
     id,
     root: abs,
     readOnly,
-    worktree,
     when,
     about: str(r.about),
-    base: str(r.base) || 'HEAD',
     routing: normalizeRouting(r.routing, bad),
   };
 }

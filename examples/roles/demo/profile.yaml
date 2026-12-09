@@ -8,7 +8,6 @@ init: |
 
 resources:
   - root: ~/repos/projA
-    worktree: true
     when: 改 API、数据层、部署脚本
     about: 后端服务仓库；不要在里面写文档。
     routing:

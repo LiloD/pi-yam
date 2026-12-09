@@ -15,14 +15,14 @@ Pi 之上的角色与资源层。
 ├── roles/<role>/profile.yaml
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成，每次 init/up 重写
-    ├── .yam.json        # 元数据（role、资源解析结果）
-    └── <resource>/      # 写了 worktree: true 的 git 资源
+    ├── .yam.json        # 身份（role、instance）
+    └── ...              # worktree 之类由 agent 自己建，yam 不管
 ```
 
 ## 需要什么
 
 - Node >= 22
-- git >= 2.5（要 `git worktree`）
+- git（`AGENTS.md` 里让 agent 用 `git worktree` 开副本，yam 自己不调 git）
 - 装好并登录 `pi`（`pi --version`、`pi auth check`）
 
 ## 安装
@@ -50,11 +50,10 @@ mkdir -p ~/.yam/roles/my-dev
 # ~/.yam/roles/my-dev/profile.yaml
 resources:
   - root: ~/repos/my-repo
-    worktree: true
     when: 改这个仓库的代码
 ```
 
-（`root` 换成你自己的 git 仓库；`worktree: true` 表示给它一份独立副本，见下文。）
+（`root` 换成你自己的 git 仓库。改代码时 agent 会按 `AGENTS.md` 的指示自己开一份 worktree，见下文。）
 
 **2. 建一个 workspace**：
 
@@ -77,11 +76,11 @@ yam up my-dev-7k2m4q
 ## 命令
 
 ```
-yam init <role> [<id>] [--force]       建 workspace：目录 + worktree + AGENTS.md
+yam init <role> [<id>] [--force]       建 workspace：目录 + .yam.json + AGENTS.md
 yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
-yam rm <id>                            删 workspace
-yam web [--port 7777] [--idle 30]      控制台：看/改 role、看 workspace、连 agent
+yam rm <id>                            删 workspace（整个目录，不看 git）
+yam web [--port 7777] [--idle 60]      控制台：看/改 role、看 workspace、连 agent
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
@@ -106,7 +105,6 @@ append: |
 
 resources:
   - root: ~/repos/projA
-    worktree: true
     when: 改 API、数据层、部署脚本
     about: 后端服务仓库。
     routing:
@@ -120,19 +118,17 @@ resources:
 | 字段 | 含义 |
 |---|---|
 | `root` | 绝对路径（支持 `~`）；文件也行，就是单文件资源 |
-| `id` | 可省，默认取 `root` 最后一截；决定 worktree 目录名 |
+| `id` | 可省，默认取 `root` 最后一截 |
 | `when` | 必填，什么时候该读它 |
 | `about` | 一两句说明 |
-| `read_only` | 只是告知（渲染成「只读，不要修改」），不强制 |
-| `worktree` | 不填为 `false`；`true` 才给这份资源建 worktree |
+| `read_only` | 只是告知（渲染成「只读，不要修改」），不强制；也不会让它去开副本 |
 | `routing` | `<场景>` → 相对 `root` 的路径，可以写块状数组 |
-| `base` | 建 worktree 的起点，默认 `HEAD` |
 
 `append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在生成结果的最末尾——通用要求之后，不加句号、不进列表。
 
 两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`init`、`append` 都能省。
 
-`resources` 也能省（或写 `resources: []`）：这时就是一个只有身份和 `append` 的 role，不建 worktree，也不写资源相关的那句通用要求。`prompt` 也省的话，身份用 role 名兜底：「你是 `<role>` 的开发者。」
+`resources` 也能省（或写 `resources: []`）：这时就是一个只有身份和 `append` 的 role，不写资源相关的那句通用要求。`prompt` 也省的话，身份用 role 名兜底：「你是 `<role>` 的开发者。」
 
 ## 渲染出来的 AGENTS.md
 
@@ -141,27 +137,30 @@ resources:
 ```markdown
 ### repoA（仅在改 API、数据层、部署脚本时读）
 - 后端服务仓库；不要在里面写文档。
-- 项目根目录：`D:/.../.yam/workspaces/x/repoA`
+- 源仓库：`/Users/me/repos/projA`
 - 改 API / 加接口：`docs/api.md`、`src/routes/`。
 - 这里的相对路径都相对上面这个目录，不是当前工作目录。
+- 要做任何修改……先在当前 workspace 目录下用 `git worktree add`
+  建一份副本，之后工作都在那里做。
 ```
 
 - 顺序固定：说明 → 路径 → 路由 → 解析规则；解析规则紧挨路径，挪远了模型遵守率会掉。
-- 只写「项目根目录在哪」，不写 worktree / 分支——那些是实现细节，模型用不上。
+- 写的是源仓库在哪，再加一句「要改就自己开一份副本」——副本路径和分支名由 agent 按当次任务取，不写死。
+- 只有「能改的 git 资源」才写那句建副本的要求：只读的、不是仓库的不写。判断只查文件系统（往上找 `.git`），不调 git。
 - 只读资源在路径后补一句「（只读，不要修改）」。
 - 通用要求（先读资源里的 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不进列表。
 - `append` 的内容写在通用要求之后，是整份文件的最后一段；没有资源时没有那句通用要求，它直接跟在身份后面。
 
 ## workspace 与会话
 
-**workspace 不跟任务绑定**，它是这台机器上一块长期存在的地方：一个目录、几份 worktree、一份 `AGENTS.md`。今天修 issue 42、明天修 43，可以都用它；想并行就再 `init` 一个。
+**workspace 不跟任务绑定**，它是这台机器上一块长期存在的地方：一个目录、一份 `AGENTS.md`，里面可以积下好几个 agent 自己开的 worktree。今天修 issue 42、明天修 43，可以都用它；想并行就再 `init` 一个。
 
 会话是 Pi 的数据，不是 yam 的：
 
 - Pi 按 **cwd 字符串**存会话：`~/.pi/agent/sessions/--<编码后的 cwd>--/`。workspace 就是 cwd，所以每个 workspace 天然有一套自己的会话。
 - 一个 workspace 可以有多个会话（在 pi 里敲 `/new` 就多一个，旧的留着）。
 - yam 不存会话信息，`rm` 也不删它们；重建同名 workspace 会接上上一次的对话。
-- **分支属于 workspace，不属于任务**：一个 workspace 连着干几件事，commit 都落在 `agent/<id>` 上。想要干净的分支/PR，就开新的 workspace。
+- **worktree 和分支属于任务，不属于 workspace**：yam 不建也不删它们，`rm` 只删目录（主仓库那边的记录要自己 `git worktree prune`）。
 - **别挪 workspace**：会话目录名是 cwd 编出来的，改路径等于换一套会话。`up` 会先 realpath 再启动，避免 Windows 的 8.3 短路径和长路径各存一套。
 
 并行做五件事：
@@ -179,7 +178,7 @@ yam up issue-42
 ```bash
 yam web              # 起在 127.0.0.1:7777，自动开浏览器
 yam web --port 7780  # 端口被占用时换一个
-yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
+yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 ```
 
 只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。浏览器没自动打开就把终端里那行 URL 复制过去。
@@ -189,15 +188,15 @@ yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
 它管的是 **yam 的对象**：
 
 - **role**：左边 YAML 编辑器（行号、语法高亮、括号自动闭合，`Ctrl+S` 等同「保存并应用」）、右边实时渲染这个 role 下所有 workspace 的 AGENTS.md（Markdown 源码带高亮），保存后立刻重渲染
-- **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，worktree 脏会拒
-- **重建**：改了 role 的资源之后（多一个、少一个、路径变了、worktree 开关变了），这个 role 下的 workspace 就过期了——AGENTS.md 和 worktree 还是旧配置。打开它就有一条提示和「立即重建」，点一下等于在终端里跑 `yam init <role> <id>`；role 页面保存后也会直接给一个「重建这 N 个 workspace」。重建只重写 AGENTS.md、重做 worktree，会话记录不动，之前 agent 说过的话照样读得出来
+- **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，整个目录一起删
 - **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点 workspace 先在消息区列出它的所有会话，点一条只读查看，直接在下面对话框里输入就是新开一条。绿点表示这条会话正连着 agent（空闲时慢慢呼吸，干活时转圈）
 - **侧栏展开**：打开页面默认展开全部 workspace；标题栏的 `⇈` 一键收起、`⇊` 一键展开。收起时，有 agent 连着的 workspace 会留着，只列那几条连着的会话，其余整块折起来；展开则是全部展开。手动点开某个 workspace 就列它的全部会话
+- **侧栏排序**：在侧栏里按住 workspace 那行就能拖着换位置，整块连它展开的会话一起走，拖到上下边缘会自动滚。顺序记在浏览器本地（`localStorage`），只在你这个浏览器里有效，服务端和别的设备还是目录顺序；新建的 workspace 接在最后，删掉的自然消失。不想拖了就重新按名字/目录顺序——删掉这条记录就行
 - **引用**：在对话里选中一段文字，旁边冒出「引用」，点一下它就在光标处变成一个引用块——只占一行（再长也是省略号），右边 `×` 去掉，点块本身跳回原文并闪一下。块就摆在你的文字中间，前后都能接着打字；发送时按你摆的顺序拼成 markdown 的 `>` 引用（块和文字之间空一行），选多长都带全文
 - **附件**：在输入框里 `⌘/Ctrl+V` 粘文件或图片（截图也行），或者直接拖进来。文件先原样存到 `~/.yam/attachments/<workspace>/<会话>/`，输入框上方的条按粘贴顺序列出缩略图/文件名，块插在光标处，前后都能接着打字。发送时块变成那个**文件的路径**——和 pi 终端里的做法一样，agent 用 `read` 读，图片也认；会话文件不会因为截图变大。还没发出去就把块删掉，服务端那份也一起删；发出去的附件会留着（删掉那条会话时一起删），网页里点一下就能预览。单个文件上限 25MB
 - **会话里的图**：模型回复里写的 `![](路径)` 会真的显示出来——本机绝对路径、或者相对 workspace 根的路径都行，走 `/api/file` 读字节，**不要求图在附件目录里**。文件改过之后 URL 跟着变（带 mtime+大小），不会一直给你旧图；认不出来的地址（`file://`、UNC 共享、陌生 scheme）退化成一行 `[图片：alt]`，时间线里不留空框。单个文件上限 64MB。这条是「给自己看」的通道，安全边界就是本机：`yam web` 只绑 `127.0.0.1`、要 token，响应带 `sandbox` CSP，html/svg 之类当不了页面
 - **草稿**：还没发出去的文字、引用和附件按会话存一份（localStorage），切去别的会话、刷新页面、关掉标签页再回来都还在；附件只记路径，文件本来就在 `~/.yam/attachments` 下，所以缩略图也回得来。在会话清单里打的字算这个 workspace 的「新会话草稿」，同样留着。发送成功、删掉那条会话或整个 workspace 时才清掉，30 天没人回来取就自己过期。太长的草稿（单份 > 1MB）不写盘，页面会告诉你就这一次
-- **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 30 分钟自动回收
+- **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 60 分钟自动回收
 - **文件**：右侧抽屉看渲染后的 AGENTS.md，以及只读文件浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——macOS 上是 `open`，Windows 上是 `explorer`
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
@@ -206,18 +205,13 @@ yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
 
 ## worktree
 
-默认就地读原目录。**只有写了 `worktree: true` 的 git 仓库**才会建副本：
+**yam 不管 worktree。** 它只把 `root` 写进 `AGENTS.md`，再用一句话告诉 agent：要改这个仓库，就在当前 workspace 目录下自己开一份副本。
 
-```
-git worktree add <ws>/<id> -b agent/<workspace> HEAD
-git worktree lock <ws>/<id>
-```
-
-- 没写或写 `false` → `direct`，直接用 `root` 那个目录。写进去就是原目录，没有隔离。
-- 写了 `true` 却不是仓库、或只是仓库的子目录 → 直接报错，不猜。子目录没有 worktree，要么把 `root` 指向仓库根，要么去掉这个开关。
-- `read_only` 跟它无关，只影响渲染时的提示。
-- 从 `true` 改回 `false` 再 `init`，工作区里那份旧副本会被收掉；有未提交改动则报错，不替你丢东西。
-- `rm` 前先查 `git status`，有未提交改动就拒绝；否则 `unlock` + `remove`。分支 `agent/<id>` 留着。
+- 副本建在哪、叫什么、用哪个分支，由 agent 按当次任务取（比如 `issue-3`）；`AGENTS.md` 只要求两件事：建在当前 workspace 目录下、名字别用随机串。
+- 只读分析、跑测试不用开副本，`AGENTS.md` 里也这么写。
+- 一个 workspace 下同时放几份 worktree 是正常的：每份对应一件事，`ls` 一下就知道有哪些。
+- `yam rm` 删的是整个目录，不看 `git status`，也不碰分支。主仓库里那份 worktree 记录要自己清：`git worktree prune`。
+- 想让某份副本活下来，就别删它的目录——或者先自己 commit / 推上去。
 
 ## YAML 子集
 
@@ -229,8 +223,8 @@ git worktree lock <ws>/<id>
 
 ## 跨平台
 
-- 只用 `node:path` 和 `execFile` 调 git，路径经参数传递、不过 shell，带空格也安全。
-- 路径比较先 `realpath`：Windows 的 `ZHIZHU~1` 短名和 git 返回的长名要对得上。
+- 调外部命令（`which` / `where`）只用 `execFile`，路径经参数传递、不过 shell，带空格也安全。
+- workspace 路径先 `realpath`：Windows 的 `ZHIZHU~1` 短名和长名会存成两套会话。
 - 渲染时把 `\` 统一成 `/`。
 - Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会在空格处断开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动。
 - 控制台的「用系统程序打开」按平台选命令：macOS `open`、Windows `explorer`、Linux `xdg-open`。页面本身不依赖构建和 CDN，离线也能用。
@@ -241,7 +235,7 @@ git worktree lock <ws>/<id>
 npm test        # node --test test/run.mjs test/web.mjs
 ```
 
-`test/run.mjs` 覆盖 YAML 解析、init（worktree / direct）、重复 init、多 workspace、ls / rm、worktree 脏检查、`up` 的参数拼装与资源变更检测、Windows shim 解析、报错路径。
+`test/run.mjs` 覆盖 YAML 解析、init / 重复 init / 多 workspace、ls / rm（不看 git）、AGENTS.md 渲染（只读资源不要求开副本）、role 改了之后 `up` 重写 AGENTS.md、`up` 的参数拼装、Windows shim 解析、报错路径。
 
 `test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界，以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
 

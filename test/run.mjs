@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, up, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, wantsNonInteractive, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, prepareWorkspace, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, wantsNonInteractive, defaultHome } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -76,7 +76,6 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
       'resources:',
       '  - id: repoA',
       `    root: ${repoA}`,
-      '    worktree: true',
       '    when: 改 API',
       '    routing:',
       '      - when: 加接口',
@@ -92,166 +91,97 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
 
     const r1 = init({ home, role: 'backend-dev', as: 'backend-dev' });
     assert.equal(r1.created, true);
-    assert.equal(r1.rows.find((x) => x.id === 'repoA').kind, 'worktree');
-    assert.equal(r1.rows.find((x) => x.id === 'repoB').kind, 'direct');
-    assert.equal(r1.rows.find((x) => x.id === 'docs').kind, 'direct');
+    assert.deepEqual(r1.rows.map((x) => x.id), ['repoA', 'repoB', 'docs']);
     assert.equal(r1.rows.find((x) => x.id === 'repoB').path, repoB);
 
     const ws = path.join(home, 'workspaces', 'backend-dev');
     const md = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
-    assert.match(md, /### repoA/);
     assert.match(md, /### repoA（仅在改 API时读）/);
     assert.match(md, /只在确认对外语义时读|仅在确认对外语义时读/);
     assert.match(md, /不是当前工作目录/);
-    assert.match(md, /项目根目录：/);
+    assert.match(md, /源仓库：/);
     assert.match(md, /只读，不要修改/);
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
-    assert.ok(fs.existsSync(path.join(ws, 'repoA')), 'worktree 应存在');
-    assert.ok(!fs.existsSync(path.join(ws, 'repoB')), '没写 worktree 的仓库不落目录');
-    assert.ok(!fs.existsSync(path.join(ws, 'docs')), 'direct 不落目录');
-    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], path.join(ws, 'repoA')), 'agent/backend-dev');
-    assert.match(git(['worktree', 'list'], repoA), /agent\/backend-dev/);
+    // 要改的两个资源各一条“先建副本”，只读的 docs 不写。
+    assert.equal(md.match(/git worktree add/g).length, 2);
+    // yam 自己不碰 git：工作区里只有 AGENTS.md 和身份文件。
+    assert.deepEqual(fs.readdirSync(ws).sort(), ['.yam.json', 'AGENTS.md']);
+
+    const meta = JSON.parse(fs.readFileSync(path.join(ws, '.yam.json'), 'utf8'));
+    assert.equal(meta.role, 'backend-dev');
+    assert.equal(meta.instance, 'backend-dev');
+    assert.equal(meta.resources, undefined, 'meta 不该再存资源快照');
 
     const r2 = init({ home, role: 'backend-dev', as: 'backend-dev' });
     assert.equal(r2.created, false);
-    assert.equal(r2.rows.find((x) => x.id === 'repoA').state, 'exists');
 
     assert.deepEqual(
       list({ home }).map((x) => x.instance),
       ['backend-dev'],
     );
 
-    fs.writeFileSync(path.join(ws, 'repoA', 'dirty.txt'), 'x', 'utf8');
-    assert.throws(() => remove({ home, instance: 'backend-dev' }), /未提交改动/);
-    fs.rmSync(path.join(ws, 'repoA', 'dirty.txt'));
-
+    // rm 不查 git：没提交的文件也照删，整个目录一起走。
+    fs.writeFileSync(path.join(ws, 'wip.txt'), 'x', 'utf8');
     remove({ home, instance: 'backend-dev' });
     assert.ok(!fs.existsSync(ws));
-    assert.doesNotMatch(git(['worktree', 'list'], repoA), /workspaces/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('子目录或不存在的仓库写 worktree: true 会报错', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-sub-'));
-  try {
-    const home = path.join(root, '.yam');
-    const repo = path.join(root, 'proj');
-    makeRepo(repo);
-    const sub = path.join(repo, 'packages');
-    fs.mkdirSync(sub, { recursive: true });
-    const plain = path.join(root, 'plain');
-    fs.mkdirSync(plain, { recursive: true });
-
-    writeRole(home, 'sub', [
-      'id: sub',
-      'resources:',
-      '  - id: pkg',
-      `    root: ${sub}`,
-      '    when: 改包',
-    ]);
-    // 没写 worktree: true，子目录就地读。
-    const ok = init({ home, role: 'sub' });
-    assert.equal(ok.rows.find((x) => x.id === 'pkg').kind, 'direct');
-    assert.equal(ok.rows.find((x) => x.id === 'pkg').path, sub);
-    assert.ok(!fs.existsSync(path.join(ok.workspace, 'pkg')));
-
-    writeRole(home, 'sub-wt', [
-      'id: sub-wt',
-      'resources:',
-      '  - id: pkg',
-      `    root: ${sub}`,
-      '    worktree: true',
-      '    when: 改包',
-    ]);
-    assert.throws(() => init({ home, role: 'sub-wt' }), /子目录/);
-
-    writeRole(home, 'plain-wt', [
-      'id: plain-wt',
-      'resources:',
-      '  - id: plain',
-      `    root: ${plain}`,
-      '    worktree: true',
-      '    when: 任何',
-    ]);
-    assert.throws(() => init({ home, role: 'plain-wt' }), /不是 git 仓库/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('read_only 只管提示，worktree 只看自己的开关', () => {
+test('只有能改的 git 资源才要求开副本', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ro-'));
   try {
     const home = path.join(root, '.yam');
-    const repo = path.join(root, 'docs-repo');
-    const other = path.join(root, 'other-repo');
-    makeRepo(repo);
-    makeRepo(other);
+    const docsRepo = path.join(root, 'docs-repo');
+    const otherRepo = path.join(root, 'other-repo');
+    const plain = path.join(root, 'plain');
+    makeRepo(docsRepo);
+    makeRepo(otherRepo);
+    fs.mkdirSync(plain, { recursive: true });
 
     writeRole(home, 'ro', [
       'id: ro',
       'resources:',
       '  - id: docs',
-      `    root: ${repo}`,
+      `    root: ${docsRepo}`,
       '    read_only: true',
-      '    worktree: true',
       '    when: 查文档',
       '  - id: other',
-      `    root: ${other}`,
-      '    read_only: true',
+      `    root: ${otherRepo}`,
       '    when: 查别的',
+      '  - id: plain',
+      `    root: ${plain}`,
+      '    when: 读笔记',
     ]);
 
     const r = init({ home, role: 'ro' });
-    const wt = r.rows.find((x) => x.id === 'docs');
-    assert.equal(wt.kind, 'worktree');
-    assert.ok(fs.existsSync(wt.path));
-    assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path), `agent/${r.instance}`);
-
-    const direct = r.rows.find((x) => x.id === 'other');
-    assert.equal(direct.kind, 'direct');
-    assert.equal(direct.path, other);
+    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
+    assert.match(md, /### docs[\s\S]*?只读，不要修改/);
+    // 只读的不要求开副本，不是 git 仓库的也不要求，只有 other 要。
+    assert.equal(md.match(/git worktree add/g).length, 1);
+    assert.match(md, /### other[\s\S]*?git worktree add/);
+    // 不是仓库的目录直接叫“目录”，不叫“源仓库”。
+    assert.match(md, /### plain[\s\S]*?- 目录：/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('worktree 从 true 改回 false 时收掉旧副本', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-flip-'));
+test('root 是仓库子目录时也要求开副本', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-sub-'));
   try {
     const home = path.join(root, '.yam');
     const repo = path.join(root, 'proj');
+    const sub = path.join(repo, 'packages', 'cli');
     makeRepo(repo);
+    fs.mkdirSync(sub, { recursive: true });
 
-    const role = (wt) => [
-      'id: flip',
-      'resources:',
-      '  - id: proj',
-      `    root: ${repo}`,
-      ...(wt ? ['    worktree: true'] : []),
-      '    when: 任何',
-    ];
-
-    writeRole(home, 'flip', role(true));
-    const r1 = init({ home, role: 'flip', as: 'flip' });
-    const wtPath = path.join(r1.workspace, 'proj');
-    assert.ok(fs.existsSync(wtPath));
-
-    writeRole(home, 'flip', role(false));
-    const r2 = init({ home, role: 'flip', as: 'flip' });
-    assert.equal(r2.rows.find((x) => x.id === 'proj').kind, 'direct');
-    assert.ok(!fs.existsSync(wtPath), '旧 worktree 应被收掉');
-    assert.doesNotMatch(git(['worktree', 'list'], repo), /workspaces/);
-
-    // 副本里有未提交的改动就不动它，先把话说清楚。
-    writeRole(home, 'flip', role(true));
-    const r3 = init({ home, role: 'flip', as: 'flip', force: true });
-    fs.writeFileSync(path.join(r3.workspace, 'proj', 'wip.txt'), 'x', 'utf8');
-    writeRole(home, 'flip', role(false));
-    assert.throws(() => init({ home, role: 'flip', as: 'flip', force: true }), /未提交改动/);
+    writeRole(home, 'sub', ['id: sub', 'resources:', '  - id: cli', `    root: ${sub}`, '    when: 改命令行']);
+    const r = init({ home, role: 'sub' });
+    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
+    assert.match(md, /git worktree add/, '往上找 .git，子目录也算在仓库里');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -460,7 +390,7 @@ test('从 npm shim 里找出真正的 js 入口', () => {
   }
 });
 
-test('一个 role 可以起多个 workspace，各有自己的 worktree 和分支', () => {
+test('一个 role 可以起多个 workspace', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-multi-'));
   try {
     const home = path.join(root, '.yam');
@@ -471,18 +401,13 @@ test('一个 role 可以起多个 workspace，各有自己的 worktree 和分支
       'resources:',
       '  - id: proj',
       `    root: ${repo}`,
-      '    worktree: true',
       '    when: 任何',
     ]);
 
     const a = init({ home, role: 'dev', as: 'issue-42' });
     const b = init({ home, role: 'dev', as: 'issue-43' });
     assert.notEqual(a.workspace, b.workspace);
-    for (const r of [a, b]) {
-      const wt = path.join(r.workspace, 'proj');
-      assert.ok(fs.existsSync(wt));
-      assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), `agent/${r.instance}`);
-    }
+    for (const r of [a, b]) assert.ok(fs.existsSync(path.join(r.workspace, 'AGENTS.md')));
 
     // 不给 id 就自动起一个，猜不到也不撞车。
     const c = init({ home, role: 'dev' });
@@ -536,7 +461,7 @@ test('资源不存在时报错，且不留下空 workspace', () => {
   }
 });
 
-test('role 的资源变了，up 会拒绝并让人先 init', () => {
+test('role 的资源变了，up 会按新配置重写 AGENTS.md', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-changed-'));
   try {
     const home = path.join(root, '.yam');
@@ -546,7 +471,9 @@ test('role 的资源变了，up 会拒绝并让人先 init', () => {
     makeRepo(repo2);
 
     writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
-    init({ home, role: 'r', as: 'w1' });
+    const { workspace } = init({ home, role: 'r', as: 'w1' });
+    const agentsMd = () => fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8');
+    assert.doesNotMatch(agentsMd(), /### extra/);
 
     // 多一个资源
     writeRole(home, 'r', [
@@ -558,11 +485,14 @@ test('role 的资源变了，up 会拒绝并让人先 init', () => {
       `    root: ${root}`,
       '    when: 任何',
     ]);
-    assert.throws(() => up({ home, instance: 'w1' }), /先跑 `yam init r w1` 再 up/);
+    prepareWorkspace(home, workspace, 'w1');
+    assert.match(agentsMd(), /### extra/);
 
-    // 同一个 id、不同 root 也算变了：AGENTS.md 会指向旧路径
+    // 同一个 id、不同 root：AGENTS.md 跟着换到新路径
     writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo2}`, '    when: 任何']);
-    assert.throws(() => up({ home, instance: 'w1' }), /先跑 `yam init r w1` 再 up/);
+    prepareWorkspace(home, workspace, 'w1');
+    assert.ok(agentsMd().includes(repo2.replace(/\\/g, '/')), 'AGENTS.md 要指向新的 root');
+    assert.doesNotMatch(agentsMd(), /### extra/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
