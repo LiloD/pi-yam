@@ -215,6 +215,37 @@ body.dragging {
   margin-left: 0;
 }
 
+/* ---- 侧栏 workspace 拖动排序 ---- */
+/* 每个 workspace 连它展开的会话是一个 .ws-block，拖动时整块走。
+   拖动期间只改 transform：不重排 DOM、不重算布局，所以跟手不卡。 */
+.item[data-ws] {
+  cursor: grab;
+  /* 拖动排序别顺手把名字拉选了 */
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ws-block:not(.dragging) {
+  /* 让位的块滑过去，而不是硬跳一格 */
+  transition: transform 0.14s ease;
+}
+.ws-block.dragging {
+  position: relative;
+  z-index: 2;
+}
+.ws-block.dragging .item {
+  background: var(--bg-3);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45), inset 2px 0 0 var(--accent);
+}
+body.ws-dragging,
+body.ws-dragging .ws-block.dragging .item {
+  cursor: grabbing;
+}
+body.ws-dragging {
+  /* 拖行的时候别顺手把文字拉选了 */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* 空闲的绿点呼吸一下。只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
 @keyframes live-breathe {
   0%,

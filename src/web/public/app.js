@@ -28,6 +28,7 @@ import {
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
+import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 
 const app = document.getElementById('app');
 
@@ -114,6 +115,11 @@ const S = {
   // 正在跑的会话不该被折起来藏掉；手动打开某个 workspace 会去掉这个标记。
   attachedOnly: new Set(),
   expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
+  // 正在拖 workspace 排顺序：这期间侧栏不重建（重建会把拖着的节点换掉），
+  // 攒到最后松手再画一遍。见 wireWsDrag。
+  wsDragging: false,
+  // 拖完后的 200ms 里，那次多余的 click 不算“点进来”（见 wireWsDrag 的 finish）
+  wsDragEndAt: 0,
   inputH: 0, // 输入框的基准高度（拖过之后才有值；0 = 完全跟着内容走）
   // 时间线跟不跟随最新消息（意图，不是几何）：发消息、切会话置 true，
   // 用户自己滚上去看历史就置 false。见 pinToBottom / wireFollow。
@@ -331,6 +337,7 @@ function init() {
   wireQuoteMenu();
   wireFollow();
   wireLightbox();
+  wireWsDrag();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
   // 草稿里引用的附件文件还在磁盘上，存档一删就没人认领了：顺手从服务端删掉，
@@ -406,6 +413,9 @@ function connect() {
 // 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
 function applyState(next) {
   S.state = next;
+  // 侧栏顺序以浏览器本地记的为准；没记过的（刚建的）接在后面，保持服务端顺序。
+  // 在这里排一次，后面谁读 S.state.workspaces 都已经是排好的。
+  next.workspaces = applyOrder(next.workspaces || [], readOrder());
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
   trackSeen();
@@ -520,6 +530,8 @@ function setSideHtml(key, id, html) {
 }
 
 function renderSidebar() {
+  // 正在拖排序：整块都不重建（重建会把手里拖着的节点换掉），松手时统一画一遍。
+  if (S.wsDragging) return;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
 
@@ -552,7 +564,9 @@ function renderSidebar() {
         const all = withUnread(w.sessions?.items || []);
         const items = sessionRows(all, { onlyAttached, current });
         const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        return `<div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
+        // 每个 workspace 连它下面展开的会话包成一个块：拖动时整块一起走。
+        return `<div class="ws-block" data-block="${esc(w.id)}">
+          <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
             <span class="id">${esc(w.id)}</span>
             <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
               title="${expanded ? '收起' : '展开'}"></span>
@@ -580,7 +594,7 @@ function renderSidebar() {
                   .join('') +
                 (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
               : ''
-          }`;
+          }</div>`;
       })
       .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
   `);
@@ -632,6 +646,8 @@ function renderSidebar() {
     };
   for (const el of document.querySelectorAll('[data-ws]')) {
     el.onclick = () => {
+      // 刚拖完的那一下不算是“点进来”
+      if (Date.now() < S.wsDragEndAt) return;
       S.expanded.add(el.dataset.ws);
       S.attachedOnly.delete(el.dataset.ws); // 手动打开就正常列全部会话
       selectWorkspace(el.dataset.ws);
@@ -663,6 +679,135 @@ function renderSidebar() {
     };
   }
   for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+}
+
+// ---------- 侧栏 workspace 拖拽排序 ----------
+//
+// 只有一个目标：顺。所以拖动期间不重建侧栏（renderSidebar 见到 wsDragging 直接回，
+// 已经拿到的新 state 松手时再画），也不读布局：块的尺寸和位置在按下时量一次，之后全靠
+// transform 摆位，合成器线程就能跑完一帧。松手时落数据、重建一次——那时画面已经是最终
+// 的样子，所以看不到跳。顺序存在浏览器本地（见 ws-order.mjs），服务端一行不改。
+
+const DRAG_SLOP = 4; // 小于这个位移还算“点了一下”：点 workspace 是要进会话清单的
+const DRAG_EDGE = 36; // 拖到离上下边这么近就开始滚
+const DRAG_SCROLL_MAX = 14; // 自动滚每帧最多滚多少像素
+
+function wireWsDrag() {
+  const list = document.getElementById('ws-list');
+  if (!list) return;
+  let drag = null;
+
+  list.addEventListener('pointerdown', (e) => {
+    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
+    // 只认“workspace 那一行”：它下面那堆会话行也能拖就乱了
+    const row = e.target.closest('.item[data-ws]');
+    const block = row?.closest('.ws-block');
+    if (!block) return;
+    // 箭头和删除按钮自己有点击语义，不当拖动把手
+    if (e.target.closest('button, [data-toggle]')) return;
+    const blocks = [...list.querySelectorAll('.ws-block')];
+    const from = blocks.indexOf(block);
+    if (from < 0 || blocks.length < 2) return;
+    const scroll0 = list.scrollTop;
+    // 量一次几何，换算成“内容坐标”（加 scroll0）：之后容器怎么滚都不跟着漂
+    drag = {
+      block,
+      blocks,
+      from,
+      ins: from,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      y: e.clientY,
+      centers: blocks.map((b) => {
+        const r = b.getBoundingClientRect();
+        return r.top + r.height / 2 + scroll0;
+      }),
+      height: block.getBoundingClientRect().height,
+      started: false,
+      raf: 0,
+    };
+  });
+
+  // 拖动中：被拖的那块跟手，其余的按需要上下让一格。只写 transform，不碰布局、不碰 DOM 结构。
+  function paint() {
+    const dy = drag.y - drag.startY;
+    drag.ins = dropIndex(drag.centers, drag.from, drag.centers[drag.from] + dy);
+    drag.block.style.transform = `translateY(${dy}px)`;
+    for (let i = 0; i < drag.blocks.length; i++) {
+      if (i === drag.from) continue;
+      const shift = shiftOf(i, drag.from, drag.ins, drag.height);
+      drag.blocks[i].style.transform = shift ? `translateY(${shift}px)` : '';
+    }
+  }
+
+  // 拖到边上自己滚：不然要挪到列表另一头就没法拖了。
+  function autoScroll() {
+    if (!drag?.started) return;
+    drag.raf = requestAnimationFrame(autoScroll);
+    const box = list.getBoundingClientRect();
+    let v = 0;
+    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
+    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
+    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
+    if (!v) return;
+    const before = list.scrollTop;
+    list.scrollTop = before + v;
+    if (list.scrollTop !== before) paint();
+  }
+
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      // 在窗口外松手：pointerup 收不到，靠"按键已经放了"补一刀，不然侧栏会一直停在被拖住的状态
+      if (drag.started && e.buttons === 0) return finish(false);
+      drag.y = e.clientY;
+      if (!drag.started) {
+        if (Math.abs(drag.y - drag.startY) < DRAG_SLOP) return;
+        drag.started = true;
+        S.wsDragging = true;
+        drag.block.classList.add('dragging');
+        document.body.classList.add('ws-dragging');
+        drag.raf = requestAnimationFrame(autoScroll);
+      }
+      e.preventDefault();
+      paint();
+    },
+    { passive: false },
+  );
+
+  function finish(commit) {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (d.raf) cancelAnimationFrame(d.raf);
+    document.body.classList.remove('ws-dragging');
+    d.block.classList.remove('dragging');
+    // 临时 transform 和“重建侧栏”在同一个任务里做完，中间不会有一帧跳回旧位置的画面
+    for (const b of d.blocks) b.style.transform = '';
+    S.wsDragging = false;
+    if (!d.started) return; // 只是点了一下，后面的 click 照常走
+    // 拖完松手浏览器还会补一个 click：那是“进这个 workspace”，得按掉
+    S.wsDragEndAt = Date.now() + 200;
+    if (commit) {
+      const next = reorder(
+        d.blocks.map((b) => b.dataset.block),
+        d.from,
+        d.ins,
+      );
+      writeOrder(next);
+      if (S.state) S.state.workspaces = applyOrder(S.state.workspaces || [], next);
+    }
+    renderSidebar();
+  }
+
+  window.addEventListener('pointerup', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(true);
+  });
+  // 触摸时浏览器会把手势抢去滚页面：这时候什么都不落，原样退回去
+  window.addEventListener('pointercancel', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(false);
+  });
 }
 
 // ---------- 主区 ----------

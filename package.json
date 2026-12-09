@@ -10,7 +10,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/run.mjs test/web.mjs test/render.mjs test/drafts.mjs test/unread.mjs"
+    "test": "node --test test/run.mjs test/web.mjs test/render.mjs test/drafts.mjs test/unread.mjs test/ws-order.mjs"
   },
   "keywords": [
     "pi",
