@@ -1762,10 +1762,6 @@ button.icon {
   color: var(--err);
   border-color: #5c2a2e;
 }
-.badge.wt {
-  color: var(--warn);
-  border-color: #5b4a2a;
-}
 .form-actions {
   display: flex;
   align-items: center;

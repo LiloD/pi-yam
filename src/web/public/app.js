@@ -103,7 +103,6 @@ const S = {
   cost: 0,
   maxAttachmentBytes: 0, // 服务端给的单文件上限（/api/state），0 表示还没拿到
   banner: null,
-  bannerCode: null,
   roleYaml: '',
   rolePreview: '',
   roleError: null,
@@ -334,12 +333,6 @@ function init() {
   wireQuoteMenu();
   wireFollow();
   wireLightbox();
-  // banner 里的「重建」按钮跟着 banner 一起重绘，节点每次都换：挂在 #main 上委托一次就够。
-  document.getElementById('main')?.addEventListener('click', (e) => {
-    if (!(e.target instanceof Element)) return;
-    if (e.target.closest('[data-reinit]')) reinitWorkspace();
-    else if (e.target.closest('[data-reinit-role]')) reinitAffected();
-  });
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
   // 草稿里引用的附件文件还在磁盘上，存档一删就没人认领了：顺手从服务端删掉，
@@ -728,7 +721,6 @@ async function selectWorkspace(id, session) {
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
-  S.bannerCode = null;
   S.agentKey = null;
   S.stats = null;
   clearQueued();
@@ -746,18 +738,12 @@ async function selectWorkspace(id, session) {
     const target = session || null;
     S.view.session = target;
     const attached = (S.detail.agents || []).find((a) => a.sessionFile === target) || null;
-    if (S.detail.stale) {
-      // 配置过期了：服务端会拒绝起 agent，所以别去连，只把历史读出来给用户看
-      markStale();
-      if (target) await viewHistory(target);
-    } else {
-      S.agentKey = attached?.key || null;
-      if (target) {
-        if (attached) await attachSnapshot(target);
-        else await loadTranscript(target);
-      }
-      S.streaming = Boolean(attached?.streaming);
+    S.agentKey = attached?.key || null;
+    if (target) {
+      if (attached) await attachSnapshot(target);
+      else await loadTranscript(target);
     }
+    S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
   } catch (err) {
     showError(err);
@@ -797,7 +783,6 @@ async function selectSession(file) {
   S.live = null;
   S.streaming = false;
   S.banner = null;
-  S.bannerCode = null;
   S.stats = null;
   restoreDraft();
   S.openDetails.clear();
@@ -806,15 +791,9 @@ async function selectSession(file) {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
   } catch {}
   const attached = (S.detail?.agents || []).find((a) => a.sessionFile === file) || null;
-  const stale = S.detail?.stale || null;
-  S.agentKey = stale ? null : attached?.key || null;
+  S.agentKey = attached?.key || null;
   try {
-    if (stale) {
-      // 配置过期：agent 起不来，但会话文件还在。先把之前的对话读出来——
-      // 里面可能有 agent 最后给的操作提示，不能让人对着一块空白。
-      markStale();
-      await viewHistory(file);
-    } else if (attached) await attachSnapshot(file);
+    if (attached) await attachSnapshot(file);
     else await loadTranscript(file);
   } catch (err) {
     // 连不上也退回只读历史：以前这里会把 S.messages 清空，等于把用户
@@ -854,7 +833,6 @@ async function connectAgent() {
   S.pendingConnect = true;
   try {
     S.banner = null;
-    S.bannerCode = null;
     const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
       method: 'POST',
       body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
@@ -912,35 +890,10 @@ function newSession() {
   S.agentKey = null;
   clearQueued();
   S.banner = null;
-  S.bannerCode = null;
   S.cost = 0;
   renderSidebar();
   renderWorkspaceShell(false);
   document.getElementById('input')?.focus();
-}
-
-// 改了 role 的资源之后，AGENTS.md 和 worktree 都过期了；这一步等价于
-// 在终端里跑 `yam init <role> <id>`，不用切出去。
-async function reinitWorkspace() {
-  const id = S.view.id;
-  S.banner = null;
-  S.bannerCode = null;
-  paintHead();
-  try {
-    await api(`/api/ws/${encodeURIComponent(id)}/reinit`, { method: 'POST' });
-  } catch (err) {
-    // 重建本身失败（比如 worktree 还有未提交改动）：把服务端说的原因原样摆出来，
-    // 但不再挂「重建」按钮——再点一次还是同一句话。
-    S.banner = `重建失败：${err.message}`;
-    S.bannerCode = null;
-    paintHead();
-    return;
-  }
-  S.detail = await api(`/api/ws/${encodeURIComponent(id)}`).catch(() => S.detail);
-  renderWorkspaceShell(false);
-  refreshSidebarOnly();
-  // 本来就是想连上它，重建完顺手连（停在会话清单上就别连了，那儿没有对象可连）
-  if (!S.agentKey && S.view.session) connectAgent();
 }
 
 // 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
@@ -1011,7 +964,7 @@ async function deleteSession(wsId, file) {
 
 async function deleteWorkspace() {
   const id = S.view.id;
-  if (!confirm(`删除 workspace "${id}"？\n\nworktree 里有未提交改动会被拒绝。\npi 的会话不会被删。`)) return;
+  if (!confirm(`删除 workspace "${id}"？\n\n整个目录会删掉，里面没提交的改动也跟着没。\npi 的会话不会被删。`)) return;
   try {
     await api(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch (err) {
@@ -1948,30 +1901,13 @@ function banner() {
   return S.banner ? `<div class="banner">${bannerInner()}</div>` : '';
 }
 
-// role 的资源变了以后，这个 workspace 的 AGENTS.md 和 worktree 都过期了：服务端起 agent 时
-// 会拒绝（错误码 resources-changed）。页面上能就地重建，所以文案直接说“点重建”，
-// 别让人去终端里抄一行 yam init。
-const STALE_HINT =
-  'role 的资源变了：这个 workspace 的 AGENTS.md 和 worktree 还是旧配置。重建一次就按新配置重来，会话记录不会丢。';
-
-function markStale() {
-  S.banner = STALE_HINT;
-  S.bannerCode = 'resources-changed';
-}
-
-// 服务端给的错误统一从这里落进 banner：能就地修的那类（资源变了）换成带按钮的说法。
+// 服务端给的错误统一从这里落进 banner。
 function showError(err) {
-  S.banner = err?.code === 'resources-changed' ? STALE_HINT : err?.message || String(err);
-  S.bannerCode = err?.code || null;
+  S.banner = err?.message || String(err);
 }
 
 function bannerInner() {
-  if (!S.banner) return '';
-  const btn =
-    S.bannerCode === 'resources-changed'
-      ? ' <button class="mini" data-reinit title="按当前 role 重建这个 workspace 的 AGENTS.md 和 worktree">立即重建</button>'
-      : '';
-  return `${esc(S.banner)}${btn}`;
+  return S.banner ? esc(S.banner) : '';
 }
 
 // 头部状态单独更新：退出/空闲这类事件不该整块重绘，否则会把用户正在打的字清掉。
@@ -2539,7 +2475,6 @@ function onEvent(ev) {
       refreshSidebarOnly();
       if (S.banner) {
         S.banner = null;
-        S.bannerCode = null;
         paintHead();
       }
       paintStatus();
@@ -2687,7 +2622,6 @@ async function send() {
       S.view.fresh = false;
     }
     S.banner = null;
-    S.bannerCode = null;
     if (fromOverview && r.sessionFile) {
       // 刚开出来的会话文件：头部那几个按钮（连接/断开、reload）这时候才有意义，
       // 顺手把整个 shell 换过来。detail 也重拉一次，头部才拿得到这条会话的名字和时间。
@@ -2742,7 +2676,6 @@ async function abort() {
 async function restartAgent() {
   try {
     S.banner = null;
-    S.bannerCode = null;
     S.live = null;
     const id = encodeURIComponent(S.view.id);
     const a = await api(`/api/ws/${id}/reload`, {
@@ -2877,10 +2810,9 @@ function paintNewPreview() {
   box.innerHTML =
     role.resources
       .map((r) => {
-        const target = r.worktree ? `${wsDir}${sep}${r.id}` : r.root;
-        const kind = r.worktree ? '<span class="badge wt">worktree</span>' : '<span class="badge">就地</span>';
+        const target = r.root;
         const ok = r.exists ? '<span class="badge ok">存在</span>' : '<span class="badge bad">不存在</span>';
-        return `<div class="row"><span class="id">${esc(r.id)}</span>${kind}${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
+        return `<div class="row"><span class="id">${esc(r.id)}</span>${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
       })
       .join('') +
     `<div class="row"><span class="id">AGENTS.md</span><span class="root">${esc(wsDir + sep + 'AGENTS.md')}</span></div>`;
@@ -2906,7 +2838,7 @@ async function createWorkspace() {
   newWs.busy = true;
   paintNewPreview();
   const st = document.getElementById('new-status');
-  if (st) st.textContent = '创建中…（要建 worktree 的话会慢一点）';
+  if (st) st.textContent = '创建中…';
 
   try {
     const r = await api('/api/workspaces', {
@@ -3040,36 +2972,9 @@ function paintRolePreview() {
   if (S.roleError) {
     st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
   } else {
-    const bad = (S.roleAffected || []).filter((a) => !a.ok);
-    const affected = S.roleAffected?.length
-      ? ` · 已应用到 ${S.roleAffected.map((a) => `${a.id}${a.ok ? '' : '（资源变了，要重建）'}`).join('、')}`
-      : '';
-    st.innerHTML =
-      `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>` +
-      (bad.length
-        ? ` <button class="mini" data-reinit-role title="按这份新配置重建它们的 AGENTS.md 和 worktree；会话记录不动">重建这 ${bad.length} 个 workspace</button>`
-        : '');
+    const affected = S.roleAffected?.length ? ` · 已应用到 ${S.roleAffected.map((a) => a.id).join('、')}` : '';
+    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
   }
-}
-
-// role 的资源改了：这些 workspace 都得按新配置重建一次（等价于终端里的 yam init）。
-// 挂着的 agent 会先被停掉，会话记录本身就躺在磁盘上，不会丢。
-async function reinitAffected() {
-  const bad = (S.roleAffected || []).filter((a) => !a.ok);
-  const done = new Set();
-  const failed = [];
-  for (const a of bad) {
-    try {
-      await api(`/api/ws/${encodeURIComponent(a.id)}/reinit`, { method: 'POST' });
-      done.add(a.id);
-    } catch (err) {
-      failed.push(`${a.id}：${err.message}`);
-    }
-  }
-  S.roleAffected = (S.roleAffected || []).map((a) => (done.has(a.id) ? { ...a, ok: true } : a));
-  S.roleError = failed.length ? `没重建成功：${failed.join('；')}` : null;
-  paintRolePreview();
-  refreshSidebarOnly();
 }
 
 async function saveRole() {

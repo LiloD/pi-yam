@@ -9,7 +9,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam init <role> [<id>] [--force]      按 role 建一个 workspace；不给 id 就起一个 <role>-xxxxxx
   yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
-  yam rm <id>                           删 workspace（worktree 有改动会拒绝）
+  yam rm <id>                           删 workspace（整个目录，不检查 git 状态）
   yam web [--port 7777] [--idle 60] [--no-open]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
 
@@ -46,7 +46,7 @@ async function main(argv) {
         const r = init({ home, role: arg, as: rest[0], force: values.force });
         console.log(`${r.instance}  ${r.created ? '(new)' : '(refresh)'}`);
         console.log(`workspace  ${r.workspace}\n`);
-        for (const row of r.rows) console.log(`  ${row.id}  ${row.kind}  ${row.state}  ${row.path}`);
+        for (const row of r.rows) console.log(`  ${row.id}  ${row.path}`);
         console.log('\nAGENTS.md 已生成');
         return;
       }
@@ -65,6 +65,8 @@ async function main(argv) {
         remove({ home, instance: arg });
         console.log(`已删除 ${arg}`);
         console.log('（pi 的会话没动，还在 ~/.pi 里）');
+        // agent 可能在这个目录下建过 worktree，元数据在主仓库里，删目录之后 git 才知道。
+        console.log('（目录里的 worktree 如果建过，跑一下 `git worktree prune` 清掉主仓库的记录）');
         return;
       }
 
