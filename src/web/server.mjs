@@ -55,7 +55,11 @@ export async function serve({
   const hub = new AgentHub({
     pi: exe,
     idleMs,
-    onEvent: (ev) => broadcast(Object.assign({ ws: ev.ws }, ev)),
+    onEvent: (ev) => {
+      // 用户说一句话，只有这里能立刻知道：会话顺序靠它，不靠文件 mtime。
+      if (ev.type === 'message_end' && ev.message?.role === 'user') notePrompt(ev.sessionFile, ev.message.timestamp);
+      broadcast(Object.assign({ ws: ev.ws }, ev));
+    },
   });
 
   function broadcast(ev) {
@@ -110,48 +114,49 @@ export async function serve({
     return path.join(sessionsRoot, encodeSessionDir(real));
   }
 
-  // 改名是往文件末尾追加一条 session_info，所以名字得看结尾；一条记录才一百多字节，
-  // 只读最后 32KB 就能盖住几千次改名（之前读 128KB，多得没道理）。
-  function tailSessionName(file) {
-    try {
-      const size = fs.statSync(file).size;
-      const len = Math.min(size, 32 * 1024);
-      const fd = fs.openSync(file, 'r');
-      const buf = Buffer.alloc(len);
-      const n = fs.readSync(fd, buf, 0, len, size - len);
-      fs.closeSync(fd);
-      let text = buf.subarray(0, n).toString('utf8');
-      if (size > len) text = text.slice(text.indexOf('\n') + 1); // 切在半行上，丢掉
-      let name = null;
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        let e;
-        try {
-          e = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
-        if (e.type === 'session_info') name = (e.name || '').trim() || null;
-      }
-      return name;
-    } catch {
-      return null;
-    }
+  // 会话文件是外部（pi）写的 append-only 真相源，yam 只在旁边看、改不动它。
+  // 所以真正的问题是「怎么便宜地知道它变了」：答案只有 stat，但解析内容（找最后一条
+  // user 消息的时间）比 stat 贵四个数量级，于是只在 size/ino/mtime 变了时才整文件重读。
+  //
+  // 不做增量读：一次请求里通常只有 0~1 个文件变了，整读一遍最省心，也避开了
+  // 「半行 / UTF-8 被切成两半 / 文件被 pi 的 atomic publish 整个换掉」这些麻烦。
+  const sessionCache = new Map(); // 会话文件绝对路径 -> 扫描结果
+
+  const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0 };
+
+  // 对外的形状：只放前端要用的，内部的 ino/headerAt/lastPromptAt 别塞给浏览器。
+  function listItem(file, scan) {
+    const s = scan || EMPTY_SCAN;
+    return { file, size: s.size, mtime: s.mtime, id: s.id, name: s.name, preview: s.preview, messages: s.messages };
   }
 
-  // 只读文件开头，够认出会话就行；不为了预览把几 MB 的历史读进来。
-  function peekSession(file) {
-    const out = { id: null, preview: '', messages: 0, name: tailSessionName(file) };
-    let text = '';
+  function forgetSession(file) {
+    const want = fold(file);
+    for (const key of sessionCache.keys()) if (fold(key) === want) sessionCache.delete(key);
+  }
+
+  function forgetDir(sdir) {
+    for (const key of sessionCache.keys()) if (path.dirname(key) === sdir) sessionCache.delete(key);
+  }
+
+  function scanSession(file) {
+    let st;
     try {
-      const fd = fs.openSync(file, 'r');
-      const buf = Buffer.alloc(256 * 1024);
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
-      fs.closeSync(fd);
-      text = buf.subarray(0, n).toString('utf8');
+      st = fs.statSync(file);
     } catch {
-      return out;
+      forgetSession(file);
+      return null;
+    }
+    const hit = sessionCache.get(file);
+    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) return hit;
+
+    const out = { ino: st.ino, size: st.size, mtime: st.mtimeMs, id: null, headerAt: 0, lastPromptAt: 0, name: null, preview: '', messages: 0 };
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      forgetSession(file);
+      return null;
     }
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
@@ -159,16 +164,42 @@ export async function serve({
       try {
         e = JSON.parse(line);
       } catch {
+        continue; // 正在写入的半行（或坏行）：下一轮 stat 变了会整读重来
+      }
+      if (e.type === 'session') {
+        out.id = e.id ?? out.id;
+        const at = Date.parse(e.timestamp);
+        if (Number.isFinite(at)) out.headerAt = at;
         continue;
       }
-      if (e.type === 'session') out.id = e.id;
-      if (e.type === 'message') {
-        out.messages += 1;
-        if (!out.preview && e.message?.role === 'user') out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
+      // 改名也是往末尾追加一条 session_info，整读自然就看到了。
+      // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
+      if (e.type === 'session_info') {
+        out.name = (e.name || '').trim() || null;
+        continue;
       }
+      if (e.type !== 'message') continue;
+      out.messages += 1;
+      if (e.message?.role !== 'user') continue;
+      if (!out.preview) out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
+      // user 消息自己带毫秒时间戳；顶层那个是 ISO 字符串，兜底用。
+      const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
+      if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
     }
+    sessionCache.set(file, out);
     return out;
   }
+
+  // 事件比文件新（message_end 到达时 jsonl 可能还没落盘），所以只往前推，绝不往回写。
+  function notePrompt(file, at) {
+    if (!file || typeof at !== 'number' || !Number.isFinite(at)) return;
+    const s = scanSession(file);
+    if (s && at > s.lastPromptAt) s.lastPromptAt = at;
+  }
+
+  // 排序键：最后一条 user 消息的时间；从没发过言的会话（空会话、fork 出来的）退到创建时间。
+  // 只有用户发消息才会动它 —— agent 在后台跑多少轮 tool call 都不影响顺序。
+  const sortAtOf = (s) => Math.max(s.headerAt || 0, s.lastPromptAt || 0);
 
   function listSessions(dir, limit = 30) {
     const sdir = sessionDir(dir);
@@ -178,23 +209,24 @@ export async function serve({
     } catch {
       return { total: 0, items: [] };
     }
-    const files = names
-      .filter((n) => n.endsWith('.jsonl'))
-      .map((n) => {
-        const file = path.join(sdir, n);
-        let st = null;
-        try {
-          st = fs.statSync(file);
-        } catch {}
-        return { file, name: n, size: st?.size || 0, mtime: st?.mtimeMs || 0 };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
+    const files = names.filter((n) => n.endsWith('.jsonl'));
 
-    // 只给列表页读前 N 个：历史可能有几百个，每个都读一遍文件头不值得。
-    return {
-      total: files.length,
-      items: files.slice(0, limit).map((f) => ({ ...f, ...peekSession(f.file) })),
-    };
+    // 目录里已经没有的会话要从缓存里清掉，不然删掉的文件会一直挂在侧栏。
+    const live = new Set(files.map((n) => fold(path.join(sdir, n))));
+    for (const key of sessionCache.keys()) {
+      if (path.dirname(key) === sdir && !live.has(fold(key))) sessionCache.delete(key);
+    }
+
+    // 排序要覆盖全部会话（只读前 N 个排不出正确顺序），所以这里是全量 stat、按需读内容。
+    const items = [];
+    for (const n of files) {
+      const file = path.join(sdir, n);
+      const scan = scanSession(file);
+      if (scan) items.push({ file, scan });
+    }
+    // 键相等时按文件名倒序：文件名前缀就是创建时间，顺序钉死，不会随机跳。
+    items.sort((a, b) => sortAtOf(b.scan) - sortAtOf(a.scan) || (a.file < b.file ? 1 : -1));
+    return { total: items.length, items: items.slice(0, limit).map((it) => listItem(it.file, it.scan)) };
   }
 
   function roleList() {
@@ -244,17 +276,10 @@ export async function serve({
     for (const a of agents) {
       if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
       known.add(fold(a.sessionFile));
-      let st = null;
-      try {
-        st = fs.statSync(a.sessionFile);
-      } catch {}
       items.push({
-        file: a.sessionFile,
-        size: st?.size || 0,
-        mtime: st?.mtimeMs || 0,
+        ...listItem(a.sessionFile, scanSession(a.sessionFile)),
         attached: true,
         streaming: Boolean(a.streaming),
-        ...peekSession(a.sessionFile),
       });
     }
     return {
@@ -667,6 +692,8 @@ export async function serve({
         if (req.method === 'DELETE' && parts[2]) {
           const id = decodeURIComponent(parts[2]);
           await hub.stopWs(id);
+          // workspace 没了，它名下那些会话的缓存也就没人要了。
+          forgetDir(sessionDir(wsDir(id)));
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
         }
@@ -791,6 +818,8 @@ export async function serve({
           const busy = hub.listByWs(id).some((a) => sameFile(a.sessionFile));
           if (busy) return json(409, { error: '这条会话正连着 agent，先断开再改名' });
           const name = appendSessionName(real, body.name);
+          // 刚追加了一条 session_info：让这条缓存失效，下一次列会话就会读到新名字。
+          forgetSession(real);
           return json(200, { ok: true, name });
         }
         if (req.method === 'DELETE' && action === 'session') {
@@ -801,6 +830,7 @@ export async function serve({
           const agent = hub.listByWs(id).find((a) => a.sessionFile && fold(a.sessionFile) === fold(real));
           if (agent) await hub.stop(agent.key);
           fs.unlinkSync(real);
+          forgetSession(real);
           // 附件是按会话存的，会话删了它们也就没人引用了
           const key = path.basename(real, '.jsonl');
           if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(key)) {

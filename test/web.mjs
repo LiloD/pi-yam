@@ -466,6 +466,92 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   await post('/api/ws/w1/stop', { key: started.key });
 });
 
+test('web：会话按「最后一次用户提问的时间」排序，改名和 agent 输出都不动顺序', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) =>
+    fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const sdir = path.join(sessionsRoot, encodeCwd(wsDir));
+  fs.mkdirSync(sdir, { recursive: true });
+
+  const T0 = Date.parse('2026-01-01T10:00:00.000Z');
+  const mk = (name, id, headerAt, promptAt) => {
+    const file = path.join(sdir, name);
+    const lines = [{ type: 'session', version: 3, id, timestamp: new Date(headerAt).toISOString(), cwd: wsDir }];
+    if (promptAt) {
+      lines.push({
+        type: 'message',
+        id: `${id}-u`,
+        timestamp: new Date(promptAt).toISOString(),
+        message: { role: 'user', content: [{ type: 'text', text: id }], timestamp: promptAt },
+      });
+    }
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+    return file;
+  };
+  const A_NAME = '2026-01-01T00-00-00-000Z_a.jsonl';
+  const B_NAME = '2026-01-01T00-00-10-000Z_b.jsonl';
+  const C_NAME = '2026-01-01T00-00-30-000Z_c.jsonl';
+  const a = mk(A_NAME, 'sa', T0, T0 + 5000);
+  const b = mk(B_NAME, 'sb', T0 + 10_000, T0 + 20_000);
+  // c 从来没被提问过（刚建的空会话）：退到创建时间，所以它排最前。
+  const c = mk(C_NAME, 'sc', T0 + 30_000, null);
+
+  const list = async () => (await (await get('/api/state')).json()).workspaces[0].sessions.items;
+  const order = async () => (await list()).map((s) => path.basename(s.file));
+  assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], '按提问时间排；没提问过的退到创建时间');
+
+  // agent 干活（assistant 消息 + 更晚的写入）不该把它顶上去
+  fs.appendFileSync(
+    a,
+    JSON.stringify({
+      type: 'message',
+      id: 'sa-a',
+      timestamp: new Date(T0 + 40_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: T0 + 40_000 },
+    }) + '\n',
+    'utf8',
+  );
+  assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], 'assistant 消息不该改变顺序');
+
+  // 改名（往末尾追加 session_info）也不该改变顺序，但名字要立刻生效
+  await post('/api/ws/w1/rename', { session: b, name: '改个名字' });
+  assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], '改名不该改变顺序');
+  assert.equal((await list()).find((s) => s.file === b)?.name, '改个名字', '改完名应该马上能看到');
+
+  // 只有用户再问一句才会动
+  fs.appendFileSync(
+    a,
+    JSON.stringify({
+      type: 'message',
+      id: 'sa-u2',
+      timestamp: new Date(T0 + 50_000).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '再问一句' }], timestamp: T0 + 50_000 },
+    }) + '\n',
+    'utf8',
+  );
+  assert.deepEqual(await order(), [A_NAME, C_NAME, B_NAME], '用户再提问，这条就升到最前');
+});
+
 test('web：附件原样落盘、能预览能删，且只碰 attachments 目录', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({
