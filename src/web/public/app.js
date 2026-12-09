@@ -932,9 +932,9 @@ async function startRename(wsId, file) {
   const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
   const { ok, value } = await openModal({
     title: '重命名会话',
-    // 预填侧栏上此刻显示的那个名字（没改过名的会话，显示的是它的第一句话）
-    value: s?.name || s?.preview || '',
-    placeholder: '给这条会话起个名字',
+    // 只有改过名的才预填；从没起过名的不抢着把第一句话写成名字，放在 placeholder 里当提示
+    value: s?.name || '',
+    placeholder: s?.preview || '给这条会话起个名字',
     okText: '重命名',
   });
   if (ok) await saveSessionName(wsId, file, value);
