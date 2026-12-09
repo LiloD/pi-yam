@@ -833,3 +833,53 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   assert.equal((await fetch(url(path.join(dir, 'nope.png')), { headers: H })).status, 404);
   assert.equal((await fetch(url('\\\\\\\\server\\share\\a.png'), { headers: H })).status, 400);
 });
+
+test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) =>
+    fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const now = Date.now();
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: new Date(now).toISOString(), cwd: wsDir },
+    {
+      type: 'message',
+      timestamp: new Date(now).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '你好' }], timestamp: now },
+    },
+  ]);
+
+  const started = await (await post('/api/ws/w1/start', { session: file })).json();
+  assert.ok(started.key, 'agent 应该起来了');
+
+  const res = await post('/api/ws/w1/rename', { session: file, name: '跑着也能改' });
+  assert.equal(res.status, 200, '连着 agent 不该再被拦下');
+  assert.equal((await res.json()).name, '跑着也能改');
+
+  // 走的是 pi 的 set_session_name：文件里只该有一条 session_info，不是 yam 又追加一条
+  const written = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('"session_info"'));
+  assert.equal(written.length, 1, '名字应该由 pi 写进文件');
+  const list = (await (await get('/api/ws/w1')).json()).sessionsList;
+  assert.equal(list.find((s) => s.file === file)?.name, '跑着也能改', '改完应该马上生效');
+
+  await post('/api/ws/w1/stop', { key: started.key });
+});
