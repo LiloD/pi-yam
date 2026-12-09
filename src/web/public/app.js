@@ -709,7 +709,7 @@ function wireWsDrag() {
     const from = blocks.indexOf(block);
     if (from < 0 || blocks.length < 2) return;
     const scroll0 = list.scrollTop;
-    // 量一次几何，换算成“内容坐标”（加 scroll0）：之后容器怎么滚都不跟着漂
+    // 几何换算成“内容坐标”（加 scroll0）：之后容器怎么滚都不跟着漂
     drag = {
       block,
       blocks,
@@ -718,15 +718,22 @@ function wireWsDrag() {
       pointerId: e.pointerId,
       startY: e.clientY,
       y: e.clientY,
-      centers: blocks.map((b) => {
-        const r = b.getBoundingClientRect();
-        return r.top + r.height / 2 + scroll0;
-      }),
-      height: block.getBoundingClientRect().height,
+      scroll0,
+      centers: [],
+      height: 0,
       started: false,
       raf: 0,
     };
+    measure(drag);
   });
+
+  // 几何只在两处量：按下时（决定要不要开拖）和真拖起来的那一下（会话收起来了，块矮了）。
+  // 之后全程不读布局，只写 transform。
+  function measure(d) {
+    const rects = d.blocks.map((b) => b.getBoundingClientRect());
+    d.centers = rects.map((r) => r.top + r.height / 2 + d.scroll0);
+    d.height = rects[d.from].height;
+  }
 
   // 拖动中：被拖的那块跟手，其余的按需要上下让一格。只写 transform，不碰布局、不碰 DOM 结构。
   function paint() {
@@ -766,8 +773,11 @@ function wireWsDrag() {
         if (Math.abs(drag.y - drag.startY) < DRAG_SLOP) return;
         drag.started = true;
         S.wsDragging = true;
+        // 一拎起来就把自己收起（见 CSS：.ws-block.dragging 里不显会话行）。
+        // 拖着一整屏会话去换位置看不清落点，矮成一个标题行就清楚了；松手时照旧展开。
         drag.block.classList.add('dragging');
         document.body.classList.add('ws-dragging');
+        measure(drag); // 块矮了，落点和让位的距离都得按新的重算
         drag.raf = requestAnimationFrame(autoScroll);
       }
       e.preventDefault();

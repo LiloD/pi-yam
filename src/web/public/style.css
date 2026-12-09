@@ -232,6 +232,11 @@ body.dragging {
   position: relative;
   z-index: 2;
 }
+/* 拎起来的那一刻先把自己收起来：块矮成一个标题行，落点才看得清。
+   只改显示，不动 S.expanded，所以松手后（重建时）照旧展开。 */
+.ws-block.dragging .sess {
+  display: none;
+}
 .ws-block.dragging .item {
   background: var(--bg-3);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45), inset 2px 0 0 var(--accent);
