@@ -345,7 +345,7 @@ test('会话目录名与 pi 的编码逐字一致', () => {
   assert.ok(!encodeSessionDir('/Users/x/y').startsWith('---'));
 });
 
-test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit 之后能继续', async (t) => {
+test('web：改 role 的资源之后，workspace 重渲染成功，历史还在', async (t) => {
   const { base: dir, home, repo } = makeHome();
   const extra = path.join(dir, 'docs');
   fs.mkdirSync(extra, { recursive: true });
@@ -373,45 +373,31 @@ test('web：改了 role 的资源之后，start 拒绝并给错误码；reinit �
   const made = await (await call('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = made.workspace;
 
-  // 先有一条带内容的会话：改了 role 之后，前端靠它把历史留在屏幕上
+  // 先有一条带内容的会话：改 role 不该把它弄丢
   const sessionFile = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
     { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '改一下 role' }] } },
     { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '改完跑 init' }] } },
   ]);
 
-  // 迁移之前 agent 还挂着（现实里就是这种情形）：reinit 得先把它停掉再重建
+  // agent 挂着的时候改 role 也得成功：只是重渲染 AGENTS.md 和 meta，不碰进程
   assert.equal((await call('/api/ws/w1/start', {})).status, 200);
   assert.equal(srv.hub.wsAgents('w1').length, 1);
 
-  // 改 role：多一个资源，workspace 里的 meta 和 AGENTS.md 就过期了
   const yaml = `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n  - id: docs\n    root: ${extra.replace(/\\/g, '/')}\n    when: 查文档\n`;
   const saved = await (
     await fetch(`${base}/api/roles/dev`, { method: 'PUT', headers: H, body: JSON.stringify({ yaml }) })
   ).json();
-  assert.equal(saved.affected[0].ok, false);
+  assert.equal(saved.affected[0].ok, true, '重渲染应该成功');
 
-  // 打开 workspace 就该看到“要重建”，不用等某个动作失败
-  const staleDetail = await (await get('/api/ws/w1')).json();
-  assert.equal(staleDetail.stale?.code, 'resources-changed');
-  assert.match(staleDetail.stale.error, /yam init dev w1/);
+  // 改的是配置，不是会话：已经连上的 agent 不该被停掉
+  assert.equal(srv.hub.wsAgents('w1').length, 1);
 
-  // 迁移期间历史仍然读得出来：agent 最后给的操作提示不该从屏幕上消失
+  // 历史仍然读得出来
   const hist = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.equal(hist.messages.at(-1).content[0].text, '改完跑 init');
 
-  const denied = await call('/api/ws/w1/start', { fresh: true });
-  assert.equal(denied.status, 500);
-  assert.equal((await denied.json()).code, 'resources-changed');
-
-  const reinit = await call('/api/ws/w1/reinit');
-  assert.equal(reinit.status, 200);
-  assert.deepEqual((await reinit.json()).rows.map((r) => r.id).sort(), ['docs', 'repo']);
-  assert.equal(srv.hub.wsAgents('w1').length, 0, 'reinit 要先把握着旧目录的 agent 停掉');
-
-  // 重建完就没事了：detail 不再报 stale
-  assert.equal((await (await get('/api/ws/w1')).json()).stale, null);
-
+  // 重渲染之后还能接着起新会话
   assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
 });
 
