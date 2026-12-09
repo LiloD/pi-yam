@@ -22,7 +22,7 @@ function applyDelta(agent, e) {
 }
 
 export class AgentHub {
-  constructor({ pi, onEvent, idleMs = 30 * 60_000 }) {
+  constructor({ pi, onEvent, idleMs = 60 * 60_000 }) {
     this.pi = pi;
     this.onEvent = onEvent;
     this.idleMs = idleMs;

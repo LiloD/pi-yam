@@ -39,7 +39,7 @@ export async function serve({
   port = 7777,
   open = true,
   pi,
-  idleMs = 30 * 60_000,
+  idleMs = 60 * 60_000,
   sessionRoot,
   handleSignals = true,
   quiet = false,

@@ -10,7 +10,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
   yam rm <id>                           删 workspace（worktree 有改动会拒绝）
-  yam web [--port 7777] [--idle 30] [--no-open]
+  yam web [--port 7777] [--idle 60] [--no-open]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
 
 up 的选项:
@@ -93,7 +93,7 @@ async function main(argv) {
         await serve({
           home,
           port: values.port ? Number(values.port) : 7777,
-          idleMs: values.idle === undefined ? 30 * 60_000 : Number(values.idle) * 60_000,
+          idleMs: values.idle === undefined ? 60 * 60_000 : Number(values.idle) * 60_000,
           open: !values['no-open'],
           pi: values.pi,
         });

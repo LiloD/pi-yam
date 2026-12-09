@@ -81,7 +81,7 @@ yam init <role> [<id>] [--force]       建 workspace：目录 + worktree + AGENT
 yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace
-yam web [--port 7777] [--idle 30]      控制台：看/改 role、看 workspace、连 agent
+yam web [--port 7777] [--idle 60]      控制台：看/改 role、看 workspace、连 agent
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
@@ -179,7 +179,7 @@ yam up issue-42
 ```bash
 yam web              # 起在 127.0.0.1:7777，自动开浏览器
 yam web --port 7780  # 端口被占用时换一个
-yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
+yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 ```
 
 只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。浏览器没自动打开就把终端里那行 URL 复制过去。
@@ -197,7 +197,7 @@ yam web --idle 0     # 关掉空闲回收（默认 30 分钟）
 - **附件**：在输入框里 `⌘/Ctrl+V` 粘文件或图片（截图也行），或者直接拖进来。文件先原样存到 `~/.yam/attachments/<workspace>/<会话>/`，输入框上方的条按粘贴顺序列出缩略图/文件名，块插在光标处，前后都能接着打字。发送时块变成那个**文件的路径**——和 pi 终端里的做法一样，agent 用 `read` 读，图片也认；会话文件不会因为截图变大。还没发出去就把块删掉，服务端那份也一起删；发出去的附件会留着（删掉那条会话时一起删），网页里点一下就能预览。单个文件上限 25MB
 - **会话里的图**：模型回复里写的 `![](路径)` 会真的显示出来——本机绝对路径、或者相对 workspace 根的路径都行，走 `/api/file` 读字节，**不要求图在附件目录里**。文件改过之后 URL 跟着变（带 mtime+大小），不会一直给你旧图；认不出来的地址（`file://`、UNC 共享、陌生 scheme）退化成一行 `[图片：alt]`，时间线里不留空框。单个文件上限 64MB。这条是「给自己看」的通道，安全边界就是本机：`yam web` 只绑 `127.0.0.1`、要 token，响应带 `sandbox` CSP，html/svg 之类当不了页面
 - **草稿**：还没发出去的文字、引用和附件按会话存一份（localStorage），切去别的会话、刷新页面、关掉标签页再回来都还在；附件只记路径，文件本来就在 `~/.yam/attachments` 下，所以缩略图也回得来。在会话清单里打的字算这个 workspace 的「新会话草稿」，同样留着。发送成功、删掉那条会话或整个 workspace 时才清掉，30 天没人回来取就自己过期。太长的草稿（单份 > 1MB）不写盘，页面会告诉你就这一次
-- **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 30 分钟自动回收
+- **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 60 分钟自动回收
 - **文件**：右侧抽屉看渲染后的 AGENTS.md，以及只读文件浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——macOS 上是 `open`，Windows 上是 `explorer`
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
