@@ -29,6 +29,7 @@ import {
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
+import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 
 const app = document.getElementById('app');
 
@@ -2621,8 +2622,44 @@ async function refreshStats() {
 
 // ---------- agent 事件 ----------
 
+// 会话名从侧栏那份列表里拿：通知标题就是列表里显示的那个名字。
+function sessionItemOf(wsId, file) {
+  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  return (w?.sessions?.items || []).find((s) => sameLoose(s.file, file)) || null;
+}
+
+// 这一轮最后一条回复的正文。只有当前会话拿得到——别的会话的正文不在内存里，
+// 为了给通知凑一行预览再去拉一次 transcript 不值得。
+function lastReplyText() {
+  for (let i = S.messages.length - 1; i >= 0; i--) {
+    const m = S.messages[i];
+    if (m?.role === 'assistant') return textOf(m.content);
+  }
+  return '';
+}
+
+// agent 跑完一轮：人不在看着这一页就弹一条系统通知。
+//
+// 判据只有页面 hidden（见 notify.mjs）：可见时消息就在眼前，再响一声是噪音。
+// 不只提醒眼下选中的那条——页面已经看不见了，"选中哪条"没有意义，
+// 任何一条会话跑完都是用户会想知道的事。
+function notifySettled(ev) {
+  const permission = typeof Notification === 'undefined' ? null : Notification.permission;
+  const hidden = document.visibilityState === 'hidden';
+  if (!shouldNotify({ supported: typeof Notification !== 'undefined', permission, hidden })) return;
+  const item = sessionItemOf(ev.ws, ev.sessionFile);
+  const here = ev.ws === S.view.id && sameLoose(ev.sessionFile, S.view.session);
+  const title = titleOf(item?.name || item?.preview, ev.ws);
+  const body = previewOf(here ? lastReplyText() : '');
+  // tag 一样就替换上一条：同一条会话连着跑几轮，通知中心不该堆一摞
+  const tag = ev.sessionFile || ev.key;
+  showNotification({ title, body, tag, onClick: () => openSession(ev.ws, ev.sessionFile) });
+}
+
 function onEvent(ev) {
   const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  // 通知要在"是不是当前 workspace"这道分流之前发：hidden 的时候谁跑完都得提醒。
+  if (ev.type === 'agent_settled') notifySettled(ev);
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
     if (statusEvent) refreshSidebarOnly();
     return;
@@ -2780,6 +2817,9 @@ async function send() {
   const atts = S.atts;
   const message = composeMessage(draft, S.quotes, atts);
   if (!message) return;
+  // 借这一下（用户手势）问一次通知权限：跑完要提醒我，得先被允许。
+  // 这里必须是同步调用，等过一次 await 之后浏览器就不认这个手势了。
+  askPermission();
   // 发了消息就回到最新：不管用户此刻在时间线的哪个位置。
   // 先贴一次底（立刻有反应，新消息就长在底部），没发成功也不会把人留在半路。
   S.follow = true;
