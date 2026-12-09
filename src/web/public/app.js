@@ -132,8 +132,6 @@ const S = {
   uploading: 0, // 还有几个附件在传：传完之前别让消息发出去
   editorRange: null, // 编辑器里最后的光标位置（去对话里选完字再回来，光标不能丢）
   stats: null, // pi 的 get_session_stats（token 总量、上下文占用）
-  editing: null, // 正在改名的会话文件
-  editDraft: '',
   // 用户手动展开过的折叠组（key 见 restoreOpen）。换会话时清空。
   openDetails: new Set(),
   agentKey: null,
@@ -522,8 +520,6 @@ function setSideHtml(key, id, html) {
 }
 
 function renderSidebar() {
-  // 改名时的输入框是用户正在敲的东西，别被 15 秒一次的刷新或 agent 事件冲掉。
-  if (S.editing && document.querySelector('.sess input.rename')) return;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
 
@@ -566,13 +562,6 @@ function renderSidebar() {
               ? items
                   .map(
                     (s) => {
-                      if (S.editing === s.file) {
-                        return `<div class="sess editing">
-                          <span class="dot"></span>
-                          <input class="rename" data-ws="${esc(w.id)}" data-file="${esc(s.file)}"
-                            value="${esc(S.editDraft)}" placeholder="${esc(s.name || s.preview || '给这条会话起个名字')}" />
-                        </div>`;
-                      }
                       // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
                       const busy = s.streaming || (current && current === s.file && S.streaming);
                       const state = busy ? 'running' : s.attached ? 'on' : '';
@@ -665,29 +654,6 @@ function renderSidebar() {
     el.ondblclick = (e) => {
       e.stopPropagation();
       startRename(el.dataset.sessWs, el.dataset.sessFile);
-    };
-  }
-  const input = document.querySelector('.sess input.rename');
-  if (input) {
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    input.oninput = () => {
-      S.editDraft = input.value;
-    };
-    // 点输入框本身不该顺带把这条会话重新打开一次
-    input.onclick = (e) => e.stopPropagation();
-    input.onmousedown = (e) => e.stopPropagation();
-    input.onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        saveSessionName(input.dataset.ws, input.dataset.file, input.value);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        cancelRename();
-      }
-    };
-    input.onblur = () => {
-      if (S.editing) cancelRename();
     };
   }
   for (const el of document.querySelectorAll('[data-del-sess-file]')) {
@@ -896,26 +862,62 @@ function newSession() {
   document.getElementById('input')?.focus();
 }
 
-// 双击会话名 → 就地编辑。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
-function startRename(wsId, file) {
-  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
-  S.editing = file;
-  S.editDraft = s?.name || '';
-  renderSidebar();
+// 双击会话名 → 弹窗改名。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
+// 用弹窗而不是就地改：侧栏每 15 秒会拿着新数据重绘一次，就近编辑得专门避开它。
+let renameDialog = null; // { el, ws, file }
+
+function closeRenameDialog() {
+  if (!renameDialog) return;
+  renameDialog.el.remove();
+  renameDialog = null;
 }
 
-function cancelRename() {
-  if (!S.editing) return;
-  S.editing = null;
-  S.editDraft = '';
-  renderSidebar();
+function startRename(wsId, file) {
+  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
+  closeRenameDialog();
+  const el = document.createElement('div');
+  el.className = 'modal';
+  el.innerHTML = `
+    <form class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title">重命名会话</span>
+        <button type="button" class="modal-x" title="关闭">×</button>
+      </div>
+      <input class="modal-input" value="${esc(s?.name || '')}"
+        placeholder="${esc(s?.preview || '给这条会话起个名字')}" autocomplete="off" spellcheck="false" />
+      <div class="modal-actions">
+        <button type="button" class="cancel">取消</button>
+        <button type="submit" class="primary">重命名</button>
+      </div>
+    </form>`;
+  document.body.appendChild(el);
+  renameDialog = { el, ws: wsId, file };
+
+  const input = el.querySelector('.modal-input');
+  input.focus();
+  input.select(); // 名字通常整段换掉，别让人先删一遍
+  el.querySelector('.modal-x').onclick = closeRenameDialog;
+  el.querySelector('.cancel').onclick = closeRenameDialog;
+  // 点卡片外面才关；按在卡片里、松到外面不算
+  el.onmousedown = (e) => {
+    if (e.target === el) closeRenameDialog();
+  };
+  el.onkeydown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeRenameDialog();
+    }
+  };
+  el.querySelector('form').onsubmit = (e) => {
+    e.preventDefault();
+    const name = input.value;
+    const { ws, file: target } = renameDialog;
+    closeRenameDialog();
+    saveSessionName(ws, target, name);
+  };
 }
 
 async function saveSessionName(wsId, file, name) {
-  if (!S.editing) return;
-  S.editing = null;
-  S.editDraft = '';
-  renderSidebar();
   try {
     await api(`/api/ws/${encodeURIComponent(wsId)}/rename`, {
       method: 'POST',
