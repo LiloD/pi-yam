@@ -369,7 +369,8 @@ function tickLive() {
   const start = Number(el.dataset.start || 0);
   if (!start) return;
   const total = document.getElementById('live-total');
-  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.round((Date.now() - start) / 1000)))}`;
+  // 和 render.js 的 summaryHtml 保持一致：向上取整，否则会和首屏渲染的秒数来回跳。
+  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
 }
 
 function build() {
