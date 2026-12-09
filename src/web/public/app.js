@@ -863,58 +863,81 @@ function newSession() {
 }
 
 // 双击会话名 → 弹窗改名。名字存进 pi 自己的 session_info 条目，不是在 yam 里另存一份。
-// 用弹窗而不是就地改：侧栏每 15 秒会拿着新数据重绘一次，就近编辑得专门避开它。
-let renameDialog = null; // { el, ws, file }
+//
+// 弹窗浮在 body 上而不是侧栏里：侧栏每 15 秒会拿着新数据重绘一次，就地编辑得专门
+// 避开它，而弹窗根本不在那棵子树里。
+function openModal({ title, body = '', value = null, placeholder = '', okText = '确定', cancelText = '取消' }) {
+  return new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.innerHTML = `
+      <form class="modal-card">
+        ${title ? `<div class="modal-head">
+          <span class="modal-title">${esc(title)}</span>
+          <button type="button" class="modal-x" title="关闭">×</button>
+        </div>` : ''}
+        ${body ? `<div class="modal-body">${esc(body).replace(/\n/g, '<br>')}</div>` : ''}
+        ${
+          value === null
+            ? ''
+            : `<input class="modal-input" value="${esc(value)}" placeholder="${esc(placeholder)}"
+                autocomplete="off" spellcheck="false" />`
+        }
+        <div class="modal-actions">
+          ${cancelText === null ? '' : `<button type="button" class="cancel">${esc(cancelText)}</button>`}
+          <button type="submit" class="primary">${esc(okText)}</button>
+        </div>
+      </form>`;
+    document.body.appendChild(el);
 
-function closeRenameDialog() {
-  if (!renameDialog) return;
-  renameDialog.el.remove();
-  renameDialog = null;
+    const input = el.querySelector('.modal-input');
+    // 关掉的时候把输入框里的字也带出去，调用方不用再回 DOM 里捞
+    const done = (ok) => {
+      const got = input ? input.value : null;
+      el.remove();
+      resolve({ ok, value: got });
+    };
+    el.querySelector('.modal-x')?.addEventListener('click', () => done(false));
+    el.querySelector('.cancel')?.addEventListener('click', () => done(false));
+    // 点卡片外面才关；按在卡片里、松到外面不算
+    el.onmousedown = (e) => {
+      if (e.target === el) done(false);
+    };
+    el.onkeydown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        done(false);
+      }
+    };
+    el.querySelector('form').onsubmit = (e) => {
+      e.preventDefault();
+      done(true);
+    };
+    if (input) {
+      input.focus();
+      input.select(); // 名字通常整段换掉，别让人先删一遍
+    } else {
+      el.querySelector('button.primary').focus();
+    }
+  });
 }
 
-function startRename(wsId, file) {
-  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
-  closeRenameDialog();
-  const el = document.createElement('div');
-  el.className = 'modal';
-  el.innerHTML = `
-    <form class="modal-card">
-      <div class="modal-head">
-        <span class="modal-title">重命名会话</span>
-        <button type="button" class="modal-x" title="关闭">×</button>
-      </div>
-      <input class="modal-input" value="${esc(s?.name || '')}"
-        placeholder="${esc(s?.preview || '给这条会话起个名字')}" autocomplete="off" spellcheck="false" />
-      <div class="modal-actions">
-        <button type="button" class="cancel">取消</button>
-        <button type="submit" class="primary">重命名</button>
-      </div>
-    </form>`;
-  document.body.appendChild(el);
-  renameDialog = { el, ws: wsId, file };
+// confirm / alert 的替身，样式和改名弹窗一致。
+const confirmModal = async (title, body = '', okText = '确定') => (await openModal({ title, body, okText })).ok;
+const alertModal = async (body, title = '出错了') => {
+  await openModal({ title, body, okText: '确定', cancelText: null });
+};
 
-  const input = el.querySelector('.modal-input');
-  input.focus();
-  input.select(); // 名字通常整段换掉，别让人先删一遍
-  el.querySelector('.modal-x').onclick = closeRenameDialog;
-  el.querySelector('.cancel').onclick = closeRenameDialog;
-  // 点卡片外面才关；按在卡片里、松到外面不算
-  el.onmousedown = (e) => {
-    if (e.target === el) closeRenameDialog();
-  };
-  el.onkeydown = (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeRenameDialog();
-    }
-  };
-  el.querySelector('form').onsubmit = (e) => {
-    e.preventDefault();
-    const name = input.value;
-    const { ws, file: target } = renameDialog;
-    closeRenameDialog();
-    saveSessionName(ws, target, name);
-  };
+async function startRename(wsId, file) {
+  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
+  const { ok, value } = await openModal({
+    title: '重命名会话',
+    // 预填侧栏上此刻显示的那个名字（没改过名的会话，显示的是它的第一句话）
+    value: s?.name || s?.preview || '',
+    placeholder: '给这条会话起个名字',
+    okText: '重命名',
+  });
+  if (ok) await saveSessionName(wsId, file, value);
 }
 
 async function saveSessionName(wsId, file, name) {
@@ -924,7 +947,7 @@ async function saveSessionName(wsId, file, name) {
       body: JSON.stringify({ session: file, name }),
     });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '改名失败');
     return;
   }
   await refreshSidebarOnly();
@@ -936,11 +959,11 @@ async function saveSessionName(wsId, file, name) {
 }
 
 async function deleteSession(wsId, file) {
-  if (!confirm('删除这条会话？\n文件会从 pi 的会话目录里删掉，不能恢复。')) return;
+  if (!(await confirmModal('删除这条会话？', '文件会从 pi 的会话目录里删掉，不能恢复。', '删除'))) return;
   try {
     await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '删除失败');
     return;
   }
 
@@ -966,11 +989,18 @@ async function deleteSession(wsId, file) {
 
 async function deleteWorkspace() {
   const id = S.view.id;
-  if (!confirm(`删除 workspace "${id}"？\n\n整个目录会删掉，里面没提交的改动也跟着没。\npi 的会话不会被删。`)) return;
+  if (
+    !(await confirmModal(
+      '删除 workspace？',
+      `"${id}" 整个目录会删掉，里面没提交的改动也跟着没。\npi 的会话不会被删。`,
+      '删除',
+    ))
+  )
+    return;
   try {
     await api(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch (err) {
-    alert(err.message);
+    await alertModal(err.message, '删除失败');
     return;
   }
   S.view = { kind: 'empty' };

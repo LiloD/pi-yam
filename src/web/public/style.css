@@ -1925,6 +1925,12 @@ body,
 .modal-x:hover {
   color: var(--text);
 }
+.modal-body {
+  margin-bottom: 14px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--dim);
+}
 .modal-input {
   width: 100%;
   padding: 10px 12px;
