@@ -430,7 +430,10 @@ function init() {
   // 关页面 / 切到后台时立刻落盘：输入是防抖的，最后一句话不能丢
   window.addEventListener('pagehide', saveDraftNow);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') saveDraftNow();
+    if (document.visibilityState === 'hidden') return saveDraftNow();
+    // 回到前台：这段时间连接可能已经僵死了，先确认它还在不在。
+    // 断得够久（休息、合盖）才顺手重铺一次，短时间切来切去换个连接就够了。
+    if (ensureLive() >= RESYNC_MS) resyncFromServer();
   });
   connect();
   refresh();
@@ -471,9 +474,19 @@ function build() {
     </div>`;
 }
 
+// 这条长连接会变成"僵尸"：TCP 还挂着、readyState 还是 OPEN，事件却不再派发。
+// 机器休眠过、或者窗口长时间在后台之后最容易这样（Zen/Firefox 上尤其），而它自己不会重连 ——
+// 页面就一直听不见：agent 明明在跑，时间流一动不动，切一下会话（走普通请求）才看得见。
+// 服务端每 20 秒发的心跳是 SSE 注释行，客户端看不到，所以只能自己按"多久没收到东西"判断。
+let lastEventAt = Date.now();
+const STALE_MS = 60_000;
+// 断得够久才值得重铺：只是切走一分钟回来，换个连接就够，别每次都把历史重拉一遍。
+const RESYNC_MS = 5 * 60_000;
+
 function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
   es.onmessage = (ev) => {
+    lastEventAt = Date.now();
     let data;
     try {
       data = JSON.parse(ev.data);
@@ -486,7 +499,47 @@ function connect() {
     // EventSource 自己会重连；这里只提示一下
     S.streaming = false;
   };
+  es.onopen = () => {
+    lastEventAt = Date.now();
+  };
   S.es = es;
+}
+
+// 觉得连接可能死了就换一条。返回"多久没收到东西"（0 = 没换）。
+function ensureLive() {
+  const gap = Date.now() - lastEventAt;
+  if (gap < STALE_MS) return 0;
+  try {
+    S.es?.close();
+  } catch {}
+  connect();
+  return gap;
+}
+
+// 换连接之前丢的事件不会补发，所以按服务端的现状重铺一遍：
+// 连着 agent 就用快照（历史 + 正在写的那条），没连就读文件。别在这里顺手起 agent。
+// 同时只跑一次：两次对齐并行的话，后到的旧快照会把新内容盖掉。
+let resyncing = null;
+function resyncFromServer() {
+  if (!resyncing) resyncing = doResync().finally(() => (resyncing = null));
+  return resyncing;
+}
+
+async function doResync() {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  try {
+    S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
+    const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, S.view.session));
+    if (attached) await attachSnapshot(S.view.session);
+    else {
+      S.agentKey = null;
+      S.streaming = false;
+      await loadTranscript(S.view.session);
+    }
+    paintTimeline();
+    paintHead();
+    paintStatus();
+  } catch {}
 }
 
 // 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
@@ -2876,12 +2929,18 @@ function onEvent(ev) {
   }
 
   // 事件按 agent key 归属：一个 workspace 下可能同时有好几个会话在跑。
-  if (S.agentKey) {
-    if (ev.key && ev.key !== S.agentKey) {
+  // 但 key 是“这一次运行的实例号”——服务端重新起一个就换一个，页面手里那个随时会过期
+  // （休眠断线、agent 被回收时那条通知也跟着丢了）。会话文件才是稳定的身份，事件里本来就带着它：
+  // 同一个会话换了实例就认领新 key 接着处理，别把这一轮整个扔掉。
+  // 终止事件例外：迟到的 exit 说的是已经死掉的那个实例，认领它等于把 key 改回去。
+  if (S.agentKey && ev.key && ev.key !== S.agentKey) {
+    const mine = ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session);
+    if (!mine || terminal) {
       if (statusEvent) refreshSidebarOnly();
       return;
     }
-  } else if (!S.pendingConnect) {
+    S.agentKey = ev.key;
+  } else if (!S.agentKey && !S.pendingConnect) {
     // 当前会话没连 agent，别把别的会话的消息混进来
     if (statusEvent) refreshSidebarOnly();
     return;
@@ -3022,6 +3081,9 @@ function applyDelta(e) {
 // ---------- 动作 ----------
 
 async function send() {
+  // 发之前先把链路确认一遍：连接要是僵尸，这一轮的消息就全收不到了。
+  // 只换连接、不重拉历史——页面上的东西本来就在，白白拉一遍全量太贵。
+  ensureLive();
   if (S.uploading) {
     S.banner = '附件还在传，传完再发';
     paintHead();
