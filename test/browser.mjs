@@ -122,13 +122,20 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     assert.ok(codes.includes('npm i --registry=https://a.com'));
     assert.equal(await page.evaluate(`document.querySelectorAll('.md pre a').length`), 0, '代码块里不许插链接');
 
-    // 3. 复制按钮：平时隐身，鼠标进去才露出来
+    // 3. 复制按钮：有鼠标时平时隐身、进去才露；没有 hover 设备（无头 Linux、触屏）时本来就常显。
+    //    CDP 改不了 hover 媒体特性（Emulation.setEmulatedMedia 只认 prefers-* 那几个），
+    //    所以这里按环境实际读到的能力分叉，而不是硬假定测试机器有鼠标。
     assert.equal(await page.evaluate(`document.querySelectorAll('.copy-code').length`), 1, '只有围栏代码块挂按钮');
-    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '0');
+    const canHover = await page.evaluate(`matchMedia('(hover: hover)').matches`);
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`),
+      canHover ? '0' : '0.55',
+      canHover ? '有鼠标时平时要隐身' : '没有 hover 设备时应该常显（触屏那一路）',
+    );
     const wrap = await page.evaluate(`(() => { const r = document.querySelector('.code-wrap').getBoundingClientRect(); return { x: r.x + 30, y: r.y + 12 }; })()`);
     await page.move(wrap.x, wrap.y);
     await new Promise((r) => setTimeout(r, 200));
-    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '1', 'hover 要露出按钮');
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '1', '鼠标进去要露出按钮');
 
     // 4. 点一下：写进剪贴板的必须是代码原文（无头环境拿不到权限，把 writeText 换成本地收集）
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
