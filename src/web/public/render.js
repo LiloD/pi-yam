@@ -61,6 +61,25 @@ function userHtml(msg, md) {
 
 const ABORT_NOTICE = '<div class="notice abort">本轮已被主动终止</div>';
 
+// token 数只用来做提示，不用精确：1234 -> 1.2k
+export function fmtTokens(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '';
+  if (v < 1000) return String(Math.round(v));
+  return `${(v / 1000).toFixed(1)}k`;
+}
+
+// 上下文压缩在时间流里留的一刀。它不是一个"消息"，但用户必须看得见——
+// 否则只会觉得"老消息莫名其妙少了一截"。摘要默认收起（通常很长）。
+function compactSepHtml(m, si) {
+  const before = fmtTokens(m.tokensBefore);
+  const head = before ? `上下文已压缩 · 此前 ${before} tokens` : '上下文已压缩';
+  const body = String(m.summary || '').trim();
+  return `<div class="compact-sep"><details data-k="cmp:${si}"><summary>${esc(head)}${
+    body ? '<span class="tip">看摘要</span>' : ''
+  }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
+}
+
 export function buildTurns(messages, live, running, md) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
@@ -71,10 +90,19 @@ export function buildTurns(messages, live, running, md) {
   let userAt = 0;
   let turn = null;
   let seq = 0;
+  let sep = 0;
   for (const m of all) {
     // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
     // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
     if (!m || m.role === 'system' || m.role === 'custom') continue;
+    // 压缩标记单独成段：混进 turn.msgs 会被当成工具结果渲染（一行空的"tool"），
+    // 还会污染 TURN_CACHE 的 key 和这轮的"用时"。
+    if (m.role === 'compactionSummary') {
+      userAt = m.timestamp || Date.now();
+      turn = null;
+      segs.push({ kind: 'compact', msg: m, si: sep++ });
+      continue;
+    }
     if (m.role === 'user') {
       userAt = m.timestamp || Date.now();
       turn = null;
@@ -95,11 +123,12 @@ export function buildTurns(messages, live, running, md) {
     break;
   }
 
-  return segs.map((s) =>
-    s.kind === 'user'
-      ? { html: `<div class="msg user">${userHtml(s.msg, md)}</div>` }
-      : turnHtml(s, ctx, live, md),
-  );
+  return segs.map((s) => {
+    if (s.kind === 'user') return { html: `<div class="msg user">${userHtml(s.msg, md)}</div>` };
+    // 不给 children：它不是"一轮"，没有就地更新的需求，整块替换一次就够。
+    if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si) };
+    return turnHtml(s, ctx, live, md);
+  });
 }
 
 // 一轮的 HTML。跑着的那一轮每次都变（有"用时 X 秒"和正在长的正文），不缓存；

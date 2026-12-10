@@ -615,6 +615,41 @@ details.actions[open] .sum-row .mark::before {
   align-self: flex-start;
   margin: 2px 0;
 }
+/* 上下文被压缩过：时间流里的一刀。用虚线全宽横条，别跟消息气泡混在一起。
+   摘要默认收起——它通常很长，多数时候用户只想确认“这件事发生过”。
+   注意 .timeline 本身是 flex column + gap，所以这里不再加纵向 margin。 */
+.compact-sep {
+  font-size: 12px;
+  color: var(--dim);
+}
+.compact-sep > details {
+  border-top: 1px dashed var(--line);
+  padding-top: 8px;
+}
+.compact-sep summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--dim);
+  font-family: var(--mono);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.compact-sep summary .tip {
+  text-decoration: underline dotted;
+}
+.compact-sep pre {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 12px;
+  font-family: var(--mono);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
 /* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
    路径本身不显示——它只是给 pi 看的。 */
 .msg .att-thumb {
