@@ -242,6 +242,17 @@ npm test        # node --test test/run.mjs test/web.mjs
 
 `test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界，以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
 
+`test/browser.mjs` 是真浏览器那一层：起一个无头 Edge / Chrome（`test/cdp.mjs`，不依赖 playwright），复用假 pi 的 serve，用 CDP 读真实 DOM 与计算样式，验 hover 显隐、按钮点下去实际写了什么剪贴板。**只放“只有浏览器能回答”的东西**——哪些字符串该变链接这种纯逻辑归 `render.mjs` 的单测。
+
+```bash
+npm run test:browser        # 只跑浏览器那几条
+YAM_BROWSER=/path/to/chrome npm test
+YAM_BROWSER=none npm test   # 明确不跑浏览器测试（CI 里比“碰巧没装”可靠）
+YAM_BROWSER_SHOT=/tmp/shots npm run test:browser   # 顺手留一张截图（不进仓库，不参与比对）
+```
+
+机器上没装 Edge / Chrome 时这几条自动 skip；`npm test` 里也带着它，所以 CI 上装了浏览器就会真跑。
+
 ## 还没做
 
 - memory / briefing / artifacts：会话和记忆全交给 Pi。

@@ -1,0 +1,159 @@
+// 浏览器级验收：只有真浏览器能回答的那几件事 —— :hover 显隐、计算样式、剪贴板里到底写了什么。
+//
+// 别把纯逻辑塞进来：哪些字符串该变链接是 render.mjs 的单测管的事，这里只为"DOM 长成什么样"买单。
+// 起一次无头浏览器要十几秒，所以整条验证合成一个用例，共用一页。
+//
+// 没装 Edge / Chrome 时自动 skip（CI 常见），不会把别人的 npm test 搞红；
+// 想指定浏览器就 YAM_BROWSER=/path/to/chrome，想把截图留下来就 YAM_BROWSER_SHOT=/tmp/shots。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { serve, encodeSessionDir } from '../src/web/server.mjs';
+import { findBrowser, openBrowser } from './cdp.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FAKE = path.join(HERE, 'fake-pi.mjs');
+
+// 一份 home + 一个空 repo，够 serve() 认出一个 workspace 的资源根
+function makeHome() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-browser-test-'));
+  const home = path.join(base, 'home');
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(path.join(home, 'roles', 'dev'), { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(
+    path.join(home, 'roles', 'dev', 'profile.yaml'),
+    `id: dev\nprompt: 测试用。\nresources:\n  - id: repo\n    root: ${repo.replace(/\\/g, '/')}\n    when: 总是\n`,
+    'utf8',
+  );
+  return { base, home };
+}
+
+// 会话文件按 pi 的编码规则落在 sessionRoot 下（和 web.mjs 里同一个做法）
+function writeSession(sessionsRoot, wsDir, messages) {
+  const dir = path.join(sessionsRoot, encodeSessionDir(fs.realpathSync.native(wsDir)));
+  fs.mkdirSync(dir, { recursive: true });
+  const lines = [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    ...messages.map((message, i) => ({
+      type: 'message',
+      id: `m${i + 1}`,
+      parentId: i ? `m${i}` : null,
+      timestamp: `2026-01-01T00:00:0${i}.000Z`,
+      message,
+    })),
+  ];
+  const file = path.join(dir, '2026-01-01T00-00-00-000Z_test.jsonl');
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+  return file;
+}
+
+// 页面上的这一条回答：两个"该变链接"的、三个"不该动"的，外加一个围栏代码块。
+const ANSWER = [
+  '看这个地址 `http://localhost:3000/api/x?a=1&b=2` ，还有 `www.example.com/path`。',
+  '',
+  '这些不该变：`curl http://a.com`、`localhost:8080`、`npm i --registry=https://a.com`。',
+  '',
+  '```js',
+  "// 代码块里也有 http://localhost:3000，但整块是拿来复制的",
+  "const u = 'http://localhost:3000';",
+  '```',
+].join('\n');
+
+test('web：行内代码里的网址可点、代码块带复制按钮（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '给个地址' }] },
+      { role: 'assistant', content: [{ type: 'text', text: ANSWER }] },
+    ]);
+
+    page = await openBrowser({ tag: 'test', width: 1000, height: 800, dpr: 2 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出磁盘上的会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.md a.code-link')`), '行内代码里的网址要变成链接');
+
+    // 1. 该变的变了：属性、文字、样式
+    const links = await page.evaluate(`[...document.querySelectorAll('.md a.code-link')].map((a) => ({
+      text: a.textContent, href: a.getAttribute('href'), target: a.target, rel: a.rel,
+      color: getComputedStyle(a).color, mono: getComputedStyle(a).fontFamily.includes('mono'),
+    }))`);
+    assert.deepEqual(
+      links.map((l) => [l.text, l.href]),
+      [
+        ['http://localhost:3000/api/x?a=1&b=2', 'http://localhost:3000/api/x?a=1&b=2'],
+        ['www.example.com/path', 'http://www.example.com/path'],
+      ],
+      '该变的只有那两个整段是网址的',
+    );
+    for (const l of links) {
+      assert.equal(l.target, '_blank', '点开要在新 tab');
+      assert.match(l.rel, /noreferrer/, 'rel 不能丢');
+      assert.ok(l.mono, '样式应该还是代码那副样子');
+    }
+
+    // 2. 不该动的没动：混了别的内容的行内代码、围栏代码块
+    const codes = await page.evaluate(`[...document.querySelectorAll('.md code')].map((c) => c.textContent)`);
+    assert.ok(codes.includes('curl http://a.com'));
+    assert.ok(codes.includes('localhost:8080'));
+    assert.ok(codes.includes('npm i --registry=https://a.com'));
+    assert.equal(await page.evaluate(`document.querySelectorAll('.md pre a').length`), 0, '代码块里不许插链接');
+
+    // 3. 复制按钮：平时隐身，鼠标进去才露出来
+    assert.equal(await page.evaluate(`document.querySelectorAll('.copy-code').length`), 1, '只有围栏代码块挂按钮');
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '0');
+    const wrap = await page.evaluate(`(() => { const r = document.querySelector('.code-wrap').getBoundingClientRect(); return { x: r.x + 30, y: r.y + 12 }; })()`);
+    await page.move(wrap.x, wrap.y);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '1', 'hover 要露出按钮');
+
+    // 4. 点一下：写进剪贴板的必须是代码原文（无头环境拿不到权限，把 writeText 换成本地收集）
+    await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
+    const btn = await page.evaluate(`(() => { const r = document.querySelector('.copy-code').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    await page.click(btn.x, btn.y);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      await page.evaluate(`window.__copied`),
+      "// 代码块里也有 http://localhost:3000，但整块是拿来复制的\nconst u = 'http://localhost:3000';\n",
+      '复制的是代码原文（含换行）',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('.copy-code').getAttribute('aria-label')`), '已复制');
+
+    // 5. 截图只在明确要求时留下（不进仓库，也不参与比对）
+    const shotDir = process.env.YAM_BROWSER_SHOT;
+    if (shotDir) {
+      fs.mkdirSync(shotDir, { recursive: true });
+      const rect = await page.evaluate(`(() => { const r = document.querySelector('.msg.assistant').getBoundingClientRect(); return { x: r.x - 6, y: r.y - 6, width: r.width + 12, height: r.height + 12 }; })()`);
+      await page.screenshot({ path: path.join(shotDir, 'code-blocks.png'), clip: rect, scale: 2 });
+      t.diagnostic(`截图：${path.join(shotDir, 'code-blocks.png')}`);
+    }
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
