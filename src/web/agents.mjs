@@ -220,6 +220,18 @@ export class AgentHub {
     return res.data;
   }
 
+  // 手动压缩：pi 会把老消息摘要成一条 compaction entry 写进会话文件，重写上下文。
+  // 有损，且必须有一个真的 agent 可压，所以没连上时上层不给入口。
+  async compact(key, customInstructions) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    a.lastAt = Date.now();
+    const params = customInstructions ? { customInstructions } : {};
+    const res = await a.rpc.request('compact', params);
+    if (!res.success) throw new Error(res.error || '压缩失败');
+    return res.data;
+  }
+
   async abort(key) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
