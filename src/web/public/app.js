@@ -1315,32 +1315,115 @@ function selectionText(range) {
   return text.replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '');
 }
 
-// 引用是输入框里的一块，位置就是你摆的位置：可以贴在一段字后面，也可以在它后面接着写字。
-// 块是 contenteditable=false，光标进不去；块上只有第一行（多了就省略号），全文留到发送时带上。
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE', 'TABLE', 'TR']);
 
 const editorEl = () => document.getElementById('input');
 
-function chipEl(q) {
-  const el = document.createElement('span');
-  el.className = 'qchip';
-  el.contentEditable = 'false';
-  el.dataset.q = String(q.id);
-  el.title = q.rows > 1 ? `共 ${q.rows} 行，发送时带全文；点一下跳到原文` : '点一下跳到原文';
-  el.innerHTML = `<span class="q-mark">&gt;</span><span class="q-line">${esc(q.line)}</span>${
-    q.rows > 1 ? `<span class="q-rows">${q.rows} 行</span>` : ''
-  }<button class="q-x" title="去掉这条引用">×</button>`;
-  el.querySelector('.q-x').onclick = (e) => {
-    e.stopPropagation(); // 别顺手把"跳回原文"也触发了
-    el.remove();
-    const ed = editorEl();
-    // 删完只剩换行就清干净，别留一条空行在那儿
-    if (ed && !ed.querySelector('[data-q]') && !ed.textContent.trim()) ed.replaceChildren();
-    syncDraft();
-    ed?.focus();
+// ---------- 输入框里的引用 / 附件：普通文本占位符 ----------
+//
+// 以前它们是 contenteditable=false 的块，一直跟光标较劲：块前后落不到光标、上下键把光标
+// 甩到块上、块比行高还高导致光标忽长忽短。现在它就是一行自己的文字（<图片3: shot.png>），
+// 光标对它的行为和普通文字一模一样；颜色靠 CSS Highlight API 上，DOM 一个节点都不动 ——
+// 所以撤销栈和中文输入法都不受影响。
+//
+// 匹配只看「类型 + 编号」：冒号后面那段只是给人看的，改字、加空格、删掉都不影响引用。
+// 类型或编号对不上的，就当普通文字（用户自己也常打尖括号，不报错、不标红）。
+const REF_RE = /<(图片|文件|引用)\s*(\d+)\s*:\s*[^<>]*>/g;
+
+// 标签段里不能有尖括号和换行，否则占位符自己的形状就断了：一律换成空格。
+const shortText = (s, n) => {
+  const t = String(s ?? '').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n)}…` : t;
+};
+const attPlaceholder = (a) => `<${a.image ? '图片' : '文件'}${a.id}: ${shortText(a.name, 24)}>`;
+const quotePlaceholder = (q) => `<引用${q.id}: ${shortText(q.line, 20)}>`;
+
+const attById = (id) => S.atts.find((a) => Number(a.id) === Number(id));
+const quoteById = (id) => S.quotes.find((q) => Number(q.id) === Number(id));
+const refTarget = (kind, id) => (kind === '引用' ? quoteById(id) : attById(id));
+
+// 把编辑器读成「一段文本 + 一张偏移索引」。
+//
+// 文本和偏移必须是同一次遍历算出来的：以前读文本时会为块级元素补换行、算偏移时只数
+// 文本节点和 <br>，只要编辑器里出现 <div>（Chrome 按回车就造），两边就错开，
+// 高亮于是整体偏后、吃掉后面一截。现在一张表同时给文本和位置，不可能再对不上。
+function editorIndex(root) {
+  const parts = [];
+  const segs = []; // 文本节点 { node, start }；<br> { br, start }
+  let pos = 0;
+  const newline = () => {
+    if (pos && parts[parts.length - 1] !== '\n') {
+      parts.push('\n');
+      pos += 1;
+    }
   };
-  el.onclick = () => jumpToQuote(q.id);
-  return el;
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        segs.push({ node: child, start: pos });
+        parts.push(child.data);
+        pos += child.data.length;
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      if (child.tagName === 'BR') {
+        segs.push({ br: child, start: pos });
+        parts.push('\n');
+        pos += 1;
+        continue;
+      }
+      const block = BLOCK_TAGS.has(child.tagName);
+      if (block) newline();
+      walk(child);
+      if (block) newline();
+    }
+  };
+  if (root) walk(root);
+  return { text: parts.join(''), segs };
+}
+
+const editorText = (root) => editorIndex(root).text;
+
+// 字符偏移 → Range（只给 Highlight 用）。索引来自同一次遍历，块级换行也算在里头。
+function rangeInIndex(segs, start, end) {
+  const point = (offset) => {
+    for (const s of segs) {
+      const index = () => [...s.br.parentNode.childNodes].indexOf(s.br);
+      if (s.br) {
+        if (offset === s.start) return [s.br.parentNode, index()];
+        if (offset === s.start + 1) return [s.br.parentNode, index() + 1];
+        continue;
+      }
+      if (!s.node.data.length) continue;
+      if (offset >= s.start && offset <= s.start + s.node.data.length) return [s.node, offset - s.start];
+    }
+    return null;
+  };
+  const a = point(start);
+  const b = point(end);
+  if (!a || !b) return null;
+  const r = document.createRange();
+  r.setStart(a[0], a[1]);
+  r.setEnd(b[0], b[1]);
+  return r;
+}
+
+// 能匹配上的占位符上色。浏览器不认 CSS Highlight API 就什么都不做 ——
+// 功能不受影响，只是没有颜色。
+function paintRefs() {
+  if (!globalThis.CSS?.highlights) return;
+  const root = editorEl();
+  if (!root) return;
+  const att = [];
+  const quote = [];
+  const { text, segs } = editorIndex(root);
+  for (const m of text.matchAll(REF_RE)) {
+    if (!refTarget(m[1], Number(m[2]))) continue;
+    const r = rangeInIndex(segs, m.index, m.index + m[0].length);
+    if (r) (m[1] === '引用' ? quote : att).push(r);
+  }
+  CSS.highlights.set('yam-att', new Highlight(...att));
+  CSS.highlights.set('yam-quote', new Highlight(...quote));
 }
 
 // ---------- 附件 ----------
@@ -1378,9 +1461,8 @@ function wireAtt(el, a) {
     removeAttachment(a.id);
   };
   el.onclick = () => {
-    // 图片就地看；别的文件还是交给浏览器（PDF、文本这些在这里没法预览）
-    const img = el.querySelector('img');
-    if (img) openLightbox(img.getAttribute('src'), a.name);
+    // 输入框里的标记没有缩略图了，不能再靠“里面有没有 <img>”判断：看附件本身是不是图
+    if (a.image) openLightbox(a.url, a.name);
     else window.open(a.url, '_blank', 'noopener');
   };
 }
@@ -1444,27 +1526,19 @@ function wireLightbox() {
   );
 }
 
-// 输入框里的块：一行，和引用块长得像，但多一个缩略图。位置就是你粘贴时的光标位置。
-function attChipEl(a) {
-  const el = document.createElement('span');
-  el.className = 'achip';
-  el.contentEditable = 'false';
-  el.dataset.att = String(a.id);
-  el.title = `${a.name}\n点一下打开`;
-  el.innerHTML = `${attThumb(a, 20)}<span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span><button class="a-x" title="去掉这个附件">×</button>`;
-  wireAtt(el, a);
-  return el;
-}
-
 // 输入框上方那条：按粘贴顺序排，图片能直接看到缩略图
 function attCardHtml(a) {
   return `<span class="acard" data-att="${a.id}" title="${esc(a.name)}，点一下打开">
+    <span class="n">${a.id}</span>
     ${attThumb(a, 34)}
     <span class="a-meta"><span class="a-name">${esc(a.name)}</span><span class="a-size">${sizeText(a.size)}</span></span>
     <button class="a-x" title="去掉这个附件">×</button>
   </span>`;
 }
 
+// 上方那条：列出还在手上的附件（序号和文本里的 <图片N> 对应）。
+// 它不是文本的镜像 —— 文本里把占位符删了，卡片也留着，用户才看得出文件还在；
+// 只有主动点 × 才真的删文件。
 function renderAtts() {
   const box = document.getElementById('atts');
   if (!box) return;
@@ -1476,50 +1550,109 @@ function renderAtts() {
   }
 }
 
-function removeAttachment(id) {
-  const i = S.atts.findIndex((a) => a.id === id);
-  if (i < 0) return;
-  const [a] = S.atts.splice(i, 1);
-  // 还没发出去就不要了：服务端那份也删掉，别留垃圾。
-  // 删不掉（服务重启、权限、文件被占用）不能静悄悄地算了：这个块已经从输入框里消失，
-  // 再没有入口能删它，得让用户知道文件还在附件目录里。
-  if (a?.path) {
-    api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch((err) => {
-      S.banner = `附件没删掉：${a.name || '这个文件'}（${err.message}），文件可能还留在附件目录里`;
-      paintHead();
-    });
-  }
-  const ed = editorEl();
-  ed?.querySelector(`[data-att="${id}"]`)?.remove();
-  if (ed && !ed.textContent.trim() && !ed.querySelector('[data-q]') && !ed.querySelector('[data-att]')) ed.replaceChildren();
-  syncDraft();
-  renderAtts();
-  ed?.focus();
+// 删附件文件。删不掉要说一声，别静悄悄地留着垃圾。
+function dropAttachmentFile(a) {
+  if (!a?.path) return;
+  api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch((err) => {
+    S.banner = `附件没删掉：${a.name || '这个文件'}（${err.message}），文件可能还留在附件目录里`;
+    paintHead();
+  });
 }
 
-// 插在光标处（没有光标就接在最后），和引用块一样要垫一个 <br>，光标才停得住。
-function insertAttachment(a, range) {
+// 点上方那条的 ×：这才是真的删 —— 删文件、删记录、顺手把文本里的占位符也删了。
+// 文本里手删占位符不算删文件（卡片还在、文件还在），只有这一个入口会删盘上的东西。
+function removeAttachment(id) {
+  const i = S.atts.findIndex((a) => Number(a.id) === Number(id));
+  if (i < 0) return;
+  const [a] = S.atts.splice(i, 1);
+  removeRefText('att', id);
+  dropAttachmentFile(a);
+  renderAtts();
+  syncDraft();
+  editorEl()?.focus();
+}
+
+// 把文本里所有指向这条附件/引用的占位符删掉（顺手吃掉紧跟的一个空格）。
+function removeRefText(kind, id) {
   const root = editorEl();
   if (!root) return;
-  const chip = attChipEl(a);
+  const { text, segs } = editorIndex(root);
+  const ranges = [];
+  for (const m of text.matchAll(REF_RE)) {
+    if ((m[1] === '引用') !== (kind === 'quote')) continue;
+    if (Number(m[2]) !== Number(id)) continue;
+    const end = m.index + m[0].length;
+    const r = rangeInIndex(segs, m.index, text[end] === ' ' ? end + 1 : end);
+    if (r) ranges.push(r);
+  }
+  for (const r of ranges.reverse()) r.deleteContents();
+  paintRefs();
+}
+
+// 在光标处插一段占位符文本。走浏览器自己的编辑命令（execCommand insertText）：
+// 撤销栈能记住这一下，输入法也不会被打断 —— 和手打一段字没有区别。
+// 光标所在的那一行：直属于编辑器的元素；光标停在裸文本里（第一行）时返回 null。
+function lineOfCaret(root) {
+  let node = getSelection()?.anchorNode || null;
+  while (node && node !== root) {
+    if (node.parentNode === root) return node.nodeType === 1 ? node : null;
+    node = node.parentNode;
+  }
+  return null;
+}
+
+const caretAt = (node, offset) => {
+  const r = document.createRange();
+  r.setStart(node, offset);
+  r.collapse(true);
+  return r;
+};
+
+// 插占位符：插完在后面补一个换行，占位符独占一行、光标落到下一行接着打。
+//
+// 换行这件事在 contenteditable 里有几个坑，都试过了：
+//   insertText('\n')                → Chrome 把行尾换行吃掉，什么都不插
+//   insertText 后再 insertText('\n') → 造出一个空 <div>，光标停不进去，接着打的字跑回上一行
+//   insertLineBreak                  → 一次插两个换行
+// 只有 insertHTML('<div><br></div>') 是干净的一个换行，而且是编辑命令，撤销栈能记住。
+//
+// 插的位置也很讲究：光标在某个 <div> 里时，直接插就会插进那个 div 内部，
+// 粘几个附件就套几层。所以先把光标挪到"当前行"的后面（编辑器层级），
+// 新行和旧行是兄弟关系，DOM 才是平的。
+function insertRefText(text, range) {
+  const root = editorEl();
+  if (!root) return;
   const r = range && root.contains(range.startContainer) ? range : caretRange(root);
-  if (r) {
-    r.deleteContents();
-    r.insertNode(chip);
-  } else {
-    root.append(chip);
-  }
-  const next = chip.nextSibling;
-  if (!next || (next.nodeType === Node.TEXT_NODE && !next.data)) {
-    next?.remove();
-    chip.after(document.createElement('br'));
-  }
   root.focus();
-  const after = document.createRange();
-  after.setStartAfter(chip);
-  after.collapse(true);
-  setCaret(root, after);
+  if (r) setCaret(root, r);
+  if (!document.execCommand?.('insertText', false, text)) {
+    const node = document.createTextNode(text);
+    if (r) {
+      r.deleteContents();
+      r.insertNode(node);
+    } else {
+      root.append(node);
+    }
+    setCaret(root, caretAt(node.parentNode, [...node.parentNode.childNodes].indexOf(node) + 1));
+  }
+  const line = lineOfCaret(root);
+  const at = line ? [...root.childNodes].indexOf(line) + 1 : root.childNodes.length;
+  if (line) setCaret(root, caretAt(root, at));
+  if (!document.execCommand?.('insertHTML', false, '<div><br></div>')) {
+    const div = document.createElement('div');
+    div.appendChild(document.createElement('br'));
+    root.insertBefore(div, root.childNodes[at] || null);
+  }
+  // 光标落到新那一行里（Chrome 常常把它留在上一行末尾）
+  const fresh = root.childNodes[at];
+  const target = fresh?.nodeType === 1 ? fresh : lineOfCaret(root);
+  if (target && target !== line) setCaret(root, caretAt(target, 0));
+  paintRefs();
   syncDraft();
+}
+
+function insertAttachment(a, range) {
+  insertRefText(attPlaceholder(a), range);
 }
 
 // 原始字节直接当 body 发，不套 base64：大文件也不会先膨胀三分之一。
@@ -1573,50 +1706,24 @@ async function addAttachments(files, range) {
   }
 }
 
-// 把编辑器读成一串"段"：文字和引用块按 DOM 里的先后顺序排好，这就是发言顺序。
-// 块级元素和 <br> 都算换行——浏览器按 Enter 时造出来的结构千奇百怪，读回来要一致。
+// 把编辑器读成一串"段"：文字、引用、附件按文本里的先后排好，这就是发言顺序。
+// 占位符（<图片2: …>）在这里就被拆成独立的段，发送时各自换成路径 / 引用全文；
+// 类型或编号对不上的占位符留在文字里，原样发出去。
 function readEditor() {
   const root = editorEl();
+  if (!root) return [];
+  const text = editorText(root);
   const segs = [];
-  let buf = '';
-  const flush = () => {
-    if (buf.trim()) segs.push({ kind: 'text', text: buf });
-    buf = '';
-  };
-  // 块级元素只保证"这里要有个换行"，不强加——浏览器按 Enter 造出来的
-  // <div><br></div> 之类，如果前后都硬塞换行，一次回车会读出两个空行。
-  const newline = () => {
-    if (buf && !buf.endsWith('\n')) buf += '\n';
-  };
-  const walk = (node) => {
-    for (const child of node.childNodes) {
-      if (child.nodeType === 3) {
-        buf += child.data;
-        continue;
-      }
-      if (child.nodeType !== 1) continue;
-      if (child.dataset?.q) {
-        flush();
-        segs.push({ kind: 'quote', id: Number(child.dataset.q) });
-        continue;
-      }
-      if (child.dataset?.att) {
-        flush();
-        segs.push({ kind: 'att', id: Number(child.dataset.att) });
-        continue;
-      }
-      if (child.tagName === 'BR') {
-        buf += '\n'; // <br> 是用户真按了换行，照数
-        continue;
-      }
-      const block = BLOCK_TAGS.has(child.tagName);
-      if (block) newline();
-      walk(child);
-      if (block) newline();
-    }
-  };
-  if (root) walk(root);
-  flush();
+  let last = 0;
+  for (const m of text.matchAll(REF_RE)) {
+    if (!refTarget(m[1], Number(m[2]))) continue;
+    const before = text.slice(last, m.index);
+    if (before.trim()) segs.push({ kind: 'text', text: before });
+    segs.push({ kind: m[1] === '引用' ? 'quote' : 'att', id: Number(m[2]) });
+    last = m.index + m[0].length;
+  }
+  const rest = text.slice(last);
+  if (rest.trim()) segs.push({ kind: 'text', text: rest });
   return segs;
 }
 
@@ -1627,18 +1734,19 @@ function renderEditor() {
   el.replaceChildren();
   for (const seg of S.draft || []) {
     if (seg.kind === 'quote') {
-      const q = S.quotes.find((x) => x.id === seg.id);
-      if (q) el.append(chipEl(q));
+      const q = quoteById(seg.id);
+      if (q) el.append(document.createTextNode(quotePlaceholder(q)));
       continue;
     }
     if (seg.kind === 'att') {
-      const a = S.atts.find((x) => x.id === seg.id);
-      if (a) el.append(attChipEl(a));
+      const a = attById(seg.id);
+      if (a) el.append(document.createTextNode(attPlaceholder(a)));
       continue;
     }
     if (seg.text) el.append(document.createTextNode(seg.text));
   }
   S.editorRange = null;
+  paintRefs();
   syncDraft();
 }
 
@@ -1682,13 +1790,12 @@ function saveDraftNow() {
     removeDraft(key);
     return;
   }
-  // 只存还挂在输入框里的块：删掉的引用/附件别跟着存档一起变大
+  // 附件记录全存：被删掉引用的那些文件还在盘上，草稿过期时得知道删哪些
   const qIds = new Set(S.draft.filter((s) => s.kind === 'quote').map((s) => String(s.id)));
-  const aIds = new Set(S.draft.filter((s) => s.kind === 'att').map((s) => String(s.id)));
   const r = writeDraft(key, {
     draft: S.draft,
     quotes: S.quotes.filter((q) => qIds.has(String(q.id))),
-    atts: S.atts.filter((a) => aIds.has(String(a.id))),
+    atts: S.atts,
     draftKey: S.draftKey,
   });
   if (!r.ok) draftWarn('草稿存不下（浏览器不让写 localStorage），切走或刷新就没了');
@@ -1716,12 +1823,18 @@ function stashAttachment(key, att, draftKey) {
   if (!r.ok || r.skipped) draftWarn('这份草稿太大，只留在当前页面：切走或刷新就没了');
 }
 
-// 占位提示：没字也没引用的时候才显示（有引用块时占位符冒在块上面很怪）
+// 占位提示 + 发送按钮的可用状态：编辑器里一个字都没有时，提示浮上来、发送置灰
 function updatePlaceholder() {
   const el = editorEl();
   if (!el) return;
+  const blank = !(el.textContent || '').trim();
   // 类名别用 .empty：那是消息区空状态的样式（居中、灰字），会把占位提示也带歪
-  el.classList.toggle('is-blank', !el.querySelector('[data-q]') && !el.querySelector('[data-att]') && !(el.textContent || '').trim());
+  el.classList.toggle('is-blank', blank);
+  const btn = document.getElementById('btn-send');
+  if (btn) {
+    btn.disabled = blank;
+    btn.title = blank ? '先写点什么再发' : '';
+  }
 }
 
 // 光标在哪：编辑器里有就用它，没有（刚去对话里选完字）就用上次记下的位置，都行就接在最后
@@ -1741,76 +1854,13 @@ function setCaret(root, range) {
   S.editorRange = range.cloneRange();
 }
 
-// 插引用：插在光标处（没有光标就接在最后），插完光标停在它后面，接着打字就在下面。
+// 插引用：插在光标处（没有光标就接在最后），插完光标停在它后面，接着打字就在后面。
 function insertQuote(text) {
   const q = { ...quoteOf(text), id: ++S.quoteSeq };
-  const root = editorEl();
-  if (!q.line || !root) return;
+  if (!q.line || !editorEl()) return;
   S.quotes.push(q);
-
-  const chip = chipEl(q);
-  const range = caretRange(root);
-  if (range) {
-    range.deleteContents();
-    range.insertNode(chip);
-  } else {
-    root.append(chip);
-  }
-  // 块后面垫一个 <br>：Chrome 不肯把光标停在"不可编辑块的末尾"，会把它挪回块前面，
-  // 结果接着打的字全跑到引用上面去了。垫了 br 光标就能停住，用户一打字 br 自己消失。
-  // 注意 Range.insertNode 会把文字节点劈开，原地留一个空文字节点——那个也算"后面没东西"，
-  // 得一起清掉，否则判断成"后面还有内容"，br 就漏了。
-  const next = chip.nextSibling;
-  if (!next || (next.nodeType === Node.TEXT_NODE && !next.data)) {
-    next?.remove();
-    chip.after(document.createElement('br'));
-  }
-  // 先聚焦再摆光标：contenteditable 聚焦会把选区挪到开头，顺序反了就白摆了
-  root.focus();
-  const after = document.createRange();
-  after.setStartAfter(chip);
-  after.collapse(true);
-  setCaret(root, after);
-  syncDraft();
+  insertRefText(quotePlaceholder(q), caretRange(editorEl()));
 }
-
-// 点引用块跳回它来的地方：按块上那行字在对话里找最贴近的一块，滚到中间闪一下。
-// 不做 DOM 引用——消息区一直在重画（流式输出、切会话），存下来就失效了。
-function jumpToQuote(id) {
-  const q = S.quotes.find((x) => String(x.id) === String(id));
-  const tl = document.getElementById('timeline');
-  if (!q?.line || !tl) return;
-  const el = findQuoteSource(tl, q.line);
-  if (!el) return;
-  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  // 同一个块连着点两次也要能再闪一遍
-  el.classList.remove('hit');
-  void el.offsetWidth;
-  el.classList.add('hit');
-  setTimeout(() => el.classList.remove('hit'), 1900);
-}
-
-const HIT_CANDIDATES = 'p, li, pre, h1, h2, h3, h4, h5, h6, td, th, blockquote, summary';
-
-// 拿引用那一行的字去对话里找：命中的几块里挑文字最少的那个（最贴近原文），
-// 外层容器往往也"包含"这行字，按长度挑就自动避开了。
-function findQuoteSource(root, line) {
-  const needle = oneLine(line);
-  if (!needle) return null;
-  let best = null;
-  let bestLen = Infinity;
-  for (const el of root.querySelectorAll(HIT_CANDIDATES)) {
-    const text = oneLine(el.textContent);
-    if (text.length < needle.length || !text.includes(needle)) continue;
-    if (text.length < bestLen) {
-      best = el;
-      bestLen = text.length;
-    }
-  }
-  return best;
-}
-
-const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 // 时间线是不是贴着底：只看几何。要不要跟随最新消息是另一件事，在 S.follow 里。
 const FOLLOW_SLACK = 80;
@@ -2009,6 +2059,7 @@ function renderWorkspaceShell(loading) {
   `;
 
   document.getElementById('btn-send').onclick = send;
+  updatePlaceholder(); // 刚画的输入框是空的：发送按钮一开始就得是灰的
   document.getElementById('btn-abort').onclick = abort;
   // 清单模式下这两个按钮不渲染，取不到就算了
   const btnConnect = document.getElementById('btn-connect');
@@ -2019,9 +2070,22 @@ function renderWorkspaceShell(loading) {
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
   const ta = document.getElementById('input');
+  // 输入法拼字期间不要动高亮：拼字过程中重算 Range 会打断候选词
+  let composing = false;
+  ta.addEventListener('compositionstart', () => {
+    composing = true;
+  });
+  ta.addEventListener('compositionend', () => {
+    composing = false;
+    paintRefs();
+    renderAtts();
+  });
   ta.addEventListener('input', () => {
     S.draft = readEditor();
     updatePlaceholder();
+    if (composing) return;
+    paintRefs();
+    renderAtts(); // 占位符被手删了，上方那条也得跟着少一个
   });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 只是换行：写代码、贴日志、用输入法选词都不会误发。
@@ -2827,9 +2891,12 @@ async function send() {
   const quotes = S.quotes; // 发不出去时要把引用和附件一起还原
   const fromOverview = !S.view.session; // 从会话清单发的：这条消息就是新会话的第一句
   ta.replaceChildren();
+  paintRefs(); // 编辑器清空了，旧的高亮 Range 指向的节点已经没了
+  // 没被这条消息引用的附件留在列表里（文件也没删）：下一句还能用，不静默丢掉
+  const attsUsed = new Set(draft.filter((s) => s.kind === 'att').map((s) => String(s.id)));
   S.draft = [];
   S.quotes = [];
-  S.atts = [];
+  S.atts = atts.filter((a) => !attsUsed.has(String(a.id)));
   // 发出去的这一份不再算草稿；万一没发出去，下面的 catch 会把它还原并重新存
   removeDraft(draftKeyOf(S.view.id, S.view.session));
   renderAtts();
