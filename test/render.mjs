@@ -21,6 +21,7 @@ import {
   breatheDelay,
   spinDelay,
   markdownImageUrl,
+  codeLinkHref,
   wrapSpacedImagePaths,
   displayNameOf,
   attachmentPathOf,
@@ -608,4 +609,21 @@ test('render：token 数只做提示，格式稳定', () => {
   assert.equal(fmtTokens(2000), '2.0k');
   assert.equal(fmtTokens(0), '');
   assert.equal(fmtTokens(undefined), '');
+});
+
+test('codeLinkHref：整段就是一个网址才换成链接，混了别的东西一律不动', () => {
+  assert.equal(codeLinkHref('https://a.com/x?y=1'), 'https://a.com/x?y=1');
+  assert.equal(codeLinkHref(' http://localhost:3000 '), 'http://localhost:3000');
+  assert.equal(codeLinkHref('www.a.com/b'), 'http://www.a.com/b');
+  assert.equal(codeLinkHref('HTTPS://A.com'), 'HTTPS://A.com');
+  // 只该复制的、或者要猜协议的，不碰
+  assert.equal(codeLinkHref('localhost:3000'), null);
+  assert.equal(codeLinkHref('127.0.0.1:8080'), null);
+  assert.equal(codeLinkHref('a.com/x'), null);
+  assert.equal(codeLinkHref('curl http://a.com'), null);
+  assert.equal(codeLinkHref('npm i --registry=https://a.com'), null);
+  assert.equal(codeLinkHref('javascript:alert(1)'), null);
+  assert.equal(codeLinkHref('https://a.com/x y'), null);
+  assert.equal(codeLinkHref(''), null);
+  assert.equal(codeLinkHref(undefined), null);
 });
