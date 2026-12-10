@@ -431,8 +431,9 @@ function init() {
   window.addEventListener('pagehide', saveDraftNow);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') return saveDraftNow();
-    // 回到前台：这段时间连接可能已经变成僵尸了，先确认它还在不在
-    if (ensureLive()) resyncFromServer();
+    // 回到前台：这段时间连接可能已经僵死了，先确认它还在不在。
+    // 断得够久（休息、合盖）才顺手重铺一次，短时间切来切去换个连接就够了。
+    if (ensureLive() >= RESYNC_MS) resyncFromServer();
   });
   connect();
   refresh();
@@ -473,6 +474,15 @@ function build() {
     </div>`;
 }
 
+// 这条长连接会变成"僵尸"：TCP 还挂着、readyState 还是 OPEN，事件却不再派发。
+// 机器休眠过、或者窗口长时间在后台之后最容易这样（Zen/Firefox 上尤其），而它自己不会重连 ——
+// 页面就一直听不见：agent 明明在跑，时间流一动不动，切一下会话（走普通请求）才看得见。
+// 服务端每 20 秒发的心跳是 SSE 注释行，客户端看不到，所以只能自己按"多久没收到东西"判断。
+let lastEventAt = Date.now();
+const STALE_MS = 60_000;
+// 断得够久才值得重铺：只是切走一分钟回来，换个连接就够，别每次都把历史重拉一遍。
+const RESYNC_MS = 5 * 60_000;
+
 function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
   es.onmessage = (ev) => {
@@ -495,26 +505,27 @@ function connect() {
   S.es = es;
 }
 
-// 这条长连接会变成"僵尸"：TCP 还挂着、readyState 还是 OPEN，事件却不再派发。
-// 机器休眠过、或者窗口长时间在后台之后最容易这样（Zen/Firefox 上尤其），而它自己不会重连 ——
-// 页面就一直听不见：agent 明明在跑，时间流一动不动，切一下会话（走普通请求）才看得见。
-// 服务端每 20 秒发的心跳是 SSE 注释行，客户端看不到，所以只能自己按"多久没收到东西"判断。
-let lastEventAt = Date.now();
-const STALE_MS = 60_000;
-
-// 觉得连接可能死了就换一条。返回是否真的换了。
+// 觉得连接可能死了就换一条。返回"多久没收到东西"（0 = 没换）。
 function ensureLive() {
-  if (Date.now() - lastEventAt < STALE_MS) return false;
+  const gap = Date.now() - lastEventAt;
+  if (gap < STALE_MS) return 0;
   try {
     S.es?.close();
   } catch {}
   connect();
-  return true;
+  return gap;
 }
 
 // 换连接之前丢的事件不会补发，所以按服务端的现状重铺一遍：
 // 连着 agent 就用快照（历史 + 正在写的那条），没连就读文件。别在这里顺手起 agent。
-async function resyncFromServer() {
+// 同时只跑一次：两次对齐并行的话，后到的旧快照会把新内容盖掉。
+let resyncing = null;
+function resyncFromServer() {
+  if (!resyncing) resyncing = doResync().finally(() => (resyncing = null));
+  return resyncing;
+}
+
+async function doResync() {
   if (S.view.kind !== 'ws' || !S.view.session) return;
   try {
     S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);

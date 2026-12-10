@@ -285,8 +285,8 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     await say('第一句');
     assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现');
 
-    // 把页面时钟拨快 5 分钟：它就"很久没收到事件"了
-    await page.evaluate(`window.__realNow = Date.now; Date.now = () => window.__realNow() + 300000; true`);
+    // 把页面时钟拨快 10 分钟：它就"很久没收到事件"了
+    await page.evaluate(`window.__realNow = Date.now; Date.now = () => window.__realNow() + 600000; true`);
     // 回到前台：这时候该换一条连接，并按服务端现状重铺一遍
     await page.evaluate(`document.dispatchEvent(new Event('visibilitychange')), true`);
     await new Promise((r) => setTimeout(r, 500));
