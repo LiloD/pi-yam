@@ -790,6 +790,20 @@ export async function serve({
           const d = await hub.prompt(agent.key, String(body.message));
           return json(200, { key: agent.key, sessionFile: agent.sessionFile, disposition: d.disposition });
         }
+        // 手动压缩：pi 的 compact 命令。只对已经连着的 agent 做——
+        // 没连的时候没进程可压，前端也不会给这个入口。
+        if (req.method === 'POST' && action === 'compact') {
+          const body = await readJson(req).catch(() => ({}));
+          // 注意别用 agentKey()：找不到时它是抛，会把这里变成 500
+          const a = (body.key && hub.agents.get(body.key)) || hub.findFor(id, body.session || null);
+          if (!a) return json(409, { error: '这个会话还没连上 agent' });
+          try {
+            // 失败原因会原样带回去（会话太短 / 已经压过了），前端直接当 banner 显示。
+            return json(200, await hub.compact(a.key, body.instructions ? String(body.instructions) : undefined));
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+        }
         if (req.method === 'POST' && action === 'abort') {
           const body = await readJson(req).catch(() => ({}));
           const key = body.key || agentKey(id, body.session);

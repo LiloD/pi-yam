@@ -143,6 +143,8 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
+  // 正在压缩（手动或阈值自动都算）：按钮跟着置灰，别让人以为点不动
+  compacting: false,
   lightboxFrom: null, // 打开图片预览前焦点在哪儿，关掉之后放回去
   // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
   // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
@@ -2035,7 +2037,13 @@ function renderWorkspaceShell(loading) {
             : ''
         }
         <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
-        ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">reload</button>' : ''}
+        ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
+        ${
+          // 压缩必须有一个真的 agent 在跑，没连上就不给入口
+          S.agentKey
+            ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）">${S.compacting ? '压缩中…' : '压缩'}</button>`
+            : ''
+        }
         <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
       </span>
     </div>
@@ -2066,6 +2074,9 @@ function renderWorkspaceShell(loading) {
   if (btnConnect) btnConnect.onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
   const btnRestart = document.getElementById('btn-restart');
   if (btnRestart) btnRestart.onclick = restartAgent;
+  const btnCompact = document.getElementById('btn-compact');
+  if (btnCompact) btnCompact.onclick = compactContext;
+  paintCompactBtn();
   document.getElementById('btn-del-ws').onclick = deleteWorkspace;
   document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
 
@@ -2192,6 +2203,19 @@ function paintHead() {
     b.innerHTML = bannerInner();
     b.hidden = !S.banner;
   }
+}
+
+// 压缩按钮的状态就地改，不重建节点：paintHead 只管会话名/徽标/banner，不碰这行按钮。
+function paintCompactBtn() {
+  const b = document.getElementById('btn-compact');
+  if (!b) return;
+  // pi 的手动压缩会先 abort 当前这一轮（agent-session：compact() 开头就是 await abort()），
+  // 所以跑着的时候不给点，免得点一下就把正在生成的回答悄悄搞掉了。
+  b.disabled = Boolean(S.compacting || S.streaming);
+  b.textContent = S.compacting ? '压缩中…' : '压缩';
+  b.title = S.streaming
+    ? '正在跑这一轮，压缩会中止它，等跑完再点'
+    : '把老消息摘要掉腾出上下文（有损，写进会话文件）';
 }
 
 // 输入框的提示语：不在某条会话里时是在开新会话，连没连 agent 说法也不一样
@@ -2765,6 +2789,7 @@ function onEvent(ev) {
   switch (ev.type) {
     case 'agent_start':
       S.streaming = true;
+      paintCompactBtn();
       refreshSidebarOnly();
       if (S.banner) {
         S.banner = null;
@@ -2774,6 +2799,7 @@ function onEvent(ev) {
       break;
     case 'agent_settled':
       S.streaming = false;
+      paintCompactBtn();
       paintStatus();
       refreshSidebarOnly();
       refreshStats();
@@ -2811,6 +2837,28 @@ function onEvent(ev) {
       S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
       schedulePaint();
       break;
+    case 'compaction_start':
+      // 阈值自动压缩也走这里：手动按钮也跟着灰掉，免得重复压。
+      S.compacting = true;
+      paintCompactBtn();
+      break;
+    case 'compaction_end': {
+      S.compacting = false;
+      paintCompactBtn();
+      // pi 在发这个事件之前已经把 entry 写进会话文件了，所以直接插一条标记；
+      // 下次快照走 get_entries 会整块替换，不会重复。
+      if (!ev.aborted && ev.result) {
+        S.messages.push({
+          role: 'compactionSummary',
+          summary: ev.result.summary || '',
+          tokensBefore: ev.result.tokensBefore || 0,
+          timestamp: Date.now(),
+        });
+        schedulePaint();
+      }
+      refreshStats();
+      break;
+    }
     case 'agent_exit':
     case 'agent_stopped': {
       const agents = S.detail?.agents || [];
@@ -2822,6 +2870,7 @@ function onEvent(ev) {
       if (S.agentKey === ev.key) {
         S.agentKey = null;
         S.streaming = false;
+        S.compacting = false;
         S.stats = null;
         clearQueued();
       }
@@ -2840,6 +2889,7 @@ function onEvent(ev) {
       if (S.agentKey === ev.key) {
         S.agentKey = null;
         S.streaming = false;
+        S.compacting = false;
         S.stats = null;
         clearQueued();
         S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
@@ -2993,6 +3043,31 @@ async function restartAgent() {
   } catch (err) {
     showError(err);
     renderWorkspaceShell(false);
+  }
+}
+
+// 手动压缩：有损，但不弹确认——和 TUI 里的 /compact 保持一致。
+// 不自己重拉历史：标记由 compaction_end 事件插进时间流，stats 也跟着刷。
+async function compactContext() {
+  if (!S.agentKey || S.compacting) return;
+  S.compacting = true;
+  S.banner = null;
+  paintHead();
+  paintCompactBtn();
+  try {
+    await api(`/api/ws/${encodeURIComponent(S.view.id)}/compact`, {
+      method: 'POST',
+      body: JSON.stringify({ key: S.agentKey }),
+    });
+  } catch (err) {
+    // 会话太短 / 已经压过了，pi 的原话最有用，别再包装一层
+    S.banner = err.message;
+  } finally {
+    S.compacting = false;
+    paintCompactBtn();
+    // catch 里只是写进 S.banner，重绘必须在这里：banner 只在 paintHead 里渲染，
+    // 少了这一句失败提示就永远不出现（按钮闪一下就结束）。
+    paintHead();
   }
 }
 

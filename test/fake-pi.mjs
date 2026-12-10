@@ -62,6 +62,20 @@ function handle(cmd) {
       });
     }
 
+    // 手动压缩：真 pi 会摘要 -> 写一条 compaction entry -> 回 result，事件先发。
+    // 这里不真改 messages：测试只关心"按钮 -> 路由 -> RPC -> 事件"这条链路通不通。
+    case 'compact': {
+      const result = {
+        summary: '## Goal\n把前面的对话摘要一下',
+        firstKeptEntryId: messages.length ? `e${messages.length}` : null,
+        tokensBefore: 84000,
+        estimatedTokensAfter: 12000,
+      };
+      out({ type: 'compaction_start', reason: 'manual' });
+      out({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+      return out({ id: cmd.id, type: 'response', command: 'compact', success: true, data: result });
+    }
+
     case 'set_session_name': {
       // 真 pi 会往会话文件末尾追加一条 session_info，这里照做：测试要能看出
       // 名字到底是 pi 写的还是 yam 自己写的。

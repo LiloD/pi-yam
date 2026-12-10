@@ -972,3 +972,51 @@ test('timeline：父链被写坏（成环）时不能挂死', () => {
   assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'assistant'].slice(0, msgs.length));
   assert.ok(msgs.length <= 3, `成环时只该走一遍，实际 ${msgs.length} 条`);
 });
+
+test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 pi 的 compact', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: wsDir },
+    { type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text: '聊了很多' }] } },
+  ]);
+
+  // 没连 agent：压缩没有进程可做，直接拒（前端那时也不渲染按钮）
+  assert.equal((await post('/api/ws/w1/compact', { session: file })).status, 409);
+
+  const started = await (await post('/api/ws/w1/start', { session: file })).json();
+  const res = await post('/api/ws/w1/compact', { key: started.key });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.tokensBefore, 84000);
+  assert.match(data.summary, /摘要/);
+
+  // 失败要原样把 pi 的话带回去（会话太短 / 已经压过），前端当 banner 显示
+  srv.hub.compact = async () => {
+    throw new Error('Nothing to compact (session too small)');
+  };
+  const bad = await post('/api/ws/w1/compact', { key: started.key });
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /session too small/);
+
+  await post('/api/ws/w1/stop', { key: started.key });
+});
