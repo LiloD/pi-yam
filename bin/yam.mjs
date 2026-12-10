@@ -12,6 +12,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam rm <id>                           删 workspace（整个目录，不检查 git 状态）
   yam web [--port 7777] [--idle 60] [--no-open]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
+                                        启动只打印 URL，按 Enter 才打开浏览器；--no-open 连 Enter 也不理
 
 up 的选项:
   --init "<text>"   这一次的初始 message，覆盖 profile 里的 init
@@ -96,7 +97,7 @@ async function main(argv) {
           home,
           port: values.port ? Number(values.port) : 7777,
           idleMs: values.idle === undefined ? 60 * 60_000 : Number(values.idle) * 60_000,
-          open: !values['no-open'],
+          openOnEnter: !values['no-open'],
           pi: values.pi,
         });
         return;
