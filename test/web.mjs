@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
+import { foldEntries } from '../src/web/timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -868,4 +869,106 @@ test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   assert.equal(list.find((s) => s.file === file)?.name, '跑着也能改', '改完应该马上生效');
 
   await post('/api/ws/w1/stop', { key: started.key });
+});
+
+test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假装没发生过）', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    open: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+
+  // 压缩发生在 m3 之后：chain 是 m1(系统) → m2 → m3 → cmp → m4。
+  // 老消息 m2/m3 必须还在（会话文件是事实来源），压缩本身也要摆出来。
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'system', content: 'sys' } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '很早的问题' }], timestamp: 1 } },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '很早的回答' }], timestamp: 2 } },
+    {
+      type: 'compaction',
+      id: 'c1',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      summary: '## Goal\n聊了很早期的事',
+      firstKeptEntryId: 'm4',
+      tokensBefore: 120000,
+    },
+    { type: 'message', id: 'm4', parentId: 'c1', timestamp: '2026-01-01T00:00:04.000Z', message: { role: 'user', content: [{ type: 'text', text: '后来的问题' }], timestamp: 4 } },
+  ]);
+
+  const tr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(file)}`)).json();
+  assert.deepEqual(
+    tr.messages.map((m) => m.role),
+    ['user', 'assistant', 'compactionSummary', 'user'],
+    '压缩前后的消息都在，压缩本身按位置摆出来',
+  );
+  const marker = tr.messages[2];
+  assert.equal(marker.tokensBefore, 120000);
+  assert.match(marker.summary, /聊了很早期的事/);
+  assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
+});
+
+test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () => {
+  const entries = [
+    { type: 'session', version: 3, id: 'h', parentId: null },
+    { type: 'message', id: 'm1', parentId: 'h', message: { role: 'system', content: 'sys' } },
+    { type: 'message', id: 'm2', parentId: 'm1', message: { role: 'user', content: [{ type: 'text', text: '早' }] } },
+    { type: 'message', id: 'm3', parentId: 'm2', message: { role: 'assistant', content: [{ type: 'text', text: '早的回' }] } },
+    // 分叉出去的旧分支：不在活动链上，不该铺出来
+    { type: 'message', id: 'x1', parentId: 'm2', message: { role: 'assistant', content: [{ type: 'text', text: '废弃分支' }] } },
+    {
+      type: 'compaction',
+      id: 'c1',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      summary: '摘要',
+      firstKeptEntryId: 'm4',
+      tokensBefore: 84933,
+    },
+    { type: 'message', id: 'm4', parentId: 'c1', message: { role: 'user', content: [{ type: 'text', text: '后来' }] } },
+    { type: 'usage', id: 'u1', parentId: 'm4', kind: 'run' },
+  ];
+
+  const msgs = foldEntries(entries, 'u1');
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'compactionSummary', 'user']);
+  assert.ok(!msgs.some((m) => m.role === 'system'), 'system 不进对话');
+  assert.ok(!JSON.stringify(msgs).includes('废弃分支'), '分叉出去的旧分支不该铺出来');
+  assert.equal(msgs[2].tokensBefore, 84933);
+  assert.equal(msgs[2].timestamp, Date.parse('2026-01-01T00:00:03.000Z'));
+
+  // 不给 leafId 时退化成"最后一条带 id 的 entry"，读会话文件走这条
+  assert.deepEqual(foldEntries(entries).map((m) => m.role), ['user', 'assistant', 'compactionSummary', 'user']);
+  // 空会话、空 leafId 都不能炸
+  assert.deepEqual(foldEntries([], null), []);
+  assert.deepEqual(foldEntries(undefined), []);
+});
+
+test('timeline：父链被写坏（成环）时不能挂死', () => {
+  const entries = [
+    { type: 'message', id: 'a', parentId: 'c', message: { role: 'user', content: [{ type: 'text', text: 'A' }] } },
+    { type: 'message', id: 'b', parentId: 'a', message: { role: 'assistant', content: [{ type: 'text', text: 'B' }] } },
+    { type: 'message', id: 'c', parentId: 'b', message: { role: 'assistant', content: [{ type: 'text', text: 'C' }] } },
+  ];
+  // 成环：a→c→b→a…；没有防护的话这里会转死在 while 里
+  const msgs = foldEntries(entries, 'c');
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'assistant'].slice(0, msgs.length));
+  assert.ok(msgs.length <= 3, `成环时只该走一遍，实际 ${msgs.length} 条`);
 });

@@ -4,6 +4,7 @@
 // 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
 // 或发出第一条消息时才 spawn。
 import { PiRpc } from './pi-rpc.mjs';
+import { foldEntries } from './timeline.mjs';
 
 // 把流式增量叠进一条消息上（服务端和前端是同一套规则）。
 function applyDelta(agent, e) {
@@ -184,8 +185,18 @@ export class AgentHub {
   async snapshotOf(key) {
     const a = this.agents.get(key);
     if (!a) return null;
-    const msgs = await a.rpc.request('get_messages').catch(() => null);
-    return { ...this.status(a), messages: msgs?.success ? msgs.data.messages : [], live: a.live || null };
+    // 用 get_entries 而不是 get_messages：时间流要的是"这个会话里发生过什么"。
+    // get_messages 是压缩后的投影（老消息被摘要替换），拿它铺屏会让人以为历史丢了——
+    // 而只读历史走的是会话文件全文，两边就会一长一短地跳。
+    const ents = await a.rpc.request('get_entries').catch(() => null);
+    let messages = ents?.success ? foldEntries(ents.data.entries, ents.data.leafId) : null;
+    if (messages === null) {
+      // get_entries 是 pi 0.80.3 才加的。老版本上只能退回投影：历史会短一截，
+      // 但总比一片空白强——这个分支不报错，只降级。
+      const msgs = await a.rpc.request('get_messages').catch(() => null);
+      messages = msgs?.success ? msgs.data.messages : [];
+    }
+    return { ...this.status(a), messages, live: a.live || null };
   }
 
   // pi 自己算好的用量统计：token 总量、当前上下文占用（含 contextWindow 和百分比）。

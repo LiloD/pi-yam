@@ -43,6 +43,25 @@ function handle(cmd) {
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
 
+    // yam 的快照走这条（真 pi 的 get_entries 返回整棵 entry 树 + leafId）。
+    // 这里按 messages 的顺序造一条直线，够把“折叠 -> 时间流”的链路跑通。
+    case 'get_entries': {
+      const entries = messages.map((m, i) => ({
+        type: 'message',
+        id: `e${i + 1}`,
+        parentId: i ? `e${i}` : null,
+        timestamp: new Date(m.timestamp || Date.now()).toISOString(),
+        message: m,
+      }));
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_entries',
+        success: true,
+        data: { entries, leafId: entries.length ? entries[entries.length - 1].id : null },
+      });
+    }
+
     case 'set_session_name': {
       // 真 pi 会往会话文件末尾追加一条 session_info，这里照做：测试要能看出
       // 名字到底是 pi 写的还是 yam 自己写的。

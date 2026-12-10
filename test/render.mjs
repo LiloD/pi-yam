@@ -28,6 +28,7 @@ import {
   queuedHtml,
   setAttachmentRoot,
   stripAttachmentPaths,
+  fmtTokens,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -563,4 +564,48 @@ test('附件：会话名/预览里不带附件路径', () => {
   // 普通文字里的路径不动：只有整行是路径才当附件
   assert.equal(stripAttachmentPaths('错误在 /Users/x/app.js 第 3 行'), '错误在 /Users/x/app.js 第 3 行');
   assert.equal(stripAttachmentPaths('看看\n\n\n\n后面'), '看看\n\n后面');
+});
+
+test('render：压缩标记单独成段，不会混进一轮里被当成工具结果', () => {
+  const marker = { role: 'compactionSummary', summary: '## Goal\n聊了很早期的事', tokensBefore: 128500, timestamp: 3 };
+  const msgs = [
+    userMsg('很早的问题', 1),
+    assistantMsg([{ type: 'text', text: '很早的回答' }]),
+    marker,
+    userMsg('后来的问题', 6),
+    assistantMsg([{ type: 'text', text: '后来的回答' }], { timestamp: 7 }),
+  ];
+
+  const segs = buildTurns(msgs, null, false, md);
+  assert.equal(segs.length, 5, '用户气泡 / 一轮 / 压缩标记 / 用户气泡 / 一轮');
+
+  // 关键：标记不能落进上一轮的 msgs 里，否则会污染 TURN_CACHE 的 key 和这轮的用时
+  const firstTurn = segs[1];
+  assert.ok(!firstTurn.html.includes('compact-sep'), '上一轮不该吞掉压缩标记');
+
+  const sep = segs[2];
+  assert.equal(topLevelCount(sep.html), 1, `标记只能是一个顶层元素：${sep.html.slice(0, 120)}`);
+  assert.ok(sep.html.includes('compact-sep'));
+  assert.ok(!sep.html.includes('>tool<'), '不该再渲染出一行假的 tool');
+  assert.match(sep.html, /此前 128\.5k tokens/);
+  assert.match(sep.html, /聊了很早期的事/, '摘要要能在展开后看到');
+  assert.ok(!sep.children, '标记不是"一轮"，没有就地更新的 children');
+
+  // 标记之后那一轮重新开始，不会和前面那轮并在一起
+  const lastTurn = segs[4];
+  assert.ok(lastTurn.html.includes('后来的回答'));
+  assert.ok(!lastTurn.html.includes('很早的回答'));
+
+  // 没有摘要（或老文件没这个字段）时也不能崩
+  const bare = buildTurns([{ role: 'compactionSummary', timestamp: 1 }], null, false, md);
+  assert.equal(bare.length, 1);
+  assert.ok(bare[0].html.includes('上下文已压缩'));
+});
+
+test('render：token 数只做提示，格式稳定', () => {
+  assert.equal(fmtTokens(999), '999');
+  assert.equal(fmtTokens(128500), '128.5k');
+  assert.equal(fmtTokens(2000), '2.0k');
+  assert.equal(fmtTokens(0), '');
+  assert.equal(fmtTokens(undefined), '');
 });
