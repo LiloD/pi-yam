@@ -14,17 +14,21 @@ import path from 'node:path';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 跨平台的常见安装位置。YAM_BROWSER 覆盖一切（CI / 非常规路径）。
+//
+// Linux 上 Chrome 排在 Edge 前面，不是偏好：GitHub runner 镜像里的 Edge 的 SUID sandbox
+// 是坏的（msedge-sandbox 权限不对，起来就 FATAL），Chrome 那边是好的。
+// 宁可换一个能用的浏览器，也不加 --no-sandbox —— 那会把本地跑的隔离一起削弱。
 const CANDIDATES = [
   process.env.YAM_BROWSER,
   '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/usr/bin/microsoft-edge',
-  '/usr/bin/microsoft-edge-stable',
   '/usr/bin/google-chrome',
   '/usr/bin/google-chrome-stable',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
+  '/usr/bin/microsoft-edge',
+  '/usr/bin/microsoft-edge-stable',
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
 ];
