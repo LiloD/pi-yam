@@ -2876,12 +2876,18 @@ function onEvent(ev) {
   }
 
   // 事件按 agent key 归属：一个 workspace 下可能同时有好几个会话在跑。
-  if (S.agentKey) {
-    if (ev.key && ev.key !== S.agentKey) {
+  // 但 key 是“这一次运行的实例号”——服务端重新起一个就换一个，页面手里那个随时会过期
+  // （休眠断线、agent 被回收时那条通知也跟着丢了）。会话文件才是稳定的身份，事件里本来就带着它：
+  // 同一个会话换了实例就认领新 key 接着处理，别把这一轮整个扔掉。
+  // 终止事件例外：迟到的 exit 说的是已经死掉的那个实例，认领它等于把 key 改回去。
+  if (S.agentKey && ev.key && ev.key !== S.agentKey) {
+    const mine = ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session);
+    if (!mine || terminal) {
       if (statusEvent) refreshSidebarOnly();
       return;
     }
-  } else if (!S.pendingConnect) {
+    S.agentKey = ev.key;
+  } else if (!S.agentKey && !S.pendingConnect) {
     // 当前会话没连 agent，别把别的会话的消息混进来
     if (statusEvent) refreshSidebarOnly();
     return;

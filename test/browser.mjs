@@ -164,3 +164,77 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 页面记的 agent key 会过期：服务端重新起一个 agent 就换一个 key，
+// 而"旧的那个停了"这条通知本身可能丢在断线里（休眠、切标签、重连）。
+// 过期之后如果还拿 key 当过滤器，这一轮的每条事件都会被页面扔掉——
+// 表现就是"agent 明明在跑，中间的时间流一动不动，切一下会话才出现"。
+// 这条用例点名的就是这个：key 过期了，同一个会话的事件照样要收。
+test('web：页面记的 agent key 过期了，同一个会话的事件也不能丢（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+
+    await post('/api/workspaces', { role: 'dev', id: 'w1' });
+
+    page = await openBrowser({ tag: 'key-stale', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+
+    // 进 workspace（不点具体会话），在清单下面发第一句——这就是"新会话"，服务端会起一个新实例
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '清单下面也有输入框');
+
+    const say = async (text) => {
+      await page.evaluate(
+        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
+                  document.getElementById('btn-send').disabled = false; })()`,
+      );
+      await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    };
+
+    await say('第一句');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现在时间流里');
+
+    const oldKey = srv.hub.listByWs('w1')[0]?.key;
+    assert.match(String(oldKey), /^w1::new-/, '新会话的 key 是实例号');
+
+    // 服务端把这一轮换成另一个实例，但"停了"的通知没送到页面（断线时的常态）
+    const broadcast = srv.hub.onEvent;
+    srv.hub.onEvent = () => {};
+    await srv.hub.stop(oldKey);
+    srv.hub.onEvent = broadcast;
+
+    // 页面此刻还记着 oldKey。再从接口发一句（等价于另一个标签页发的），事件带的是新 key。
+    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: '/fake/session.jsonl' });
+    assert.notEqual(again.key, oldKey, '服务端换了一个实例，key 不一样了');
+
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`),
+      '同一个会话换了实例，时间流照样要跟上（key 过期不该等于丢消息）',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('#agent-chip .chip-text').textContent`), '已连接');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
