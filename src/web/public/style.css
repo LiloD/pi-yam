@@ -413,6 +413,12 @@ body.ws-dragging {
 .timeline {
   flex: 1;
   overflow-y: auto;
+  /* 纵向滚，横向永远不滚。写 auto 的话会真的冒出一条横向滚动条：
+     正文里一个超长串（URL、路径、连续字母）撑出的溢出，加上“一个轴 visible、
+     另一个轴 auto”这条规则，overflow-x 会被算成 auto。
+     clip 而不是 hidden：hidden 仍然是横向可编程滚动容器，focus 一下就能把内容
+     推出左边、还被裁掉一截；clip 直接没有横向滚动这件事。 */
+  overflow-x: clip;
   padding: 18px;
   display: flex;
   flex-direction: column;
@@ -572,6 +578,10 @@ details.actions[open] .sum-row .mark::before {
    用户气泡继续限宽（下面那条），一句话拉满一整行更难看。 */
 .msg {
   width: 100%;
+  /* 正文里没有“不该折行”的东西：长 URL、长路径、一长串字母都得硬折，
+     否则它会把时间线撑宽（行内代码尤其容易，code 自己不折）。
+     代码块例外 —— pre 是 white-space: pre，压根不参与折行，自己在块内横滚。 */
+  overflow-wrap: anywhere;
 }
 /* 正文外层的 .md 只是为了"一块 = 一个节点"，渲染上不参与布局 */
 .msg .md {
