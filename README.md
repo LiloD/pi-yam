@@ -80,7 +80,8 @@ yam init <role> [<id>] [--force]       建 workspace：目录 + .yam.json + AGEN
 yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace（整个目录，不看 git）
-yam web [--port 7777] [--idle 60]      控制台：看/改 role、看 workspace、连 agent
+yam web [--port 7777] [--idle 60] [--no-open]
+                                        控制台：看/改 role、看 workspace、连 agent
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
@@ -176,12 +177,13 @@ yam up issue-42
 ## 控制台（web）
 
 ```bash
-yam web              # 起在 127.0.0.1:7777，自动开浏览器
+yam web              # 起在 127.0.0.1:7777，按 Enter 才打开浏览器
 yam web --port 7780  # 端口被占用时换一个
+yam web --no-open    # 不要「按 Enter 打开」：只打印 URL
 yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 ```
 
-只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。浏览器没自动打开就把终端里那行 URL 复制过去。
+只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。启动不自动开浏览器：按 Enter 打开；不想让它理 Enter 就加 `--no-open`，自己把终端里那行 URL 复制过去。
 
 第一次打开大概是空的：侧栏只有一个 `+`。侧栏只列名字和状态：会话数、资源数这类计数不显示，有未提交改动时才在名字右边写「有改动」。先在「[五分钟](#五分钟)」那节写一个 role，再回网页里建 workspace；没有 role 时新建页会直接告诉你先去写一个。
 

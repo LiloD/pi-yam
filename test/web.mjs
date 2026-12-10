@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
 
-import { serve, encodeSessionDir } from '../src/web/server.mjs';
+import { serve, encodeSessionDir, openOnEnterKey } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 import { foldEntries } from '../src/web/timeline.mjs';
@@ -186,7 +187,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -354,7 +355,7 @@ test('web：改 role 的资源之后，workspace 重渲染成功，历史还在'
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -408,7 +409,7 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -459,7 +460,7 @@ test('web：会话按「最后一次用户提问的时间」排序，改名和 a
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -544,7 +545,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -674,7 +675,7 @@ test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -742,7 +743,7 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -827,7 +828,7 @@ test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -877,7 +878,7 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -979,7 +980,7 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   const srv = await serve({
     home,
     port: 0,
-    open: false,
+    openOnEnter: false,
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1019,4 +1020,45 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   assert.match((await bad.json()).error, /session too small/);
 
   await post('/api/ws/w1/stop', { key: started.key });
+});
+
+// 启动不该自己跳浏览器：按 Enter 才开，raw 模式下的 Ctrl+C 也要照旧退出。
+// 用假 stdin 跑，免得测试环境一起被设成 raw。
+test('web: Enter 才打开浏览器，Ctrl+C 仍然能退出', () => {
+  const fake = new EventEmitter();
+  fake.isTTY = true;
+  fake.setEncoding = () => {};
+  fake.resume = () => {};
+  fake.pause = () => {};
+  let raw = null;
+  fake.setRawMode = (v) => {
+    raw = v;
+  };
+
+  const opened = [];
+  let interrupted = 0;
+  const cleanup = openOnEnterKey({ stdin: fake, url: 'http://127.0.0.1:1/?t=x', onOpen: (u) => opened.push(u), onInterrupt: () => interrupted++ });
+  assert.equal(raw, true, '要先抢进 raw，才能只等一个键');
+
+  fake.emit('data', 'x');
+  assert.deepEqual(opened, [], '别的键不该打开');
+
+  fake.emit('data', '\r');
+  assert.deepEqual(opened, ['http://127.0.0.1:1/?t=x']);
+  assert.equal(raw, false, '打开后把终端还回去');
+  assert.equal(interrupted, 0);
+  cleanup();
+
+  const ctrlC = new EventEmitter();
+  Object.assign(ctrlC, { isTTY: true, setEncoding() {}, resume() {}, pause() {}, setRawMode() {} });
+  const second = openOnEnterKey({ stdin: ctrlC, url: 'u', onOpen: () => assert.fail('Ctrl+C 不该打开浏览器'), onInterrupt: () => interrupted++ });
+  ctrlC.emit('data', '\u0003');
+  assert.equal(interrupted, 1);
+  second();
+
+  // 非 TTY（管道 / CI）：不接管 stdin，也不打开
+  const piped = new EventEmitter();
+  piped.isTTY = false;
+  openOnEnterKey({ stdin: piped, url: 'u', onOpen: () => assert.fail('非 TTY 不该打开浏览器') })();
+  assert.equal(piped.listenerCount('data'), 0);
 });

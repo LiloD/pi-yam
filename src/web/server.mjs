@@ -40,7 +40,8 @@ const MIME = {
 export async function serve({
   home,
   port = 7777,
-  open = true,
+  // 启动不自动跳浏览器：终端里按 Enter 才打开（非 TTY 时只打印 URL）。
+  openOnEnter = true,
   pi,
   idleMs = 60 * 60_000,
   sessionRoot,
@@ -900,14 +901,19 @@ export async function serve({
   actualPort = server.address().port;
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
+  // 非 TTY（管道 / CI）里没人能按 Enter，那就连提示都不提。
+  const enterable = openOnEnter && Boolean(process.stdin?.isTTY);
   if (!quiet) {
     console.log(`yam web  ${url}`);
     console.log(`  home  ${root}`);
     console.log(`  pi    ${exe}`);
+    if (enterable) console.log('  Enter 打开浏览器');
     console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
   }
 
+  let releaseEnter = () => {};
   const shutdown = async () => {
+    releaseEnter();
     clearInterval(beat);
     hub.dispose();
     for (const res of clients) {
@@ -924,7 +930,8 @@ export async function serve({
     process.once('SIGTERM', shutdown);
   }
 
-  if (open) openBrowser(url);
+  // raw mode 下的 Ctrl+C 不走 SIGINT，这里接管后交回同一套清理（否则会丢下在跑的 agent）。
+  if (enterable) releaseEnter = openOnEnterKey({ url, onInterrupt: shutdown });
   return { server, url, hub, port: actualPort, token, shutdown };
 }
 
@@ -993,6 +1000,43 @@ function openExternal(target) {
   try {
     spawn(cmd, args, { stdio: 'ignore', windowsHide: true, detached: true }).unref();
   } catch {}
+}
+
+// 等一次 Enter 再打开浏览器。
+// raw 模式下 Ctrl+C 不再产生 SIGINT，所以 \x03 得自己接住，否则终端按 Ctrl+C 没反应。
+// 非 TTY（管道 / CI / 测试）不接管 stdin，返回值是空的清理函数。
+export function openOnEnterKey({ stdin = process.stdin, url, onOpen = openBrowser, onInterrupt } = {}) {
+  if (!stdin?.isTTY) return () => {};
+  const onData = (chunk) => {
+    const s = String(chunk);
+    if (s.includes('\x03')) {
+      cleanup();
+      onInterrupt?.();
+      return;
+    }
+    if (/[\r\n]/.test(s)) {
+      cleanup();
+      onOpen(url);
+    }
+  };
+  function cleanup() {
+    stdin.off('data', onData);
+    try {
+      stdin.setRawMode(false);
+    } catch {}
+    try {
+      stdin.pause();
+    } catch {}
+  }
+  try {
+    stdin.setRawMode(true);
+  } catch {
+    return () => {};
+  }
+  stdin.setEncoding?.('utf8');
+  stdin.on('data', onData);
+  stdin.resume();
+  return cleanup;
 }
 
 function openBrowser(url) {
