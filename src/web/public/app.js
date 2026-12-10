@@ -430,7 +430,9 @@ function init() {
   // 关页面 / 切到后台时立刻落盘：输入是防抖的，最后一句话不能丢
   window.addEventListener('pagehide', saveDraftNow);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') saveDraftNow();
+    if (document.visibilityState === 'hidden') return saveDraftNow();
+    // 回到前台：这段时间连接可能已经变成僵尸了，先确认它还在不在
+    if (ensureLive()) resyncFromServer();
   });
   connect();
   refresh();
@@ -474,6 +476,7 @@ function build() {
 function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
   es.onmessage = (ev) => {
+    lastEventAt = Date.now();
     let data;
     try {
       data = JSON.parse(ev.data);
@@ -486,7 +489,46 @@ function connect() {
     // EventSource 自己会重连；这里只提示一下
     S.streaming = false;
   };
+  es.onopen = () => {
+    lastEventAt = Date.now();
+  };
   S.es = es;
+}
+
+// 这条长连接会变成"僵尸"：TCP 还挂着、readyState 还是 OPEN，事件却不再派发。
+// 机器休眠过、或者窗口长时间在后台之后最容易这样（Zen/Firefox 上尤其），而它自己不会重连 ——
+// 页面就一直听不见：agent 明明在跑，时间流一动不动，切一下会话（走普通请求）才看得见。
+// 服务端每 20 秒发的心跳是 SSE 注释行，客户端看不到，所以只能自己按"多久没收到东西"判断。
+let lastEventAt = Date.now();
+const STALE_MS = 60_000;
+
+// 觉得连接可能死了就换一条。返回是否真的换了。
+function ensureLive() {
+  if (Date.now() - lastEventAt < STALE_MS) return false;
+  try {
+    S.es?.close();
+  } catch {}
+  connect();
+  return true;
+}
+
+// 换连接之前丢的事件不会补发，所以按服务端的现状重铺一遍：
+// 连着 agent 就用快照（历史 + 正在写的那条），没连就读文件。别在这里顺手起 agent。
+async function resyncFromServer() {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  try {
+    S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
+    const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, S.view.session));
+    if (attached) await attachSnapshot(S.view.session);
+    else {
+      S.agentKey = null;
+      S.streaming = false;
+      await loadTranscript(S.view.session);
+    }
+    paintTimeline();
+    paintHead();
+    paintStatus();
+  } catch {}
 }
 
 // 全局状态进来时顺带把附件目录告诉 render：home 可能被 --home 改过，渲染那边不写死 ~/.yam
@@ -3028,6 +3070,9 @@ function applyDelta(e) {
 // ---------- 动作 ----------
 
 async function send() {
+  // 发之前先把链路确认一遍：连接要是僵尸，这一轮的消息就全收不到了。
+  // 只换连接、不重拉历史——页面上的东西本来就在，白白拉一遍全量太贵。
+  ensureLive();
   if (S.uploading) {
     S.banner = '附件还在传，传完再发';
     paintHead();

@@ -238,3 +238,69 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 那条事件长连接会变成僵尸（TCP 还挂着，事件不再派发），而它不会自己重连。
+// 所以发送前会按"多久没收到东西"判断一次，觉得不对就换一条、并按服务端现状对齐。
+// 这条用例把时间拨快，逼它走那条路：不能因为重建连接把这一轮的消息弄丢了。
+test('web：事件连接久没动静时会在发送前重建，消息照样到（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '开场' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '在' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'stale-conn', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+
+    const say = async (text) => {
+      await page.evaluate(
+        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
+                  document.getElementById('btn-send').disabled = false; })()`,
+      );
+      await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    };
+
+    await say('第一句');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现');
+
+    // 把页面时钟拨快 5 分钟：它就"很久没收到事件"了
+    await page.evaluate(`window.__realNow = Date.now; Date.now = () => window.__realNow() + 300000; true`);
+    // 回到前台：这时候该换一条连接，并按服务端现状重铺一遍
+    await page.evaluate(`document.dispatchEvent(new Event('visibilitychange')), true`);
+    await new Promise((r) => setTimeout(r, 500));
+
+    await say('第二句');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`), '重建连接之后这一轮照样要出现');
+    // 对齐是"按服务端现状重铺"，别把刚发的这条冲掉，也别把这一轮之前的内容冲掉
+    // （假 pi 的快照只来自它自己的内存，所以这里不断言磁盘上那份历史）
+    const text = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.ok(text.includes('echo: 第一句'), '重铺不能把这一轮之前的内容弄丢');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
