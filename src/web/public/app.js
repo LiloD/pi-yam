@@ -29,6 +29,7 @@ import {
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
+import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 
 const app = document.getElementById('app');
@@ -428,10 +429,29 @@ async function refresh() {
   try {
     applyState(await api('/api/state'));
     renderSidebar();
-    if (S.view.kind === 'empty') renderEmpty();
+    if (S.view.kind === 'empty') await restoreLastView();
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
+}
+
+// 刷新、重启控制台之后回到上次那条会话，不用再从侧栏找一遍。
+// 存档已经失效（workspace 删了 / 会话文件没了）就见 resolveLastView 里那套退化规则。
+async function restoreLastView() {
+  const saved = readLastView();
+  const target = saved && resolveLastView(saved, S.state?.workspaces || []);
+  if (!target) {
+    if (saved) clearLastView();
+    renderEmpty();
+    return;
+  }
+  await selectWorkspace(target.ws, target.session);
+}
+
+// 记下此刻停在哪：只在 workspace 视图里记，role / 新建 那几页不覆盖它。
+function rememberView() {
+  if (S.view.kind !== 'ws') return;
+  writeLastView({ ws: S.view.id, session: S.view.session || null });
 }
 
 async function refreshSidebarOnly() {
@@ -844,6 +864,7 @@ function renderEmpty() {
 async function selectWorkspace(id, session) {
   saveDraftNow(); // 先把当前这条的草稿存好，再换视图
   S.view = { kind: 'ws', id, session: session || null, fresh: !session };
+  rememberView();
   S.detail = null;
   S.messages = [];
   S.live = null;
@@ -909,6 +930,7 @@ async function selectSession(file) {
   saveDraftNow(); // 换会话前先存好这一条的草稿
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
+  rememberView();
   S.live = null;
   S.streaming = false;
   S.banner = null;
@@ -970,6 +992,7 @@ async function connectAgent() {
     if (a.sessionFile) {
       S.view.session = a.sessionFile;
       S.view.fresh = false;
+      rememberView(); // 刚起的新会话也算“我停在这儿”，刷新后回来的是它
     }
     S.messages = a.messages || S.messages;
     S.live = a.live || null;
@@ -1010,6 +1033,7 @@ function newSession() {
   saveDraftNow(); // 回清单前把这条会话的草稿存好
   S.view.session = null;
   S.view.fresh = true;
+  rememberView(); // 回到清单也要记：不然存档还指着刚刚被删掉的那条文件
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
@@ -1167,6 +1191,7 @@ async function deleteWorkspace() {
     return;
   }
   S.view = { kind: 'empty' };
+  clearLastView(); // 记着的就是它，删了就别再往回跳
   // 这个 workspace 的草稿一齐清掉：附件目录服务端会跟着删，留着就是一堆坏图
   removeDraftsOf(id);
   S.draft = [];
