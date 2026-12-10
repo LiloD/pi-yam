@@ -851,120 +851,29 @@ body.row-dragging {
   pointer-events: none;
 }
 
-/* 引用块：一条引用一块，独占一行（多了省略号），全文留到发送时带上。
-   块本身 contenteditable=false，光标进不去，前后都能接着打字。 */
-.composer .qchip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 3px 0;
-  padding: 2px 4px 2px 8px;
-  font-size: 12px;
-  background: var(--bg-3);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
-  border-radius: 5px;
-  cursor: pointer;
-  user-select: none;
-  animation: qchip-in 0.12s ease-out;
+/* 输入框里的引用 / 附件是普通文字（<图片2: shot.png>），样式只上颜色。
+   用 CSS Highlight API 给文本范围上色：DOM 一个节点都不动，所以光标、撤销、输入法
+   全都和普通文字一样。::highlight() 只认颜色类属性 —— 没有圆角、没有内边距。 */
+::highlight(yam-att) {
+  background-color: rgba(122, 162, 247, 0.22);
+  color: #cfdcff;
 }
-.composer .qchip:hover {
-  border-color: var(--accent);
-}
-@keyframes qchip-in {
-  from {
-    opacity: 0;
-    transform: translateY(-2px);
-  }
-}
-.composer .qchip .q-mark {
-  flex: none;
-  color: var(--accent);
-  font-family: var(--mono);
-}
-.composer .qchip .q-line {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--text);
-}
-.composer .qchip .q-rows {
-  flex: none;
-  color: var(--dim);
-  font-size: 11px;
-}
-.composer .qchip .q-x {
-  flex: none;
-  padding: 1px 6px;
-  line-height: 18px;
-  font-size: 13px;
-  color: var(--dim);
-  background: none;
-  border: none;
-}
-.composer .qchip .q-x:hover {
-  color: var(--err);
+::highlight(yam-quote) {
+  background-color: rgba(224, 175, 104, 0.22);
+  color: #f2d29c;
 }
 
-
-/* 输入框里的一行附件块：缩略图 + 文件名 + 大小。和引用块一样是 contenteditable=false，
-   光标进不去，前后都能接着打字。 */
-.composer .achip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 3px 0;
-  padding: 2px 4px 2px 6px;
-  font-size: 12px;
-  background: var(--bg-3);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--ok);
-  border-radius: 5px;
-  cursor: pointer;
-  user-select: none;
-  animation: qchip-in 0.12s ease-out;
-}
-.composer .achip:hover {
-  border-color: var(--ok);
-}
-.composer .achip .a-thumb {
+/* 卡片序号：和文本里的 <图片N> / <文件N> 一一对应 */
+.composer .acard .n {
   flex: none;
-  object-fit: cover;
+  min-width: 16px;
+  padding: 0 3px;
   border-radius: 3px;
-  background: var(--bg-3);
-}
-.composer .achip .a-ext {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 3px;
-  background: var(--bg-3);
-  color: var(--dim);
-  font-family: var(--mono);
-  font-size: 8px;
-  letter-spacing: 0.02em;
-}
-.composer .achip .a-name {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  background: var(--line);
   color: var(--text);
+  font: 10px/16px var(--mono);
+  text-align: center;
 }
-.composer .achip .a-x {
-  margin-left: auto; /* 块是整行的，× 推到最右边 */
-}
-.composer .achip .a-size {
-  flex: none;
-  color: var(--dim);
-  font-size: 11px;
-  font-family: var(--mono);
-}
-.composer .achip .a-x,
 .composer .acard .a-x {
   flex: none;
   padding: 1px 6px;
@@ -974,7 +883,6 @@ body.row-dragging {
   background: none;
   border: none;
 }
-.composer .achip .a-x:hover,
 .composer .acard .a-x:hover {
   color: var(--err);
 }
