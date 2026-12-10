@@ -22,6 +22,7 @@ import {
   breatheDelay,
   spinDelay,
   markdownImageUrl,
+  codeLinkHref,
   wrapSpacedImagePaths,
   setAttachmentRoot,
   stripAttachmentPaths,
@@ -205,7 +206,26 @@ function sanitize(html) {
     }
   }
   fixImages(tpl.content);
+  linkifyCode(tpl.content);
   return tpl.innerHTML;
+}
+
+// 行内代码里的网址：源码里写 `http://localhost:8080/x` 是最常见的一种贴法，
+// 光当代码看就等于让人手动复制。只换"整段就是一个网址"的那种，样式仍是代码块的灰底。
+// 围栏代码块（<pre><code>）不碰：那一块的正事是"整块复制去跑"，插可点元素只会互相打架。
+function linkifyCode(root) {
+  for (const el of root.querySelectorAll('code')) {
+    if (el.closest('pre') || el.closest('a')) continue;
+    const href = codeLinkHref(el.textContent || '');
+    if (!href) continue;
+    const a = document.createElement('a');
+    a.className = 'code-link';
+    a.href = href;
+    a.textContent = el.textContent;
+    a.target = '_blank';
+    a.rel = 'noreferrer';
+    el.replaceWith(a);
+  }
 }
 
 // markdown 里的图：能不能看由 render.js 判断（本机绝对路径 → /api/file）。
@@ -270,6 +290,61 @@ function highlightAll(root) {
     try {
       window.hljs.highlightElement(el);
     } catch {}
+  }
+}
+
+// 复制按钮用内联 SVG，不用 ⧉ / 📋 这类字符：那两种字形各平台差异极大（macOS 走文字、
+// Android 走彩色 emoji、Windows 有的字体直接缺字），而这套页面里没有任何图标字体。
+const ICON_COPY =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
+  '<rect x="5.75" y="5.75" width="7.5" height="7.5" rx="1.4"/>' +
+  '<path d="M10.25 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v5.75A1.5 1.5 0 0 0 3 10.25h.5"/></svg>';
+const ICON_DONE =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
+  '<path d="M3 8.6l3.1 3.1L13 4.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// markdown 代码块右上角的复制按钮。只挂在带 <code> 的 pre 上：那是 markdown 的围栏代码块，
+// 工具结果和压缩摘要那种裸 pre 不归这里管（它们本来就是给人看的长输出）。
+//
+// 按钮不塞进 pre 里：pre 自己是横向滚动容器，绝对定位的子元素会跟着正文一起滚走。
+function addCopyButtons(root) {
+  if (!root) return;
+  for (const pre of root.querySelectorAll('pre')) {
+    if (!pre.querySelector('code') || pre.parentElement?.classList.contains('code-wrap')) continue;
+    const code = pre.querySelector('code');
+    const wrap = document.createElement('div');
+    wrap.className = 'code-wrap';
+    pre.replaceWith(wrap);
+    wrap.append(pre);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'copy-code';
+    btn.innerHTML = ICON_COPY;
+    const label = (text) => {
+      btn.title = text;
+      btn.setAttribute('aria-label', text);
+    };
+    label('复制代码');
+    // 复制的是 code.textContent：highlight 只往里插 span，原文一个字都没变。
+    btn.addEventListener('click', async () => {
+      let ok = true;
+      try {
+        await navigator.clipboard.writeText(code.textContent || '');
+      } catch {
+        ok = false;
+      }
+      // 纯图标的按钮没法写“已复制”，改成勾；失败只能靠颜色和 tooltip 表达。
+      btn.innerHTML = ok ? ICON_DONE : ICON_COPY;
+      btn.classList.toggle('err', !ok);
+      label(ok ? '已复制' : '复制失败');
+      clearTimeout(btn.timer);
+      btn.timer = setTimeout(() => {
+        btn.innerHTML = ICON_COPY;
+        btn.classList.remove('err');
+        label('复制代码');
+      }, 1200);
+    });
+    wrap.append(btn);
   }
 }
 
@@ -2569,6 +2644,7 @@ function paintTimeline() {
   // 整块会被重建）。历史块不会自己变——用户点开一个组走的是 toggle 事件，不靠重绘。
   for (const node of fresh) {
     highlightAll(node);
+    addCopyButtons(node);
     restoreOpen(node);
   }
   paintInserted(box);

@@ -715,6 +715,64 @@ details.actions[open] .sum-row .mark::before {
   background: none;
   padding: 0;
 }
+/* 行内代码里整段就是一个网址的：长得仍是代码，但颜色走链接色，否则看不出来能点 */
+.msg a.code-link {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  background: var(--bg-3);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+/* 代码块的复制按钮。外面包一层 .code-wrap 才定位得稳：
+   pre 自己是横向滚动容器，按钮塞进去会跟着正文一起滚走。 */
+.msg .code-wrap {
+  position: relative;
+  margin: 8px 0;
+}
+.msg .code-wrap > pre {
+  margin: 0;
+}
+.copy-code {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  /* 方形图标按钮：内容居中，尺寸固定，不跟着字号跑 */
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--dim);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+  /* 平时隐身，鼠标进到这一块才露出来；键盘 Tab 过来也要看得见 */
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.copy-code svg {
+  display: block;
+}
+.code-wrap:hover .copy-code,
+.copy-code:focus-visible {
+  opacity: 1;
+}
+.copy-code:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* 写剪贴板失败（浏览器不给权限）：只有边框变色能说清，所以连图标一起染红 */
+.copy-code.err {
+  color: var(--err);
+  border-color: var(--err);
+}
+/* 触屏没有 hover：一直露着，不然永远点不到 */
+@media (hover: none) {
+  .copy-code {
+    opacity: 0.55;
+  }
+}
 .msg p {
   margin: 6px 0;
 }

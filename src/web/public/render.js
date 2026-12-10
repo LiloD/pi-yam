@@ -407,6 +407,19 @@ export function attachmentUrl(file) {
   return `/api/attachment?path=${encodeURIComponent(file)}`;
 }
 
+// 行内代码里"整段就是一个网址"的，换成能点的链接；返回 null 表示不动它。
+//
+// 只认自带协议的（http/https）和 www. 开头的：`localhost:3000` 这种要补协议属于猜，
+// 猜错就把一段只该复制的文字变成死链，不如不猜。
+// 混了别的东西的（`curl http://x`）一律不动 —— 只把半句变成链接，读和复制都变别扭。
+const CODE_LINK = /^(?:https?:\/\/|www\.)[^\s<>"']+$/i;
+
+export function codeLinkHref(text) {
+  const s = String(text ?? '').trim();
+  if (!CODE_LINK.test(s)) return null;
+  return /^www\./i.test(s) ? `http://${s}` : s;
+}
+
 // markdown 里的图片 src → 浏览器真能拉到的 URL。
 //
 // 和附件不是一回事：附件是给模型看的（只存在 attachments 里），这条只是让"给人看的图"
