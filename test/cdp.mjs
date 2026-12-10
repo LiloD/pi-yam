@@ -43,8 +43,9 @@ async function readDevToolsPort(profile, proc) {
   // --remote-debugging-port=0 时真端口写在 DevToolsActivePort 里（第一行端口）。
   // 比固定端口稳：不会和用户开着的东西撞车。
   const file = path.join(profile, 'DevToolsActivePort');
-  for (let i = 0; i < 200; i++) {
-    if (proc.exitCode !== null) throw new Error(`浏览器不到一秒就退出了（exit ${proc.exitCode}）：${proc.stderrTail || ''}`);
+  // CI 上的冷机器开一次比本地慢得多，给 20 秒
+  for (let i = 0; i < 400; i++) {
+    if (proc.exitCode !== null) throw new Error(`浏览器退出了（exit ${proc.exitCode}）：${why(proc)}`);
     try {
       const text = fs.readFileSync(file, 'utf8').split('\n');
       const port = Number(text[0]);
@@ -52,8 +53,11 @@ async function readDevToolsPort(profile, proc) {
     } catch {}
     await sleep(50);
   }
-  throw new Error('等不到浏览器开调试端口');
+  // 不说清“为什么站不起来”，下次还得再猜一遍
+  throw new Error(`等不到浏览器开调试端口（profile: ${profile}）：${why(proc)}`);
 }
+
+const why = (proc) => (proc.stderrTail || '').trim() || '(stderr 是空的)';
 
 export async function openBrowser({ tag = 'run', width = 1000, height = 800, dpr = 2 } = {}) {
   const exe = findBrowser();
