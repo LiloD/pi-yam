@@ -53,10 +53,16 @@ function writeSession(sessionsRoot, wsDir, messages) {
 }
 
 // 页面上的这一条回答：两个"该变链接"的、三个"不该动"的，外加一个围栏代码块。
+// 中间那两行是横向溢出的雷：连续字母、长路径，行内代码自己不折行，
+// 一不小心就把整个时间线撑宽（见下面"时间线不许横向滚"那条断言）。
 const ANSWER = [
   '看这个地址 `http://localhost:3000/api/x?a=1&b=2` ，还有 `www.example.com/path`。',
   '',
   '这些不该变：`curl http://a.com`、`localhost:8080`、`npm i --registry=https://a.com`。',
+  '',
+  `一长串没有断点的东西：${'a'.repeat(200)}`,
+  '',
+  '一个长路径 `apps/overlay/prod-cn-beijing/kustomization.yaml` 后面还有 `deployment-patch-very-long-name.yaml`。',
   '',
   '```js',
   "// 代码块里也有 http://localhost:3000，但整块是拿来复制的",
@@ -149,7 +155,19 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     );
     assert.equal(await page.evaluate(`document.querySelector('.copy-code').getAttribute('aria-label')`), '已复制');
 
-    // 5. 截图只在明确要求时留下（不进仓库，也不参与比对）
+    // 5. 时间线永远不横向滚：正文里没有“不该折行”的东西，长串 / 长路径都得硬折。
+    //    只断言“没有横向滚动条”不够：overlay 滚动条不占尺寸，量不出来就会变成
+    //    “没滚动条但右边一截内容被裁在屏幕外”。所以两个都量：容器自己不溢出，
+    //    消息块自己也不溢出（消息块不溢出 = 文字真的换行了，而不是被裁掉）。
+    const wide = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      const msg = document.querySelector('.msg.assistant');
+      return { tl: tl.scrollWidth - tl.clientWidth, msg: msg.scrollWidth - msg.clientWidth };
+    })()`);
+    assert.equal(wide.tl, 0, '时间线不该有横向溢出（scrollWidth 超过 clientWidth 就会出现横向滚动条）');
+    assert.equal(wide.msg, 0, '消息块不该横向溢出，超长串要硬折行');
+
+    // 6. 截图只在明确要求时留下（不进仓库，也不参与比对）
     const shotDir = process.env.YAM_BROWSER_SHOT;
     if (shotDir) {
       fs.mkdirSync(shotDir, { recursive: true });
