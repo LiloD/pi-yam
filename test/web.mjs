@@ -107,12 +107,14 @@ process.stdin.on('end', () => process.exit(0));
 });
 
 // 看图的会话能长到几十 MB，而 get_entries 的响应是**一整行**——管道按 64KB 分块送过来。
-// 以前每来一块就往同一个字符串上 += 再 indexOf 一遍，是 O(n²)：31MB 要 3.8 秒，
-// 表现就是点开会话时卡在“读取 workspace…”。这条用例把 32MB 的单行钉住。
-test('pi-rpc：32MB 的单行响应分块到达也只按线性时间切', async () => {
+// 以前每来一块就往同一个字符串上 += 再 indexOf 一遍，是 O(n²)：32MB 要 3.8 秒，
+// 表现就是点开会话时卡在“读取 workspace…”。
+//
+// 这里不比绝对时间：机器快慢差几倍，阈值很容易失效（旧实现在快 3 倍的机器上也能
+// 混过 2 秒）。比的是**随数据量的增长**：线性实现 8 倍数据约 8 倍时间，O(n²) 是 64 倍。
+test('pi-rpc：单行响应的切分时间随数据量线性增长（不是 O(n²)）', async () => {
   const dir = tmp('yam-rpc-big-');
   const script = path.join(dir, 'big-pi.mjs');
-  const BIG = 32 * 1024 * 1024;
   fs.writeFileSync(
     script,
     `
@@ -128,9 +130,9 @@ process.stdin.on('data', (chunk) => {
     const cmd = JSON.parse(line);
     if (cmd.type === 'big') {
       // 和真 pi 一样一次写出整行（管道还是会把它切成几百块）
-      process.stdout.write(JSON.stringify({ type: 'before_big' }) + '\\n');
-      process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: 'big', success: true, data: { text: 'x'.repeat(${BIG}) } }) + '\\n');
-      process.stdout.write(JSON.stringify({ type: 'after_big' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'before_big', size: cmd.size }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: 'big', success: true, data: { text: 'x'.repeat(cmd.size) } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'after_big', size: cmd.size }) + '\\n');
       continue;
     }
     process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: cmd.type, success: true }) + '\\n');
@@ -144,20 +146,31 @@ process.stdin.on('end', () => process.exit(0));
   const rpc = new PiRpc({ exe: script, cwd: dir, args: [] }).start();
   const events = [];
   rpc.onEvent((rec) => events.push(rec));
-  try {
+  const timeIt = async (size) => {
     const started = Date.now();
-    const res = await rpc.request('big');
-    const elapsed = Date.now() - started;
+    const res = await rpc.request('big', { size });
+    const ms = Date.now() - started;
     assert.equal(res.success, true);
-    assert.equal(res.data.text.length, BIG, '大行不能被截断或拼错');
-    assert.equal(events[0]?.type, 'before_big', '大行之前的事件先到');
-    // 修之前这里约 3.9 秒（32MB）；修之后几十毫秒。留足余量，只用来抓退化。
-    assert.ok(elapsed < 2000, `32MB 的单行不该退化成 O(n²)，实际 ${elapsed}ms`);
+    assert.equal(res.data.text.length, size, '大行不能被截断或拼错');
+    return ms;
+  };
+  try {
+    const small = 4 * 1024 * 1024;
+    const big = 32 * 1024 * 1024;
+    // 各量两次取小的那个：次数不多，但能把一次 GC/调度抖动按下去
+    const s = Math.min(await timeIt(small), await timeIt(small));
+    const b = Math.min(await timeIt(big), await timeIt(big));
+    assert.equal(events.find((e) => e.type === 'before_big' && e.size === big)?.type, 'before_big', '大行之前的事件先到');
+
+    // 线性：8 倍数据约 8 倍时间（实测 ~6-8）；O(n²)：~64。取 20 落在两边各 2.5 倍之外。
+    // 给 small 一个下限，免得几毫秒的测量误差把比值放大成噪声。
+    const ratio = b / Math.max(s, 4);
+    assert.ok(ratio < 20, `数据量 8 倍，切行时间不该是 ${ratio.toFixed(1)} 倍（线性≈8，O(n²)≈64；4MB ${s}ms / 32MB ${b}ms）`);
 
     // 大行之后紧跟的那一行不能丢：它证明“攒块 -> 切行”之后残余状态是干净的
     await rpc.request('ping');
     assert.ok(
-      events.some((e) => e.type === 'after_big'),
+      events.some((e) => e.type === 'after_big' && e.size === big),
       '大行后面那一行（还没凑满下一块时留下的残余）不能丢',
     );
   } finally {
@@ -263,6 +276,29 @@ test('agents：图片 base64 不随快照 / 事件出进程', async () => {
   } finally {
     await hub.stopAll();
     hub.dispose();
+  }
+});
+
+// 老版本 pi 没有 get_entries，快照会退回 get_messages（压缩后的投影）。那条路上也得
+// 剥掉图片 —— 不然换个 pi 版本就又把几十 MB base64 送回浏览器了。
+test('agents：get_entries 不支持时走 get_messages，图片同样不随快照出进程', async () => {
+  const events = [];
+  process.env.FAKE_PI_NO_ENTRIES = '1'; // 假 pi 读它决定要不要装作老版本
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, 'image');
+    const snap = await hub.snapshotOf(a.key);
+    const last = snap.messages.at(-1);
+    assert.equal(last?.role, 'toolResult', '退回投影后这条消息还得在（否则下面的断言是空转）');
+    assert.equal(last.content[0].text, 'Read image file [image/png]');
+    assert.equal(last.content[1].data, undefined, '降级分支也要剥掉 base64');
+    assert.equal(last.content[1].bytes, (2 * 1024 * 1024 * 3) / 4);
+    assert.ok(!JSON.stringify(snap).includes('AAAAAAAAAA'));
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+    delete process.env.FAKE_PI_NO_ENTRIES;
   }
 });
 

@@ -46,6 +46,10 @@ function handle(cmd) {
     // yam 的快照走这条（真 pi 的 get_entries 返回整棵 entry 树 + leafId）。
     // 这里按 messages 的顺序造一条直线，够把“折叠 -> 时间流”的链路跑通。
     case 'get_entries': {
+      // 老版本 pi 还没有这条（yam 会退回 get_messages）。FAKE_PI_NO_ENTRIES 复现那个降级。
+      if (process.env.FAKE_PI_NO_ENTRIES) {
+        return out({ id: cmd.id, type: 'response', command: 'get_entries', success: false, error: '未知命令 get_entries' });
+      }
       const entries = messages.map((m, i) => ({
         type: 'message',
         id: `e${i + 1}`,
