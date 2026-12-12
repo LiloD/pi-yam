@@ -34,12 +34,14 @@ import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDr
 import {
   MARK_TEXT_MAX,
   MARKS_MAX,
+  MARKS_PREFIX,
   marksKeyOf,
   readMarks,
   writeMarks,
   removeMarks,
   removeMarksOf,
   nextMarkId,
+  textHash,
 } from './marks.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
@@ -496,6 +498,13 @@ function init() {
       api(`/api/ws/${encodeURIComponent(wsId)}/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => {});
     }
   }
+  // 另一个标签页改了高亮：storage 事件只在"别的页写"时触发，正好用来同步。
+  // localStorage.clear() 时 key 是 null，也按"当前这一格可能变了"处理。
+  window.addEventListener('storage', (e) => {
+    if (e.storageArea && e.storageArea !== localStorage) return;
+    if (e.key !== null && !e.key.startsWith(MARKS_PREFIX)) return;
+    syncMarksFromStorage();
+  });
   // 关页面 / 切到后台时立刻落盘：输入是防抖的，最后一句话不能丢
   window.addEventListener('pagehide', saveDraftNow);
   document.addEventListener('visibilitychange', () => {
@@ -1781,7 +1790,8 @@ function markFromRange(range) {
     const start = el.contains(range.startContainer) ? offsetOfPoint(segs, text, range.startContainer, range.startOffset) : 0;
     const end = el.contains(range.endContainer) ? offsetOfPoint(segs, text, range.endContainer, range.endOffset) : text.length;
     if (end <= start) continue;
-    frags.push({ m, b, start, end });
+    // 指纹跟着锚点一起存：以后画之前先对一下这段文字还是不是当初那段
+    frags.push({ m, b, start, end, h: textHash(text.slice(start, end)) });
   }
   const text = selectionText(range).trim();
   if (!frags.length || !text) return null;
@@ -1818,49 +1828,147 @@ const sameFrags = (a, b) =>
   a.length === b.length &&
   a.every((f, i) => f.m === b[i].m && f.b === b[i].b && f.start === b[i].start && f.end === b[i].end);
 
+// ---------- 当前会话的存档 ----------
+//
+// 多标签页：另一个页改了同一格时，本页靠 storage 事件把内存换成它的。
+// 写之前也先读一遍存档再改，别拿旧列表把人家刚标的盖回去。
+
+let marksWritable = true; // 上一次写盘成功了没有（写失败时内存是唯一的一份）
+
+function currentMarksKey() {
+  if (S.view.kind !== 'ws' || !S.view.session) return '';
+  return marksKeyOf(S.view.id, S.view.session);
+}
+
+let markWarned = false;
+
+function writeMarksNow(key, list) {
+  if (!key) return;
+  const r = writeMarks(key, list);
+  // 超大 / 写不进去：内存里那份仍然有效，只是刷新之后就没了
+  marksWritable = Boolean(r.ok && !r.skipped);
+  if (markWarned) return;
+  if (!r.ok) {
+    markWarned = true;
+    S.banner = '高亮没能存下来（浏览器不让写 localStorage）：切走或刷新就没了';
+    paintHead();
+  } else if (r.skipped) {
+    markWarned = true;
+    S.banner = '高亮这一格太大，没能写进 localStorage：切走或刷新就没了';
+    paintHead();
+  }
+}
+
+// 写盘失败过就用内存那份做底：读存档只会拿到旧的一份，把这次之前的标记吞掉。
+function marksBase(key) {
+  return marksWritable ? readMarks(key) : (S.marks || []).slice();
+}
+
+function adoptMarks(next) {
+  S.marks = next;
+  S.markSeq = Math.max(S.markSeq, nextMarkId(next));
+  paintMarks();
+  if (S.pane.tab === 'marks') renderPane();
+}
+
+// 改完落盘：内存和存档一起换，UI 跟着重画。
+function commitMarks(key, next) {
+  S.marks = next;
+  S.markSeq = Math.max(S.markSeq, nextMarkId(next));
+  writeMarksNow(key, next);
+  paintMarks();
+  if (S.pane.tab === 'marks') renderPane();
+}
+
+// 补指纹这种"内存里改一下"的写，不要再触发一次 paintMarks（会递归）。
+function saveMarksQuiet() {
+  writeMarksNow(currentMarksKey(), S.marks);
+}
+
+function syncMarksFromStorage() {
+  const key = currentMarksKey();
+  if (!key || !marksWritable) return;
+  const next = readMarks(key);
+  if (JSON.stringify(next) === JSON.stringify(S.marks || [])) return;
+  adoptMarks(next);
+}
+
+// 把一个锚点片段解析成当前的 DOM Range。
+//   null            消息/块已经不在了
+//   { hidden }      组收着或懒渲染还没填正文：知道它还在，但现在量不了
+//   { stale }       块在、位置也在，但这段文字不是当初那段（历史被改写过）
+//   { range }       对得上，可以画回去
+// 老存档没有指纹时，量得出来就顺手补上（state.dirty），下次才验得了。
+function resolveFrag(f, state) {
+  const el = document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
+  if (!el) return null;
+  if (el.closest('details:not([open])') || el.closest('[data-lazy="1"]')) return { el, hidden: true };
+  let index = state.indexes.get(el);
+  if (!index) {
+    index = editorIndex(el);
+    state.indexes.set(el, index);
+  }
+  const { text, segs } = index;
+  if (f.end > text.length) return { el, stale: true };
+  const slice = text.slice(f.start, f.end);
+  if (!slice) return { el, stale: true };
+  if (f.h) {
+    if (textHash(slice) !== f.h) return { el, stale: true };
+  } else {
+    f.h = textHash(slice);
+    state.dirty = true;
+  }
+  const range = rangeInIndex(segs, f.start, f.end);
+  return range ? { el, range } : { el, stale: true };
+}
+
 // 把当前会话的高亮重新画回时间线。
 // 每个锚点元素只算一次索引（同一条消息里可能标了好几处），收起里的工具/思考先跳过：
 // 正文还没渲染，量出来的偏移是错的，等用户展开时再补。
 function paintMarks() {
   if (!globalThis.CSS?.highlights) return;
+  const state = { indexes: new Map(), dirty: false };
   const ranges = [];
-  const indexes = new Map();
   for (const mark of S.marks || []) {
     for (const f of mark.frags || []) {
-      const el = document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
-      if (!el) continue;
-      const box = el.closest('details');
-      if (box && !box.open) continue;
-      let index = indexes.get(el);
-      if (!index) {
-        index = editorIndex(el);
-        indexes.set(el, index);
-      }
-      const r = rangeInIndex(index.segs, f.start, f.end);
-      if (r) ranges.push(r);
+      const r = resolveFrag(f, state);
+      if (r?.range) ranges.push(r.range);
     }
   }
   CSS.highlights.set(MARK_PAINT, new Highlight(...ranges));
+  if (state.dirty) saveMarksQuiet();
 }
 
-let markWarned = false;
-
-function saveMarks() {
-  if (S.view.kind !== 'ws' || !S.view.session) return;
-  const r = writeMarks(marksKeyOf(S.view.id, S.view.session), S.marks);
-  if ((!r.ok || r.skipped) && !markWarned) {
-    markWarned = true;
-    S.banner = '高亮没能存下来（浏览器不让写 localStorage 或这一格太大）：切走或刷新就没了';
-    paintHead();
+// 一条高亮现在是什么状态：ok / partial / stale / gone。
+// hidden 算 ok：组收着量不了，不代表它坏了。
+function markStatusOf(mark, state) {
+  const frags = mark?.frags || [];
+  if (!frags.length) return 'gone';
+  let ok = 0;
+  let stale = 0;
+  let missing = 0;
+  for (const f of frags) {
+    const r = resolveFrag(f, state);
+    if (!r) missing++;
+    else if (r.stale) stale++;
+    else ok++;
   }
+  if (ok === frags.length) return 'ok';
+  if (missing === frags.length) return 'gone';
+  if (stale > 0 && ok === 0) return 'stale';
+  return 'partial';
 }
 
 function addMark(range) {
+  const key = currentMarksKey();
+  if (!key) return; // 还没落到某条会话上：锚点无处可存，标了也是白标
   const got = markFromRange(range);
   if (!got) return;
-  const dup = (S.marks || []).find((m) => sameFrags(m.frags, got.frags));
+  const base = marksBase(key);
+  const dup = base.find((m) => sameFrags(m.frags, got.frags));
   if (dup) {
-    // 同一段再标一次不该多出一条记录：闪一下原来那条，让人知道它已经在了
+    // 同一段再标一次不该多出一条记录：把内存跟存档对齐，再闪一下原来那条
+    adoptMarks(base);
     const el = anchorElOf(dup);
     const box = anchorBoxOf(el, dup.frags[0]);
     if (box) {
@@ -1869,24 +1977,27 @@ function addMark(range) {
     }
     return;
   }
-  const mark = { id: ++S.markSeq, at: Date.now(), text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
-  S.marks.push(mark);
+  const id = Math.max(S.markSeq, nextMarkId(base)) + 1;
+  S.markSeq = id;
+  const mark = { id, at: Date.now(), text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
+  let next = [...base, mark];
   // 和存档的上限对齐：内存里也别无限攒着
-  if (S.marks.length > MARKS_MAX) S.marks.splice(0, S.marks.length - MARKS_MAX);
-  saveMarks();
+  if (next.length > MARKS_MAX) next = next.slice(next.length - MARKS_MAX);
   // 选区压着就看不见刚标上的颜色，标完就撤掉
   document.getSelection()?.removeAllRanges();
-  paintMarks();
-  if (S.pane.tab === 'marks') renderPane();
+  commitMarks(key, next);
 }
 
 function removeMark(id) {
-  const next = S.marks.filter((m) => Number(m.id) !== Number(id));
-  if (next.length === S.marks.length) return;
-  S.marks = next;
-  saveMarks();
-  paintMarks();
-  if (S.pane.tab === 'marks') renderPane();
+  const key = currentMarksKey();
+  const base = key ? marksBase(key) : (S.marks || []).slice();
+  const next = base.filter((m) => Number(m.id) !== Number(id));
+  if (next.length === base.length) {
+    // 另一个标签页已经删掉了：跟着它的版本走，别把旧内存再写回去
+    adoptMarks(base);
+    return;
+  }
+  commitMarks(key, next);
 }
 
 function anchorElOf(mark) {
@@ -1965,7 +2076,16 @@ function markSourceOf(mark) {
 
 function renderMarksView() {
   if (!S.view.session) return '<div class="empty">选一条会话，再在对话里选中文字标高亮。</div>';
-  return `<div class="pane-body">${marksHtml((S.marks || []).map((m) => ({ ...m, source: markSourceOf(m) })))}</div>`;
+  // 列表里顺手把每条的状态算出来：原文被改写/删掉的那些要明确标出来，
+  // 而不是安静地不上色（那看起来就像功能坏了）。
+  const state = { indexes: new Map(), dirty: false };
+  const list = (S.marks || []).map((m) => ({
+    ...m,
+    source: markSourceOf(m),
+    status: markStatusOf(m, state),
+  }));
+  if (state.dirty) saveMarksQuiet(); // 老存档缺指纹：这次量得出来，顺手补上
+  return `<div class="pane-body">${marksHtml(list)}</div>`;
 }
 
 function wireMarks(el) {
@@ -2919,6 +3039,8 @@ function resetPane(id, session = S.view.session) {
   // 高亮跟着会话走：换会话时从 localStorage 把这条会话标过的读回来。
   S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
+  marksWritable = true; // 新的一格：从存档读回来的就是最新的一份
+  markWarned = false; // 换了一条会话，配额/写盘提醒可以再说一次
   savePaneMemo(); // 这一格现在的状态就是"停在这里"，顺手把 LRU 也更新一下
 }
 

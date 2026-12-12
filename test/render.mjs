@@ -755,3 +755,22 @@ test('marksHtml：按标记时间倒序、转义、带删除按钮', () => {
   assert.ok(!html.includes('<script>'), '文字必须转义');
   assert.match(html, /你 · /, '来源要显示出来');
 });
+
+test('marksHtml：锚点对不上原文的，明确标出来，不安静地装作没事', () => {
+  const list = [
+    { id: 1, at: 3000, text: '还好的', source: '回复', status: 'ok', frags: [] },
+    { id: 2, at: 2000, text: '被改过的', source: '回复', status: 'stale', frags: [] },
+    { id: 3, at: 1000, text: '找不到的', source: '你', status: 'gone', frags: [] },
+    { id: 4, at: 500, text: '一半还在的', source: '工具', status: 'partial', frags: [] },
+  ];
+  const html = marksHtml(list, 4000);
+  assert.match(html, /原文已变/);
+  assert.match(html, /原文已不在/);
+  assert.match(html, /部分原文已变/);
+  assert.match(html, /class="mark-row stale"/, '失效的行要能一眼看出来');
+  assert.match(html, /class="mark-row stale gone"/, '完全找不到的再降一档');
+  assert.ok(!/mark-row stale"[^>]*>\s*<span class="mark-main">\s*<span class="mark-text">还好的/.test(html), '正常那条不该带失效标记');
+  // 失效的也留着文字和删除按钮：知道当初标了什么，也还能清掉
+  assert.match(html, /被改过的/);
+  assert.match(html, /data-mark-del="2"/);
+});

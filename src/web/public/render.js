@@ -368,6 +368,15 @@ export function overviewHtml(items = [], now = Date.now()) {
 // 一行里放多少字：再长就把行撑成一面墙，回溯时反而扫不动
 const MARK_SNIPPET = 180;
 
+// 锚点失效的说法。不是"功能坏了"，而是"这段原文被改过了/不在了"：
+// 历史被重写（换分支、外部改文件）之后位置还在，内容已经不是当初那段。
+const MARK_STALE_LABEL = { stale: '原文已变', gone: '原文已不在', partial: '部分原文已变' };
+const MARK_STALE_TITLE = {
+  stale: '锚点还在，但这段文字已经不是当初标的那段了；颜色不再画出来，避免标错地方',
+  gone: '这条会话里已经找不到这条高亮对应的消息了',
+  partial: '这条高亮跨了好几段，其中一部分对不上原文',
+};
+
 // 高亮 tab：这条会话里标过的段落。
 //
 // 时间线越来越长，重要的那几句不该只靠滚回去找。按标记时间倒序排：
@@ -389,10 +398,16 @@ export function marksHtml(list = [], now = Date.now()) {
       const one = oneLine(m.text);
       const shown = one.length > MARK_SNIPPET ? `${one.slice(0, MARK_SNIPPET)}…` : one;
       const bits = [m.source, ago(m.at, now)].filter(Boolean).map(esc).join(' · ');
-      return `<div class="mark-row" data-mark-id="${esc(m.id)}" role="button" tabindex="0">
+      // 锚点对不上原文时得说出来：安静地不上色，看起来就像功能坏了
+      const warn = MARK_STALE_LABEL[m.status] || '';
+      const meta = `${bits}${bits && warn ? ' · ' : ''}${warn ? `<span class="mark-warn">${esc(warn)}</span>` : ''}`;
+      const cls = ['mark-row', warn ? 'stale' : '', m.status === 'gone' ? 'gone' : ''].filter(Boolean).join(' ');
+      return `<div class="${cls}" data-mark-id="${esc(m.id)}" role="button" tabindex="0"${
+        warn ? ` title="${esc(MARK_STALE_TITLE[m.status] || '')}"` : ''
+      }>
         <span class="mark-main">
           <span class="mark-text">${esc(shown || '(没有文字)')}</span>
-          <span class="mark-meta">${bits}</span>
+          <span class="mark-meta">${meta}</span>
         </span>
         <button class="mark-del" data-mark-del="${esc(m.id)}" title="删掉这处高亮（只删标记，不动原文）" aria-label="删掉这处高亮">×</button>
       </div>`;

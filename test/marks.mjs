@@ -9,6 +9,7 @@ import {
   MARK_TEXT_MAX,
   MARKS_MAX,
   MARKS_MAX_BYTES,
+  MARKS_PREFIX,
   marksKeyOf,
   normMark,
   normMarks,
@@ -17,9 +18,10 @@ import {
   writeMarks,
   removeMarks,
   removeMarksOf,
+  textHash,
 } from '../src/web/public/marks.mjs';
 
-const PREFIX = 'yam-marks:';
+const PREFIX = MARKS_PREFIX;
 
 function fakeStorage() {
   const map = new Map();
@@ -143,4 +145,27 @@ test('marks：没存过、坏 JSON、没有 storage 都不炸', () => {
 test('marks：新 id 接在已有的最大号后面', () => {
   assert.equal(nextMarkId([]), 0);
   assert.equal(nextMarkId([{ id: 2 }, { id: 9 }, { id: 'x' }]), 9);
+});
+
+test('marks：文字指纹稳定，改一个字就变，锚点里能存住', () => {
+  assert.match(textHash('一段话'), /^[0-9a-f]{8}$/);
+  assert.equal(textHash('一段话'), textHash('一段话'), '同样的文字每次算出来要一样');
+  assert.notEqual(textHash('一段话'), textHash('一段话。'), '改一个字就得对不上');
+  assert.equal(textHash(''), '811c9dc5', '空串也有一个固定值');
+
+  const withH = normMark(mark({ frags: [{ m: 3, b: 't1', start: 2, end: 8, h: 'DEADBEEF' }] }));
+  assert.equal(withH.frags[0].h, 'deadbeef', '指纹统一成小写');
+
+  // 老存档没有指纹：留着，等下次画的时候用当下的文字补
+  const legacy = normMark(mark());
+  assert.equal(legacy.frags[0].h, undefined);
+
+  // 坏指纹当没有，而不是把整条高亮扔掉
+  const broken = normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, h: 'xyz' }] }));
+  assert.equal(broken.frags[0].h, undefined);
+});
+
+test('marks：前缀是公开的，storage 事件靠它认出自己那一格', () => {
+  assert.equal(MARKS_PREFIX, 'yam-marks:');
+  assert.equal(PREFIX, MARKS_PREFIX);
 });

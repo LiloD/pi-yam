@@ -974,6 +974,20 @@ details.actions[open] .sum-row .mark::before {
   color: var(--dim);
   font-family: var(--mono);
 }
+/* 锚点对不上原文：文字还看得见（知道当初标的是什么），但整行降一档，
+   并在 meta 里写明原因。虚线框和正常的实线分开，扫一眼就知道哪些不能用了。 */
+.mark-row.stale {
+  border-style: dashed;
+}
+.mark-row.stale .mark-text {
+  color: var(--dim);
+}
+.mark-row.gone {
+  opacity: 0.7;
+}
+.mark-warn {
+  color: var(--warn);
+}
 .mark-del {
   flex: none;
   padding: 0 6px;

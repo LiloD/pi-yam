@@ -716,3 +716,144 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 高亮的两个"不会立刻看见"的边界：
+//   1. 同一浏览器开两个标签页 —— 一边标/删，另一边要跟着变，不能拿旧列表盖回去；
+//   2. 锚点校验 —— 原文被改过/没了要显式标出来，而不是安静地不上色。
+// 这两件事只有真浏览器能验：storage 事件、CSS Highlight API、Range 都在页面里。
+test('web：高亮跨标签页同步、原文变了要标出来（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page1;
+  let page2;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '第一问' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '回答一\n\n第一段的补充' }] },
+      { role: 'user', content: [{ type: 'text', text: '第二问' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '回答二\n\n第二段的补充' }] },
+    ]);
+
+    // 选中第 n 个助手段落的前 4 个字，走和用户一样的「selectionchange -> 菜单 -> 高亮」。
+    const pick = (n) => `(() => {
+      const p = [...document.querySelectorAll('#timeline .msg.assistant .md p')][${n}];
+      if (!p || p.firstChild?.nodeType !== 3) return '';
+      const r = document.createRange();
+      r.setStart(p.firstChild, 0);
+      r.setEnd(p.firstChild, Math.min(4, p.firstChild.data.length));
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      document.dispatchEvent(new Event('selectionchange'));
+      return r.toString();
+    })()`;
+    const markIt = async (page, n) => {
+      const picked = await page.evaluate(pick(n));
+      assert.ok(picked.length > 0, '要能选中一段文字');
+      assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '选中后要弹菜单');
+      await page.evaluate(`document.getElementById('q-mark').click(), true`);
+      assert.ok(await page.waitFor(`(CSS.highlights.get('yam-mark')?.size || 0) >= 1`), '高亮要立刻上色');
+      return picked;
+    };
+
+    page1 = await openBrowser({ tag: 'marks-tab1', width: 1000, height: 800, dpr: 1 });
+    await page1.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page1.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page1.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page1.waitFor(`document.querySelectorAll('#timeline .md').length > 0`), '会话要渲染出来');
+
+    // 第一页标一处，然后停在高亮 tab 上等着接收另一页的变动
+    await markIt(page1, 0);
+    await page1.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    assert.ok(await page1.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '第一页应有 1 条');
+
+    // 第二页：同一个 origin，共享 localStorage
+    page2 = await openBrowser({ tag: 'marks-tab2', width: 1000, height: 800, dpr: 1 });
+    await page2.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page2.waitFor(`!!document.querySelector('#tabs-nav')`), '第二页要打开 workspace');
+    // 上一页把这条会话的 tab 存档停在高亮页了，第二页也落在高亮；先切回对话去标
+    await page2.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.ok(await page2.waitFor(`document.querySelectorAll('#timeline .md').length > 0`), '第二页也要渲染时间线');
+    await markIt(page2, 2);
+
+    // 第一页没有刷新，靠 storage 事件就知道多了一条
+    assert.ok(
+      await page1.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 2`),
+      '另一页新标的高亮要自己出现在第一页列表里',
+    );
+
+    // 反向：第二页删掉一条，第一页也要跟着减少，而不是继续留着
+    await page2.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    assert.ok(await page2.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 2`), '第二页应有 2 条');
+    await page2.evaluate(`document.querySelector('#pane-marks .mark-del').click(), true`);
+    assert.ok(await page2.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '第二页要剩 1 条');
+    assert.ok(
+      await page1.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`),
+      '另一页删掉的高亮，第一页也要跟着消失',
+    );
+
+    // ---- 锚点校验：把存档里的指纹改成对不上的值，原文就算"变了" ----
+    const tamper = (fn) => `(() => {
+      const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+      const list = JSON.parse(localStorage.getItem(key) || '[]');
+      ${fn}
+      localStorage.setItem(key, JSON.stringify(list));
+      return true;
+    })()`;
+    await page1.evaluate(tamper(`list[0].frags[0].h = 'deadbeef';`));
+    await page1.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page1.waitFor(`!!document.querySelector('#pane-marks')`), '刷新后回到高亮 tab');
+    assert.ok(
+      await page1.waitFor(`document.querySelector('#pane-marks .mark-warn')?.textContent === '原文已变'`),
+      '指纹对不上要在列表里明确标出来',
+    );
+    assert.equal(
+      await page1.evaluate(`CSS.highlights.get('yam-mark')?.size || 0`),
+      0,
+      '对不上原文就不该继续在不知哪段文字上上色',
+    );
+
+    // ---- 老存档（没有指纹）：先按当下的文字补上，再照常上色 ----
+    await page1.evaluate(tamper(`delete list[0].frags[0].h;`));
+    await page1.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page1.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '老存档也要读得回来');
+    assert.ok(
+      await page1.waitFor(`!document.querySelector('#pane-marks .mark-warn')`),
+      '没有指纹的老存档不该被误判成原文变了',
+    );
+    assert.ok(
+      await page1.waitFor(`(CSS.highlights.get('yam-mark')?.size || 0) >= 1`),
+      '老存档要按当下的文字补上指纹并照常上色',
+    );
+    assert.ok(
+      await page1.waitFor(`(() => {
+        const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+        const list = JSON.parse(localStorage.getItem(key) || '[]');
+        return /^[0-9a-f]{8}$/.test(list[0]?.frags?.[0]?.h || '');
+      })()`),
+      '补好的指纹要写回存档，下次才验得了',
+    );
+  } finally {
+    if (page1) await page1.close();
+    if (page2) await page2.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

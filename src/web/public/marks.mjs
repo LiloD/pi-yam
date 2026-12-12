@@ -1,17 +1,20 @@
 // 高亮存档：一条会话里"值得回看的段落"按会话放在 localStorage 里。
 //
-// 和草稿一样，一格一个 key（`yam-marks:<workspace>\n<会话>`）：开两个标签页时各写各的，
-// 不会拿自己那份旧内存把别人刚标的整个盖掉。
+// 和草稿一样，一格一个 key（`yam-marks:<workspace>\n<会话>`）。开两个标签页时靠
+// storage 事件同步；真正写之前会先读一遍存档，免得拿旧内存把别人刚标的盖掉。
 //
 // 一条高亮不是一段纯文本，而是"锚点 + 文字"：
-//   frags: [{ m, b, start, end }]
-//     m     消息在时间流里的下标（会话只追加，下标是稳的）
+//   frags: [{ m, b, start, end, h }]
+//     m     消息在时间流里的下标（常规会话只追加，下标是稳的）
 //     b     这条消息里的哪个块（u=用户消息，t1=第 1 段正文，h0=思考，r=工具结果…）
 //     start/end  块内文字的字符偏移
+//     h     这段文字当时的指纹（FNV-1a）。历史被改写过之后位置还是那个位置、
+//           内容却已经不是那段了；画之前拿它对一下，对不上就不画，列表里标出来。
 // 只存文字的话，以后再渲染一次就找不到它长在哪儿了；只存偏移的话，
 // 列表里又没法读。两份都留着：偏移负责上色和跳回，文字负责给人看。
 
-const PREFIX = 'yam-marks:';
+export const MARKS_PREFIX = 'yam-marks:';
+const PREFIX = MARKS_PREFIX;
 
 // 一条高亮的文字上限。列表里只显示一行，但"跳回原文"之后用户可能想再看一眼，
 // 存太长只是白占地方（localStorage 一个源一般 5MB）。
@@ -25,6 +28,18 @@ export const MARKS_MAX_BYTES = 512 * 1024;
 
 const isObj = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
 const int = (x) => (Number.isFinite(Number(x)) ? Math.trunc(Number(x)) : null);
+
+// 一段文字的指纹：校验"这个位置还是不是当初这段"，不需要密码学强度，
+// 但要稳定、快、跨浏览器一致。FNV-1a 32 位足够：撞上的概率远低于文本真被改。
+export function textHash(text) {
+  const s = String(text ?? '');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
 
 // 高亮跟着会话走：没有会话就没有锚点。
 export function marksKeyOf(wsId, session) {
@@ -40,7 +55,10 @@ function normFrag(raw) {
   if (m === null || m < 0) return null;
   if (typeof raw.b !== 'string' || !/^[a-z]\d*[a-z]?$/.test(raw.b)) return null;
   if (start === null || end === null || start < 0 || end <= start) return null;
-  return { m, b: raw.b, start, end };
+  // 老存档没有指纹：留着（当成"待补"），下次画的时候用当下这段文字补上。
+  // 坏的指纹也当没有，而不是把整条高亮扔掉。
+  const h = typeof raw.h === 'string' && /^[0-9a-f]{8}$/i.test(raw.h) ? raw.h.toLowerCase() : undefined;
+  return h ? { m, b: raw.b, start, end, h } : { m, b: raw.b, start, end };
 }
 
 export function normMark(raw) {
