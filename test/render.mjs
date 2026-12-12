@@ -17,6 +17,8 @@ import {
   overviewHtml,
   marksHtml,
   quoteOf,
+  quotePrefix,
+  unquoteQuote,
   composeMessage,
   sessionRows,
   breatheDelay,
@@ -392,6 +394,8 @@ test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', (
   const q = quoteOf('\n\n第一段：这个函数做两件事。\n\n- 先读文件\n- 再算 hash\n');
   // 发出去的是完整引用：每行加 "> "，空行写成 ">"（不写就断成两段引用）
   assert.equal(q.full, '> 第一段：这个函数做两件事。\n>\n> - 先读文件\n> - 再算 hash');
+  // 点开看全文 / 复制用的是没前缀的原文，不是加过 markdown 那仈
+  assert.equal(q.text, '第一段：这个函数做两件事。\n\n- 先读文件\n- 再算 hash');
   // 块上只摆第一行，空白压成一个空格；多行的情况标出行数
   assert.equal(q.line, '第一段：这个函数做两件事。');
   assert.equal(q.rows, 4);
@@ -399,6 +403,7 @@ test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', (
   // 单行：也是一行，没有行数标记
   const one = quoteOf('看一眼这里   ');
   assert.equal(one.full, '> 看一眼这里   ');
+  assert.equal(one.text, '看一眼这里   ', '原文的尾巴不修：复制出去要和选中的一模一样');
   assert.equal(one.line, '看一眼这里');
   assert.equal(one.rows, 1);
 
@@ -406,8 +411,25 @@ test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', (
   assert.equal(quoteOf('a    b').line, 'a b');
   // Windows 换行也认
   assert.equal(quoteOf('a\r\nb').full, '> a\n> b');
+  assert.equal(quoteOf('a\r\nb').text, 'a\nb');
   // 缩进保留：贴进来的多是代码和日志
   assert.equal(quoteOf('  if (x) {\n    y();\n  }').full, '>   if (x) {\n>     y();\n>   }');
+});
+
+test('quote：quotePrefix 和 unquoteQuote 互逆（落盘存的 full 能原样变回原文）', () => {
+  const samples = [
+    '一句话',
+    'a\n\nb',
+    '  if (x) {\n    y();\n  }',
+    // 原文自己就是 markdown 引用：加一层之后还得去一层
+    '> 已经引用过的\n>\n> 空行',
+    '尾巴带空格   ',
+  ];
+  for (const text of samples) {
+    const full = quotePrefix(text);
+    assert.equal(unquoteQuote(full), text, `原文得原样回来：${JSON.stringify(text)}`);
+    assert.equal(quotePrefix(unquoteQuote(full)), full, `markdown 也得原样回来：${JSON.stringify(full)}`);
+  }
 });
 
 test('quote：按输入的顺序拼——字、引用、字，谁先谁后都照原样', () => {

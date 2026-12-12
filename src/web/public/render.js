@@ -428,7 +428,10 @@ export function quoteOf(text) {
   const lines = quoteLines(text);
   return {
     full: quotePrefix(lines.join('\n')),
-    line: oneLine(lines[0]), // 第一行，空白压成一个空格；点这个块要跳回原文也靠它
+    // 原文（没加 "> "）：占位符只有一行，点开看全文、复制都得靠这一份。
+    // full 是发出去用的 markdown，拿它给人看会多一层前缀。
+    text: lines.join('\n'),
+    line: oneLine(lines[0]), // 第一行，空白压成一个空格；输入框里的占位符显示的就是它
     rows: lines.length,
   };
 }
@@ -465,10 +468,21 @@ function quoteLines(text) {
   return lines;
 }
 
-function quotePrefix(body) {
+// 引用文本和 markdown 引用块（>）的互转。两个方向贴在一起，改动时不会只改一边：
+// full 是发出去的、也是落盘存的那一份；给人看的原文由 unquoteQuote 现算。
+export function quotePrefix(body) {
   return String(body)
     .split('\n')
     .map((l) => (l.trim() ? `> ${l}` : '>'))
+    .join('\n');
+}
+
+// quotePrefix 的逆。每行去掉一个 "> "（空行是单独的 ">"）；
+// 给草稿读回、老存档还原原文用。
+export function unquoteQuote(full) {
+  return String(full)
+    .split('\n')
+    .map((l) => l.replace(/^> ?/, ''))
     .join('\n');
 }
 

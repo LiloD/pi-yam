@@ -950,10 +950,10 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     assert.ok(!painted.startsWith('取前'), '"拉"不能落在高亮外面');
 
     // rangeInIndex 也给输入框里的引用/附件占位符上色；这次改了边界规则，顺手验一下没打坏它。
-    await page.evaluate(`(() => {
+    const quoted = await page.evaluate(`(() => {
       const p = document.querySelector('#timeline .md p');
       const node = p?.firstChild;
-      if (!node || node.nodeType !== 3) return false;
+      if (!node || node.nodeType !== 3) return '';
       const r = document.createRange();
       r.setStart(node, 0);
       r.setEnd(node, Math.min(2, node.data.length));
@@ -961,8 +961,9 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
       sel.removeAllRanges();
       sel.addRange(r);
       document.dispatchEvent(new Event('selectionchange'));
-      return true;
+      return r.toString();
     })()`);
+    assert.ok(quoted.length > 0, '要选中一段文字来引用');
     assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '引用菜单也要能弹出来');
     await page.evaluate(`document.getElementById('q-ref').click(), true`);
     assert.ok(await page.waitFor(`(CSS.highlights.get('yam-quote')?.size || 0) >= 1`), '输入框里的引用占位符也要上色');
@@ -970,6 +971,38 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
       await page.evaluate(`document.getElementById('input').innerText.includes('<引用')`),
       '引用要真的插进输入框',
     );
+
+    // 输入框上方多一张引用卡片：和附件卡片同一排样子，点开就是原文
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '插入后上方要出一张引用卡片');
+    assert.equal(await page.evaluate(`document.getElementById('qcards').hidden`), false, '卡片条不能藏着');
+    // 打开全文的入口是个真按钮：能 Tab 到、键盘能按（不是只有 onclick 的 span）
+    assert.equal(
+      await page.evaluate(`document.querySelector('#qcards .qcard .a-open').tagName`),
+      'BUTTON',
+      '卡片内容要是 button，键盘才能到',
+    );
+    await page.evaluate(`document.querySelector('#qcards .qcard .a-open').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('qview').hidden`), '点卡片要打开全文');
+    assert.equal(
+      await page.evaluate(`document.getElementById('qview-body').textContent`),
+      quoted,
+      '面板里摆的要是原文（不带 markdown 的 “> ”）',
+    );
+    // Esc 关掉，卡片和占位符都还在
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`document.getElementById('qview').hidden`), 'Esc 要关掉面板');
+    assert.ok(
+      await page.evaluate(`document.getElementById('input').innerText.includes('<引用')`),
+      '只是看一眼，不能把引用弄掉',
+    );
+    // 卡片上的 ×：引用、占位符、卡片一起走
+    await page.evaluate(`document.querySelector('#qcards .qcard .a-x').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('qcards').hidden`), '删完卡片条要藏起来');
+    assert.ok(
+      await page.waitFor(`!document.getElementById('input').innerText.includes('<引用')`),
+      '删引用要连文本里的占位符一起删',
+    );
+    assert.equal(await page.evaluate(`CSS.highlights.get('yam-quote')?.size || 0`), 0, '占位符没了就不该还有颜色');
 
     const stored = await page.evaluate(`(() => {
       const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
@@ -1039,6 +1072,213 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
       goodStart,
       '正确的旧数据不能被误左移',
     );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 草稿的换行：插完几个引用 → 刷新页面，占位符还得各自占一行。
+// 以前 readEditor 只收“有字”的段，占位符之间的换行被当成空白丢掉；
+// 存进 localStorage 时又会把纯空白段滤一遗，于是刷新后全挤成一行。
+// 不是引用独有的，两个附件挨着插也一样。
+test('web：刷新之后草稿里的换行还在，几个引用不挤成一行（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看看这段' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '第一句：先把整个文件读进内存。\n\n第二句：再按行算 hash。' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'quote-lines', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md p').length === 2`), '正文要渲染出来');
+
+    // 选两段不同的文字，各点一次「引用」：第二段会落在第一段占位符下面的新行
+    for (const [i, start, end] of [[0, 0, 3], [1, 0, 3]]) {
+      const picked = await page.evaluate(`(() => {
+        const node = document.querySelectorAll('#timeline .md p')[${i}]?.firstChild;
+        if (!node || node.nodeType !== 3) return '';
+        const r = document.createRange();
+        r.setStart(node, ${start});
+        r.setEnd(node, ${end});
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+        return r.toString();
+      })()`);
+      assert.ok(picked.length > 0, `第 ${i + 1} 次要选中一段文字`);
+      assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '选中后要弹菜单');
+      await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    }
+    assert.ok(
+      await page.waitFor(`document.getElementById('input').innerText.includes('<引用2')`),
+      '两段引用都要插进输入框',
+    );
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 2`), '上方要出两张卡片');
+
+    const before = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(
+      /<引用1[^\n]*>\n+<引用2/.test(before),
+      `两个占位符应该各占一行，实际是：${JSON.stringify(before)}`,
+    );
+
+    // 刷新（pagehide 会把内存里的草稿立刻写进 localStorage）
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      '刷新后草稿要回来',
+    );
+    const after = await page.evaluate(`(() => ({
+      text: document.getElementById('input').innerText,
+      quotes: CSS.highlights.get('yam-quote')?.size || 0,
+      cards: document.querySelectorAll('#qcards .qcard').length,
+    }))()`);
+    assert.equal(after.text, before, '刷新后的排版要和刷新前一模一样（不能把换行吞了）');
+    assert.ok(/<引用1[^\n]*>\n+<引用2/.test(after.text), '两个占位符仍然各占一行');
+    assert.equal(after.quotes, 2, '两条引用都要上色');
+    assert.equal(after.cards, 2, '上方两张卡片都要在');
+
+    // 把输入框里的换行删掉（模拟老存档：几个占位符首尾相接），等草稿写盘再刷新：
+    // renderEditor 要能把换行补回来。不能去改 localStorage —— pagehide 会把内存里的
+    // 草稿原样写回去，改了也白改。
+    await page.evaluate(`(() => {
+      const ed = document.getElementById('input');
+      ed.replaceChildren(document.createTextNode(ed.innerText.replace(/\\n+/g, '')));
+      ed.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await new Promise((r) => setTimeout(r, 700)); // 等 saveDraftSoon 写盘
+    assert.equal(
+      await page.evaluate(`(() => {
+        const key = Object.keys(localStorage).find((k) => k.startsWith('yam-draft:'));
+        return JSON.parse(localStorage.getItem(key)).draft.some((s) => s.kind === 'text');
+      })()`),
+      false,
+      '先要把草稿里的空白段清掉（模拟老存档）',
+    );
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      '挤成一行的老存档也要能摆回来',
+    );
+    const repaired = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(/<引用1[^\n]*>\n+<引用2/.test(repaired), `老存档里两个占位符也要各占一行，实际是：${JSON.stringify(repaired)}`);
+
+    // 删掉上面那张卡片：那一行该跟着消失，不在原地留一行空行
+    // （留着的话会被存进草稿，刷新之后变成真的空行）
+    await page.evaluate(`document.querySelectorAll('#qcards .qcard')[0].querySelector('.a-x').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '删掉一条引用');
+    const one = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(one.startsWith('<引用2'), `删掉第一行后不该留空行，实际是：${JSON.stringify(one)}`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      '删完刷新还剩一条',
+    );
+    const oneAfter = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(oneAfter.startsWith('<引用2'), `刷新后也不该凭空多一行空行，实际是：${JSON.stringify(oneAfter)}`);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 删引用不能留下空行：新插进来的占位符是 <div> 结构（不是刷新后的扁平文本），
+// contenteditable 删完会剩下一个空 <div>，它在计算文本时算一个换行，草稿里就多一行，
+// 刷新之后变成真的空行。这里删中间那张卡片，前后两句要还在相邻两行。
+test('web：删掉中间一条引用，不留下空行（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看看这段' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '第一句：先把整个文件读进内存。\n\n第二句：再按行算 hash。' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'quote-del', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md p').length === 2`), '正文要渲染出来');
+
+    // 插三条：p0 的前两个字、p1 的前两个字、p0 的中间两个字
+    for (const [i, start, end] of [[0, 0, 2], [1, 0, 2], [0, 3, 5]]) {
+      await page.evaluate(`(() => {
+        const node = document.querySelectorAll('#timeline .md p')[${i}]?.firstChild;
+        if (!node || node.nodeType !== 3) return false;
+        const r = document.createRange();
+        r.setStart(node, ${start});
+        r.setEnd(node, ${end});
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+        return true;
+      })()`);
+      assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '选中后要弹菜单');
+      await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    }
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 3`), '要插进三条引用');
+
+    // 删中间那条：剩下两张卡片、两行
+    await page.evaluate(`document.querySelectorAll('#qcards .qcard')[1].querySelector('.a-x').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 2`), '删掉中间一条');
+    const two = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(/<引用1[^\n]*>\n<引用3/.test(two), `删中间一条后不能多一行空行，实际是：${JSON.stringify(two)}`);
+
+    // 等草稿写盘再刷新：空行不能叉回去
+    await new Promise((r) => setTimeout(r, 700));
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用3')`),
+      '刷新后剩下两条要回来',
+    );
+    const twoAfter = await page.evaluate(`document.getElementById('input').innerText`);
+    assert.ok(/<引用1[^\n]*>\n<引用3/.test(twoAfter), `刷新后也不能凭空多一行空行，实际是：${JSON.stringify(twoAfter)}`);
+    assert.equal(await page.evaluate(`document.querySelectorAll('#qcards .qcard').length`), 2, '两张卡片都要在');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
