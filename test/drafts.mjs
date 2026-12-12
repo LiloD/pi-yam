@@ -44,7 +44,7 @@ function fakeStorage() {
   };
 }
 
-const quote = { id: 1, full: '> 原文\n> 第二行', line: '原文', rows: 2 };
+const quote = { id: 1, full: '> 原文\n> 第二行', text: '原文\n第二行', line: '原文', rows: 2 };
 const att = { id: 1, path: '/home/.yam/attachments/ws/draft/foo.png', name: 'foo.png', size: 12, image: true };
 
 const entry = () => ({
@@ -79,6 +79,80 @@ test('drafts：存进去再读出来，顺序和字段都不变', () => {
   assert.ok(storage._map.has(PREFIX + draftKeyOf('w', '/s/a.jsonl')), '一格一个 key');
 });
 
+test('drafts：老存档里的引用没有 text，读出来靠 full 还原原文', () => {
+  const storage = fakeStorage();
+  const old = {
+    draft: [{ kind: 'quote', id: 3 }],
+    // 以前只存 full（发送用）和首行摘要，原文没地方存
+    quotes: [{ id: 3, full: '> 第一行\n>\n>  第二行', line: '第一行', rows: 3 }],
+    atts: [],
+    at: Date.now(),
+  };
+  storage.setItem(PREFIX + draftKeyOf('w', null), JSON.stringify(old));
+  const d = readDraft(draftKeyOf('w', null), storage);
+  assert.equal(d.quotes[0].text, '第一行\n\n 第二行', '每行去掉一个 "> "，空行变成空行');
+  assert.equal(d.quotes[0].full, old.quotes[0].full, '发送用的那份原样带着');
+});
+
+test('drafts：占位符之间的换行也要存下来（刷新后不能挤成一行）', () => {
+  const storage = fakeStorage();
+  const entry = {
+    draft: [
+      { kind: 'quote', id: 1 },
+      { kind: 'text', text: '\n' },
+      { kind: 'quote', id: 2 },
+      { kind: 'text', text: '\n\n' },
+    ],
+    quotes: [quote, { ...quote, id: 2 }],
+    atts: [],
+    draftKey: 'k',
+  };
+  writeDraft(draftKeyOf('w', null), entry, storage);
+  const d = readDraft(draftKeyOf('w', null), storage);
+  assert.deepEqual(d?.draft, entry.draft, '纯空白的段（换行）要原样回来');
+});
+
+test('drafts：只有空白不算草稿，只有附件（占位符已删）算', () => {
+  const storage = fakeStorage();
+  const r = writeDraft(draftKeyOf('w', null), { draft: [{ kind: 'text', text: '\n\n' }], quotes: [], atts: [] }, storage);
+  assert.deepEqual(r, { ok: true, skipped: true }, '没东西可存就别写');
+  assert.equal(readDraft(draftKeyOf('w', null), storage), null);
+
+  // 文本里删掉占位符只是不再引用，文件还在、卡片也留着（见 README）：
+  // 这份草稿得能存下来，否则切走/刷新之后卡片就没了，删会话时也找不到文件路径
+  const onlyAtt = writeDraft(
+    draftKeyOf('w', null),
+    { draft: [], quotes: [], atts: [att], draftKey: 'k' },
+    storage,
+  );
+  assert.deepEqual(onlyAtt, { ok: true, skipped: false }, '只有附件的草稿要能存');
+  const back = readDraft(draftKeyOf('w', null), storage);
+  assert.deepEqual(back?.draft, []);
+  assert.deepEqual(back?.atts, [att], '附件卡片要回来');
+});
+
+test('drafts：没被文本引用的附件也留着（它们还在这句的条上）', () => {
+  const storage = fakeStorage();
+  const second = { ...att, id: 2, name: 'bar.png', path: '/home/.yam/attachments/ws/draft/bar.png' };
+  writeDraft(
+    draftKeyOf('w', null),
+    { draft: [{ kind: 'att', id: 1 }], quotes: [], atts: [att, second], draftKey: 'k' },
+    storage,
+  );
+  const d = readDraft(draftKeyOf('w', null), storage);
+  assert.deepEqual(d.atts.map((a) => a.id), [1, 2], '没写进这句话的那份也不该丢');
+});
+
+test('drafts：落盘不带 quote.text（它是 full 的派生值，读的时候现算）', () => {
+  const storage = fakeStorage();
+  writeDraft(draftKeyOf('w', null), entry(), storage);
+  const raw = JSON.parse(storage.getItem(PREFIX + draftKeyOf('w', null)));
+  assert.equal(raw.quotes[0].text, undefined, '存两遍就多占一倍，长日志很可观');
+  assert.equal(raw.quotes[0].full, quote.full, '落盘格式和老版本一致（降级也读得回来）');
+  const d = readDraft(draftKeyOf('w', null), storage);
+  assert.equal(d.quotes[0].text, quote.text, '读出来靠 full 现算原文');
+});
+
 test('drafts：两个会话各存各的，删一格不影响别的', () => {
   const storage = fakeStorage();
   writeDraft(draftKeyOf('w', '/s/a.jsonl'), entry(), storage);
@@ -91,7 +165,7 @@ test('drafts：两个会话各存各的，删一格不影响别的', () => {
   assert.ok(readDraft(draftKeyOf('w', '/s/b.jsonl'), storage));
 });
 
-test('drafts：读存档时会扔掉坏段、没人引用的引用和附件', () => {
+test('drafts：读存档时会扔掉坏段、没人引用的引用；附件留着', () => {
   const storage = fakeStorage();
   const raw = {
     draft: [
@@ -118,7 +192,7 @@ test('drafts：读存档时会扔掉坏段、没人引用的引用和附件', ()
     [1, 99],
     '没人引用的、或者数据不完整的引用不存',
   );
-  assert.deepEqual(d.atts, [], '没有 path 的附件读不回来，宁可不摆');
+  assert.deepEqual(d.atts, [att], '没有 path 的附件读不回来；有效的那份即使没写进文本也留着（卡片还在）');
 });
 
 test('drafts：坏 JSON、数据不完整、storage 不可用时都安静地回空', () => {

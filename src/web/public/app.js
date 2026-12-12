@@ -492,6 +492,7 @@ function init() {
   wireQuoteMenu();
   wireFollow();
   wireLightbox();
+  wireQuoteView();
   wireWsDrag();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
   // 过期的、坏掉的、总量超了的草稿开页面时清一遍。
@@ -574,6 +575,22 @@ function build() {
       <img alt="" />
       <button class="lightbox-close" title="关闭（Esc）">×</button>
       <div class="lightbox-name" hidden></div>
+    </div>
+    <div class="qview" id="qview" hidden>
+      <div class="qview-panel" role="dialog" aria-modal="true" aria-labelledby="qview-title">
+        <div class="qview-head">
+          <span class="qview-title" id="qview-title"></span>
+          <span class="spacer"></span>
+          <button class="qview-x" id="qview-close" title="关闭（Esc）" aria-label="关闭">×</button>
+        </div>
+        <pre class="qview-body" id="qview-body"></pre>
+        <div class="qview-foot">
+          <span class="qview-tip">发送时按 markdown 引用块（&gt;）发出去</span>
+          <span class="spacer"></span>
+          <button id="qview-copy">复制</button>
+          <button id="qview-del" class="danger">删掉这条引用</button>
+        </div>
+      </div>
     </div>`;
 }
 
@@ -2465,11 +2482,34 @@ function removeRefText(kind, id) {
   for (const m of text.matchAll(REF_RE)) {
     if ((m[1] === '引用') !== (kind === 'quote')) continue;
     if (Number(m[2]) !== Number(id)) continue;
-    const end = m.index + m[0].length;
-    const r = rangeInIndex(segs, m.index, text[end] === ' ' ? end + 1 : end);
+    let start = m.index;
+    let end = m.index + m[0].length;
+    if (text[end] === ' ') end += 1; // 顺手吃掉紧跟的一个空格
+    // 删完这行就只剩空白：把这个换行也带走，别留一行空的。
+    // 只认紧贴占位符的那个换行，用户自己打的空行不动。
+    // （不留的话空行会被草稿存下来，刷新之后变成真的空行。）
+    const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+    let lineEnd = text.indexOf('\n', end);
+    if (lineEnd < 0) lineEnd = text.length;
+    if (!text.slice(lineStart, start).trim() && !text.slice(end, lineEnd).trim()) {
+      if (text[end] === '\n') end += 1;
+      else if (start > 0 && text[start - 1] === '\n') start -= 1;
+    }
+    const r = rangeInIndex(segs, start, end);
     if (r) ranges.push(r);
   }
+  // 记下要删的这段所在的顶层块：删完它可能变成一个空 <div>，而 contenteditable 的
+  // 空块在 editorIndex 里会多算一个换行，草稿里就凭空多一行（刷新后变成真的空行）。
+  const blocks = new Set();
+  for (const r of ranges) {
+    let n = r.startContainer;
+    while (n && n !== root && n.parentNode !== root) n = n.parentNode;
+    if (n && n !== root && n.nodeType === 1) blocks.add(n);
+  }
   for (const r of ranges.reverse()) r.deleteContents();
+  for (const b of blocks) {
+    if (b.isConnected && !b.textContent.trim()) b.remove();
+  }
   paintRefs();
 }
 
@@ -2602,12 +2642,14 @@ function readEditor() {
   for (const m of text.matchAll(REF_RE)) {
     if (!refTarget(m[1], Number(m[2]))) continue;
     const before = text.slice(last, m.index);
-    if (before.trim()) segs.push({ kind: 'text', text: before });
+    // 空白也要留（两个占位符之间那个换行）：草稿得能把输入框原样摆回去。
+    // 只留“有字”的段，刷新之后几个占位符就会挤成一行。
+    if (before) segs.push({ kind: 'text', text: before });
     segs.push({ kind: m[1] === '引用' ? 'quote' : 'att', id: Number(m[2]) });
     last = m.index + m[0].length;
   }
   const rest = text.slice(last);
-  if (rest.trim()) segs.push({ kind: 'text', text: rest });
+  if (rest) segs.push({ kind: 'text', text: rest });
   return segs;
 }
 
@@ -2616,22 +2658,35 @@ function renderEditor() {
   const el = editorEl();
   if (!el) return;
   el.replaceChildren();
+  let prevRef = false; // 上一个摆下去的是不是占位符
   for (const seg of S.draft || []) {
-    if (seg.kind === 'quote') {
-      const q = quoteById(seg.id);
-      if (q) el.append(document.createTextNode(quotePlaceholder(q)));
+    if (seg.kind === 'quote' || seg.kind === 'att') {
+      let text = '';
+      if (seg.kind === 'quote') {
+        const q = quoteById(seg.id);
+        if (q) text = quotePlaceholder(q);
+      } else {
+        const a = attById(seg.id);
+        if (a) text = attPlaceholder(a);
+      }
+      if (!text) continue;
+      // 插入时每个占位符本来就独占一行（insertRefText 会补一个换行）。
+      // 老存档里那个换行没被存下来，两个占位符紧挨着：还原时补回去，
+      // 不然刷新之后几段引用会挤成一行。
+      if (prevRef) el.append(document.createTextNode('\n'));
+      el.append(document.createTextNode(text));
+      prevRef = true;
       continue;
     }
-    if (seg.kind === 'att') {
-      const a = attById(seg.id);
-      if (a) el.append(document.createTextNode(attPlaceholder(a)));
-      continue;
+    if (seg.text) {
+      el.append(document.createTextNode(seg.text));
+      prevRef = false;
     }
-    if (seg.text) el.append(document.createTextNode(seg.text));
   }
   S.editorRange = null;
   paintRefs();
   syncDraft();
+  renderQuotes();
 }
 
 function syncDraft() {
@@ -2670,7 +2725,9 @@ function saveDraftNow() {
   clearTimeout(draftTimer);
   if (S.view.kind !== 'ws' || !S.view.id) return;
   const key = currentDraftKey();
-  if (!S.draft.length && !S.atts.length) {
+  // 只剩空白（占位符里的字删光了、剩几个空行）不算草稿，别存一份看不见的东西
+  const hasText = S.draft.some((s) => s.kind !== 'text' || s.text.trim());
+  if (!hasText && !S.atts.length) {
     removeDraft(key);
     return;
   }
@@ -2744,6 +2801,156 @@ function insertQuote(text) {
   if (!q.line || !editorEl()) return;
   S.quotes.push(q);
   insertRefText(quotePlaceholder(q), caretRange(editorEl()));
+}
+
+// ---------- 引用：输入框上方那条卡片 ----------
+//
+// 占位符只有一行（全文塞进去会把输入框撑爆），原文一直存在 S.quotes 的 text 里。
+// 这里把草稿里每条引用摆成一张卡片，点一下开全文（只读、能选中复制）。
+//
+// 和附件那条不同：附件卡片的是文件（文本里删了占位符，文件还在、卡片也留着），
+// 引用卡片的是输入框里那段文本 —— 占位符没了卡片跟着没，点 × 也是两边一起删。
+function quoteCardHtml(q) {
+  const rows = q.rows > 1 ? `${q.rows} 行` : '1 行';
+  // 卡片上的摘要会被截得很短，悬停给完整首行：不点开也能快速认一下
+  const tip = `${q.line || '(空)'}（${q.rows > 1 ? `共 ${q.rows} 行` : '共 1 行'}，点一下看全文）`;
+  // 内容本身是个 <button>：能 Tab 到、Enter / Space 打开，× 是它旁边的兄弟按钮
+  // （按钮不能嵌按钮，所以不是把整张卡片做成 role="button"）。
+  return `<span class="acard qcard" data-q="${q.id}">
+    <button class="a-open" type="button" title="${esc(tip)}" aria-label="引用 ${q.id}：${esc(tip)}">
+      <span class="n">${q.id}</span>
+      <span class="q-quote" aria-hidden="true">❝</span>
+      <span class="a-meta"><span class="a-name">${esc(q.line || '(空)')}</span><span class="a-size">${rows}</span></span>
+    </button>
+    <button class="a-x" type="button" title="去掉这条引用（文本里的占位符也一起删）" aria-label="去掉这条引用">×</button>
+  </span>`;
+}
+
+function wireQuoteCard(el, q) {
+  el.querySelector('.a-open').onclick = () => openQuoteView(q.id);
+  el.querySelector('.a-x').onclick = () => removeQuote(q.id);
+}
+
+// 卡片跟着输入框里的占位符走：按草稿里的顺序排，同一个引用只摆一张
+function renderQuotes() {
+  const box = document.getElementById('qcards');
+  if (!box) return;
+  const list = [];
+  for (const seg of S.draft || []) {
+    if (seg.kind !== 'quote') continue;
+    const q = quoteById(seg.id);
+    if (q && !list.includes(q)) list.push(q);
+  }
+  box.hidden = !list.length;
+  box.innerHTML = list.map(quoteCardHtml).join('');
+  for (const el of box.querySelectorAll('[data-q]')) {
+    const q = quoteById(el.dataset.q);
+    if (q) wireQuoteCard(el, q);
+  }
+}
+
+// ---------- 引用原文 ----------
+//
+// 点卡片把它摊开：只读、能选中复制，Esc / 点背景关掉。用居中面板而不是贴在
+// 卡片旁边的气泡：选中的常常是一整段日志或代码，得有个能滚的地方。
+
+let qviewId = null; // 面板现在开的是哪一条引用
+let qviewFrom = null; // 打开前焦点在哪儿，关掉之后放回去
+
+const qviewEl = () => document.getElementById('qview');
+
+function openQuoteView(id) {
+  const box = qviewEl();
+  const q = quoteById(id);
+  if (!box || !q) return;
+  qviewId = q.id;
+  document.getElementById('qview-title').textContent = `引用 ${q.id} · ${q.rows > 1 ? `${q.rows} 行` : '1 行'}`;
+  const body = document.getElementById('qview-body');
+  body.textContent = q.text || q.line || '';
+  body.scrollTop = 0;
+  body.scrollLeft = 0;
+  const copy = document.getElementById('qview-copy');
+  copy.textContent = '复制';
+  copy.classList.remove('ok', 'err');
+  box.hidden = false;
+  qviewFrom = document.activeElement;
+  document.getElementById('qview-close').focus();
+}
+
+function closeQuoteView() {
+  const box = qviewEl();
+  if (!box || box.hidden) return;
+  box.hidden = true;
+  qviewId = null;
+  const from = qviewFrom;
+  qviewFrom = null;
+  // 从卡片点开的：回到那张卡片；从别处 / body 来的：回到输入框，别把焦点丢在
+  // 已经藏起来的关闭按钮上。
+  const back = from && from !== document.body && from.isConnected ? from : editorEl();
+  if (back && typeof back.focus === 'function') back.focus();
+}
+
+// 删一条引用：记录、文本里的占位符、上方卡片一起走（引用就是一段文本的副本，
+// 只删一半没有意义）。
+function removeQuote(id) {
+  const i = S.quotes.findIndex((q) => Number(q.id) === Number(id));
+  if (i >= 0) S.quotes.splice(i, 1);
+  removeRefText('quote', id);
+  syncDraft();
+  renderQuotes();
+  editorEl()?.focus();
+}
+
+function wireQuoteView() {
+  const box = qviewEl();
+  if (!box) return;
+  const close = document.getElementById('qview-close');
+  const copy = document.getElementById('qview-copy');
+  const del = document.getElementById('qview-del');
+  // 点背景关；点面板里的字不关（要能选中复制）
+  box.addEventListener('click', (e) => {
+    if (e.target === box) closeQuoteView();
+  });
+  close.onclick = closeQuoteView;
+  del.onclick = () => {
+    const id = qviewId;
+    closeQuoteView();
+    if (id !== null) removeQuote(id);
+  };
+  // 说是 modal 就得把 Tab 关在里面：只有三个按钮，绕一圈就行
+  box.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const items = [close, copy, del].filter((el) => el && !el.disabled);
+    if (!items.length) return;
+    const i = items.indexOf(document.activeElement);
+    if (e.shiftKey ? i <= 0 : i === -1 || i === items.length - 1) {
+      e.preventDefault();
+      items[e.shiftKey ? items.length - 1 : 0].focus();
+    }
+  });
+  copy.onclick = async () => {
+    const q = quoteById(qviewId);
+    if (!q) return;
+    let ok = true;
+    try {
+      await navigator.clipboard.writeText(q.text || '');
+    } catch {
+      ok = false;
+    }
+    copy.textContent = ok ? '已复制' : '复制失败';
+    copy.classList.toggle('ok', ok);
+    copy.classList.toggle('err', !ok);
+    clearTimeout(copy.timer);
+    copy.timer = setTimeout(() => {
+      copy.textContent = '复制';
+      copy.classList.remove('ok', 'err');
+    }, 1200);
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || box.hidden) return;
+    e.preventDefault();
+    closeQuoteView();
+  });
 }
 
 // 时间线是不是贴着底：只看几何。要不要跟随最新消息是另一件事，在 S.follow 里。
@@ -2941,6 +3148,7 @@ function renderWorkspaceShell(loading) {
       <div class="timeline" id="timeline"></div>
     <div class="composer">
         <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
+        <div class="atts qcards" id="qcards" hidden></div>
         <div class="atts" id="atts" hidden></div>
         <div class="field">
           <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
@@ -2996,6 +3204,7 @@ function renderWorkspaceShell(loading) {
     composing = false;
     paintRefs();
     renderAtts();
+    renderQuotes();
   });
   ta.addEventListener('input', () => {
     S.draft = readEditor();
@@ -3003,6 +3212,7 @@ function renderWorkspaceShell(loading) {
     if (composing) return;
     paintRefs();
     renderAtts(); // 占位符被手删了，上方那条也得跟着少一个
+    renderQuotes(); // 引用卡片跟占位符走：文本里删了，卡片也消失
   });
   ta.addEventListener('keydown', (e) => {
     // 单独的 Enter 只是换行：写代码、贴日志、用输入法选词都不会误发。
@@ -3057,6 +3267,7 @@ function renderWorkspaceShell(loading) {
   });
   renderEditor();
   renderAtts();
+  renderQuotes();
   applyInputH(ta.closest('.composer'));
   wireGrip(ta);
 
@@ -4145,6 +4356,7 @@ async function send() {
   // 发出去的这一份不再算草稿；万一没发出去，下面的 catch 会把它还原并重新存
   removeDraft(draftKeyOf(S.view.id, S.view.session));
   renderAtts();
+  renderQuotes();
   S.editorRange = null;
   updatePlaceholder();
   // 空闲时发：这句就是下一轮的开头，先摆上去。
@@ -4195,6 +4407,7 @@ async function send() {
       S.atts = atts;
       renderEditor();
       renderAtts();
+      renderQuotes();
       saveDraftNow(); // 还原的这一份也立刻回存档，别等 400ms 防抖
     }
     paintHead();

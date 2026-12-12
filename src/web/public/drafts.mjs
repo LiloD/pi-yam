@@ -8,6 +8,8 @@
 // 这里只存输入框要摆回去的东西：文字/引用/附件的顺序、引用的全文、附件的路径和元数据。
 // 附件文件本身在 ~/.yam/attachments 下，切会话、刷新页面都不会动它们。
 
+import { unquoteQuote } from './render.js';
+
 const PREFIX = 'yam-draft:';
 // 一份草稿的软上限：localStorage 一个源一般 5MB，粘一段大日志就可能顶满。
 // 超了就不存这一份（内存里还在），别因为它拖累别的草稿。
@@ -81,17 +83,27 @@ function readRaw(storage, key) {
 function normSeg(s) {
   if (!isObj(s)) return null;
   if (s.kind === 'text') {
-    return typeof s.text === 'string' && s.text.trim() ? { kind: 'text', text: s.text } : null;
+    // 纯空白也留：占位符之间的换行就是排版的一部分，丢了刷新会把它们挤成一行。
+    // 空的字符串（length 0）还是当没有。
+    return typeof s.text === 'string' && s.text.length ? { kind: 'text', text: s.text } : null;
   }
   if (s.kind !== 'quote' && s.kind !== 'att') return null;
   const id = Number(s.id);
   return Number.isFinite(id) && id > 0 ? { kind: s.kind, id } : null;
 }
 
+// markdown 引用 -> 原文这一步放在 render.js（和 quotePrefix 贴在一起，两边不会漂）。
 function normQuote(q) {
   const id = Number(q?.id);
   if (!Number.isFinite(id) || id <= 0 || typeof q.full !== 'string' || !q.full) return null;
-  return { id, full: q.full, line: typeof q.line === 'string' ? q.line : '', rows: Number(q.rows) || 1 };
+  return {
+    id,
+    full: q.full,
+    // 原文不落盘：它就是 full 去掉 "> "（见 writeDraft），读回来时现算
+    text: unquoteQuote(q.full),
+    line: typeof q.line === 'string' ? q.line : '',
+    rows: Number(q.rows) || 1,
+  };
 }
 
 function normAtt(a) {
@@ -107,8 +119,9 @@ function normAtt(a) {
   };
 }
 
-// 存档里的一格。不合规的段直接扔掉；引用/附件只留被 draft 引用到的那些
-// （删掉块之后原数组里还会留着孤零零的一份，没必要存）。
+// 存档里的一格。不合规的段直接扔掉；引用只留被 draft 引用到的那些
+// （删掉占位符之后原数组里还会留着孤零零的一份，没必要存）。
+// 附件反过来全留：它们代表"还在手上的文件"，段只决定这一句子发不发。
 export function normEntry(raw) {
   if (!isObj(raw) || !Array.isArray(raw.draft)) return null;
   const quotes = (Array.isArray(raw.quotes) ? raw.quotes : []).map(normQuote).filter(Boolean);
@@ -119,13 +132,15 @@ export function normEntry(raw) {
   const draft = raw.draft
     .map(normSeg)
     .filter((s) => s && (s.kind === 'text' || (s.kind === 'quote' ? qIds.has(s.id) : aIds.has(s.id))));
-  if (!draft.length) return null;
+  // 只有空白不算草稿（占位符删光、剩几个空行）；空白 + 占位符要留：排版是草稿的一部分。
+  // 只有附件也算：文本里删掉占位符只是不再引用，文件还在、卡片也留着（见 README）。
+  const hasContent = draft.some((s) => s.kind !== 'text' || s.text.trim());
+  if (!hasContent && !atts.length) return null;
   const usedQ = new Set(draft.filter((s) => s.kind === 'quote').map((s) => s.id));
-  const usedA = new Set(draft.filter((s) => s.kind === 'att').map((s) => s.id));
   return {
     draft,
     quotes: quotes.filter((q) => usedQ.has(q.id)),
-    atts: atts.filter((a) => usedA.has(a.id)),
+    atts,
     draftKey: typeof raw.draftKey === 'string' ? raw.draftKey : '',
     at: Number(raw.at) || 0,
   };
@@ -142,17 +157,25 @@ export function readDraft(key, storage = defaultStorage(), now = Date.now()) {
   return entry;
 }
 
+// 写出去之前把 quote.text 去掉：它是 full 的派生值（unquoteQuote），读的时候现算。
+// 不剥掉会让每条引用在 localStorage 里存两遍，长日志翻倍地占配额。
+// 落盘格式保持和老版本一致（只有 full / line / rows），降级回旧版本也读得回来。
+function withoutQuoteText(entry) {
+  return { ...entry, quotes: entry.quotes.map(({ text, ...q }) => q) };
+}
+
 // 写一格。skipped = 这份太大，没写（别的格不受影响）。
 export function writeDraft(key, entry, storage = defaultStorage(), now = Date.now()) {
   if (!storage) return { ok: false, skipped: false };
   const value = normEntry({ ...entry, at: now });
-  if (!value || sizeOf(value) > DRAFT_MAX) {
+  const stored = value ? withoutQuoteText(value) : null;
+  if (!stored || sizeOf(stored) > DRAFT_MAX) {
     // 存不下时把旧的那份也删掉：切回来看到一份半截的旧草稿比什么都没有更糟
     removeDraft(key, storage);
     return { ok: true, skipped: true };
   }
   try {
-    storage.setItem(keyOf(key), JSON.stringify(value));
+    storage.setItem(keyOf(key), JSON.stringify(stored));
     return { ok: true, skipped: false };
   } catch {
     return { ok: false, skipped: false };
@@ -197,8 +220,9 @@ export function pruneDrafts(storage = defaultStorage(), now = Date.now()) {
       drop(key, entry);
       continue;
     }
-    // 体积按规整后的算（引用/附件已经瘦过身），超了就从最老的开始删
-    alive.push({ key, entry, size: sizeOf(entry) });
+    // 体积按真正落盘的形状算（引用的 text 不存，读回来才现算），
+    // 超了就从最老的开始删
+    alive.push({ key, entry, size: sizeOf(withoutQuoteText(entry)) });
   }
   let total = alive.reduce((n, x) => n + x.size, 0);
   if (total > DRAFTS_MAX) {

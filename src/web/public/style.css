@@ -1149,7 +1149,9 @@ body.row-dragging {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  max-width: 260px;
+  /* 卡片只是个索引，不是文件清单：名字短一点、一排能多放几张。
+     全文反正点一下就展开（附件开文件 / 引用开面板），挤在这里反而占掉输入框。 */
+  max-width: 200px;
   padding: 3px 4px 3px 5px;
   background: var(--bg-3);
   border: 1px solid var(--line);
@@ -1192,6 +1194,45 @@ body.row-dragging {
   font-size: 10px;
   color: var(--dim);
   font-family: var(--mono);
+}
+/* 引用卡片：和附件卡片同一套形状，用琥珀色把“这段是引用”标出来
+    （和输入框里的占位符同一色）。引用是文本的一部分，占位符删了卡片也跟着走，
+    所以它比附件卡片更“轻”：不带缩略图，就一行摘要 + 行数。 */
+.composer .qcard {
+  max-width: 190px;
+  padding: 0;
+  gap: 0;
+  background: #2b2519;
+  border-color: #5a4526;
+}
+.composer .qcard:hover {
+  border-color: var(--warn);
+}
+/* 卡片内容本身就是个按钮：Tab 能到、Enter / Space 能开；× 是它旁边的兄弟按钮。 */
+.composer .qcard .a-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 3px 4px 3px 5px;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 7px 0 0 7px;
+}
+.composer .qcard .a-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.composer .qcard .a-x {
+  margin-right: 4px;
+}
+.composer .qcard .q-quote {
+  flex: none;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--warn);
 }
 /* 拖着文件停在输入框上：给个落点提示 */
 .composer .field.dropping {
@@ -1357,6 +1398,100 @@ body.row-dragging {
 }
 .lightbox-name[hidden] {
   display: none;
+}
+
+/* 引用原文：占位符只有一行，点开在这里看全文。
+   居中面板而不是小气泡 —— 选中的经常是一整段日志或代码，得有地方滚。
+   z-index 压在图片预览之下（65 < 70）：图片该在前面。 */
+.qview {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 8, 8, 0.72);
+  animation: lightbox-in 0.12s ease-out;
+}
+.qview[hidden] {
+  display: none;
+}
+.qview-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 92vw);
+  max-height: min(78vh, 720px);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.qview-head,
+.qview-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+}
+.qview-head {
+  border-bottom: 1px solid var(--line);
+}
+.qview-foot {
+  border-top: 1px solid var(--line);
+  padding: 8px 10px 8px 14px;
+}
+.qview-head .spacer,
+.qview-foot .spacer {
+  flex: 1;
+}
+.qview-title {
+  font-size: 12.5px;
+  color: var(--text);
+}
+.qview-tip {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.qview-x {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--dim);
+  background: none;
+  border-color: transparent;
+}
+.qview-x:hover {
+  color: var(--text);
+  border-color: var(--line);
+}
+/* 原文一律 pre-wrap：换行、缩进都是选中时那个样子，长行自己折，不横着跑 */
+.qview-body {
+  margin: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.7 system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: var(--text);
+  /* 别被全局的 user-select 影响：这里是给人复制用的 */
+  user-select: text;
+}
+#qview-copy.ok {
+  color: #b8f0c8;
+  border-color: var(--ok);
+}
+#qview-copy.err {
+  color: #ffb3b8;
+  border-color: var(--err);
+}
+@media (prefers-reduced-motion: reduce) {
+  .qview {
+    animation: none;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .lightbox {
