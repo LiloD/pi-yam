@@ -688,15 +688,18 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await new Promise((r) => setTimeout(r, 100));
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
-    await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
-    const landed = await page.evaluate(`(() => {
-      const tl = document.getElementById('timeline');
-      const t = tl.getBoundingClientRect();
-      const rects = [...(CSS.highlights.get('yam-mark') || [])].flatMap((r) => [...r.getClientRects()]);
-      return { top: Math.round(tl.scrollTop), visible: rects.some((r) => r.bottom > t.top && r.top < t.bottom) };
-    })()`);
-    assert.ok(landed.top > 200, `点高亮要真的滚下去（实际 scrollTop=${landed.top}）`);
-    assert.equal(landed.visible, true, '滚完之后目标应该在可视区里');
+    // 平滑滚动的时长跟距离有关，不赌固定毫秒数：等目标真的进可视区
+    assert.ok(
+      await page.waitFor(`(() => {
+        const tl = document.getElementById('timeline');
+        const t = tl.getBoundingClientRect();
+        const rects = [...(CSS.highlights.get('yam-mark') || [])].flatMap((r) => [...r.getClientRects()]);
+        return rects.some((r) => r.bottom > t.top && r.top < t.bottom);
+      })()`),
+      '滚完之后目标应该在可视区里',
+    );
+    const landed = await page.evaluate(`Math.round(document.getElementById('timeline').scrollTop)`);
+    assert.ok(landed > 200, `点高亮要真的滚下去（实际 scrollTop=${landed}）`);
 
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
     // 删除按钮上的 Enter/Space 不能被整行的快捷键接走（那会变成“跳回对话”）
@@ -1119,20 +1122,23 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details[data-hl][open]')`), '跳转要自动展开收起的工具组');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[open]')`), '外层的动作组也要展开');
-    await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
-
+    assert.ok(
+      await page.waitFor(`(() => {
+        const tl = document.getElementById('timeline');
+        const t = tl.getBoundingClientRect();
+        const rects = [...(CSS.highlights.get('yam-mark') || [])].flatMap((r) => [...r.getClientRects()]);
+        return rects.some((r) => r.bottom > t.top && r.top < t.bottom);
+      })()`),
+      '滚完之后标记的那一行应该在可视区里',
+    );
     const landed = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
-      const t = tl.getBoundingClientRect();
-      const rects = [...(CSS.highlights.get('yam-mark') || [])].flatMap((r) => [...r.getClientRects()]);
       return {
         top: Math.round(tl.scrollTop),
-        visible: rects.some((r) => r.bottom > t.top && r.top < t.bottom),
         text: [...(CSS.highlights.get('yam-mark') || [])].map((r) => r.toString()).join(''),
       };
     })()`);
     assert.ok(landed.top > 100, `跳转要滚到工具输出里面（实际 scrollTop=${landed.top}）`);
-    assert.equal(landed.visible, true, '滚完之后标记的那一行应该在可视区里');
     assert.ok(landed.text.startsWith('line 299'), '高亮仍是选中的最后一行');
   } finally {
     if (page) await page.close();
