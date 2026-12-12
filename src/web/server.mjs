@@ -1,7 +1,8 @@
 // yam web：把 yam 的对象（role / workspace / 会话）和 pi 的 RPC 接到浏览器。
 //
 // 这个模块不认识 pi 的内部实现，只通过 `--mode rpc` 的 JSONL 协议说话。
-// 它也不写任何自己的状态：进程、token 全在内存，重启 server 相当于什么都没发生过。
+// 它不存自己的状态：进程全在内存，重启就等于什么都没发生过。唯一的例外是
+// <home>/.token——那是个 key，不是状态：落盘才能重启后还认同一批 cookie / 老 URL。
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -37,6 +38,54 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+// 控制台 token 存在 <home>/.token：第一次生成，之后每次重启都读回来。
+// 不换 token 才谈得上「cookie 缓存 token」——浏览器那份 cookie 不分端口、也不跟着
+// 进程走，token 一换，开着的标签页和收藏的 URL 就一起作废。要换 token，删掉这个文件。
+// 12 字节 hex：只绑本机、只给自己用，够。
+const TOKEN_RE = /^[0-9a-f]{24}$/;
+
+function loadOrCreateToken(file, { quiet = false } = {}) {
+  const read = () => {
+    try {
+      const saved = fs.readFileSync(file, 'utf8').trim();
+      return TOKEN_RE.test(saved) ? saved : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const saved = read();
+  if (saved) {
+    // 能收紧就收紧（Windows 上 chmod 基本是空操作，不为它报错）
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {}
+    return saved;
+  }
+
+  const fresh = crypto.randomBytes(12).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      // 'wx'：两个 yam web 同时起，只有一个写得进去；另一个用文件里那个，
+      // 否则先起的那个 URL 立刻就作废了。
+      fs.writeFileSync(file, fresh, { mode: 0o600, flag: 'wx' });
+      return fresh;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const theirs = read();
+      if (theirs) return theirs;
+      // 文件在但内容是坏的（截断、手改过）：覆盖掉，别让它每次重启都换 token
+      fs.writeFileSync(file, fresh, { mode: 0o600 });
+      return fresh;
+    }
+  } catch (e) {
+    // home 写不进去就别把控制台一起弄挂：这次用内存里的 token，只是照旧每次换。
+    if (!quiet) console.warn(`yam web: 写不了 ${file}（${e.message}），这次只在内存里用 token。`);
+    return fresh;
+  }
+}
+
 export async function serve({
   home,
   port = 7777,
@@ -61,7 +110,7 @@ export async function serve({
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
 
-  const token = crypto.randomBytes(12).toString('hex');
+  const token = loadOrCreateToken(path.join(root, '.token'), { quiet });
   const clients = new Set();
   const hub = new AgentHub({
     pi: exe,
