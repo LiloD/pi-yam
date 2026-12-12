@@ -882,10 +882,13 @@ export async function serve({
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
           const real = sessionPathOf(wsDir(id), file); // 越界会抛，别让这里变成任意读
+          // 没给 ts / 给了空串：当成"不按时间过滤"。别写成 Number(get(...)) ——
+          // Number(null) 和 Number('') 都是 0，会把所有消息都过滤掉。
+          const rawTs = url.searchParams.get('ts');
           const b = imageBlockOf(real, {
             role: url.searchParams.get('role') || '',
-            ts: Number(url.searchParams.get('ts')),
-            block: Number(url.searchParams.get('block') ?? 0),
+            ts: rawTs == null || rawTs === '' ? NaN : Number(rawTs),
+            block: Number(url.searchParams.get('block')),
             call: url.searchParams.get('call') || '',
           });
           if (!b) return json(404, { error: '这张图找不到了（会话被压缩或改写过？）' });
