@@ -1042,7 +1042,8 @@ export async function serve({
         await bind(20000 + Math.floor(Math.random() * 30000));
         break;
       } catch (err) {
-        if (err.code !== 'EADDRINUSE' || attempt >= 20) throw err;
+        // EACCES：Windows 上有些区间被 Hyper-V / 保留端口占着，随机撞上就换一个
+        if ((err.code !== 'EADDRINUSE' && err.code !== 'EACCES') || attempt >= 20) throw err;
       }
     }
   } else {
