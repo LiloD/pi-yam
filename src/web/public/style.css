@@ -1096,6 +1096,12 @@ body.row-dragging {
   background-color: rgba(240, 200, 96, 0.3);
   color: #ffedb8;
 }
+/* 从列表跳回来时先亮一下：同一组 Range 叠一层更亮的底色，1.2 秒后摘掉。
+   不画边框：行内代码会把一行切成好几段，框子看起来像一串补丁。 */
+::highlight(yam-hit) {
+  background-color: rgba(255, 214, 96, 0.5);
+  color: #fff2c0;
+}
 
 /* 卡片序号：和文本里的 <图片N> / <文件N> 一一对应 */
 .composer .acard .n {
@@ -1225,40 +1231,6 @@ body.row-dragging {
     outline-color: rgba(122, 162, 247, 0);
   }
 }
-
-/* 跳到高亮时框住"染色的那几段"：一行（或一个行内块）一个框，按 Range 的 client rects 摆。
-   绝对定位的层跟着时间线一起滚，所以坐标是内容坐标。 */
-.timeline {
-  position: relative;
-}
-.hit-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 5;
-  pointer-events: none;
-}
-.hit-box {
-  position: absolute;
-  border: 2px solid var(--accent);
-  border-radius: 4px;
-  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.12);
-  animation: hit-box-flash 1.8s ease-out forwards;
-}
-@keyframes hit-box-flash {
-  0%,
-  20% {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.12);
-  }
-  100% {
-    border-color: rgba(122, 162, 247, 0);
-    box-shadow: 0 0 0 2px rgba(122, 162, 247, 0);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .hit-box {
-    animation: none;
-  }
 }
 
 /* 压在深色正文上的小菜单：托盘压暗一档把按钮衬出来，外面一圈淡蓝光晕，

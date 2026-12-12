@@ -2051,49 +2051,31 @@ function anchorBoxOf(el, frag) {
 }
 
 // 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显。
-// 不能只给"第一个带盒子的元素"套 outline —— 高亮可能跨好几行、好几个块，
-// 起点还可能落在行内代码里，那样框只会罩住头一小截。这里按高亮的每一段 Range
-// 取 client rects，一行一个框，铺在时间线上面：框住的正好是染色的那几段。
-const HIT_MS = 1800;
+// 不去画边框框：一行里有行内代码时，getClientRects 会把同一行切成好几段，
+// 框出来像一串补丁。直接用同一组 Range 再叠一层更亮的 Highlight，染在原文上——
+// 跨行、跨块、行内代码，覆盖范围和黄色高亮一模一样，也不会多出任何 DOM。
+const HIT_PAINT = 'yam-hit';
+const HIT_MS = 1200;
 
-function clearHitBoxes() {
-  clearTimeout(clearHitBoxes.timer);
-  document.getElementById('hit-layer')?.remove();
+function clearHitPaint() {
+  clearTimeout(clearHitPaint.timer);
+  globalThis.CSS?.highlights?.delete(HIT_PAINT);
 }
 
-// 返回有没有画出框。锚点在收起的组里 / 原文对不上时框不出来，调用方可以退回首字块闪烁。
+// 返回有没有闪起来。锚点在收起的组里 / 原文对不上时没法闪，调用方可以退回首字块闪烁。
 function flashMark(mark, state = null) {
-  const tl = document.getElementById('timeline');
-  if (!tl || !mark) return false;
+  if (!globalThis.CSS?.highlights) return false;
   const s = state || { indexes: new Map(), dirty: false };
-  const rects = [];
-  for (const f of mark.frags || []) {
+  const ranges = [];
+  for (const f of mark?.frags || []) {
     const r = resolveFrag(f, s, mark);
-    if (!r?.range) continue;
-    for (const rect of r.range.getClientRects()) {
-      if (rect.width >= 1 && rect.height >= 1) rects.push(rect);
-    }
+    if (r?.range) ranges.push(r.range);
   }
   if (s.dirty) saveMarksQuiet();
-  if (!rects.length) return false;
-
-  clearHitBoxes();
-  const base = tl.getBoundingClientRect();
-  const layer = document.createElement('div');
-  layer.className = 'hit-layer';
-  layer.id = 'hit-layer';
-  for (const rect of rects) {
-    const box = document.createElement('div');
-    box.className = 'hit-box';
-    // 绝对定位的 layer 跟着时间线一起滚，所以要换算成内容坐标（+ scrollTop/Left）
-    box.style.left = `${rect.left - base.left + tl.scrollLeft - 2}px`;
-    box.style.top = `${rect.top - base.top + tl.scrollTop - 2}px`;
-    box.style.width = `${rect.width + 4}px`;
-    box.style.height = `${rect.height + 4}px`;
-    layer.append(box);
-  }
-  tl.append(layer);
-  clearHitBoxes.timer = setTimeout(() => layer.remove(), HIT_MS + 100);
+  if (!ranges.length) return false;
+  clearHitPaint();
+  CSS.highlights.set(HIT_PAINT, new Highlight(...ranges));
+  clearHitPaint.timer = setTimeout(() => CSS.highlights.delete(HIT_PAINT), HIT_MS);
   return true;
 }
 

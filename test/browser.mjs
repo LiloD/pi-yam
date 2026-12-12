@@ -689,16 +689,16 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#timeline .hit-box, #timeline .hit')`),
+      await page.waitFor(`(CSS.highlights.get('yam-hit')?.size || 0) > 0 || !!document.querySelector('#timeline .hit')`),
       '跳回去时目标块要闪一下',
     );
     await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
     const landed = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
-      const el = tl.querySelector('.hit') || tl.querySelector('.hit-box');
+      const hl = CSS.highlights.get('yam-hit') || CSS.highlights.get('yam-mark');
       const t = tl.getBoundingClientRect();
-      const r = el ? el.getBoundingClientRect() : null;
-      return { top: Math.round(tl.scrollTop), visible: !!r && r.bottom > t.top && r.top < t.bottom };
+      const rects = [...(hl || [])].flatMap((r) => [...r.getClientRects()]);
+      return { top: Math.round(tl.scrollTop), visible: rects.some((r) => r.bottom > t.top && r.top < t.bottom) };
     })()`);
     assert.ok(landed.top > 200, `点高亮要真的滚下去（实际 scrollTop=${landed.top}）`);
     assert.equal(landed.visible, true, '滚完之后目标应该在可视区里');
@@ -935,20 +935,21 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 里要有这一条');
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .hit-box').length > 0`), '跳回来要画出指示框');
-    const cover = await page.evaluate(`(() => {
-      const hl = CSS.highlights.get('yam-mark');
-      const rects = [...hl].flatMap((r) => [...r.getClientRects()]).filter((r) => r.width > 1 && r.height > 1);
-      const boxes = [...document.querySelectorAll('#timeline .hit-box')].map((b) => b.getBoundingClientRect());
-      return {
-        rects: rects.length,
-        boxes: boxes.length,
-        covered: rects.length > 0 && rects.every((rc) =>
-          boxes.some((b) => b.left <= rc.left + 0.5 && b.right >= rc.right - 0.5 && b.top <= rc.top + 0.5 && b.bottom >= rc.bottom - 0.5),
-        ),
-      };
+    assert.ok(
+      await page.waitFor(`(CSS.highlights.get('yam-hit')?.size || 0) > 0`),
+      '跳回来时整段高亮要先亮一下',
+    );
+    const flash = await page.evaluate(`(() => {
+      const texts = (h) => [...(h || [])].map((r) => r.toString());
+      return { mark: texts(CSS.highlights.get('yam-mark')), hit: texts(CSS.highlights.get('yam-hit')) };
     })()`);
-    assert.equal(cover.covered, true, `指示框要罩住整段高亮（高亮 ${cover.rects} 行、框 ${cover.boxes} 个）`);
+    assert.deepEqual(flash.hit, flash.mark, '闪的那层要和黄色高亮覆盖同一段（不是另画一个框）');
+    await new Promise((r) => setTimeout(r, 1400));
+    assert.equal(
+      await page.evaluate(`CSS.highlights.get('yam-hit')?.size || 0`),
+      0,
+      '闪完要自己摘掉，不能一直亮着',
+    );
 
     // 修复旧数据：旧版本存下来的是"起点大了一格、指纹按错位那段算"。
     // 下次打开应该能靠整条文字把它挪回正确位置，而不是继续缺第一个字。
