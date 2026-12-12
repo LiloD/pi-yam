@@ -857,3 +857,114 @@ test('web：高亮跨标签页同步、原文变了要标出来（真浏览器�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 从列表项的开头开始标：列表项前面常常先有一个只含换行的文本节点，
+// 两个节点首尾相接时同一个 offset 有两种 DOM 写法。以前 Range 比较认错了边，
+// 存下来的起点大了一格，"拉取前…" 的"拉"就丢在高亮外面。
+test('web：从列表项开头标高亮，第一个字不能丢（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '拉取' }] },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: '拉取完成。\n\n- 拉取前工作区干净、无本地改动；使用 `--ff-only` 快进，无合并提交。\n- `main` 从 `33c5dc4` 快进到 `917db62`。',
+          },
+        ],
+      },
+    ]);
+
+    page = await openBrowser({ tag: 'mark-li', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md li').length === 2`), '列表要渲染出来');
+
+    const picked = await page.evaluate(`(() => {
+      const li = document.querySelector('#timeline .md li');
+      const r = document.createRange();
+      r.selectNodeContents(li);
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      document.dispatchEvent(new Event('selectionchange'));
+      return r.toString();
+    })()`);
+    assert.ok(picked.startsWith('拉取前'), '选中要真的从第一个字开始');
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '选中后要弹菜单');
+    await page.evaluate(`document.getElementById('q-mark').click(), true`);
+
+    const painted = await page.evaluate(`[...(CSS.highlights.get('yam-mark') || [])].map((r) => r.toString()).join('')`);
+    assert.ok(painted.includes('拉取前工作区干净'), `画出来的高亮要从"拉"开始，实际是：${painted.slice(0, 12)}`);
+    assert.ok(!painted.startsWith('取前'), '"拉"不能落在高亮外面');
+
+    const stored = await page.evaluate(`(() => {
+      const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+      const list = JSON.parse(localStorage.getItem(key) || '[]');
+      return list[0] ? { text: list[0].text, frags: list[0].frags } : null;
+    })()`);
+    assert.ok(stored.text.startsWith('拉取前'), '存档里的文字要是完整的那段');
+    assert.equal(stored.frags.length, 1, '这一行应该只落在一个块里');
+
+    // 修复旧数据：旧版本存下来的是"起点大了一格、指纹按错位那段算"。
+    // 下次打开应该能靠整条文字把它挪回正确位置，而不是继续缺第一个字。
+    const goodStart = stored.frags[0].start;
+    await page.evaluate(`(() => {
+      const hash = (s) => {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+      };
+      const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+      const list = JSON.parse(localStorage.getItem(key) || '[]');
+      delete list[0].v; // 旧版本的存档没有版本号
+      list[0].frags[0].start += 1;
+      list[0].frags[0].h = hash(list[0].text);
+      localStorage.setItem(key, JSON.stringify(list));
+      return true;
+    })()`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md li').length === 2`), '刷新后列表还在');
+    assert.ok(
+      await page.waitFor(`[...(CSS.highlights.get('yam-mark') || [])].map((r) => r.toString()).join('').includes('拉取前')`),
+      '旧数据的错位起点要能自己修回来',
+    );
+    assert.equal(
+      await page.evaluate(`(() => {
+        const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+        return JSON.parse(localStorage.getItem(key) || '[]')[0].frags[0].start;
+      })()`),
+      goodStart,
+      '修好的起点要写回存档',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

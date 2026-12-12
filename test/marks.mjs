@@ -165,6 +165,12 @@ test('marks：文字指纹稳定，改一个字就变，锚点里能存住', () 
   assert.equal(broken.frags[0].h, undefined);
 });
 
+test('marks：格式版本能存住；旧数据没有版本号', () => {
+  assert.equal(normMark(mark({ v: 2 })).v, 2, '新存档的版本号要留住');
+  assert.equal(normMark(mark()).v, undefined, '旧存档没有 v，靠这个认出来要不要修错位起点');
+  assert.equal(normMark(mark({ v: 0 })).v, undefined, '坏版本号当没有');
+});
+
 test('marks：前缀是公开的，storage 事件靠它认出自己那一格', () => {
   assert.equal(MARKS_PREFIX, 'yam-marks:');
   assert.equal(PREFIX, MARKS_PREFIX);

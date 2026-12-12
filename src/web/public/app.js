@@ -1722,9 +1722,15 @@ function rangeInIndex(segs, start, end) {
         continue;
       }
       if (!s.node.data.length) continue;
-      const end = s.start + s.node.data.length;
-      if (offset >= s.start && offset <= end) return [s.node, offset - s.start];
-      if (offset > end) best = [s.node, s.node.data.length];
+      const start = s.start;
+      const end = start + s.node.data.length;
+      // 两个节点首尾相接时，同一个 offset 有两种写法：前一个的末尾、或后一个的开头。
+      // 统一取后一个的开头。它们视觉上是同一个位置，但 Range 比较很在意 DOM 顺序：
+      // 混着用会让 offsetOfPoint 的二分以为"还没到"，于是把首字吃掉一格
+      //（列表项前面常常先有一个只含换行的文本节点，最容易撞上）。
+      if (offset === start) return [s.node, 0];
+      if (offset > start && offset < end) return [s.node, offset - start];
+      if (offset >= end) best = [s.node, s.node.data.length];
     }
     return best;
   };
@@ -1764,6 +1770,9 @@ function paintRefs() {
 // 锚点见 marks.mjs：消息下标 + 块名 + 块内字符偏移。
 
 const MARK_PAINT = 'yam-mark';
+// 新写进去的高亮标一个格式版本：v1 没有这一项，可能在"文本节点首尾相接"处
+// 把起点多算了一格，需要 resolveFrag 里的那次保守修复；v2 不用再试。
+const MARKS_VERSION = 2;
 
 // 选中的范围 -> 每个块各自的偏移。一个选区可以跨好几条消息，所以是一组片段，
 // 而不是一个范围。只收真正和选区相交的块。
@@ -1899,7 +1908,7 @@ function syncMarksFromStorage() {
 //   { stale }       块在、位置也在，但这段文字不是当初那段（历史被改写过）
 //   { range }       对得上，可以画回去
 // 老存档没有指纹时，量得出来就顺手补上（state.dirty），下次才验得了。
-function resolveFrag(f, state) {
+function resolveFrag(f, state, mark = null) {
   const el = document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
   if (!el) return null;
   if (el.closest('details:not([open])') || el.closest('[data-lazy="1"]')) return { el, hidden: true };
@@ -1910,12 +1919,31 @@ function resolveFrag(f, state) {
   }
   const { text, segs } = index;
   if (f.end > text.length) return { el, stale: true };
-  const slice = text.slice(f.start, f.end);
+  let slice = text.slice(f.start, f.end);
   if (!slice) return { el, stale: true };
+  // 旧版本在"文本节点首尾相接"的地方会把起点多算一格，指纹也是按错位那段存的，
+  // 于是校验能过、画出来却少第一个字。这里做一次保守的旧数据修复：
+  // 只处理单段、单行、左移一格后正好等于当初那段文字的情况。
+  if (mark && !mark.v && mark.frags.length === 1 && f.start > 0 && !/[\r\n]/.test(mark.text || '') && slice !== mark.text) {
+    const left = text.slice(f.start - 1, f.end);
+    // end 可能把块尾那个合成换行也带上了，比的是 trim 之后的那段文字
+    if (left.trim() === mark.text) {
+      f.start -= 1;
+      slice = left;
+      f.h = textHash(slice); // 指纹也按修正后的这段重算，否则下一步校验会判成失效
+      mark.v = MARKS_VERSION; // 修好了就别再试
+      state.dirty = true;
+    }
+  }
   if (f.h) {
     if (textHash(slice) !== f.h) return { el, stale: true };
   } else {
     f.h = textHash(slice);
+    state.dirty = true;
+  }
+  // 老存档校验通过：顺手标成当前版本，以后不用再走上面那次修复尝试
+  if (mark && !mark.v) {
+    mark.v = MARKS_VERSION;
     state.dirty = true;
   }
   const range = rangeInIndex(segs, f.start, f.end);
@@ -1931,7 +1959,7 @@ function paintMarks() {
   const ranges = [];
   for (const mark of S.marks || []) {
     for (const f of mark.frags || []) {
-      const r = resolveFrag(f, state);
+      const r = resolveFrag(f, state, mark);
       if (r?.range) ranges.push(r.range);
     }
   }
@@ -1948,7 +1976,7 @@ function markStatusOf(mark, state) {
   let stale = 0;
   let missing = 0;
   for (const f of frags) {
-    const r = resolveFrag(f, state);
+    const r = resolveFrag(f, state, mark);
     if (!r) missing++;
     else if (r.stale) stale++;
     else ok++;
@@ -1979,7 +2007,7 @@ function addMark(range) {
   }
   const id = Math.max(S.markSeq, nextMarkId(base)) + 1;
   S.markSeq = id;
-  const mark = { id, at: Date.now(), text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
+  const mark = { id, at: Date.now(), v: MARKS_VERSION, text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
   let next = [...base, mark];
   // 和存档的上限对齐：内存里也别无限攒着
   if (next.length > MARKS_MAX) next = next.slice(next.length - MARKS_MAX);

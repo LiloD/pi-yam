@@ -69,9 +69,12 @@ export function normMark(raw) {
   if (!text) return null;
   const frags = (Array.isArray(raw.frags) ? raw.frags : []).map(normFrag).filter(Boolean);
   if (!frags.length) return null;
+  const v = int(raw.v);
   return {
     id,
     at: int(raw.at) || 0,
+    // 存档格式版本：没有这一项的是旧数据（可能需要修错位起点）
+    ...(v && v > 0 ? { v } : {}),
     text: text.length > MARK_TEXT_MAX ? text.slice(0, MARK_TEXT_MAX) : text,
     frags: frags.slice(0, MARK_FRAGS_MAX),
   };
