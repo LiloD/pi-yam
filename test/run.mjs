@@ -103,6 +103,8 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.match(md, /只读，不要修改/);
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
+    // 临时文件放哪跟资源无关：接在通用要求后面，每份 AGENTS.md 都有。
+    assert.match(md, /没有未提交改动。\n\n临时脚本和一次性文件放这个 AGENTS\.md 所在目录下的 `tmp\/`/);
     // 要改的两个资源各一条“先建副本”，只读的 docs 不写。
     assert.equal(md.match(/git worktree add/g).length, 2);
     // yam 自己不碰 git：工作区里只有 AGENTS.md 和身份文件。
@@ -239,7 +241,8 @@ test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
     ]);
     assert.equal(loadProfile(path.join(home, 'roles', 'blank', 'profile.yaml')).append, undefined);
     const md2 = fs.readFileSync(path.join(init({ home, role: 'blank' }).workspace, 'AGENTS.md'), 'utf8');
-    assert.ok(md2.endsWith('没有未提交改动。\n'), '没写 append 就还是通用要求收尾');
+    assert.ok(md2.endsWith('用完删掉。\n'), '没写 append 就还是临时文件那句收尾');
+    assert.match(md2, /没有未提交改动。\n\n临时脚本/);
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -258,7 +261,9 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     assert.match(md, /帮忙整理笔记。/);
     assert.doesNotMatch(md, /^### /m, '没有资源就不该有资源小节');
     assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
-    assert.ok(md.endsWith('帮忙整理笔记。\n'));
+    // 没有资源的 role 一样会写草稿，这条不跟着资源一起消失。
+    assert.match(md, /帮忙整理笔记。\n\n临时脚本和一次性文件/);
+    assert.ok(md.endsWith('用完删掉。\n'));
 
     // 连 prompt 都没有：用 role 名兜一句，append 仍然是最后一段
     writeRole(home, 'bare2', ['resources: []', 'append: 收尾。']);
