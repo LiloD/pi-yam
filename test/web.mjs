@@ -275,6 +275,24 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       '临时文件要收干净',
     );
     await stop(f);
+    fs.rmSync(file, { recursive: true, force: true });
+
+    // 终端里那行得指出 token 在哪、怎么换：删文件是唯一的换法，不写出来没人知道
+    fs.rmSync(file, { force: true });
+    const logs = [];
+    const realLog = console.log;
+    console.log = (...a) => logs.push(a.join(' '));
+    let g;
+    try {
+      g = await serve({ home, port: 0, openOnEnter: false, pi: FAKE, idleMs: 0, sessionRoot, handleSignals: false });
+    } finally {
+      console.log = realLog;
+    }
+    assert.ok(
+      logs.some((l) => l.includes(file) && l.includes('新生成') && l.includes('删掉可换')),
+      `启动日志要给出 token 文件与换法，实际: ${JSON.stringify(logs)}`,
+    );
+    await stop(g);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

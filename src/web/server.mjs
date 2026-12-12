@@ -45,53 +45,84 @@ const MIME = {
 const TOKEN_RE = /^[0-9a-f]{24}$/;
 
 function loadOrCreateToken(file, { quiet = false } = {}) {
+  // 三种情况要分开：“内容坏了”（可以重写）、“还不存在”（可以建）、
+  // “在但读不了”（权限 / 被占用 / 是个目录）：后者根本不该去覆盖。
   const read = () => {
     try {
       const saved = fs.readFileSync(file, 'utf8').trim();
-      return TOKEN_RE.test(saved) ? saved : null;
-    } catch {
-      return null;
+      return { token: TOKEN_RE.test(saved) ? saved : null };
+    } catch (e) {
+      return { error: e };
     }
   };
 
+  const fresh = crypto.randomBytes(12).toString('hex');
+  const degrade = (why) => {
+    // home 写不进去 / 被占了，就别把控制台一起弄挂：这次用内存里的 token。
+    if (!quiet) console.warn(`yam web: ${why}，这次只在内存里用 token（重启会换一个）。`);
+    return { token: fresh, reused: false };
+  };
+
   const saved = read();
-  if (saved) {
+  if (saved.token) {
     // 能收紧就收紧（Windows 上 chmod 基本是空操作，不为它报错）。
     // 只动普通文件：软链就顺着别人走，改的是别人的权限。
     try {
       if (fs.lstatSync(file).isFile()) fs.chmodSync(file, 0o600);
     } catch {}
-    return saved;
+    return { token: saved.token, reused: true };
+  }
+  if (saved.error && saved.error.code !== 'ENOENT') {
+    return degrade(`读不了 ${file}（${saved.error.message}）`);
   }
 
-  const fresh = crypto.randomBytes(12).toString('hex');
+  const tmp = `${file}.${process.pid}.tmp`;
+  // 先写临时文件、再用 link 占位：文件以完整内容“一下子”出现，另一个进程
+  // EEXIST 之后读到的绝不会是半截。不支持硬链的文件系统（FAT / 部分网络盘）
+  // 退回普通的独占创建，那时才又回到“可能读到半截”的老窗口。
+  const createExclusive = (bytes) => {
+    try {
+      fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+      try {
+        fs.linkSync(tmp, file);
+        return true;
+      } catch (e) {
+        if (e.code === 'EEXIST') return false;
+      }
+    } finally {
+      // 写一半失败也别在 home 里留 .token.<pid>.tmp 这种垃圾
+      fs.rmSync(tmp, { force: true });
+    }
+    try {
+      fs.writeFileSync(file, bytes, { mode: 0o600, flag: 'wx' });
+      return true;
+    } catch (e) {
+      if (e.code === 'EEXIST') return false;
+      throw e;
+    }
+  };
+
+  // 文件在但内容是坏的（截断、手改过、或者是个软链）：用临时文件 + rename 换掉这个
+  // 目录项本身。rename 换的是 .token 这个名字，不跟着软链写过去，也不会让人读到半截。
+  const replaceWith = (bytes) => {
+    try {
+      fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  };
+
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    try {
-      // 'wx'：两个 yam web 同时起，只有一个写得进去；另一个用文件里那个，
-      // 否则先起的那个 URL 立刻就作废了。
-      fs.writeFileSync(file, fresh, { mode: 0o600, flag: 'wx' });
-      return fresh;
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      const theirs = read();
-      if (theirs) return theirs;
-      // 文件在但内容是坏的（截断、手改过、或者是个软链）：用临时文件 + rename 换掉这个
-      // 目录项本身。rename 换的是 .token 这个名字，不跟着软链写过去，也不会让人读到半截。
-      const tmp = `${file}.${process.pid}.tmp`;
-      try {
-        fs.writeFileSync(tmp, fresh, { mode: 0o600 });
-        fs.renameSync(tmp, file);
-      } finally {
-        // 写一半失败也别在 home 里留 .token.<pid>.tmp 这种垃圾
-        fs.rmSync(tmp, { force: true });
-      }
-      return fresh;
-    }
+    if (createExclusive(fresh)) return { token: fresh, reused: false };
+    // 另一个 yam web 抢先建了：用它的，否则先起的那个 URL 立刻就作废了
+    const theirs = read().token;
+    if (theirs) return { token: theirs, reused: true };
+    replaceWith(fresh);
+    return { token: fresh, reused: false };
   } catch (e) {
-    // home 写不进去就别把控制台一起弄挂：这次用内存里的 token，只是照旧每次换。
-    if (!quiet) console.warn(`yam web: 写不了 ${file}（${e.message}），这次只在内存里用 token。`);
-    return fresh;
+    return degrade(`写不了 ${file}（${e.message}）`);
   }
 }
 
@@ -119,7 +150,8 @@ export async function serve({
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
 
-  const token = loadOrCreateToken(path.join(root, '.token'), { quiet });
+  const tokenFile = path.join(root, '.token');
+  const { token, reused: tokenReused } = loadOrCreateToken(tokenFile, { quiet });
   const clients = new Set();
   const hub = new AgentHub({
     pi: exe,
@@ -1024,6 +1056,8 @@ export async function serve({
   if (!quiet) {
     console.log(`yam web  ${url}`);
     console.log(`  home  ${root}`);
+    // token 落在盘上，得让人知道它在哪、怎么换（只有这一个入口）
+    console.log(`  token ${tokenFile}${tokenReused ? '（复用）' : '（新生成，删掉可换）'}`);
     console.log(`  pi    ${exe}`);
     if (enterable) console.log('  Enter 打开浏览器');
     console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
