@@ -656,9 +656,15 @@ export async function serve({
     } catch (err) {
       throw new Error(`读不了会话文件: ${err.message}`);
     }
+    // 几百条消息里只有一条是我们想要的，而 JSON.parse 一条几 MB 的 base64 行很贵。
+    // 先用 toolCallId 的字面量过一遍：它必然以转义后的原样出现在那一行里（key 顺序、
+    // 冒号后有没有空格都不影响），命中的才交给 JSON.parse。30MB 的会话上 99ms -> 51ms。
+    // 这只是加速：判定仍然靠下面那些字段比对，所以漏不掉、也不会误认。
+    const probe = call ? JSON.stringify(call) : '';
     let hit = null;
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
+      if (probe && !line.includes(probe)) continue;
       let e;
       try {
         e = JSON.parse(line);

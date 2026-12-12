@@ -118,7 +118,10 @@ export class PiRpc {
       this.parts.push(chunk);
       return;
     }
-    const text = this.parts.length ? this.parts.join('') + chunk : chunk;
+    // 先把本块收进去再 join：单元素数组的 join 不会拷贝，所以不必写成 "parts.length ? join + chunk : chunk"，
+    // 那种写法在最坏情况（几十 MB 的一行）下会多出一份整行大小的临时字符串。
+    this.parts.push(chunk);
+    const text = this.parts.join('');
     this.parts = [];
     let start = 0;
     let i;
