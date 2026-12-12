@@ -103,7 +103,7 @@ function normAtt(a) {
     name: String(a.name || 'file'),
     size: Number(a.size) || 0,
     image: Boolean(a.image),
-    url: typeof a.url === 'string' ? a.url : '',
+    // 不存 url：它由 path 现拼（带 token），存下来只会在换 token 后变成过期地址
   };
 }
 

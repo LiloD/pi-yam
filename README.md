@@ -201,7 +201,7 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 - **回到上次**：刷新页面、重启 `yam web` 之后直接回到你上次停的那条会话（没选会话就回那个 workspace 的会话清单），不用再从侧栏找一遍。记在浏览器本地（`localStorage` 的 `yam-last-view`），role 编辑页和新建页不记；那条会话文件没了就退到它的 workspace 清单，workspace 删了就回空白页
 - **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 60 分钟自动回收
 - **一轮没跑完会说为什么**：模型调用失败（断网、上游 5xx、限流）时，pi 会把这一轮收成一条空正文的消息——以前时间流里就只剩一个「已完成」，谁看都像回复丢了。现在会摆出它带回来的原因（比如 `522 status code (no body)`），并告诉你「消息都还在，原样再发一次就会重试」
-- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`AGENTS.md` 看渲染后的那份文件，`文件` 是只读浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——macOS 上是 `open`，Windows 上是 `explorer`。后两个 tab 的顶栏各有一个 ↻，只重读这一份 / 这个目录；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
+- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`AGENTS.md` 看渲染后的那份文件，`文件` 是只读浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——文件预览条上和目录顶栏各有一个，macOS 上是 `open`、Windows 上是 `explorer`、Linux 上是 `xdg-open`；点完页面上会挂一条“已交给系统打开”的回执，5 秒后自己消失。新窗口是开在浏览器前面还是后面由系统决定（拉它的是后台进程，抢不到前台），回执先告诉你事情已经办了。预览分三种：图片（png / jpg / gif / webp / bmp / avif）直接显示，走的是消息里 `![](路径)` 那条 `/api/file`（不读成文本，上限 64MB）；其它二进制说清楚「不预览」；文本认得扩展名（yaml / json / sh / toml / diff / sql / md …）就用 markdown 代码块那套 highlight.js 顺手上一遍色，认不出的和超过 256KB 的一律纯文本，不多加载一个字节。svg 算文本，按 xml 高亮看源码（这几个阈值以 `app.js` 的 `MAX_HL` 和 `MAX_IMAGE_BYTES` 为准）。后两个 tab 的顶栏各有一个 ↻，只重读这一份 / 这个目录；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
 
@@ -243,7 +243,9 @@ npm test        # 全量：逻辑 + HTTP + 真浏览器，约 7 秒
 
 `test/run.mjs` 覆盖 YAML 解析、init / 重复 init / 多 workspace、ls / rm（不看 git）、AGENTS.md 渲染（只读资源不要求开副本）、role 改了之后 `up` 重写 AGENTS.md、`up` 的参数拼装、Windows shim 解析、报错路径。
 
-`test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界，以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
+`test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界、「用系统程序打开」只在范围内交 realpath（注入假 opener，不真开窗口）、以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
+
+`test/file-kind.mjs` 管文件预览的语言表：扩展名怎么取（Windows 路径、大小写、点开头的 `.env`）、认不出来必须是 `null`（不猜语言）、哪些扩展名能当图片看，以及表里每个语言 id 都在 vendor 那份 highlight.js 里真注册过、图片名单跟服务端 `/api/file` 的 `INLINE_IMAGE` 完全一致——写错一个 id 不会崩，只会白高亮一次；图片名单错一个就会变碎图或白叫“二进制文件”。
 
 `test/browser.mjs` 是真浏览器那一层：整个文件共用一个无头 Edge / Chrome（`test/cdp.mjs`，每条用例各开一页，不依赖 playwright），复用假 pi 的 serve，用 CDP 读真实 DOM 与计算样式，验 hover 显隐、按钮点下去实际写了什么剪贴板、切 tab 之后面板/滚动/存档长什么样。**只放“只有浏览器能回答”的东西**——哪些字符串该变链接这种纯逻辑归 `render.mjs` 的单测。每条 CDP 指令都带超时，浏览器僵住时会报错而不是把整轮挂在那儿。
 

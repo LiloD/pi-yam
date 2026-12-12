@@ -28,6 +28,9 @@ import {
   userMessageHtml,
   queuedHtml,
   setAttachmentRoot,
+  setImageToken,
+  attachmentUrl,
+  attachmentCard,
   stripAttachmentPaths,
   fmtTokens,
 } from '../src/web/public/render.js';
@@ -501,8 +504,7 @@ test('附件：消息里存路径，显示时换成缩略图/文件卡片', () =
   assert.ok(file.includes('app.log'));
 });
 
-test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt', () => {
-  // 网络图片原样给浏览器
+test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt', () => {  // 网络图片原样给浏览器
   assert.equal(markdownImageUrl('https://x.test/a.png'), 'https://x.test/a.png');
   assert.equal(markdownImageUrl('blob:http://x/a'), 'blob:http://x/a');
   assert.equal(markdownImageUrl('data:image/png;base64,AAA'), null, 'data: 由 sanitize 统一拿掉');
@@ -530,6 +532,28 @@ test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt
   // 卡片自己的 /api/attachment 别再改写（否则会变成 /api/file?path=/api/attachment）
   assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png'), '/api/attachment?path=%2Ftmp%2Fa.png');
   assert.equal(markdownImageUrl(null), null);
+});
+
+test('图片 URL 带上 token：<img> 发不了请求头，只能靠 URL', () => {
+  try {
+    setImageToken('tok-123');
+    assert.equal(markdownImageUrl('C:\\a.png'), '/api/file?path=C%3A%2Fa.png&t=tok-123');
+    assert.equal(attachmentUrl('/x/y.png'), '/api/attachment?path=%2Fx%2Fy.png&t=tok-123');
+    // 已经带了 token 的不再叠一层（消息 HTML 里就是带过的）
+    assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123'), '/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123');
+    // 已经是 yam 自己的路由、但没带 token：这条也得补上（否则照样是碎图）
+    assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png'), '/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123');
+    // 附件卡片里的 <img> 走同一个拼法
+    // HTML 属性里 & 会被转义成 &amp;，这是 esc 该干的事
+    assert.ok(attachmentCard('/x/foo.png').includes('src="/api/attachment?path=%2Fx%2Ffoo.png&amp;t=tok-123"'));
+    // 网络图不往里掺东西
+    assert.equal(markdownImageUrl('https://x.test/a.png'), 'https://x.test/a.png');
+  } finally {
+    setImageToken('');
+  }
+  // 没设 token 时原样输出，和以前一字不差
+  assert.equal(markdownImageUrl('C:\\a.png'), '/api/file?path=C%3A%2Fa.png');
+  assert.equal(attachmentUrl('/x/y.png'), '/api/attachment?path=%2Fx%2Fy.png');
 });
 
 test('markdown 图片：带空格的绝对路径补上尖括号，别处不动', () => {

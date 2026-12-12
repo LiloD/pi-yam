@@ -45,7 +45,7 @@ function fakeStorage() {
 }
 
 const quote = { id: 1, full: '> 原文\n> 第二行', line: '原文', rows: 2 };
-const att = { id: 1, path: '/home/.yam/attachments/ws/draft/foo.png', name: 'foo.png', size: 12, image: true, url: '/api/attachment?path=x' };
+const att = { id: 1, path: '/home/.yam/attachments/ws/draft/foo.png', name: 'foo.png', size: 12, image: true };
 
 const entry = () => ({
   draft: [

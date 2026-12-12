@@ -52,6 +52,8 @@ export async function serve({
   // 把 /api/events 的响应拖后这么多毫秒。只给测试用：要复现“换了连接、还没 open
   // 就把 prompt 发出去”那个窗口，否则 localhost 上新连接总是快得看不见。
   eventsDelayMs = 0,
+  // “用系统程序打开”那个动作。只给测试用：真去开资源管理器会把测试机刷满窗口。
+  open = openExternal,
 } = {}) {
   const root = path.resolve(home);
   setAttachmentRoot(paths(root).attachments);
@@ -567,7 +569,13 @@ export async function serve({
     if (!authorized(req, url)) {
       return json(401, { error: '缺少 token。用启动时打印的那个 URL 打开。' });
     }
-    if (url.searchParams.get('t') === token) {
+    // 只要这次是靠 ?t 或 x-yam-token 过的，就把 cookie 校准成当前这个 token。
+    //
+    // 为什么要每请求都校：<img>（文件预览、消息里的 ![](path)、附件缩略图）发不了请求头，
+    // 只能靠 cookie；而 cookie 是“每个主机一份”的，不分端口，上一次 yam web 留下的旧 token
+    // 会被一起带到新端口上——接口全走 header 所以看着好好的，只有图片一律 401。
+    // 这里看的是原样的 cookie 串，别用 parse 后的结果：`yam=a; yam=b` 也要盖掉。
+    if (!(req.headers.cookie || '').split(';').some((c) => c.trim() === `yam=${token}`)) {
       res.setHeader('Set-Cookie', `yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
     }
 
@@ -682,8 +690,11 @@ export async function serve({
         // 没带版本号的请求先回 302（不缓存），带版本的那份才 immutable。
         const version = `${Math.round(st.mtimeMs)}-${Math.round(st.ctimeMs)}-${st.size}`;
         if (url.searchParams.get('v') !== version) {
+          const next = new URLSearchParams({ path: file, v: version });
+          // 跳转不能把 token 弄丢：<img> 的 URL 上就靠它过鉴权，丢了就成 401 碎图。
+          if (url.searchParams.get('t') === token) next.set('t', token);
           res.writeHead(302, {
-            location: `?${new URLSearchParams({ path: file, v: version })}`,
+            location: `?${next}`,
             'cache-control': 'private, no-store',
             'x-content-type-options': 'nosniff',
             'content-security-policy': SANDBOX_CSP,
@@ -747,7 +758,7 @@ export async function serve({
         if (req.method === 'POST' && action === 'open') {
           const body = await readJson(req);
           const real = browsePath(wsDir(id), body.path);
-          openExternal(real);
+          open(real);
           return json(200, { ok: true, path: real });
         }
         if (req.method === 'POST' && action === 'start') {
@@ -797,7 +808,8 @@ export async function serve({
             name: safeName(url.searchParams.get('name') || 'file'),
             size: buf.length,
             image: isImage(file),
-            url: `/api/attachment?path=${encodeURIComponent(file)}`,
+            // 这里故意不回 url：<img> 发不了请求头，地址必须由客户端拼（带 token）。
+            // 之前回过的那个 url 没 token，只要 cookie 不对就是碎图。
           });
         }
         // 发送前又把附件去掉了：把刚传的那份也删掉，别留垃圾。
@@ -1037,16 +1049,23 @@ function readJson(req) {
   });
 }
 
+// 交给系统的那个命令。单独抽出来是为了能测，也是因为这里有个绕不开的坑：
+//
+// **Windows 上绝不能传 windowsHide**。那个开关只是给控制台程序藏窗口用的，
+// 它会通过 STARTUPINFO 的 wShowWindow=SW_HIDE 传给子进程——explorer 拿到它，
+// 新开的文件夹窗口就是“不可见”的：Alt+Tab 里列得出来、点不过去、也关不掉，
+// 而任务管理器里只有那个早已退出的 explorer，看着像幽灵。用户看到的就是“点了没反应”。
+//
+// explorer 比 cmd start 少一层引号解析；它成功时也可能返回 1，所以不看退出码。
+export function openCommandFor(target, platform = process.platform) {
+  const cmd = platform === 'win32' ? 'explorer.exe' : platform === 'darwin' ? 'open' : 'xdg-open';
+  return { cmd, args: [target], options: { stdio: 'ignore', detached: true } };
+}
+
 function openExternal(target) {
-  // explorer 比 cmd start 少一层引号解析；explorer 成功时也可能返回 1，所以不看退出码。
-  const [cmd, args] =
-    process.platform === 'win32'
-      ? ['explorer.exe', [target]]
-      : process.platform === 'darwin'
-        ? ['open', [target]]
-        : ['xdg-open', [target]];
+  const { cmd, args, options } = openCommandFor(target);
   try {
-    spawn(cmd, args, { stdio: 'ignore', windowsHide: true, detached: true }).unref();
+    spawn(cmd, args, options).unref();
   } catch {}
 }
 
