@@ -1862,9 +1862,10 @@ function addMark(range) {
   if (dup) {
     // 同一段再标一次不该多出一条记录：闪一下原来那条，让人知道它已经在了
     const el = anchorElOf(dup);
-    if (el) {
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      flashAnchor(el);
+    const box = anchorBoxOf(el, dup.frags[0]);
+    if (box) {
+      box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      flashAnchor(box);
     }
     return;
   }
@@ -1892,6 +1893,22 @@ function anchorElOf(mark) {
   const f = mark?.frags?.[0];
   if (!f) return null;
   return document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
+}
+
+// 锚点自己不一定有盒子：正文的 .md 是 display:contents（它只是个"块 = 节点"的
+// 包装，布局由里面的 <p> 承担）。对没有盒子的元素 scrollIntoView 什么也不做，
+// 加 outline 也看不见——所以要落到"真的有布局"的那个元素上：
+// 优先用高亮起点所在的那个段落（行内代码就是它自己的 span），退到整条消息。
+function anchorBoxOf(el, frag) {
+  if (!el) return null;
+  if (el.getClientRects?.().length) return el;
+  const msg = el.closest('.msg') || el.parentElement || el;
+  if (!frag) return msg;
+  const { segs } = editorIndex(el);
+  const r = rangeInIndex(segs, frag.start, Math.min(frag.end, frag.start + 1));
+  let node = r ? (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement) : null;
+  while (node && node !== msg && !node.getClientRects?.().length) node = node.parentElement;
+  return node && node !== msg && node.getClientRects().length ? node : msg;
 }
 
 // 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显
@@ -1926,8 +1943,11 @@ function jumpToMark(id) {
       fillToolBody(box); // lazy 的正文要这一刻才进 DOM
     }
     if (opened) paintMarks();
-    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    flashAnchor(el);
+    // 滚到"有盒子的那块"，不是锚点本身（.md 是 display:contents）
+    const box = anchorBoxOf(el, mark.frags[0]);
+    if (!box) return;
+    box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    flashAnchor(box);
   });
 }
 

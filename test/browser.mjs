@@ -632,11 +632,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md').length > 0`), 's1 要重新渲染出来');
     // s1 上次停在文件 tab，先切回对话：隐藏的面板量不出选区位置，菜单不会弹
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
-    // 滚到顶：要选的那段得在可视区里，否则菜单会因为它滚出去了而不弹
-    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
+    // 这一段特意选在时间线最底下：等会儿从上往下跳，才测得出“真的滚过去了”
+    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = tl.scrollHeight; tl.dispatchEvent(new Event('scroll')); return true; })()`);
     await new Promise((r) => setTimeout(r, 200));
     const picked = await page.evaluate(`(() => {
-      const p = document.querySelector('#timeline .msg.assistant .md p');
+      const p = [...document.querySelectorAll('#timeline .msg.assistant .md p')].pop();
       if (!p || !p.firstChild || p.firstChild.nodeType !== 3) return '';
       const r = document.createRange();
       r.setStart(p.firstChild, 0);
@@ -683,9 +683,22 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '列表里要能读出标的是哪段',
     );
 
+    // 先滚回顶上：点那条记录必须真的把时间线拉到底下那段，而不是只闪一下就完
+    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
+    await new Promise((r) => setTimeout(r, 100));
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .hit')`), '跳回去时目标块要闪一下');
+    await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
+    const landed = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      const el = tl.querySelector('.hit');
+      const t = tl.getBoundingClientRect();
+      const r = el ? el.getBoundingClientRect() : null;
+      return { top: Math.round(tl.scrollTop), visible: !!r && r.bottom > t.top && r.top < t.bottom };
+    })()`);
+    assert.ok(landed.top > 200, `点高亮要真的滚下去（实际 scrollTop=${landed.top}）`);
+    assert.equal(landed.visible, true, '滚完之后目标应该在可视区里');
 
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
     await page.evaluate(`document.querySelector('#pane-marks .mark-del').click(), true`);
