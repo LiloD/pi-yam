@@ -688,11 +688,14 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await new Promise((r) => setTimeout(r, 100));
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
-    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .hit')`), '跳回去时目标块要闪一下');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#timeline .hit-box, #timeline .hit')`),
+      '跳回去时目标块要闪一下',
+    );
     await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
     const landed = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
-      const el = tl.querySelector('.hit');
+      const el = tl.querySelector('.hit') || tl.querySelector('.hit-box');
       const t = tl.getBoundingClientRect();
       const r = el ? el.getBoundingClientRect() : null;
       return { top: Math.round(tl.scrollTop), visible: !!r && r.bottom > t.top && r.top < t.bottom };
@@ -926,6 +929,26 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     })()`);
     assert.ok(stored.text.startsWith('拉取前'), '存档里的文字要是完整的那段');
     assert.equal(stored.frags.length, 1, '这一行应该只落在一个块里');
+
+    // 点列表跳回来：蓝色指示框必须罩住整段高亮（跨行/行内代码时一行一个框），
+    // 不能只框住起点所在的那个行内 span。
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 里要有这一条');
+    await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .hit-box').length > 0`), '跳回来要画出指示框');
+    const cover = await page.evaluate(`(() => {
+      const hl = CSS.highlights.get('yam-mark');
+      const rects = [...hl].flatMap((r) => [...r.getClientRects()]).filter((r) => r.width > 1 && r.height > 1);
+      const boxes = [...document.querySelectorAll('#timeline .hit-box')].map((b) => b.getBoundingClientRect());
+      return {
+        rects: rects.length,
+        boxes: boxes.length,
+        covered: rects.length > 0 && rects.every((rc) =>
+          boxes.some((b) => b.left <= rc.left + 0.5 && b.right >= rc.right - 0.5 && b.top <= rc.top + 0.5 && b.bottom >= rc.bottom - 0.5),
+        ),
+      };
+    })()`);
+    assert.equal(cover.covered, true, `指示框要罩住整段高亮（高亮 ${cover.rects} 行、框 ${cover.boxes} 个）`);
 
     // 修复旧数据：旧版本存下来的是"起点大了一格、指纹按错位那段算"。
     // 下次打开应该能靠整条文字把它挪回正确位置，而不是继续缺第一个字。

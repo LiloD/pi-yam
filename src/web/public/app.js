@@ -2001,7 +2001,7 @@ function addMark(range) {
     const box = anchorBoxOf(el, dup.frags[0]);
     if (box) {
       box.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      flashAnchor(box);
+      if (!flashMark(dup)) flashAnchor(box);
     }
     return;
   }
@@ -2050,14 +2050,61 @@ function anchorBoxOf(el, frag) {
   return node && node !== msg && node.getClientRects().length ? node : msg;
 }
 
-// 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显
+// 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显。
+// 不能只给"第一个带盒子的元素"套 outline —— 高亮可能跨好几行、好几个块，
+// 起点还可能落在行内代码里，那样框只会罩住头一小截。这里按高亮的每一段 Range
+// 取 client rects，一行一个框，铺在时间线上面：框住的正好是染色的那几段。
+const HIT_MS = 1800;
+
+function clearHitBoxes() {
+  clearTimeout(clearHitBoxes.timer);
+  document.getElementById('hit-layer')?.remove();
+}
+
+// 返回有没有画出框。锚点在收起的组里 / 原文对不上时框不出来，调用方可以退回首字块闪烁。
+function flashMark(mark, state = null) {
+  const tl = document.getElementById('timeline');
+  if (!tl || !mark) return false;
+  const s = state || { indexes: new Map(), dirty: false };
+  const rects = [];
+  for (const f of mark.frags || []) {
+    const r = resolveFrag(f, s, mark);
+    if (!r?.range) continue;
+    for (const rect of r.range.getClientRects()) {
+      if (rect.width >= 1 && rect.height >= 1) rects.push(rect);
+    }
+  }
+  if (s.dirty) saveMarksQuiet();
+  if (!rects.length) return false;
+
+  clearHitBoxes();
+  const base = tl.getBoundingClientRect();
+  const layer = document.createElement('div');
+  layer.className = 'hit-layer';
+  layer.id = 'hit-layer';
+  for (const rect of rects) {
+    const box = document.createElement('div');
+    box.className = 'hit-box';
+    // 绝对定位的 layer 跟着时间线一起滚，所以要换算成内容坐标（+ scrollTop/Left）
+    box.style.left = `${rect.left - base.left + tl.scrollLeft - 2}px`;
+    box.style.top = `${rect.top - base.top + tl.scrollTop - 2}px`;
+    box.style.width = `${rect.width + 4}px`;
+    box.style.height = `${rect.height + 4}px`;
+    layer.append(box);
+  }
+  tl.append(layer);
+  clearHitBoxes.timer = setTimeout(() => layer.remove(), HIT_MS + 100);
+  return true;
+}
+
+// 兜底：整块闪一下（高亮在收起的组里、或者 Range 暂时量不出来时）
 function flashAnchor(el) {
   if (!el) return;
   el.classList.remove('hit');
   void el.offsetWidth; // 强制回流，重新开始动画
   el.classList.add('hit');
   clearTimeout(el.hitTimer);
-  el.hitTimer = setTimeout(() => el.classList.remove('hit'), 1800);
+  el.hitTimer = setTimeout(() => el.classList.remove('hit'), HIT_MS);
 }
 
 // 从「高亮」列表点一条：切回对话、把目标滚到眼前。
@@ -2086,7 +2133,7 @@ function jumpToMark(id) {
     const box = anchorBoxOf(el, mark.frags[0]);
     if (!box) return;
     box.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    flashAnchor(box);
+    if (!flashMark(mark)) flashAnchor(box);
   });
 }
 
