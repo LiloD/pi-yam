@@ -22,9 +22,11 @@ import {
   breatheDelay,
   spinDelay,
   markdownImageUrl,
+  attachmentUrl,
   codeLinkHref,
   wrapSpacedImagePaths,
   setAttachmentRoot,
+  setImageToken,
   stripAttachmentPaths,
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
@@ -32,6 +34,7 @@ import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } fr
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
+import { langOf, isImage } from './file-kind.mjs';
 
 const app = document.getElementById('app');
 
@@ -159,7 +162,7 @@ const S = {
   queue: { steering: [], followUp: [] },
   // 主区域停在哪个 tab（对话 / AGENTS.md / 文件），以及文件浏览的当前位置。
   // 每个 workspace 记一份在 localStorage 里，切回来、刷新之后接着看。
-  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined, loaded: false, loading: false },
+  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, notice: null, truncated: false, agentsMd: undefined, loaded: false, loading: false },
 };
 
 // ---------- 基础 ----------
@@ -291,6 +294,41 @@ function highlightSource(code, language) {
   }
 }
 
+// 文件预览高亮的上限。hljs 在 512KB 的单行压缩产物上能把主线程占住几百毫秒，
+// 翻个文件不该有这种感觉；超了就退回纯文本（内容本身也已经被服务端截到 512KB）。
+const MAX_HL = 256 * 1024;
+
+// 预览一段文件内容：认得扩展名才上色，认不得或太大就是转义后的纯文本。
+function fileHtml(f) {
+  const lang = f.binary ? null : langOf(f.path);
+  if (lang && f.text.length <= MAX_HL) return highlightSource(f.text, lang);
+  return esc(f.text);
+}
+
+// /api/file 单次最多回这么多（和 server 的 MAX_VIEW_BYTES 对齐）：过了就不是“预览”了。
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+
+// 文件 tab 的内容区：图片不看字节，交给 /api/file 原样回（markdown 里的图走的是同一条，
+// 带 mtime 版本号，不带 CSP 以外的额外头）；其它二进制说清楚不预览；剩下的当源码。
+// 加载失败由全局那个捕获阶段的 error 监听换成一行字（imgAlt），不会留一个空框。
+function previewHtml(f) {
+  if (isImage(f.path)) {
+    if (f.size > MAX_IMAGE_BYTES) return '<div class="empty">图片太大（超过 64MB），用系统程序打开看</div>';
+    const src = markdownImageUrl(f.path);
+    if (!src) return '<div class="empty">这个路径拼不出地址，打不开</div>';
+    return `<img class="fileimg" src="${esc(src)}" alt="${esc(f.path)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
+  }
+  if (f.binary) return '<div class="empty">二进制文件，不预览</div>';
+  return `<pre class="fileview">${fileHtml(f)}</pre>`;
+}
+
+// renderPane() 会因为切 tab、回执出现/消失反复重画同一份文件——高亮算一次就够，
+// 结果挂在文件对象上（它随每次 openFile 换新），不额外维护缓存表。
+function previewHtmlCached(f) {
+  if (typeof f.html !== 'string') f.html = previewHtml(f);
+  return f.html;
+}
+
 // 代码高亮只在"不再流式"的时候做：每个 delta 都重排一遍太浪费。
 function highlightAll(root) {
   if (!root || !window.hljs) return;
@@ -310,6 +348,11 @@ const ICON_COPY =
 const ICON_DONE =
   '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
   '<path d="M3 8.6l3.1 3.1L13 4.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// 交给系统打开：方框加一支往外指的箭头，和「复制」一样不靠字体。
+const ICON_OPEN =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
+  '<path d="M12.5 9.6v3.1a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V5.3A1.3 1.3 0 0 1 3.8 4h3.1" stroke-linecap="round"/>' +
+  '<path d="M9.6 2.6h3.8v3.8M13.2 2.8 7.9 8.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 // markdown 代码块右上角的复制按钮。只挂在带 <code> 的 pre 上：那是 markdown 的围栏代码块，
 // 工具结果和压缩摘要那种裸 pre 不归这里管（它们本来就是给人看的长输出）。
@@ -371,6 +414,8 @@ function init() {
     app.innerHTML = '<div class="empty">缺少 token。<br>从 `yam web` 打印的那个 URL 进入。</div>';
     return;
   }
+  // 图片（消息里的、文件预览的、附件缩略图）带不了请求头，只能把 token 拼进 URL。
+  setImageToken(S.token);
   // toggle 不冒泡，只能在捕获阶段接；记下用户开合过的组，重画时照原样还原。
   document.addEventListener(
     'toggle',
@@ -1685,12 +1730,16 @@ const sizeText = (n) => {
   return `${v} B`;
 };
 
-const extOf = (name) => (/\.[A-Za-z0-9]+$/.exec(String(name || ''))?.[0] || '').slice(1).toUpperCase();
+// 附件方块上那行大写后缀。和 file-kind.mjs 的 extOf 不是一回事（那个小写、且要拿去查语言表），
+// 名字分开，免得哪天有人拿错了。
+const extLabel = (name) => (/\.[A-Za-z0-9]+$/.exec(String(name || ''))?.[0] || '').slice(1).toUpperCase();
 
 // 图片给缩略图，别的给一个"扩展名"方块——比一个通用图标更好认。
 function attThumb(a, size) {
-  if (a.image) return `<img class="a-thumb" src="${esc(a.url)}" alt="" style="width:${size}px;height:${size}px">`;
-  return `<span class="a-ext" style="width:${size}px;height:${size}px">${esc(extOf(a.name).slice(0, 4) || '文件')}</span>`;
+  // URL 一律从 path 现拼：服务端回来的 a.url 里没有 token（<img> 又发不了请求头），
+  // 拿它当 src 只在 cookie 正好对得上时能显示。
+  if (a.image) return `<img class="a-thumb" src="${esc(attachmentUrl(a.path))}" alt="" style="width:${size}px;height:${size}px">`;
+  return `<span class="a-ext" style="width:${size}px;height:${size}px">${esc(extLabel(a.name).slice(0, 4) || '文件')}</span>`;
 }
 
 function wireAtt(el, a) {
@@ -1700,8 +1749,8 @@ function wireAtt(el, a) {
   };
   el.onclick = () => {
     // 输入框里的标记没有缩略图了，不能再靠“里面有没有 <img>”判断：看附件本身是不是图
-    if (a.image) openLightbox(a.url, a.name);
-    else window.open(a.url, '_blank', 'noopener');
+    if (a.image) openLightbox(attachmentUrl(a.path), a.name);
+    else window.open(attachmentUrl(a.path), '_blank', 'noopener');
   };
 }
 
@@ -2581,6 +2630,7 @@ function resetPane(id, session = S.view.session) {
     entries: [],
     file: null,
     error: null,
+    notice: null,
     truncated: false,
     agentsMd: undefined,
     // 目录列表到底拉过没有：记着 path 不等于拉过——刷新回来 path 在、内容还没到
@@ -2684,6 +2734,8 @@ function wirePane(el) {
   for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(c.dataset.crumb);
   for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(d.dataset.dir);
   for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(f.dataset.file);
+  // 目录也能交给系统：和文件预览条上那个按钮同一个接口，对象换成当前这个目录。
+  el.querySelector('#dir-open')?.addEventListener('click', () => openInOs(S.pane.path || defaultRoot()));
   // 每个 tab 的刷新只管自己：重读这份文件 / 这个目录，不碰会话连接（那是 Reload 的事）
   el.querySelector('#agents-refresh')?.addEventListener('click', () => loadAgentsMd());
   // 还没拉到目录时（path 为空）从默认根开始，别真去请求一个 null
@@ -2784,10 +2836,32 @@ function kb(n) {
   return `${(n / 1024 / 1024).toFixed(1)}M`;
 }
 
+// 交给系统打开。成功之后得在页面上说一声：Windows 上这个新窗口不一定会抢焦点，
+// 服务器进程本来就不是前台程序，用户很容易觉得“点了没反应”。
+const NOTICE_MS = 5000;
+let noticeTimer = 0;
+function notice(text) {
+  S.pane.notice = text;
+  // 成功回执和上一次的报错不该并排出现
+  S.pane.error = null;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    // 期间又发了新的回执（或被清掉）就别动它，免得把新状态一起抹了
+    if (S.pane.notice !== text) return;
+    S.pane.notice = null;
+    renderPane();
+  }, NOTICE_MS);
+  renderPane();
+}
+
 async function openInOs(p) {
   const gen = paneGen;
   try {
-    await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify({ path: p }) });
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify({ path: p }) });
+    if (gen !== paneGen) return;
+    // 只说“交给谁了”。开在前还是后是系统说了算（见 server 里 openCommandFor 那段），
+    // 这里不下结论，免得写一句不一定成立的话。
+    notice(`已交给系统打开：${r.path || p}`);
   } catch (err) {
     if (gen !== paneGen) return;
     S.pane.error = err.message;
@@ -2815,30 +2889,38 @@ function renderFiles() {
     .map((r) => `<button data-root="${esc(r.path)}" class="${root && r.path === root.path ? 'on' : ''}">${esc(r.id)}</button>`)
     .join('');
   // 资源根常驻在上沿：翻到很深的目录里也还能一步换根、一键重读
-  const bar = `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span><button class="icon" id="files-refresh" title="重新读取这个目录"${
+  const bar = `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span><button class="icon" id="dir-open" title="用系统程序打开这个目录" aria-label="用系统程序打开这个目录"${
+    S.pane.loading ? ' disabled' : ''
+  }>${ICON_OPEN}</button><button class="icon" id="files-refresh" title="重新读取这个目录"${
     S.pane.loading ? ' disabled' : ''
   }>↻</button></div>`;
-
-  if (S.pane.error) return `${bar}<div class="pane-body"><div class="banner">${esc(S.pane.error)}</div></div>`;
-  // 刚开始拉（刷新回来常这样）：先说实话，别写“空目录”让人以为这个目录真是空的
-  if (S.pane.loading && !S.pane.entries.length) return `${bar}<div class="empty">读取中…</div>`;
 
   const crumbs = (S.pane.crumbs || [])
     .map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`)
     .join('<span class="sep">/</span>');
 
+  // 交给系统那一下的回执：Windows 上新窗口不一定抢焦点，没这句话就像“点了没反应”。
+  const line = S.pane.notice ? `<div class="notice">${esc(S.pane.notice)}</div>` : '';
+
+  // 面包屑放在报错前面：读文件失败时也得有一条路退回去，不用只靠重读整个目录。
+  if (S.pane.error) {
+    return `${bar}<div class="pane-body"><div class="crumbs">${crumbs}</div><div class="banner">${esc(S.pane.error)}</div></div>`;
+  }
+  // 刚开始拉（刷新回来常这样）：先说实话，别写“空目录”让人以为这个目录真是空的
+  if (S.pane.loading && !S.pane.entries.length) return `${bar}<div class="empty">读取中…</div>`;
+
   if (S.pane.file) {
     const f = S.pane.file;
-    return `${bar}
+    return `${bar}${line}
       <div class="pane-body">
         <div class="crumbs">${crumbs}</div>
         <div class="filemeta">
           <span class="p">${esc(f.path)}</span>
-          <span>${kb(f.size)}${f.truncated ? ' · 只显示前 512KB' : ''}</span>
+          <span>${kb(f.size)}${f.truncated && !isImage(f.path) ? ' · 只显示前 512KB' : ''}</span>
           <button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>
           <button id="file-back">← 返回目录</button>
         </div>
-        ${f.binary ? '<div class="empty">二进制文件，不预览</div>' : `<pre class="fileview">${esc(f.text)}</pre>`}
+        ${previewHtmlCached(f)}
       </div>`;
   }
 
@@ -2852,7 +2934,7 @@ function renderFiles() {
     )
     .join('');
 
-  return `${bar}
+  return `${bar}${line}
     <div class="pane-body">
       <div class="crumbs">${crumbs}</div>
       <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>

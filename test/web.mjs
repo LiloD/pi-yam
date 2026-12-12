@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
-import { serve, encodeSessionDir, openOnEnterKey } from '../src/web/server.mjs';
+import { serve, encodeSessionDir, openOnEnterKey, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 import { foldEntries } from '../src/web/timeline.mjs';
@@ -578,12 +578,14 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.ok(a.path.startsWith(path.join(home, 'attachments', 'w1', '2026-01-01T00-00-00-000Z_test') + path.sep), a.path);
   assert.deepEqual(fs.readFileSync(a.path), bytes, '落盘的就是原文件');
 
-  // 预览：<img> 走 cookie，不带头也行；没 token 一律 401
-  const img = await fetch(base + a.url, { headers: { cookie: `yam=${srv.token}` } });
+  // 预览：<img> 走 cookie，不带头也行；没 token 一律 401。
+  // 地址由客户端从 path 现拼（服务端不再回 url——那个不带 token）。
+  const attachUrl = `${base}/api/attachment?path=${encodeURIComponent(a.path)}`;
+  const img = await fetch(attachUrl, { headers: { cookie: `yam=${srv.token}` } });
   assert.equal(img.status, 200);
   assert.match(img.headers.get('content-type'), /^image\/png/);
   assert.deepEqual(Buffer.from(await img.arrayBuffer()), bytes);
-  assert.equal((await fetch(base + a.url)).status, 401);
+  assert.equal((await fetch(attachUrl)).status, 401);
 
   // 附件目录里放一个指向外面的目录联接（Windows 上 mklink /J 不需要管理员权限）：
   // 字面看还在里面，解析软链之后在外面 —— 一律不给读、也不给删。
@@ -624,7 +626,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   // 非图片当下载：别让粘进来的 html 在 yam 的源里跑起来
   const html = await fetch(`${base}/api/ws/w1/attachment?name=x.html`, { method: 'POST', headers: H, body: Buffer.from('<script>1</script>') });
   const h = await html.json();
-  const served = await fetch(base + h.url, { headers: H });
+  const served = await fetch(`${base}/api/attachment?path=${encodeURIComponent(h.path)}`, { headers: H });
   assert.match(served.headers.get('content-type'), /application\/octet-stream/);
   assert.match(served.headers.get('content-disposition'), /^attachment/);
 
@@ -632,7 +634,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   const log = await (
     await fetch(`${base}/api/ws/w1/attachment?name=x.log`, { method: 'POST', headers: H, body: Buffer.from('boom') })
   ).json();
-  const logServed = await fetch(base + log.url, { headers: H });
+  const logServed = await fetch(`${base}/api/attachment?path=${encodeURIComponent(log.path)}`, { headers: H });
   assert.match(logServed.headers.get('content-type'), /^text\/plain/);
   assert.match(logServed.headers.get('content-disposition'), /^inline/);
 
@@ -764,6 +766,33 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
 
   // 鉴权同其他接口：<img src> 靠 cookie
   assert.equal((await fetch(url(shot))).status, 401);
+
+  // 只带 header 的请求（接口都这么发）顺带把 cookie 校准了：<img> 发不了请求头，
+  // 而 cookie 不分端口，上一次 yam web 的旧 token 会被带过来。
+  const headerOnly = await fetch(url(shot), { headers: H, redirect: 'manual' });
+  assert.equal(headerOnly.status, 302);
+  assert.match(headerOnly.headers.get('set-cookie') || '', new RegExp(`yam=${srv.token}`));
+  // 带着旧 token 的 cookie 也得被盖掉，否则图片永远 401，而接口看着一切正常。
+  const stale = await fetch(url(shot), { headers: { ...H, cookie: 'yam=old-token' }, redirect: 'manual' });
+  assert.equal(stale.status, 302);
+  assert.match(stale.headers.get('set-cookie') || '', new RegExp(`yam=${srv.token}`));
+  // 已经是当前 token 了就不用再发一遍 Set-Cookie
+  const withCookie = await fetch(url(shot), { headers: { cookie: `yam=${srv.token}` }, redirect: 'manual' });
+  assert.equal(withCookie.status, 302);
+  assert.equal(withCookie.headers.get('set-cookie'), null);
+
+  // 图片的 URL 上带 token（<img> 发不了请求头）：跳转不能把它弄丢，
+  // 没 cookie 也要能拿到字节——这条就是“图打不开”那只 bug 的落脚点。
+  const tokened = await fetch(url(shot, `&t=${srv.token}`), { redirect: 'manual' });
+  assert.equal(tokened.status, 302);
+  const tokenedNext = new URL(tokened.headers.get('location'), url(shot));
+  assert.equal(tokenedNext.searchParams.get('t'), srv.token, '带版本号的跳转要保住 token');
+  const noCookie = await fetch(tokenedNext);
+  assert.equal(noCookie.status, 200, '没 cookie 单靠 URL 上的 t 也该拿到图');
+  assert.deepEqual(Buffer.from(await noCookie.arrayBuffer()), bytes);
+  // 别人家的 token 不能借着跳转带过去
+  const foreign = await fetch(url(shot, '&t=someone-else'), { headers: H, redirect: 'manual' });
+  assert.equal(new URL(foreign.headers.get('location'), url(shot)).searchParams.get('t'), null);
 
   // 第一次不带版本号：302 到带版本的那份，且不缓存
   const first = await fetch(url(shot), { headers: H, redirect: 'manual' });
@@ -1155,6 +1184,82 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
     ac.abort();
     await srv.hub.stopAll();
     await new Promise((res) => srv.server.close(res));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 「用系统程序打开」到底交给谁。看着是琐事，但 Windows 上传错一个 flag 的后果是
+// 一堆“看不见、切不过去、也关不掉”的资源管理器窗口——所以这里把 windowsHide 钉住。
+test('web：交给系统的命令按平台来，且不许藏窗口', () => {
+  const win = openCommandFor('C:\\a b\\c', 'win32');
+  assert.equal(win.cmd, 'explorer.exe');
+  // 带空格的路径走参数数组，不过 shell——不然 “C:\a b” 会被拆成两个参数
+  assert.deepEqual(win.args, ['C:\\a b\\c']);
+  assert.equal(win.options.stdio, 'ignore');
+  assert.equal(win.options.detached, true);
+  assert.equal(openCommandFor('/x', 'darwin').cmd, 'open');
+  assert.equal(openCommandFor('/x', 'linux').cmd, 'xdg-open');
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    // windowsHide 会变成子进程的 SW_HIDE：explorer 新开的窗口因此不可见。
+    // 只钉"不能是 true"——将来加别的无害选项不该让这条测试红。
+    assert.notEqual(
+      openCommandFor('/x', platform).options.windowsHide,
+      true,
+      `${platform} 上不能藏窗口：看不见的文件夹窗口比不开还糟`,
+    );
+  }
+});
+
+
+// /open 是唯一一个"真的动系统"的接口：路径校验、realpath、交给谁，都得钉住。
+// 注入一个假的 opener，不然这条测试会往测试机上刷资源管理器窗口。
+test('web：/open 只接受范围内的路径，并交 realpath 之后的那一个', async () => {
+  const { base, home, repo } = makeHome();
+  const opened = [];
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(base, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+    open: (target) => opened.push(target),
+  });
+
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+    const open = (p) => fetch(`${url}/api/ws/w1/open`, { method: 'POST', headers: H, body: JSON.stringify({ path: p }) });
+
+    // 目录：回 realpath，opener 拿到的也是它
+    const ok = await open(repo);
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.equal(body.path, fs.realpathSync.native(repo));
+    assert.deepEqual(opened, [body.path], '交出去的必须是 realpath 之后那个，不是请求里那串');
+
+    // 文件也能交给系统（预览条上那个按钮）
+    const file = path.join(repo, 'a.txt');
+    fs.writeFileSync(file, 'x', 'utf8');
+    assert.equal((await open(file)).status, 200);
+    assert.equal(opened.at(-1), fs.realpathSync.native(file));
+
+    // 越界：workspace 和资源根之外的一律不开
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    const bad = await open(outside);
+    assert.notEqual(bad.status, 200, '范围外的路径不能开');
+    assert.equal(opened.length, 2, '被拒的请求不该真的去开');
+
+    // ../ 这种写法同理（服务端 resolve 之后再判断）
+    assert.notEqual((await open(path.join(repo, '..', '..'))).status, 200);
+    assert.equal(opened.length, 2);
+  } finally {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

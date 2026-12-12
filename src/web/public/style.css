@@ -424,6 +424,20 @@ body.ws-dragging {
   white-space: pre-wrap;
 }
 
+/* “已交给系统打开”的回执：中性色，一会儿自己消失，不是错误 */
+.notice {
+  margin: 10px 18px 0;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid #2f4a37;
+  background: #16231a;
+  color: #9ad3a8;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---- 会话区 ---- */
 
 .timeline {
@@ -1607,6 +1621,13 @@ body.row-dragging {
   white-space: pre-wrap;
   word-break: break-word;
   color: #c6c6c6;
+}
+/* 图片预览：不超宽，也不让一张长图把整个面板顶出滚动条 */
+.fileimg {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 240px);
+  border-radius: 4px;
 }
 .more {
   color: var(--dim);

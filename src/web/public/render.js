@@ -3,6 +3,8 @@
 // 放在单独模块里是为了能在 Node 里直接测（app.js 一 import 就会跑 init()）。
 // markdown 解析（marked + sanitize）依赖浏览器环境，所以由 app.js 以 md 参数传进来。
 
+import { isImage } from './file-kind.mjs';
+
 export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 export function textOf(content) {
@@ -420,10 +422,29 @@ export function displayNameOf(file) {
   return m ? m[1] : base;
 }
 
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+// 哪些扩展名能当图片看，只留一处：用 file-kind 的 isImage，不再各自养一张表。
+// （以前这里、attachments.mjs、file-kind.mjs 各有一份，漂移后会出现
+// “卡片认为是图、预览却当文本”这种自相矛盾的界面。）
+
+// <img> 发不了请求头，只能把 token 拼进 URL（和 /api/events 一个做法）。
+//
+// 为什么不能只靠 cookie：cookie 是“每个主机一份”的，不分端口——上一次 yam web
+// 留下的旧 token 会被带到新端口上；接口全走 x-yam-token 所以看着一切正常，
+// 只有图片全变成 401（页面上就是“图片打不开”那一行字）。
+// 服务端那边也顺手把 cookie 校准了，两边一起兜。
+let IMG_TOKEN = '';
+
+export function setImageToken(token) {
+  IMG_TOKEN = String(token || '');
+}
+
+function withToken(url) {
+  if (!url || !IMG_TOKEN || /[?&]t=/.test(url)) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}t=${encodeURIComponent(IMG_TOKEN)}`;
+}
 
 export function attachmentUrl(file) {
-  return `/api/attachment?path=${encodeURIComponent(file)}`;
+  return withToken(`/api/attachment?path=${encodeURIComponent(file)}`);
 }
 
 // 行内代码里"整段就是一个网址"的，换成能点的链接；返回 null 表示不动它。
@@ -445,6 +466,8 @@ export function codeLinkHref(text) {
 // 能显示，所以任意本机绝对路径都行 —— 服务端 /api/file 那边有大小上限和 CSP sandbox 托底。
 // 解不出来的返回 null，调用方就退化成 alt 文字：浏览器里一个碎图比一行字难看得多。
 // 不认 data:：sanitize 那边对 href/src 一律拿掉 data:（防 XSS / 防撑爆 DOM）
+//
+// token：不是参数，而是模块上那个 setImageToken 设的。见上面那段注释。
 const REMOTE_IMG = /^(?:https?|blob):/i;
 const SCHEME_LIKE = /^[a-z][a-z\d+.-]*:/i;
 const WINDOWS_DRIVE = /^[a-z]:[/\\]/i;
@@ -454,7 +477,8 @@ export function markdownImageUrl(dest, cwd) {
   if (!raw) return null;
   // 已经是 yam 自己的路由（比如附件卡片里的 /api/attachment）：原样放行。
   // 不然会被当成本机路径改写成 /api/file?path=/api/attachment —— 好端端一个卡片变成碎图。
-  if (raw.startsWith('/api/')) return raw;
+  // 已经是 yam 自己的路由：原样放行，但 token 还是得补上（它同样是个 <img> 的 src）。
+  if (raw.startsWith('/api/')) return withToken(raw);
   // 查询串、片段不是文件名的一部分
   const cut = raw.search(/[?#]/);
   let p;
@@ -478,7 +502,7 @@ export function markdownImageUrl(dest, cwd) {
       p = `${base}/${p}`;
     }
   }
-  return `/api/file?path=${encodeURIComponent(p)}`;
+  return withToken(`/api/file?path=${encodeURIComponent(p)}`);
 }
 
 // markdown 的图片目标里只要有空格，marked 就当语法错，整条变文字：
@@ -525,7 +549,7 @@ export function stripAttachmentPaths(text) {
 export function attachmentCard(file) {
   const url = attachmentUrl(file);
   const name = displayNameOf(file);
-  if (IMAGE_EXT.test(file)) {
+  if (isImage(file)) {
     return `<figure class="att-thumb"><a href="${esc(url)}" target="_blank" rel="noreferrer"><img src="${esc(url)}" alt="${esc(name)}" loading="lazy"></a></figure>`;
   }
   return `<div class="att-file"><span class="att-ico">文件</span><a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(name)}</a></div>`;

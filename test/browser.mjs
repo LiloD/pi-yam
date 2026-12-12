@@ -364,6 +364,20 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(repo, `n${String(i).padStart(3, '0')}.txt`), 'x', 'utf8');
   fs.mkdirSync(path.join(repo, 'sub'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'sub', 'keep.txt'), 'x', 'utf8');
+  // 预览高亮用：yaml 要能分出键和值，.txt 则一个 span 都不该有
+  fs.writeFileSync(path.join(repo, 'conf.yaml'), 'name: yam\ntags:\n  - dev\n', 'utf8');
+  // 图片预览用：一张真 png（1x1），靠 naturalWidth 才能证明“字节能看”
+  fs.writeFileSync(
+    path.join(repo, 'shot.png'),
+    Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'),
+  );
+  // 高亮有体积闸门（MAX_HL = 256KB）：超过就退回纯文本，不能再往里塞 span
+  fs.writeFileSync(path.join(repo, 'huge.yaml'), 'key: value\n'.repeat(30 * 1024), 'utf8');
+  // 过了文本预览那个 512KB 的图：图片走二进制那条路，所以不该挂“只显示前 512KB”那句
+  fs.writeFileSync(
+    path.join(repo, 'big.png'),
+    Buffer.concat([fs.readFileSync(path.join(HERE, '..', 'assets', 'logo.png')), Buffer.alloc(600 * 1024)]),
+  );
 
   const srv = await serve({
     home,
@@ -447,7 +461,109 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.equal(await page.evaluate(shown('.composer')), false, '文件里不该有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #files-refresh')`), true);
 
-    // 4. 列表自己重画（这里是点 ↻ 重读同一个目录）不该把滚动位置弹回顶部
+    // 4. 文件预览：认得的扩展名上色，认不得的就是纯文本；目录也能交给系统
+    // （高亮只有真浏览器能回答：Node 里跑不跑 hljs 不是这层要验的东西）
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #dir-open')`), true, '目录要能交给系统打开');
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="conf.yaml"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '要能看到文件内容');
+    assert.ok(
+      await page.evaluate(`document.querySelectorAll('#pane-files .fileview .hljs-attr, #pane-files .fileview .hljs-string').length >= 2`),
+      'yaml 要真的高亮出键和值',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    // 超过 256KB 的 yaml：认得扩展名也不上色（hljs 在这上面能卡住主线程）
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="huge.yaml"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '大文件也要能看');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('#pane-files .fileview [class^="hljs-"]').length`),
+      0,
+      '超过 256KB 就别再高亮了',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="n000.txt"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '要能看到文件内容');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('#pane-files .fileview span').length`),
+      0,
+      '认不出来的扩展名不该被硬寒高亮',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+
+    // 图片不看字节：走 /api/file 那条能回二进制的路由，真显示出来，而不是“二进制文件”
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="shot.png"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#pane-files .fileimg')?.naturalWidth > 0`), 'png 要真显示出来');
+    assert.equal(await page.evaluate(`document.querySelector('#pane-files .fileimg').naturalWidth`), 1);
+    // 图片的鉴权靠 URL 上的 t（<img> 发不了请求头；cookie 又会被别的端口串掉）
+    assert.ok(
+      await page.evaluate(`new URL(document.querySelector('#pane-files .fileimg').src).searchParams.get('t')?.length > 0`),
+      '图片 URL 要带 token',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    // 大图：还是整张图（走的是二进制那条路），所以不能挂上“只显示前 512KB”那句
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="big.png"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#pane-files .fileimg')?.naturalWidth > 0`), '超过 512KB 的图也要整张显示');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-files .filemeta').textContent.includes('只显示前')`),
+      false,
+      '图片不受文本预览那个 512KB 截断的限制',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+
+    // 读文件失败时：报错条上面得有面包屑，不然只能靠重读整个目录才能退出去
+    await page.evaluate(`(() => {
+      window.__origFetch = window.fetch;
+      window.fetch = (u, o) => String(u).includes('/file?')
+        ? Promise.resolve(new Response('{"error":"读不了这个文件"}', { status: 500, headers: { 'content-type': 'application/json' } }))
+        : window.__origFetch(u, o);
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="n000.txt"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .banner')`), '要看到报错条');
+    assert.ok(
+      await page.evaluate(`document.querySelectorAll('#pane-files .crumbs button').length >= 1`),
+      '报错时也得留一条退回去的路',
+    );
+    await page.evaluate(`window.fetch = window.__origFetch, true`);
+
+    // 点「用系统打开」只验它把哪个路径发出去：真去开资源管理器会把测试机弹满窗口
+    // （路径在 POST 的 body 里，不在 URL 上）
+    await page.evaluate(`(() => {
+      window.__opened = [];
+      const orig = window.fetch;
+      window.fetch = (u, o) => {
+        if (String(u).includes('/open')) {
+          window.__opened.push({ url: String(u), body: o && o.body });
+          return Promise.resolve(
+            new Response(JSON.stringify({ ok: true, path: JSON.parse(o.body).path }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return orig(u, o);
+      };
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('#pane-files #dir-open').click(), true`);
+    assert.ok(await page.waitFor(`window.__opened.length > 0`), '按钮要真的发请求');
+    assert.ok(
+      await page.evaluate(`JSON.parse(window.__opened[0].body).path.replace(/\\\\/g, '/').endsWith('/repo')`),
+      '发出去的得是当前这个目录（默认落在资源根 repo，不是 workspace）',
+    );
+    // 点完得说一声：Windows 上新窗口不一定抢焦点，没回执就像“点了没反应”
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-files .notice')?.textContent.includes('已交给系统打开')`),
+      '要有一条“已交给系统打开”的回执',
+    );
+    // 回执是临时的：这里真等它过期（5s，整轮里最慢的一步，但定时器只有真浏览器能给答案）
+    await new Promise((r) => setTimeout(r, 5400));
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#pane-files .notice')`),
+      false,
+      '回执过几秒要自己消失，不能一直挂着',
+    );
+
+    // 5. 列表自己重画（这里是点 ↻ 重读同一个目录）不该把滚动位置弹回顶部
     const scrolled = await page.evaluate(`(() => { const b = document.querySelector('#pane-files .pane-body'); b.scrollTop = 120; return Math.round(b.scrollTop); })()`);
     assert.ok(scrolled > 0, '这个目录得真的能滚');
     await page.evaluate(`document.querySelector('#pane-files #files-refresh').click(), true`);
@@ -458,7 +574,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '重读同一目录，列表位置不该跳',
     );
 
-    // 5. 进子目录 → 刷新：tab 和目录都回来，而且内容真的加载了（不是"空目录"）
+    // 6. 进子目录 → 刷新：tab 和目录都回来，而且内容真的加载了（不是"空目录"）
     await page.evaluate(`document.querySelector('#pane-files .entry[data-dir]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '要能进子目录');
     await page.navigate(`${url}/?t=${srv.token}`);
@@ -471,24 +587,24 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '刷新后要回到上次那个目录',
     );
 
-    // 6. 没连 agent 时「压缩」在，但点不了（别让它消失，否则连上/断开按钮会跳位置）
+    // 7. 没连 agent 时「压缩」在，但点不了（别让它消失，否则连上/断开按钮会跳位置）
     const compact = await page.evaluate(`(() => { const b = document.getElementById('btn-compact'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
     assert.deepEqual(compact, { disabled: true, title: '先连接 agent 才能压缩' });
 
-    // 7. tab 栏自己不该有滚动条：三个 tab 放得下就别给自己留一条
+    // 8. tab 栏自己不该有滚动条：三个 tab 放得下就别给自己留一条
     assert.deepEqual(
       await page.evaluate(`(() => { const n = document.getElementById('tabs-nav'); return { h: n.scrollHeight - n.clientHeight, w: n.scrollWidth - n.clientWidth }; })()`),
       { h: 0, w: 0 },
       'tab 栏不该出现滚动条（取巧的负边距 / 竖向 auto 都会顶出一条）',
     );
 
-    // 8. s1 停在文件 + sub。切到另一条会话 s2：它没来过，落在对话（不然点了像没反应）
+    // 9. s1 停在文件 + sub。切到另一条会话 s2：它没来过，落在对话（不然点了像没反应）
     await page.evaluate(`${sess('s2')}.click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '没来过的会话要落在对话');
     assert.equal(await page.evaluate(shown('.composer')), true);
     assert.equal(await page.evaluate(shown('#timeline')), true);
 
-    // 9. 切回 s1：这条会话自己记得停在文件 + sub，不能掉回对话
+    // 10. 切回 s1：这条会话自己记得停在文件 + sub，不能掉回对话
     await page.evaluate(`${sess('s1')}.click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'files'`), '回到 s1 要恢复它的文件 tab');
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '目录也要接回离开时那个');
@@ -497,7 +613,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       ['repo', 'sub'],
     );
 
-    // 10. workspace 一级也各记各的：w1 停在文件，切去 w2（没来过 → 对话）再切回 w1 还是文件
+    // 11. workspace 一级也各记各的：w1 停在文件，切去 w2（没来过 → 对话）再切回 w1 还是文件
     await page.evaluate(`document.querySelector('[data-ws="w2"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w2') && !!document.querySelector('#tabs-nav')`), '要切到 w2');
     assert.equal(await page.evaluate(tab), 'chat', '没来过的 workspace 默认停在对话');
