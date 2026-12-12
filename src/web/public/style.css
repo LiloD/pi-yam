@@ -884,6 +884,14 @@ details.actions[open] .sum-row .mark::before {
 .tool.err .name {
   color: var(--err);
 }
+/* 折叠组里的图：展开时才从会话文件里取回来（一张一个请求），宽度跟着折叠组走 */
+.tool-img {
+  max-width: 100%;
+}
+.tool .imgs {
+  color: var(--dim);
+  font-size: 12px;
+}
 
 .empty {
   color: var(--dim);

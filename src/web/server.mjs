@@ -20,7 +20,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 // render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 // entry 链 -> 时间流消息：和连着 agent 时（get_entries）共用同一份折叠。
-import { foldEntries } from './timeline.mjs';
+import { foldEntries, withoutImageData } from './timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -639,9 +639,47 @@ export async function serve({
 
     // 注意父链：往后翻是"活动分支"，别把已经分叉出去的旧分支也铺出来。
     // 折叠逻辑和连着 agent 时（get_entries）共用一份，两边才不会漂。
-    const messages = foldEntries(entries);
+    // 图片的 base64 不出进程：界面不显示工具结果里的图，没必要为它传几十 MB。
+    const messages = withoutImageData(foldEntries(entries));
 
     return { file: real, messages, total: entries.length };
+  }
+
+  // 会话里的图片块按需取（展开折叠组时才来要）。
+  // 定位靠 (角色, 消息时间戳, 第几块)：这三样都在 foldEntries 交出去的 message 上，
+  // 前端不用知道 entry id；toolCallId 有就顺带比对一下，同毫秒的并发消息也能分开。
+  function imageBlockOf(file, { role, ts, block, call }) {
+    if (!role || !Number.isInteger(block) || block < 0) return null;
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      throw new Error(`读不了会话文件: ${err.message}`);
+    }
+    // 几百条消息里只有一条是我们想要的，而 JSON.parse 一条几 MB 的 base64 行很贵。
+    // 先用 toolCallId 的字面量过一遍：它必然以转义后的原样出现在那一行里（key 顺序、
+    // 冒号后有没有空格都不影响），命中的才交给 JSON.parse。30MB 的会话上 99ms -> 51ms。
+    // 这只是加速：判定仍然靠下面那些字段比对，所以漏不掉、也不会误认。
+    const probe = call ? JSON.stringify(call) : '';
+    let hit = null;
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      if (probe && !line.includes(probe)) continue;
+      let e;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue; // 正在写入的半行 / 坏行
+      }
+      if (e.type !== 'message') continue;
+      const m = e.message;
+      if (!m || m.role !== role) continue;
+      if (Number.isFinite(ts) && m.timestamp !== ts) continue;
+      if (call && m.toolCallId !== call) continue;
+      const b = Array.isArray(m.content) ? m.content[block] : null;
+      if (b?.type === 'image' && typeof b.data === 'string') hit = b; // 同一条被重写过就以最后那份为准
+    }
+    return hit;
   }
 
   // ---- HTTP ----
@@ -844,6 +882,32 @@ export async function serve({
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
           return json(200, transcriptOf(wsDir(id), file));
+        }
+        // 展开折叠组时来取一张图：快照 / 历史里带的只有 mimeType 和体积。
+        if (req.method === 'GET' && action === 'session-image') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file); // 越界会抛，别让这里变成任意读
+          // 没给 ts / 给了空串：当成"不按时间过滤"。别写成 Number(get(...)) ——
+          // Number(null) 和 Number('') 都是 0，会把所有消息都过滤掉。
+          const rawTs = url.searchParams.get('ts');
+          const b = imageBlockOf(real, {
+            role: url.searchParams.get('role') || '',
+            ts: rawTs == null || rawTs === '' ? NaN : Number(rawTs),
+            block: Number(url.searchParams.get('block')),
+            call: url.searchParams.get('call') || '',
+          });
+          if (!b) return json(404, { error: '这张图找不到了（会话被压缩或改写过？）' });
+          const buf = Buffer.from(b.data, 'base64');
+          res.writeHead(200, {
+            'content-type': b.mimeType || 'application/octet-stream',
+            'content-length': buf.length,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': SANDBOX_CSP,
+            // 同一条消息的第几块是确定的，重展开不必再下一遍
+            'cache-control': 'private, max-age=31536000, immutable',
+          });
+          return res.end(buf);
         }
         if (req.method === 'POST' && action === 'open') {
           const body = await readJson(req);

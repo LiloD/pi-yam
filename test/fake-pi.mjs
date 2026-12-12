@@ -46,6 +46,10 @@ function handle(cmd) {
     // yam 的快照走这条（真 pi 的 get_entries 返回整棵 entry 树 + leafId）。
     // 这里按 messages 的顺序造一条直线，够把“折叠 -> 时间流”的链路跑通。
     case 'get_entries': {
+      // 老版本 pi 还没有这条（yam 会退回 get_messages）。FAKE_PI_NO_ENTRIES 复现那个降级。
+      if (process.env.FAKE_PI_NO_ENTRIES) {
+        return out({ id: cmd.id, type: 'response', command: 'get_entries', success: false, error: '未知命令 get_entries' });
+      }
       const entries = messages.map((m, i) => ({
         type: 'message',
         id: `e${i + 1}`,
@@ -143,6 +147,35 @@ function handle(cmd) {
       out({ type: 'message_start', message: user });
       out({ type: 'message_end', message: user });
       messages = messages.concat(user);
+
+      // 'image' 走一条“工具读了张图”的回合：pi 的 read 就是这么把整张图塞进 toolResult 的。
+      // 要验的是这种消息从 yam 出去时，data 已经换成了体积。
+      if (cmd.message === 'image') {
+        const call = {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'call1', name: 'read', arguments: { path: 'a.png' } }],
+          stopReason: 'toolUse',
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: { ...call, content: [] } });
+        out({ type: 'message_end', message: call });
+        const result = {
+          role: 'toolResult',
+          toolCallId: 'call1',
+          toolName: 'read',
+          content: [
+            { type: 'text', text: 'Read image file [image/png]' },
+            { type: 'image', mimeType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) },
+          ],
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: result });
+        out({ type: 'message_end', message: result });
+        messages = messages.concat(call, result);
+        out({ type: 'agent_end', messages, willRetry: false });
+        out({ type: 'agent_settled', aborted: false });
+        return;
+      }
 
       // 'slow' 不自己结束：留着“正在跑”的状态给 abort 用
       if (cmd.message === 'slow') {

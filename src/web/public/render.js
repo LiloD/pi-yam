@@ -533,6 +533,33 @@ export function attachmentUrl(file) {
   return withToken(`/api/attachment?path=${encodeURIComponent(file)}`);
 }
 
+// 会话里的图片块（pi 的 read 读一张图，就把整张图内联成 base64 写进会话文件）。
+// 服务端送快照 / 历史时已经把 data 换成了体积（见 timeline.mjs），真要看的时候
+// 才按「哪条消息的第几块」回去取那一张：展开折叠组是低频动作，不值得为它
+// 把几十 MB 塞进每次快照。
+export function imageBlockIndexes(message) {
+  const content = Array.isArray(message?.content) ? message.content : [];
+  const out = [];
+  content.forEach((b, i) => {
+    if (b?.type === 'image') out.push(i);
+  });
+  return out;
+}
+
+// 定位一张会话里的图：session + 消息本身（角色/时间戳/toolCallId）+ 块序号。
+// 这三样都在 foldEntries 交出去的 message 上，前端不用知道 entry id。
+export function sessionImageUrl({ ws, session, message, block }) {
+  if (!ws || !session) return null;
+  const q = new URLSearchParams({
+    session,
+    role: String(message?.role || ''),
+    ts: String(message?.timestamp ?? ''),
+    block: String(block ?? 0),
+  });
+  if (message?.toolCallId) q.set('call', message.toolCallId);
+  return withToken(`/api/ws/${encodeURIComponent(ws)}/session-image?${q}`);
+}
+
 // 行内代码里"整段就是一个网址"的，换成能点的链接；返回 null 表示不动它。
 //
 // 只认自带协议的（http/https）和 www. 开头的：`localhost:3000` 这种要补协议属于猜，
@@ -717,9 +744,13 @@ function renderToolResult(m, ctx, ti = 0, mi = -1) {
   const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
   const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
   TOOL_BODIES.set(key, m);
+  // 图不在这里展开（正文是按需填的），先把“有几张”说一声，让人知道里面还有东西
+  const imgs = imageBlockIndexes(m).length;
   // 正文不在这里生成：折叠组默认收起，等用户真的展开再塞进去（大输出能省一大截）。
   return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1"${anchorAttr(mi, 'r')}>
-    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
+    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}${
+      imgs ? ` <span class="imgs">${imgs} 张图</span>` : ''
+    }</summary>
   </details>`;
 }
 

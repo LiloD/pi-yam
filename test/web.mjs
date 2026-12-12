@@ -12,7 +12,7 @@ import { EventEmitter } from 'node:events';
 import { serve, encodeSessionDir, openOnEnterKey, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
-import { foldEntries } from '../src/web/timeline.mjs';
+import { foldEntries, stripImageData, withoutImageData } from '../src/web/timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -106,6 +106,78 @@ process.stdin.on('end', () => process.exit(0));
   await rpc.stop();
 });
 
+// 看图的会话能长到几十 MB，而 get_entries 的响应是**一整行**——管道按 64KB 分块送过来。
+// 以前每来一块就往同一个字符串上 += 再 indexOf 一遍，是 O(n²)：32MB 要 3.8 秒，
+// 表现就是点开会话时卡在“读取 workspace…”。
+//
+// 这里不比绝对时间：机器快慢差几倍，阈值很容易失效（旧实现在快 3 倍的机器上也能
+// 混过 2 秒）。比的是**随数据量的增长**：线性实现 8 倍数据约 8 倍时间，O(n²) 是 64 倍。
+test('pi-rpc：单行响应的切分时间随数据量线性增长（不是 O(n²)）', async () => {
+  const dir = tmp('yam-rpc-big-');
+  const script = path.join(dir, 'big-pi.mjs');
+  fs.writeFileSync(
+    script,
+    `
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'big') {
+      // 和真 pi 一样一次写出整行（管道还是会把它切成几百块）
+      process.stdout.write(JSON.stringify({ type: 'before_big', size: cmd.size }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: 'big', success: true, data: { text: 'x'.repeat(cmd.size) } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'after_big', size: cmd.size }) + '\\n');
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: cmd.type, success: true }) + '\\n');
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+    'utf8',
+  );
+
+  const rpc = new PiRpc({ exe: script, cwd: dir, args: [] }).start();
+  const events = [];
+  rpc.onEvent((rec) => events.push(rec));
+  const timeIt = async (size) => {
+    const started = Date.now();
+    const res = await rpc.request('big', { size });
+    const ms = Date.now() - started;
+    assert.equal(res.success, true);
+    assert.equal(res.data.text.length, size, '大行不能被截断或拼错');
+    return ms;
+  };
+  try {
+    const small = 4 * 1024 * 1024;
+    const big = 32 * 1024 * 1024;
+    // 各量两次取小的那个：次数不多，但能把一次 GC/调度抖动按下去
+    const s = Math.min(await timeIt(small), await timeIt(small));
+    const b = Math.min(await timeIt(big), await timeIt(big));
+    assert.equal(events.find((e) => e.type === 'before_big' && e.size === big)?.type, 'before_big', '大行之前的事件先到');
+
+    // 线性：8 倍数据约 8 倍时间（实测 ~6-8）；O(n²)：~64。取 20 落在两边各 2.5 倍之外。
+    // 给 small 一个下限，免得几毫秒的测量误差把比值放大成噪声。
+    const ratio = b / Math.max(s, 4);
+    assert.ok(ratio < 20, `数据量 8 倍，切行时间不该是 ${ratio.toFixed(1)} 倍（线性≈8，O(n²)≈64；4MB ${s}ms / 32MB ${b}ms）`);
+
+    // 大行之后紧跟的那一行不能丢：它证明“攒块 -> 切行”之后残余状态是干净的
+    await rpc.request('ping');
+    assert.ok(
+      events.some((e) => e.type === 'after_big' && e.size === big),
+      '大行后面那一行（还没凑满下一块时留下的残余）不能丢',
+    );
+  } finally {
+    await rpc.stop();
+  }
+});
+
 // ---- agent 记账 ----
 
 test('agents：按 (workspace, session) 复用，fresh 每次新建', async () => {
@@ -176,6 +248,57 @@ test('agents：跑着的时候发消息是插入（steer），中止把队列一
   } finally {
     await hub.stopAll();
     hub.dispose();
+  }
+});
+
+// 连着 agent 时的两条出站路都得瘦身：快照（POST /start 的响应）和实时事件（SSE 原样转发）。
+// 不然实时跑的时候每读一张图就往浏览器灌几 MB，而那张图根本没人看。
+test('agents：图片 base64 不随快照 / 事件出进程', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, 'image');
+    // 事件和响应走同一条流，先后说不准：先多一次往返（快照）再把账算清楚
+    const snap = await hub.snapshotOf(a.key);
+
+    const ended = events.filter((e) => e.type === 'message_end' && e.message?.role === 'toolResult');
+    assert.equal(ended.length, 1, '工具结果本身要照常发事件，前端靠它接住这条消息');
+    assert.equal(ended[0].message.content[0].text, 'Read image file [image/png]');
+    assert.equal(ended[0].message.content[1].data, undefined, '事件里不该带 base64');
+    assert.equal(ended[0].message.content[1].bytes, (2 * 1024 * 1024 * 3) / 4, '2M 个 base64 字符 = 1.5MB 图');
+    assert.ok(!JSON.stringify(events).includes('AAAAAAAAAA'), '所有事件里都不能有 base64 本体');
+
+    assert.equal(snap.messages.at(-1).role, 'toolResult');
+    assert.equal(snap.messages.at(-1).content[1].data, undefined, '快照同理');
+    assert.equal(snap.messages.at(-1).content[1].bytes, (2 * 1024 * 1024 * 3) / 4);
+    assert.ok(!JSON.stringify(snap).includes('AAAAAAAAAA'));
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+// 老版本 pi 没有 get_entries，快照会退回 get_messages（压缩后的投影）。那条路上也得
+// 剥掉图片 —— 不然换个 pi 版本就又把几十 MB base64 送回浏览器了。
+test('agents：get_entries 不支持时走 get_messages，图片同样不随快照出进程', async () => {
+  const events = [];
+  process.env.FAKE_PI_NO_ENTRIES = '1'; // 假 pi 读它决定要不要装作老版本
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, 'image');
+    const snap = await hub.snapshotOf(a.key);
+    const last = snap.messages.at(-1);
+    assert.equal(last?.role, 'toolResult', '退回投影后这条消息还得在（否则下面的断言是空转）');
+    assert.equal(last.content[0].text, 'Read image file [image/png]');
+    assert.equal(last.content[1].data, undefined, '降级分支也要剥掉 base64');
+    assert.equal(last.content[1].bytes, (2 * 1024 * 1024 * 3) / 4);
+    assert.ok(!JSON.stringify(snap).includes('AAAAAAAAAA'));
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+    delete process.env.FAKE_PI_NO_ENTRIES;
   }
 });
 
@@ -1073,6 +1196,111 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   assert.equal(marker.tokensBefore, 120000);
   assert.match(marker.summary, /聊了很早期的事/);
   assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
+});
+
+// 看图多的会话能到几十 MB，而时间流根本不渲染工具结果里的图（只取 text 块）。
+// 所以出进程之前把 base64 换掉：既省管道 / HTTP / JSON.parse，又按需取图留了锤点。
+test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和体积', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (
+    await fetch(`${base}/api/workspaces`, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify({ role: 'dev', id: 'w1' }) })
+  ).json();
+  const wsDir = created.workspace;
+
+  // 一张 3MB 的假图：正好是那条“雷頓教授”会话里单张截图的量级
+  const IMG = 'A'.repeat(3 * 1024 * 1024);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '看看这张图' }], timestamp: 1 } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call1',
+        toolName: 'read',
+        content: [
+          { type: 'text', text: 'Read image file [image/png]' },
+          { type: 'image', mimeType: 'image/png', data: IMG },
+        ],
+        timestamp: 2,
+      },
+    },
+  ]);
+
+  const raw = await (await fetch(`${base}/api/ws/w1/transcript?session=${encodeURIComponent(file)}`, { headers: H })).text();
+  assert.ok(raw.length < 10_000, `响应不该再带着 3MB 的 base64，实际 ${raw.length} 字节`);
+  assert.ok(!raw.includes(IMG.slice(0, 200)), 'base64 本体不能出现在响应里');
+
+  const tr = JSON.parse(raw);
+  const body = tr.messages[1].content;
+  assert.equal(body[0].text, 'Read image file [image/png]', '文本块原样保留（时间线上那行标题靠它）');
+  assert.equal(body[1].type, 'image');
+  assert.equal(body[1].mimeType, 'image/png');
+  assert.equal(body[1].data, undefined, 'data 要去掉');
+  assert.equal(body[1].bytes, Math.round((IMG.length * 3) / 4), '留个体积，界面上想说“这里本来有张图”有的是依据');
+
+  // 真要看图的时候才按 (角色, 时间戳, 块序号) 回来取那一张
+  const q = (extra) =>
+    `${base}/api/ws/w1/session-image?session=${encodeURIComponent(file)}&role=toolResult&ts=2&block=1&call=call1${extra || ''}`;
+  const shot = await fetch(q(`&t=${srv.token}`));
+  assert.equal(shot.status, 200);
+  assert.equal(shot.headers.get('content-type'), 'image/png');
+  assert.equal(shot.headers.get('content-length'), String((IMG.length * 3) / 4));
+  assert.equal(shot.headers.get('x-content-type-options'), 'nosniff');
+  const bytes = Buffer.from(await shot.arrayBuffer());
+  assert.equal(bytes.length, (IMG.length * 3) / 4, '解出来的字节数要对上');
+  assert.equal(bytes.toString('base64'), IMG, '内容和会话文件里那一块一致');
+
+  // 其它块 / 别的消息 / 越界的会话都必须拿不到东西
+  assert.equal((await fetch(q().replace('block=1', 'block=0') + `&t=${srv.token}`)).status, 404, '文本块不能当图下发');
+  assert.equal((await fetch(q().replace('ts=2', 'ts=99') + `&t=${srv.token}`)).status, 404, '对不上消息就没有');
+  assert.equal((await fetch(q().replace('call=call1', 'call=nope') + `&t=${srv.token}`)).status, 404, 'toolCallId 对不上也没有');
+  const outside = await fetch(`/api/ws/w1/session-image?session=${encodeURIComponent(path.join('..', 'x.jsonl'))}&role=toolResult&ts=2&block=1&t=${srv.token}`, {
+    headers: H,
+  }).catch(() => ({ status: 0 }));
+  assert.notEqual(outside.status, 200, '别的目录里的文件不能读');
+});
+
+test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {
+  const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) }; // 4000 base64 字符 = 3000 字节
+  const text = { type: 'text', text: 'Read image file [image/png]' };
+  const msg = { role: 'toolResult', toolCallId: 'c1', content: [text, img] };
+  const plain = { role: 'assistant', content: [{ type: 'text', text: '没图' }] };
+
+  const out = withoutImageData([msg, plain]);
+  assert.deepEqual(out[0].content[1], { type: 'image', mimeType: 'image/png', bytes: 3000 });
+  assert.equal(out[0].content[1].data, undefined);
+  assert.equal(out[0].content[0], text, '文本块对象原样传递，不复制');
+  assert.equal(out[0].toolCallId, 'c1', '消息自己的字段（将来按它回去取图）不能丢');
+  assert.equal(out[1], plain, '没图的消息不造新对象');
+  // 原对象不能改：它可能还挂在 entry 上，别的地方也在用
+  assert.equal(msg.content[1].data.length, 4000);
+
+  // 边界：非数组 content（字符串 / 没有 content）、非数组入参都得原样退货
+  assert.equal(stripImageData({ role: 'user', content: '字符串' }).content, '字符串');
+  assert.equal(stripImageData({ role: 'user' }).content, undefined);
+  assert.equal(withoutImageData(undefined), undefined);
+  assert.equal(withoutImageData(null), null);
 });
 
 test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () => {

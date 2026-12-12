@@ -4,7 +4,7 @@
 // 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
 // 或发出第一条消息时才 spawn。
 import { PiRpc } from './pi-rpc.mjs';
-import { foldEntries } from './timeline.mjs';
+import { foldEntries, stripImageData, withoutImageData } from './timeline.mjs';
 
 // 把流式增量叠进一条消息上（服务端和前端是同一套规则）。
 function applyDelta(agent, e) {
@@ -137,7 +137,10 @@ export class AgentHub {
       });
     });
 
-    rpc.onEvent((rec) => {
+    rpc.onEvent((raw) => {
+      // 往外发的每条事件都过一遍：消息里的图片是几 MB 的 base64，界面从来不渲染它，
+      // 没道理顺手顺着 SSE 灌给浏览器（快照那边也一样，见 snapshotOf）。
+      const rec = raw.message ? { ...raw, message: stripImageData(raw.message) } : raw;
       agent.lastAt = Date.now();
 
       // 服务端自己也攒一份"正在写的这条消息"：客户端切走再切回来时，
@@ -190,11 +193,13 @@ export class AgentHub {
     // 而只读历史走的是会话文件全文，两边就会一长一短地跳。
     const ents = await a.rpc.request('get_entries').catch(() => null);
     let messages = ents?.success ? foldEntries(ents.data.entries, ents.data.leafId) : null;
+    // 图片只留「这里有张图、多大」：一张图的 base64 要过管道、HTTP、JSON.parse 三道，界面又不显示
+    if (messages !== null) messages = withoutImageData(messages);
     if (messages === null) {
       // get_entries 是 pi 0.80.3 才加的。老版本上只能退回投影：历史会短一截，
       // 但总比一片空白强——这个分支不报错，只降级。
       const msgs = await a.rpc.request('get_messages').catch(() => null);
-      messages = msgs?.success ? msgs.data.messages : [];
+      messages = withoutImageData(msgs?.success ? msgs.data.messages : []);
     }
     return { ...this.status(a), messages, live: a.live || null };
   }

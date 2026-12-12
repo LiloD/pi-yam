@@ -24,6 +24,8 @@ import {
   spinDelay,
   markdownImageUrl,
   attachmentUrl,
+  imageBlockIndexes,
+  sessionImageUrl,
   codeLinkHref,
   wrapSpacedImagePaths,
   setAttachmentRoot,
@@ -3975,7 +3977,19 @@ function fillToolBody(d) {
   delete d.dataset.lazy;
   const m = toolBody(d.dataset.k);
   if (!m) return;
-  d.insertAdjacentHTML('beforeend', `<pre>${esc(textOf(m.content).trim())}</pre>`);
+  const html = [];
+  const text = textOf(m.content).trim();
+  if (text) html.push(`<pre>${esc(text)}</pre>`);
+  // 图片块里只有 mimeType / bytes：真展开了才回服务端抠那一张（一次一张，不拼包）
+  for (const block of imageBlockIndexes(m)) {
+    const src = sessionImageUrl({ ws: S.view.id, session: S.view.session, message: m, block });
+    if (src) {
+      html.push(
+        `<img class="tool-img" src="${esc(src)}" alt="工具结果里的图片" data-block="${block}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`,
+      );
+    }
+  }
+  d.insertAdjacentHTML('beforeend', html.length ? html.join('') : '<pre></pre>');
   dropAnchorCache(d); // 懒加载的正文刚进 DOM，之前量出来的索引作废
 }
 
