@@ -20,7 +20,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 // render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 // entry 链 -> 时间流消息：和连着 agent 时（get_entries）共用同一份折叠。
-import { foldEntries } from './timeline.mjs';
+import { foldEntries, withoutImageData } from './timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -639,7 +639,8 @@ export async function serve({
 
     // 注意父链：往后翻是"活动分支"，别把已经分叉出去的旧分支也铺出来。
     // 折叠逻辑和连着 agent 时（get_entries）共用一份，两边才不会漂。
-    const messages = foldEntries(entries);
+    // 图片的 base64 不出进程：界面不显示工具结果里的图，没必要为它传几十 MB。
+    const messages = withoutImageData(foldEntries(entries));
 
     return { file: real, messages, total: entries.length };
   }

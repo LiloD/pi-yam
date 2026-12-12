@@ -12,7 +12,7 @@ import { EventEmitter } from 'node:events';
 import { serve, encodeSessionDir, openOnEnterKey, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
-import { foldEntries } from '../src/web/timeline.mjs';
+import { foldEntries, stripImageData, withoutImageData } from '../src/web/timeline.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -232,6 +232,34 @@ test('agents：跑着的时候发消息是插入（steer），中止把队列一
     // 中止的那一轮收成一条 stopReason=aborted 的消息，前端据此标“已被主动终止”
     const snap = await hub.snapshotOf(a.key);
     assert.equal(snap.messages.at(-1).stopReason, 'aborted');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+// 连着 agent 时的两条出站路都得瘦身：快照（POST /start 的响应）和实时事件（SSE 原样转发）。
+// 不然实时跑的时候每读一张图就往浏览器灌几 MB，而那张图根本没人看。
+test('agents：图片 base64 不随快照 / 事件出进程', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, 'image');
+    // 事件和响应走同一条流，先后说不准：先多一次往返（快照）再把账算清楚
+    const snap = await hub.snapshotOf(a.key);
+
+    const ended = events.filter((e) => e.type === 'message_end' && e.message?.role === 'toolResult');
+    assert.equal(ended.length, 1, '工具结果本身要照常发事件，前端靠它接住这条消息');
+    assert.equal(ended[0].message.content[0].text, 'Read image file [image/png]');
+    assert.equal(ended[0].message.content[1].data, undefined, '事件里不该带 base64');
+    assert.equal(ended[0].message.content[1].bytes, (2 * 1024 * 1024 * 3) / 4, '2M 个 base64 字符 = 1.5MB 图');
+    assert.ok(!JSON.stringify(events).includes('AAAAAAAAAA'), '所有事件里都不能有 base64 本体');
+
+    assert.equal(snap.messages.at(-1).role, 'toolResult');
+    assert.equal(snap.messages.at(-1).content[1].data, undefined, '快照同理');
+    assert.equal(snap.messages.at(-1).content[1].bytes, (2 * 1024 * 1024 * 3) / 4);
+    assert.ok(!JSON.stringify(snap).includes('AAAAAAAAAA'));
   } finally {
     await hub.stopAll();
     hub.dispose();
@@ -1132,6 +1160,90 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   assert.equal(marker.tokensBefore, 120000);
   assert.match(marker.summary, /聊了很早期的事/);
   assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
+});
+
+// 看图多的会话能到几十 MB，而时间流根本不渲染工具结果里的图（只取 text 块）。
+// 所以出进程之前把 base64 换掉：既省管道 / HTTP / JSON.parse，又按需取图留了锤点。
+test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和体积', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (
+    await fetch(`${base}/api/workspaces`, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify({ role: 'dev', id: 'w1' }) })
+  ).json();
+  const wsDir = created.workspace;
+
+  // 一张 3MB 的假图：正好是那条“雷頓教授”会话里单张截图的量级
+  const IMG = 'A'.repeat(3 * 1024 * 1024);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '看看这张图' }], timestamp: 1 } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'call1',
+        toolName: 'read',
+        content: [
+          { type: 'text', text: 'Read image file [image/png]' },
+          { type: 'image', mimeType: 'image/png', data: IMG },
+        ],
+        timestamp: 2,
+      },
+    },
+  ]);
+
+  const raw = await (await fetch(`${base}/api/ws/w1/transcript?session=${encodeURIComponent(file)}`, { headers: H })).text();
+  assert.ok(raw.length < 10_000, `响应不该再带着 3MB 的 base64，实际 ${raw.length} 字节`);
+  assert.ok(!raw.includes(IMG.slice(0, 200)), 'base64 本体不能出现在响应里');
+
+  const tr = JSON.parse(raw);
+  const body = tr.messages[1].content;
+  assert.equal(body[0].text, 'Read image file [image/png]', '文本块原样保留（时间线上那行标题靠它）');
+  assert.equal(body[1].type, 'image');
+  assert.equal(body[1].mimeType, 'image/png');
+  assert.equal(body[1].data, undefined, 'data 要去掉');
+  assert.equal(body[1].bytes, Math.round((IMG.length * 3) / 4), '留个体积，界面上想说“这里本来有张图”有的是依据');
+});
+
+test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {
+  const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) }; // 4000 base64 字符 = 3000 字节
+  const text = { type: 'text', text: 'Read image file [image/png]' };
+  const msg = { role: 'toolResult', toolCallId: 'c1', content: [text, img] };
+  const plain = { role: 'assistant', content: [{ type: 'text', text: '没图' }] };
+
+  const out = withoutImageData([msg, plain]);
+  assert.deepEqual(out[0].content[1], { type: 'image', mimeType: 'image/png', bytes: 3000 });
+  assert.equal(out[0].content[1].data, undefined);
+  assert.equal(out[0].content[0], text, '文本块对象原样传递，不复制');
+  assert.equal(out[0].toolCallId, 'c1', '消息自己的字段（将来按它回去取图）不能丢');
+  assert.equal(out[1], plain, '没图的消息不造新对象');
+  // 原对象不能改：它可能还挂在 entry 上，别的地方也在用
+  assert.equal(msg.content[1].data.length, 4000);
+
+  // 边界：非数组 content（字符串 / 没有 content）、非数组入参都得原样退货
+  assert.equal(stripImageData({ role: 'user', content: '字符串' }).content, '字符串');
+  assert.equal(stripImageData({ role: 'user' }).content, undefined);
+  assert.equal(withoutImageData(undefined), undefined);
+  assert.equal(withoutImageData(null), null);
 });
 
 test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () => {

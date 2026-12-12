@@ -144,6 +144,35 @@ function handle(cmd) {
       out({ type: 'message_end', message: user });
       messages = messages.concat(user);
 
+      // 'image' 走一条“工具读了张图”的回合：pi 的 read 就是这么把整张图塞进 toolResult 的。
+      // 要验的是这种消息从 yam 出去时，data 已经换成了体积。
+      if (cmd.message === 'image') {
+        const call = {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'call1', name: 'read', arguments: { path: 'a.png' } }],
+          stopReason: 'toolUse',
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: { ...call, content: [] } });
+        out({ type: 'message_end', message: call });
+        const result = {
+          role: 'toolResult',
+          toolCallId: 'call1',
+          toolName: 'read',
+          content: [
+            { type: 'text', text: 'Read image file [image/png]' },
+            { type: 'image', mimeType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) },
+          ],
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: result });
+        out({ type: 'message_end', message: result });
+        messages = messages.concat(call, result);
+        out({ type: 'agent_end', messages, willRetry: false });
+        out({ type: 'agent_settled', aborted: false });
+        return;
+      }
+
       // 'slow' 不自己结束：留着“正在跑”的状态给 abort 用
       if (cmd.message === 'slow') {
         streaming = true;

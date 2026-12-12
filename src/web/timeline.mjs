@@ -47,3 +47,31 @@ export function foldEntries(entries, leafId) {
   }
   return messages;
 }
+
+// 消息里的图片是内联 base64：pi 的 read 工具读一张图，就把整张图写成
+// { type: 'image', data: '<base64>', mimeType } 记进会话文件（jsonl 是纯文本，只能内联）。
+// 一条看图多的会话随便就几十 MB——但时间流从来不渲染工具结果里的图
+// （render.js 只认 text 块），这几十 MB 却要过 RPC 管道 -> HTTP -> 浏览器 JSON.parse 三道。
+//
+// 所以出进程之前把 data 换成体积：前端照旧只看到那行文本，将来真要显示图，
+// 按 toolCallId + 块序号回来取那一张就是（mimeType / bytes 都还在）。
+const bytesOfBase64 = (data) => Math.round((data.length * 3) / 4); // 4 个 base64 字符 = 3 字节
+
+export function stripImageData(message) {
+  const content = message?.content;
+  if (!Array.isArray(content)) return message;
+  let hit = false;
+  const slim = content.map((b) => {
+    if (b?.type !== 'image' || typeof b.data !== 'string') return b;
+    hit = true;
+    const { data, ...rest } = b;
+    return { ...rest, bytes: bytesOfBase64(data) };
+  });
+  // 没图就别造新对象：这类消息占了绝大多数，少一次分配
+  return hit ? { ...message, content: slim } : message;
+}
+
+export function withoutImageData(messages) {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map(stripImageData);
+}
