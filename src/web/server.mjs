@@ -645,6 +645,37 @@ export async function serve({
     return { file: real, messages, total: entries.length };
   }
 
+  // 会话里的图片块按需取（展开折叠组时才来要）。
+  // 定位靠 (角色, 消息时间戳, 第几块)：这三样都在 foldEntries 交出去的 message 上，
+  // 前端不用知道 entry id；toolCallId 有就顺带比对一下，同毫秒的并发消息也能分开。
+  function imageBlockOf(file, { role, ts, block, call }) {
+    if (!role || !Number.isInteger(block) || block < 0) return null;
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      throw new Error(`读不了会话文件: ${err.message}`);
+    }
+    let hit = null;
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let e;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue; // 正在写入的半行 / 坏行
+      }
+      if (e.type !== 'message') continue;
+      const m = e.message;
+      if (!m || m.role !== role) continue;
+      if (Number.isFinite(ts) && m.timestamp !== ts) continue;
+      if (call && m.toolCallId !== call) continue;
+      const b = Array.isArray(m.content) ? m.content[block] : null;
+      if (b?.type === 'image' && typeof b.data === 'string') hit = b; // 同一条被重写过就以最后那份为准
+    }
+    return hit;
+  }
+
   // ---- HTTP ----
 
   async function handle(req, res) {
@@ -845,6 +876,29 @@ export async function serve({
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
           return json(200, transcriptOf(wsDir(id), file));
+        }
+        // 展开折叠组时来取一张图：快照 / 历史里带的只有 mimeType 和体积。
+        if (req.method === 'GET' && action === 'session-image') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file); // 越界会抛，别让这里变成任意读
+          const b = imageBlockOf(real, {
+            role: url.searchParams.get('role') || '',
+            ts: Number(url.searchParams.get('ts')),
+            block: Number(url.searchParams.get('block') ?? 0),
+            call: url.searchParams.get('call') || '',
+          });
+          if (!b) return json(404, { error: '这张图找不到了（会话被压缩或改写过？）' });
+          const buf = Buffer.from(b.data, 'base64');
+          res.writeHead(200, {
+            'content-type': b.mimeType || 'application/octet-stream',
+            'content-length': buf.length,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': SANDBOX_CSP,
+            // 同一条消息的第几块是确定的，重展开不必再下一遍
+            'cache-control': 'private, max-age=31536000, immutable',
+          });
+          return res.end(buf);
         }
         if (req.method === 'POST' && action === 'open') {
           const body = await readJson(req);

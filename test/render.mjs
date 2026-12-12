@@ -33,6 +33,8 @@ import {
   setAttachmentRoot,
   setImageToken,
   attachmentUrl,
+  imageBlockIndexes,
+  sessionImageUrl,
   attachmentCard,
   stripAttachmentPaths,
   fmtTokens,
@@ -795,4 +797,33 @@ test('marksHtml：锚点对不上原文的，明确标出来，不安静地装�
   // 失效的也留着文字和删除按钮：知道当初标了什么，也还能清掉
   assert.match(html, /被改过的/);
   assert.match(html, /data-mark-del="2"/);
+});
+
+// 会话里的图片块不随快照走（只留 mimeType / 体积），所以"哪张图在哪"得能算出来：
+// 展开折叠组时按 (角色, 时间戳, 块序号) 回去取那一张。
+test('render：图片块能定位成按需取的 URL（带 token，缺 session 就不给）', () => {
+  setImageToken('tok123');
+  const msg = {
+    role: 'toolResult',
+    toolCallId: 'call1',
+    timestamp: 1700000000000,
+    content: [{ type: 'text', text: 'Read image file [image/png]' }, { type: 'image', mimeType: 'image/png', bytes: 3000 }],
+  };
+
+  assert.deepEqual(imageBlockIndexes(msg), [1], '只认 image 块，text 不算');
+  assert.deepEqual(imageBlockIndexes({ role: 'user', content: [{ type: 'text', text: '没有图' }] }), []);
+  assert.deepEqual(imageBlockIndexes({}), [], '没有 content 也别炸');
+
+  const u = new URL(sessionImageUrl({ ws: 'w1', session: 'C:\\s\\a.jsonl', message: msg, block: 1 }), 'http://127.0.0.1:1');
+  assert.equal(u.pathname, '/api/ws/w1/session-image');
+  assert.equal(u.searchParams.get('session'), 'C:\\s\\a.jsonl');
+  assert.equal(u.searchParams.get('role'), 'toolResult');
+  assert.equal(u.searchParams.get('ts'), '1700000000000');
+  assert.equal(u.searchParams.get('block'), '1');
+  assert.equal(u.searchParams.get('call'), 'call1', '有 toolCallId 就带上，同毫秒的并发消息也能分开');
+  assert.equal(u.searchParams.get('t'), 'tok123', 'img 发不了请求头，token 只能进 URL');
+
+  // 还没落到某条会话上（刚点开 workspace）：宁可不给地址，也别拼一个必然 404 的
+  assert.equal(sessionImageUrl({ ws: 'w1', session: null, message: msg, block: 1 }), null);
+  assert.equal(sessionImageUrl({ ws: '', session: 'a.jsonl', message: msg, block: 1 }), null);
 });

@@ -1222,6 +1222,27 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   assert.equal(body[1].mimeType, 'image/png');
   assert.equal(body[1].data, undefined, 'data 要去掉');
   assert.equal(body[1].bytes, Math.round((IMG.length * 3) / 4), '留个体积，界面上想说“这里本来有张图”有的是依据');
+
+  // 真要看图的时候才按 (角色, 时间戳, 块序号) 回来取那一张
+  const q = (extra) =>
+    `${base}/api/ws/w1/session-image?session=${encodeURIComponent(file)}&role=toolResult&ts=2&block=1&call=call1${extra || ''}`;
+  const shot = await fetch(q(`&t=${srv.token}`));
+  assert.equal(shot.status, 200);
+  assert.equal(shot.headers.get('content-type'), 'image/png');
+  assert.equal(shot.headers.get('content-length'), String((IMG.length * 3) / 4));
+  assert.equal(shot.headers.get('x-content-type-options'), 'nosniff');
+  const bytes = Buffer.from(await shot.arrayBuffer());
+  assert.equal(bytes.length, (IMG.length * 3) / 4, '解出来的字节数要对上');
+  assert.equal(bytes.toString('base64'), IMG, '内容和会话文件里那一块一致');
+
+  // 其它块 / 别的消息 / 越界的会话都必须拿不到东西
+  assert.equal((await fetch(q().replace('block=1', 'block=0') + `&t=${srv.token}`)).status, 404, '文本块不能当图下发');
+  assert.equal((await fetch(q().replace('ts=2', 'ts=99') + `&t=${srv.token}`)).status, 404, '对不上消息就没有');
+  assert.equal((await fetch(q().replace('call=call1', 'call=nope') + `&t=${srv.token}`)).status, 404, 'toolCallId 对不上也没有');
+  const outside = await fetch(`/api/ws/w1/session-image?session=${encodeURIComponent(path.join('..', 'x.jsonl'))}&role=toolResult&ts=2&block=1&t=${srv.token}`, {
+    headers: H,
+  }).catch(() => ({ status: 0 }));
+  assert.notEqual(outside.status, 200, '别的目录里的文件不能读');
 });
 
 test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {

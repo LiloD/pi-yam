@@ -1542,3 +1542,80 @@ test('web：消息里的原始 HTML 不能伪造 data-hl / data-k（真浏览器
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 会话里的图片是内联 base64（一条看图多的会话几十 MB），所以快照 / 历史里只留
+// mimeType 和体积。真要看图得等展开折叠组那一下——这条用例验的就是：
+// 展开前一个字节都不去要，展开后图真的解码出来，且一张图只发一个请求。
+test('web：折叠组里的图是展开时才去会话文件里抠的（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+
+    // 1×1 的真 PNG：naturalWidth 只有解码成功才大于 0，正好用来证"字节真到了"
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看看这张图' }] },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'shot.png' } }] },
+      {
+        role: 'toolResult',
+        toolCallId: 'c1',
+        toolName: 'read',
+        timestamp: 1700000000000,
+        content: [
+          { type: 'text', text: 'Read image file [image/png]' },
+          { type: 'image', mimeType: 'image/png', data: png },
+        ],
+      },
+    ]);
+
+    page = await openBrowser({ tag: 'lazy-img', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.tool')`), '工具结果要渲染成折叠组');
+
+    // 摘要上先说一声"有图"，不然没人知道要点开（在收起的组里 innerText 是空的，得看 textContent）
+    assert.match(await page.evaluate(`document.querySelector('#timeline details.tool summary').textContent`), /1 张图/);
+
+    const asked = () => page.evaluate(`performance.getEntriesByType('resource').filter((e) => e.name.includes('session-image')).length`);
+    assert.equal(await asked(), 0, '没展开之前不该去要图片');
+
+    // 工具组套在"动作"组里，先把外层展开，否则内容一开始就是 display:none
+    await page.evaluate(`(() => { const a = document.querySelector('#timeline details.actions > summary'); if (a) a.click(); return true; })()`);
+    assert.equal(await asked(), 0, '只展开外层还不该要图');
+
+    await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
+    assert.ok(
+      await page.waitFor(`(() => { const i = document.querySelector('#timeline .tool-img'); return !!i && i.naturalWidth > 0; })()`),
+      '展开之后图要真的解码出来',
+    );
+    assert.equal(await asked(), 1, '一张图一个请求');
+
+    // 收起再展开：URL 一样，浏览器自己吃缓存，别再打一遍服务端
+    await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
+    await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
+    assert.ok(await page.waitFor(`(() => { const i = document.querySelector('#timeline .tool-img'); return !!i && i.naturalWidth > 0; })()`));
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
