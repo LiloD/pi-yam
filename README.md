@@ -13,6 +13,7 @@ Pi 之上的角色与资源层。
 ```
 ~/.yam/
 ├── roles/<role>/profile.yaml
+├── .token               # 控制台 token（首次 yam web 生成；删掉就换一个）
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成，每次 init/up 重写
     ├── .yam.json        # 身份（role、instance）
@@ -183,7 +184,7 @@ yam web --no-open    # 不要「按 Enter 打开」：只打印 URL
 yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 ```
 
-只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。启动不自动开浏览器：按 Enter 打开；不想让它理 Enter 就加 `--no-open`，自己把终端里那行 URL 复制过去。
+只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。token 存在 `~/.yam/.token`（首次启动生成，启动日志里会打出它的位置；POSIX 上是 `0600`，Windows 上 `chmod` 不生效、靠用户目录 ACL），**重启还是同一个**——老标签页刷新就活，收藏的 URL 也不会作废；想换一个就删掉这个文件再起。启动不自动开浏览器：按 Enter 打开；不想让它理 Enter 就加 `--no-open`，自己把终端里那行 URL 复制过去。
 
 第一次打开大概是空的：侧栏只有一个 `+`。侧栏只列名字和状态：会话数、资源数这类计数不显示，有未提交改动时才在名字右边写「有改动」。先在「[五分钟](#五分钟)」那节写一个 role，再回网页里建 workspace；没有 role 时新建页会直接告诉你先去写一个。
 
