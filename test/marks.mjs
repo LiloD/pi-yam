@@ -10,7 +10,10 @@ import {
   MARKS_MAX,
   MARKS_MAX_BYTES,
   MARKS_PREFIX,
+  MARKS_TOTAL_MAX,
+  isBlockName,
   marksKeyOf,
+  pruneMarks,
   normMark,
   normMarks,
   nextMarkId,
@@ -163,6 +166,10 @@ test('marks：文字指纹稳定，改一个字就变，锚点里能存住', () 
   // 坏指纹当没有，而不是把整条高亮扔掉
   const broken = normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, h: 'xyz' }] }));
   assert.equal(broken.frags[0].h, undefined);
+
+  // 消息时间戳：有就存住，坏的就当没有（退回用消息下标）
+  assert.equal(normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, t: 12345 }] })).frags[0].t, 12345);
+  assert.equal(normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, t: 'bad' }] })).frags[0].t, undefined);
 });
 
 test('marks：格式版本能存住；旧数据没有版本号', () => {
@@ -174,4 +181,42 @@ test('marks：格式版本能存住；旧数据没有版本号', () => {
 test('marks：前缀是公开的，storage 事件靠它认出自己那一格', () => {
   assert.equal(MARKS_PREFIX, 'yam-marks:');
   assert.equal(PREFIX, MARKS_PREFIX);
+});
+
+test('marks：块名只认 yam 自己生成的形状', () => {
+  for (const b of ['u', 'r', 't0', 't12', 'h0', 'c3', 't0c']) assert.equal(isBlockName(b), true, b);
+  for (const b of ['', 'x"', 'a b', '<b>', 'T0', 'u-1']) assert.equal(isBlockName(b), false, b);
+});
+
+test('marks：总量超预算时按“最新一条”最老的整格先删', () => {
+  const storage = fakeStorage();
+  writeMarks(marksKeyOf('w', '/s/old.jsonl'), [mark({ id: 1, at: 1000 })], storage);
+  writeMarks(marksKeyOf('w', '/s/new.jsonl'), [mark({ id: 2, at: 9000 })], storage);
+  const total = [...storage._map.values()].reduce((n, v) => n + v.length, 0);
+  assert.ok(MARKS_TOTAL_MAX > total);
+
+  const removed = pruneMarks(['w'], storage, total - 1);
+  assert.deepEqual(removed, [marksKeyOf('w', '/s/old.jsonl')], '先删最新时间更早的那一格');
+  assert.ok(readMarks(marksKeyOf('w', '/s/new.jsonl'), storage).length);
+});
+
+test('marks：workspace 没了的格子当孤儿清掉；wsIds 为空时不动', () => {
+  const storage = fakeStorage();
+  writeMarks(marksKeyOf('w1', '/s/a.jsonl'), [mark()], storage);
+  writeMarks(marksKeyOf('w2', '/s/a.jsonl'), [mark({ id: 2 })], storage);
+
+  assert.deepEqual(pruneMarks([], storage), [], '不知道有哪些 workspace 时不要误删');
+  assert.deepEqual(pruneMarks(['w1'], storage), [marksKeyOf('w2', '/s/a.jsonl')]);
+  assert.ok(readMarks(marksKeyOf('w1', '/s/a.jsonl'), storage).length);
+});
+
+test('marks：删不掉空 key 时 writeMarks 不能谎报成功', () => {
+  const storage = fakeStorage();
+  writeMarks(marksKeyOf('w', '/s/a.jsonl'), [mark()], storage);
+  const key = PREFIX + marksKeyOf('w', '/s/a.jsonl');
+  storage.removeItem = () => {
+    throw new Error('readonly');
+  };
+  assert.equal(writeMarks(marksKeyOf('w', '/s/a.jsonl'), [], storage).ok, false);
+  assert.ok(storage._map.has(key), 'remove 失败时 key 应该还在，返回值也应该是失败的');
 });

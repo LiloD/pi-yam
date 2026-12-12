@@ -896,6 +896,16 @@ details.actions[open] .sum-row .mark::before {
 /* ---- 高亮 tab ---- */
 /* 一条会话里标过的段落。一行一条：文字、来源/时间、删除。
    点一行回原文，删除按钮吃掉冒泡，不会顺手跳走。 */
+/* 浏览器不支持 CSS Highlight API 时的说明：功能降级了，但别让人以为标记坏了 */
+.pane-note {
+  margin: 0 2px 10px;
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.6;
+}
 .marks {
   display: flex;
   flex-direction: column;
@@ -963,10 +973,13 @@ details.actions[open] .sum-row .mark::before {
 .mark-text {
   font-size: 13px;
   line-height: 1.5;
-  /* 最多三行：回溯时扫的是一行行开头，不是整段原文 */
+  /* 最多三行：回溯时扫的是一行行开头，不是整段原文。
+     -webkit-* 是 Chromium/Safari，line-clamp/max-height 兜 Firefox。 */
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+  line-clamp: 3;
+  max-height: calc(1.5em * 3);
   overflow: hidden;
 }
 .mark-meta {
@@ -1224,7 +1237,6 @@ body.row-dragging {
   100% {
     outline-color: rgba(122, 162, 247, 0);
   }
-}
 }
 
 /* 压在深色正文上的小菜单：托盘压暗一档把按钮衬出来，外面一圈淡蓝光晕，

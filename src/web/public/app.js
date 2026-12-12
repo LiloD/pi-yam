@@ -41,6 +41,8 @@ import {
   removeMarks,
   removeMarksOf,
   nextMarkId,
+  isBlockName,
+  pruneMarks,
   textHash,
 } from './marks.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
@@ -223,7 +225,10 @@ function sanitize(html) {
   for (const el of tpl.content.querySelectorAll('*')) {
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on')) el.removeAttribute(attr.name);
+      // 消息里的原始 HTML 不该能伪造 yam 自己的锚点/折叠组：
+      // data-hl 是高亮锚点，data-k / data-lazy 是折叠组的身份，统统不认。
+      if (name === 'data-hl' || name === 'data-k' || name === 'data-lazy') el.removeAttribute(attr.name);
+      else if (name.startsWith('on')) el.removeAttribute(attr.name);
       else if ((name === 'href' || name === 'src') && /^\s*(javascript|data|vbscript):/i.test(attr.value)) {
         el.removeAttribute(attr.name);
       }
@@ -502,7 +507,14 @@ function init() {
   // localStorage.clear() 时 key 是 null，也按"当前这一格可能变了"处理。
   window.addEventListener('storage', (e) => {
     if (e.storageArea && e.storageArea !== localStorage) return;
-    if (e.key !== null && !e.key.startsWith(MARKS_PREFIX)) return;
+    if (e.key === null) {
+      syncMarksFromStorage(); // localStorage.clear()
+      return;
+    }
+    if (!e.key.startsWith(MARKS_PREFIX)) return;
+    const key = currentMarksKey();
+    // 别的会话/workspace 的高亮变了，跟当前这格无关，别白读一遍（也别在读失败时误清）
+    if (!key || e.key !== MARKS_PREFIX + key) return;
     syncMarksFromStorage();
   });
   // 关页面 / 切到后台时立刻落盘：输入是防抖的，最后一句话不能丢
@@ -678,6 +690,11 @@ function applyState(next) {
 async function refresh() {
   try {
     applyState(await api('/api/state'));
+    // 开页面/删完 workspace 之后清一遍高亮存档：workspace 已经不在的格子是孤儿，
+    // 总量超预算的从最老的整格开始丢。只有至少看到一个 workspace 时才清，
+    // 免得 /api/state 一时抽风把所有标记都当成孤儿。
+    const wsIds = (S.state?.workspaces || []).map((w) => w.id);
+    if (wsIds.length) pruneMarks(wsIds);
     renderSidebar();
     if (S.view.kind === 'empty') await restoreLastView();
   } catch (err) {
@@ -1792,15 +1809,24 @@ function markFromRange(range) {
     const cut = at.indexOf(':');
     const m = Number(at.slice(0, cut));
     const b = at.slice(cut + 1);
-    if (!Number.isInteger(m) || m < 0 || !b) continue;
+    // 只认 yam 自己生成的块名。原始 HTML 里的 data-hl 已经被 sanitize 删掉了，
+    // 这里再挡一道：非法块名不进内存，也不会拼出坏 selector。
+    if (!Number.isInteger(m) || m < 0 || !isBlockName(b)) continue;
     // 索引和文字必须来自同一次遍历：块的换行、<br> 都算在偏移里
     const { text, segs } = editorIndex(el);
     if (!text) continue;
     const start = el.contains(range.startContainer) ? offsetOfPoint(segs, text, range.startContainer, range.startOffset) : 0;
     const end = el.contains(range.endContainer) ? offsetOfPoint(segs, text, range.endContainer, range.endOffset) : text.length;
     if (end <= start) continue;
-    // 指纹跟着锚点一起存：以后画之前先对一下这段文字还是不是当初那段
-    frags.push({ m, b, start, end, h: textHash(text.slice(start, end)) });
+    // 指纹跟着锚点一起存：以后画之前先对一下这段文字还是不是当初那段。
+    // 时间戳是消息身份：历史改写后 m 可能指向别的消息，t 还认得原来那条。
+    const msg = m === S.messages.length && S.live ? S.live : S.messages?.[m];
+    // 压缩标记的时间戳来自两个不同的地方（事件里的 Date.now 和会话文件里的 entry 时间），
+    // 落盘重读后不一定逐毫秒一致；它又是直接追加的，下标稳定，所以只用下标。
+    const t = msg?.role === 'compactionSummary' ? 0 : Number(msg?.timestamp) || 0;
+    const frag = { m, b, start, end, h: textHash(text.slice(start, end)) };
+    if (t > 0) frag.t = t;
+    frags.push(frag);
   }
   const text = selectionText(range).trim();
   if (!frags.length || !text) return null;
@@ -1833,9 +1859,52 @@ function offsetOfPoint(segs, text, container, offset) {
   return lo;
 }
 
+// 位置（+ 能认出来的消息身份）相同才算“同一处”。
+// 有 t 就要求 t 也一致：历史改写后旧下标可能已经指向另一条消息，不能把那条标记覆盖掉。
+// 老存档没有 t：退回只看下标，免得同一条被判成两条。
 const sameFrags = (a, b) =>
   a.length === b.length &&
-  a.every((f, i) => f.m === b[i].m && f.b === b[i].b && f.start === b[i].start && f.end === b[i].end);
+  a.every(
+    (f, i) =>
+      f.m === b[i].m &&
+      f.b === b[i].b &&
+      f.start === b[i].start &&
+      f.end === b[i].end &&
+      (!f.t || !b[i].t || f.t === b[i].t),
+  );
+
+// 位置、文字指纹、消息时间戳全一样才算“真的重复”。
+// 少了任何一项（老存档、历史改写、文字变了）都走刷新旧记录的路径。
+const sameMark = (a, b) =>
+  a.length === b.length &&
+  a.every((f, i) => Boolean(f.h) && Boolean(b[i].h) && f.h === b[i].h && Number(f.t || 0) === Number(b[i].t || 0));
+
+// 锚点元素 + 它的文字索引 + 已解析过的片段 Range。
+// 已落定的消息 DOM 不会变，重建整条高亮时没必要每帧重新遍历全文、重新哈希；
+// live 块和懒加载的工具正文会在内容变化时显式丢掉缓存。
+const markAnchorCache = new WeakMap();
+
+function anchorCacheFor(el) {
+  let slot = markAnchorCache.get(el);
+  if (!slot) {
+    slot = { index: editorIndex(el), frags: new Map() };
+    markAnchorCache.set(el, slot);
+  }
+  return slot;
+}
+
+function dropAnchorCache(el) {
+  if (el) markAnchorCache.delete(el);
+}
+
+// 选择器里的 b 已经校验过；仍然套一层 try/catch，坏存档最多是定位不到，不能让整条时间线崩。
+function anchorElFor(m, b) {
+  try {
+    return document.querySelector(`[data-hl="${m}:${b}"]`);
+  } catch {
+    return null;
+  }
+}
 
 // ---------- 当前会话的存档 ----------
 //
@@ -1890,16 +1959,51 @@ function commitMarks(key, next) {
 }
 
 // 补指纹这种"内存里改一下"的写，不要再触发一次 paintMarks（会递归）。
+// 写之前以存档为底合并，只把内存里补到的 h/v 合进去：另一个标签页刚标的不会被盖掉。
 function saveMarksQuiet() {
-  writeMarksNow(currentMarksKey(), S.marks);
+  const key = currentMarksKey();
+  if (!key) return;
+  if (!marksWritable) {
+    writeMarksNow(key, S.marks);
+    return;
+  }
+  const latest = readMarks(key);
+  const mine = new Map((S.marks || []).map((m) => [Number(m.id), m]));
+  const merged = latest.map((m) => {
+    const cur = mine.get(Number(m.id));
+    if (!cur) return m;
+    // 另一页在这之后刷新过同一条（at 更新）：以它为准；否则用本页这份，
+    // 因为本页可能刚补了指纹、修了错位起点。
+    if ((Number(cur.at) || 0) < (Number(m.at) || 0)) return m;
+    return cur;
+  });
+  S.marks = merged;
+  writeMarksNow(key, merged);
 }
 
 function syncMarksFromStorage() {
   const key = currentMarksKey();
   if (!key || !marksWritable) return;
-  const next = readMarks(key);
-  if (JSON.stringify(next) === JSON.stringify(S.marks || [])) return;
-  adoptMarks(next);
+  // 不比较 JSON：本页可能刚在 saveMarksQuiet 里合并过，内容一样但颜色还没重画。
+  adoptMarks(readMarks(key));
+}
+
+// 片段对应现在时间流里的第几条消息：有 t 先按时间戳找（历史改写后下标会漂），
+// 老存档没有 t 才退回下标。找不到就是真不在了。
+function fragMessageIndex(f, state) {
+  if (!f?.t) return f?.m ?? -1;
+  // 每帧/每次列表渲染都 findIndex 一遍会变成 O(消息数 × 片段数)；这里每个 state 只建一次表。
+  if (!state.msgIndex) {
+    state.msgIndex = new Map();
+    (S.messages || []).forEach((m, i) => {
+      const t = Number(m?.timestamp);
+      if (t && !state.msgIndex.has(t)) state.msgIndex.set(t, i);
+    });
+  }
+  const i = state.msgIndex.get(Number(f.t));
+  if (i !== undefined) return i;
+  if (S.live && Number(S.live.timestamp) === Number(f.t)) return S.messages.length;
+  return -1;
 }
 
 // 把一个锚点片段解析成当前的 DOM Range。
@@ -1909,45 +2013,68 @@ function syncMarksFromStorage() {
 //   { range }       对得上，可以画回去
 // 老存档没有指纹时，量得出来就顺手补上（state.dirty），下次才验得了。
 function resolveFrag(f, state, mark = null) {
-  const el = document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
+  const mi = fragMessageIndex(f, state);
+  if (mi < 0) return null;
+  const el = anchorElFor(mi, f.b);
   if (!el) return null;
   if (el.closest('details:not([open])') || el.closest('[data-lazy="1"]')) return { el, hidden: true };
-  let index = state.indexes.get(el);
-  if (!index) {
-    index = editorIndex(el);
-    state.indexes.set(el, index);
-  }
-  const { text, segs } = index;
-  if (f.end > text.length) return { el, stale: true };
-  let slice = text.slice(f.start, f.end);
-  if (!slice) return { el, stale: true };
-  // 旧版本在"文本节点首尾相接"的地方会把起点多算一格，指纹也是按错位那段存的，
-  // 于是校验能过、画出来却少第一个字。这里做一次保守的旧数据修复：
-  // 只处理单段、单行、左移一格后正好等于当初那段文字的情况。
-  if (mark && !mark.v && mark.frags.length === 1 && f.start > 0 && !/[\r\n]/.test(mark.text || '') && slice !== mark.text) {
-    const left = text.slice(f.start - 1, f.end);
-    // end 可能把块尾那个合成换行也带上了，比的是 trim 之后的那段文字
-    if (left.trim() === mark.text) {
-      f.start -= 1;
-      slice = left;
-      f.h = textHash(slice); // 指纹也按修正后的这段重算，否则下一步校验会判成失效
-      mark.v = MARKS_VERSION; // 修好了就别再试
-      state.dirty = true;
+  const slot = anchorCacheFor(el);
+  const key = `${f.start}:${f.end}:${f.h || ''}`;
+  const hit = slot.frags.get(key);
+  if (hit) return hit;
+
+  const { text, segs } = slot.index;
+  let result;
+  if (f.end > text.length) {
+    result = { el, stale: true };
+  } else {
+    let slice = text.slice(f.start, f.end);
+    if (!slice) {
+      result = { el, stale: true };
+    } else {
+      let sliceHash = textHash(slice);
+      // 旧版本在"文本节点首尾相接"的地方会把起点多算一格，指纹也是按错位那段存的，
+      // 于是校验能过、画出来却少第一个字。这里做一次保守的旧数据修复：
+      // 只处理单段、单行、左移一格后正好等于当初那段文字、而且旧指纹确实对得上错位那段的情况。
+      const canRepair =
+        mark &&
+        !mark.v &&
+        mark.frags.length === 1 &&
+        f.start > 0 &&
+        !/[\r\n]/.test(mark.text || '') &&
+        slice.trim() !== mark.text && // 本来就对（只是尾部多了换行）时不要动
+        (!f.h || sliceHash === f.h);
+      if (canRepair) {
+        const left = text.slice(f.start - 1, f.end);
+        // end 可能把块尾那个合成换行也带上了，比的是 trim 之后的那段文字
+        if (left.trim() === mark.text) {
+          f.start -= 1;
+          slice = left;
+          sliceHash = textHash(slice);
+          f.h = sliceHash; // 指纹也按修正后的这段重算，否则下一步校验会判成失效
+          mark.v = MARKS_VERSION; // 修好了就别再试
+          state.dirty = true;
+        }
+      }
+      if (f.h && sliceHash !== f.h) {
+        result = { el, stale: true };
+      } else {
+        if (!f.h) {
+          f.h = sliceHash;
+          state.dirty = true;
+        }
+        const range = rangeInIndex(segs, f.start, f.end);
+        result = range ? { el, range } : { el, stale: true };
+        // 老存档校验通过：顺手标成当前版本，以后不用再走上面那次修复尝试
+        if (mark && !mark.v) {
+          mark.v = MARKS_VERSION;
+          state.dirty = true;
+        }
+      }
     }
   }
-  if (f.h) {
-    if (textHash(slice) !== f.h) return { el, stale: true };
-  } else {
-    f.h = textHash(slice);
-    state.dirty = true;
-  }
-  // 老存档校验通过：顺手标成当前版本，以后不用再走上面那次修复尝试
-  if (mark && !mark.v) {
-    mark.v = MARKS_VERSION;
-    state.dirty = true;
-  }
-  const range = rangeInIndex(segs, f.start, f.end);
-  return range ? { el, range } : { el, stale: true };
+  slot.frags.set(`${f.start}:${f.end}:${f.h || ''}`, result);
+  return result;
 }
 
 // 把当前会话的高亮重新画回时间线。
@@ -1955,7 +2082,7 @@ function resolveFrag(f, state, mark = null) {
 // 正文还没渲染，量出来的偏移是错的，等用户展开时再补。
 function paintMarks() {
   if (!globalThis.CSS?.highlights) return;
-  const state = { indexes: new Map(), dirty: false };
+  const state = { dirty: false };
   const ranges = [];
   for (const mark of S.marks || []) {
     for (const f of mark.frags || []) {
@@ -1987,62 +2114,105 @@ function markStatusOf(mark, state) {
   return 'partial';
 }
 
+// 两个标签页同时改同一格时，localStorage 本身没有 CAS。支持 Web Locks 的浏览器
+// 用它把"读最新 -> 改 -> 写回"串起来；不支持就退回原来的做法（概率低，但不是零）。
+async function withMarksLock(key, fn) {
+  const locks = globalThis.navigator?.locks;
+  if (!key || !locks?.request) return fn();
+  let acquired = false;
+  try {
+    return await locks.request(`yam-marks:${key}`, () => {
+      acquired = true;
+      return fn();
+    });
+  } catch (err) {
+    // 锁本身没拿到（比如 document 还没 active）就照常做；回调里抛的错不能重跑一遍。
+    if (!acquired) return fn();
+    throw err;
+  }
+}
+
 function addMark(range) {
   const key = currentMarksKey();
   if (!key) return; // 还没落到某条会话上：锚点无处可存，标了也是白标
   const got = markFromRange(range);
   if (!got) return;
-  const base = marksBase(key);
-  const dup = base.find((m) => sameFrags(m.frags, got.frags));
-  if (dup) {
-    // 同一段再标一次不该多出一条记录：把内存跟存档对齐就好。
-    // 颜色本来就在那儿，不需要再闪/再滚。
-    adoptMarks(base);
-    return;
-  }
-  const id = Math.max(S.markSeq, nextMarkId(base)) + 1;
-  S.markSeq = id;
-  const mark = { id, at: Date.now(), v: MARKS_VERSION, text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
-  let next = [...base, mark];
-  // 和存档的上限对齐：内存里也别无限攒着
-  if (next.length > MARKS_MAX) next = next.slice(next.length - MARKS_MAX);
-  // 选区压着就看不见刚标上的颜色，标完就撤掉
-  document.getSelection()?.removeAllRanges();
-  commitMarks(key, next);
+  return withMarksLock(key, () => {
+    // 等锁期间用户切走了：这次改动就不要落到另一条会话的内存/界面上
+    if (currentMarksKey() !== key) return;
+    const base = marksBase(key);
+    const dup = base.find((m) => sameFrags(m.frags, got.frags));
+    if (dup) {
+      // 同一段、同样的文字、同一条消息：把内存跟存档对齐就好。
+      if (sameMark(dup.frags, got.frags)) {
+        adoptMarks(base);
+        return;
+      }
+      // 位置还在但文字/消息已经变了（stale 之后重新标同一处）：刷新旧记录，不再多出一条。
+      dup.text = got.text.slice(0, MARK_TEXT_MAX);
+      dup.frags = got.frags;
+      dup.at = Date.now();
+      dup.v = MARKS_VERSION;
+      document.getSelection()?.removeAllRanges();
+      commitMarks(key, base);
+      return;
+    }
+    const id = Math.max(S.markSeq, nextMarkId(base)) + 1;
+    S.markSeq = id;
+    const mark = { id, at: Date.now(), v: MARKS_VERSION, text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
+    let next = [...base, mark];
+    // 和存档的上限对齐：内存里也别无限攒着
+    if (next.length > MARKS_MAX) next = next.slice(next.length - MARKS_MAX);
+    // 选区压着就看不见刚标上的颜色，标完就撤掉
+    document.getSelection()?.removeAllRanges();
+    commitMarks(key, next);
+  });
 }
 
 function removeMark(id) {
   const key = currentMarksKey();
-  const base = key ? marksBase(key) : (S.marks || []).slice();
-  const next = base.filter((m) => Number(m.id) !== Number(id));
-  if (next.length === base.length) {
-    // 另一个标签页已经删掉了：跟着它的版本走，别把旧内存再写回去
-    adoptMarks(base);
-    return;
+  const run = () => {
+    if (key && currentMarksKey() !== key) return;
+    const base = key ? marksBase(key) : (S.marks || []).slice();
+    const next = base.filter((m) => Number(m.id) !== Number(id));
+    if (next.length === base.length) {
+      // 另一个标签页已经删掉了：跟着它的版本走，别把旧内存再写回去
+      adoptMarks(base);
+      return;
+    }
+    commitMarks(key, next);
+  };
+  return key ? withMarksLock(key, run) : run();
+}
+
+// 把一段 Range 滚到可视区中间。用 Range 的 client rect，而不是某个元素的盒子：
+// 工具输出整段是一个巨大的 <pre>，滚它的盒子只会停在大致中央，标记那行可能还在屏幕外。
+// pre 自己还有 320px 的最大高度、内部还能滚，所以要把**每一层**滚动容器都照顾到：
+// 里面那层立刻对准（否则外面算出来的位置是错的），最外面的时间线用平滑滚动。
+function scrollRangeIntoView(range) {
+  const tl = document.getElementById('timeline');
+  if (!tl || !range) return;
+  let node = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+  const scrollers = [];
+  for (let el = node; el; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    const scrollable = /(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1;
+    if (scrollable) scrollers.push(el);
+    if (el === tl) break;
   }
-  commitMarks(key, next);
-}
-
-function anchorElOf(mark) {
-  const f = mark?.frags?.[0];
-  if (!f) return null;
-  return document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
-}
-
-// 锚点自己不一定有盒子：正文的 .md 是 display:contents（它只是个"块 = 节点"的
-// 包装，布局由里面的 <p> 承担）。对没有盒子的元素 scrollIntoView 什么也不做，
-// 加 outline 也看不见——所以要落到"真的有布局"的那个元素上：
-// 优先用高亮起点所在的那个段落（行内代码就是它自己的 span），退到整条消息。
-function anchorBoxOf(el, frag) {
-  if (!el) return null;
-  if (el.getClientRects?.().length) return el;
-  const msg = el.closest('.msg') || el.parentElement || el;
-  if (!frag) return msg;
-  const { segs } = editorIndex(el);
-  const r = rangeInIndex(segs, frag.start, Math.min(frag.end, frag.start + 1));
-  let node = r ? (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement) : null;
-  while (node && node !== msg && !node.getClientRects?.().length) node = node.parentElement;
-  return node && node !== msg && node.getClientRects().length ? node : msg;
+  for (const el of scrollers) {
+    const rect = range.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    const box = el.getBoundingClientRect();
+    const top = Math.max(0, el.scrollTop + rect.top - box.top - (el.clientHeight - rect.height) / 2);
+    const horizontal = /(auto|scroll)/.test(getComputedStyle(el).overflowX) && el.scrollWidth > el.clientWidth + 1;
+    const left = horizontal ? Math.max(0, el.scrollLeft + rect.left - box.left - (el.clientWidth - rect.width) / 2) : el.scrollLeft;
+    if (el === tl) el.scrollTo({ top, left, behavior: 'smooth' });
+    else {
+      el.scrollTop = top;
+      el.scrollLeft = left;
+    }
+  }
 }
 
 // 从「高亮」列表点一条：切回对话、把目标滚到眼前。
@@ -2053,31 +2223,42 @@ function jumpToMark(id) {
   S.follow = false; // 别让切回对话那一下又贴到最新
   setPaneTab('chat');
   requestAnimationFrame(() => {
-    const el = anchorElOf(mark);
-    if (!el) return;
-    // 一路往上把套着的组都展开：工具结果常常在「这一轮的动作」组里，
-    // 只开里面那层，外面还收着，滚过去也看不见。
+    const state = { dirty: false };
     let opened = false;
-    for (let box = el.closest('details'); box; box = box.parentElement?.closest('details') || null) {
-      if (box.dataset.k) S.openDetails.add(box.dataset.k);
-      if (!box.open) {
-        box.open = true;
-        opened = true;
+    let target = null;
+    // 第一个片段所在消息可能已经被删/改写；找第一个“根还在、而且指纹对得上”的片段。
+    // 收起的组要一边找一边展开：不展开就量不出里面的 Range。
+    for (const f of mark.frags || []) {
+      const mi = fragMessageIndex(f, state);
+      if (mi < 0) continue;
+      const el = anchorElFor(mi, f.b);
+      if (!el) continue;
+      for (let box = el.closest('details'); box; box = box.parentElement?.closest('details') || null) {
+        if (box.dataset.k) S.openDetails.add(box.dataset.k);
+        if (!box.open) {
+          box.open = true;
+          opened = true;
+        }
+        fillToolBody(box); // lazy 的正文要这一刻才进 DOM
       }
-      fillToolBody(box); // lazy 的正文要这一刻才进 DOM
+      const r = resolveFrag(f, state, mark);
+      if (r?.range) {
+        target = r.range;
+        break;
+      }
     }
+    if (state.dirty) saveMarksQuiet();
     if (opened) paintMarks();
-    // 滚到"有盒子的那块"，不是锚点本身（.md 是 display:contents）。
+    if (!target) return; // 全是对不上的：列表里已经写着原因，别把视图滚到不相干的地方
     // 不额外闪：黄色高亮本身就是"到这儿了"的指示。
-    const box = anchorBoxOf(el, mark.frags[0]);
-    if (!box) return;
-    box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    scrollRangeIntoView(target);
   });
 }
 
-function markSourceOf(mark) {
+function markSourceOf(mark, state) {
   const f = mark?.frags?.[0];
-  const m = f ? S.messages?.[f.m] : null;
+  const mi = f ? fragMessageIndex(f, state) : -1;
+  const m = mi >= 0 ? S.messages?.[mi] : null;
   if (!m) return '';
   if (m.role === 'user') return '你';
   if (m.role === 'compactionSummary') return '压缩摘要';
@@ -2091,14 +2272,17 @@ function renderMarksView() {
   if (!S.view.session) return '<div class="empty">选一条会话，再在对话里选中文字标高亮。</div>';
   // 列表里顺手把每条的状态算出来：原文被改写/删掉的那些要明确标出来，
   // 而不是安静地不上色（那看起来就像功能坏了）。
-  const state = { indexes: new Map(), dirty: false };
+  const state = { dirty: false };
   const list = (S.marks || []).map((m) => ({
     ...m,
-    source: markSourceOf(m),
+    source: markSourceOf(m, state),
     status: markStatusOf(m, state),
   }));
   if (state.dirty) saveMarksQuiet(); // 老存档缺指纹：这次量得出来，顺手补上
-  return `<div class="pane-body">${marksHtml(list)}</div>`;
+  const note = globalThis.CSS?.highlights
+    ? ''
+    : '<div class="pane-note">这个浏览器不支持 CSS Highlight API：标记能存、能看列表，但正文不会上色。</div>';
+  return `<div class="pane-body">${note}${marksHtml(list)}</div>`;
 }
 
 function wireMarks(el) {
@@ -2107,6 +2291,8 @@ function wireMarks(el) {
     const open = () => jumpToMark(id);
     row.onclick = open;
     row.onkeydown = (e) => {
+      // 删除按钮在 row 里面：Enter/Space 留在按钮自己身上，别冒泡成"跳过去"
+      if (e.target !== row) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
       open();
@@ -3410,11 +3596,13 @@ function paintLiveBlock() {
     const pre = el.querySelector('pre');
     if (!pre) return false;
     pre.textContent = b.thinking ?? b.text ?? '';
+    dropAnchorCache(el); // 正文变了，之前量出来的偏移和 Range 不能再用
     paintLiveMarks();
     return true;
   }
   if (b.type === 'text') {
     el.innerHTML = md(b.text || '');
+    dropAnchorCache(el);
     paintLiveMarks();
     return true;
   }
@@ -3577,6 +3765,7 @@ function fillToolBody(d) {
   const m = toolBody(d.dataset.k);
   if (!m) return;
   d.insertAdjacentHTML('beforeend', `<pre>${esc(textOf(m.content).trim())}</pre>`);
+  dropAnchorCache(d); // 懒加载的正文刚进 DOM，之前量出来的索引作废
 }
 
 function lastUsage() {
