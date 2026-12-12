@@ -287,6 +287,9 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     sessionRoot: sessionsRoot,
     handleSignals: false,
     quiet: true,
+    // localhost 上新连接总是抢在 POST 前面，“连接还没 open 就发 prompt”这个窗口
+    // 复现不了。把 SSE 的响应拖后 300ms，才真的会走到“等 open”那条路。
+    eventsDelayMs: 300,
   });
 
   let page;
@@ -313,17 +316,29 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
       await page.evaluate(`document.getElementById('btn-send').click(), true`);
     };
 
+    const users = () => page.evaluate(`document.querySelectorAll('.msg.user:not(.queued)').length`);
+    const turns = () => page.evaluate(`document.querySelectorAll('.msg.assistant.turn').length`);
+
     await say('第一句');
     assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现');
+    // 发出去的那一句既不能丢（丢掉就不回显，之后的回复还会并进上一轮），
+    // 也不能摆两个（乐观回显 + 真消息各一个）。磁盘上已有开场那一轮，再加这一句：
+    // 用户气泡 2 个、轮次 2 个。
+    assert.equal(await users(), 2, '用户气泡一个不多一个不少');
+    assert.equal(await turns(), 2, '第一句该自己开一轮（开场那一轮 + 它）');
 
     // 把页面时钟拨快 10 分钟：它就"很久没收到事件"了
     await page.evaluate(`window.__realNow = Date.now; Date.now = () => window.__realNow() + 600000; true`);
-    // 回到前台：这时候该换一条连接，并按服务端现状重铺一遍
-    await page.evaluate(`document.dispatchEvent(new Event('visibilitychange')), true`);
-    await new Promise((r) => setTimeout(r, 500));
 
+    // 关键：不回前台、也不先等。直接发——send() 会在这里换连接，必须等它真的 open
+    // 再发 prompt，否则这句的 message_start / message_end 正好落进窗口里丢掉。
     await say('第二句');
     assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`), '重建连接之后这一轮照样要出现');
+    // 三个数各有各盯的东西：
+    //   users = 3  → 没有重复气泡（丢了回显会少一个，重复会多一个）
+    //   turns = 3  → 这句真的开了一轮；事件丢了的话它会并进上一轮，这里只有 2 轮
+    assert.equal(await users(), 3, '第二句也只能出现一次');
+    assert.equal(await turns(), 3, '第二句要开一轮（丢了用户消息就会并进上一轮）');
     // 对齐是"按服务端现状重铺"，别把刚发的这条冲掉，也别把这一轮之前的内容冲掉
     // （假 pi 的快照只来自它自己的内存，所以这里不断言磁盘上那份历史）
     const text = await page.evaluate(`document.getElementById('timeline').innerText`);

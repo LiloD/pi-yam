@@ -61,6 +61,19 @@ function userHtml(msg, md) {
 
 const ABORT_NOTICE = '<div class="notice abort">本轮已被主动终止</div>';
 
+// 模型调用本身失败（断网、上游 5xx、限流）：pi 会用一条 content 为空、
+// stopReason=error 的 assistant 消息收尾，原因在 errorMessage 里。
+// 不摆出来，用户看到的就是"我的消息在上面、下面写着已完成，回复却不见了"——
+// 看着像渲染坏了，其实这一轮压根没有回复。
+const NOTICE_ERROR_MAX = 2000;
+function errorNoticeHtml(m) {
+  const raw = String(m.errorMessage || '').trim();
+  const why = raw.length > NOTICE_ERROR_MAX ? `${raw.slice(0, NOTICE_ERROR_MAX)}\n…（只显示前 ${NOTICE_ERROR_MAX} 字）` : raw;
+  return `<div class="notice error"><span class="notice-title">这一轮没跑完：模型调用失败</span>${
+    why ? `<pre>${esc(why)}</pre>` : ''
+  }<span class="notice-hint">消息都还在，原样再发一次就会重试。</span></div>`;
+}
+
 // token 数只用来做提示，不用精确：1234 -> 1.2k
 export function fmtTokens(n) {
   const v = Number(n);
@@ -154,6 +167,12 @@ function turnHtml(turn, ctx, live, md) {
   // 用户点了中止：pi 会把这一轮收成一条 stopReason=aborted 的 assistant 消息（也写进会话文件），
   // 正文通常是空的。时间流里得留个记号，否则看起来像模型自己无缘无故停住了。
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
+  // 出错的这一轮同样得留个记号：pi 会把它写进会话文件（content 是空的），
+  // 不给提示的话历史里就只剩一个"已完成"，谁看都以为回复丢了。
+  // 只看最后一条：pi 自动重试会把失败的尝试留在原始历史里、成功的那条跟在后面，
+  // 那种轮次是跑完了的，再挂一句“模型调用失败”就是把话说反了。
+  const tail = turn.msgs[turn.msgs.length - 1];
+  if (tail?.role === 'assistant' && tail.stopReason === 'error') children.push(errorNoticeHtml(tail));
   const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
   if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
   return entry;

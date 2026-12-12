@@ -47,6 +47,11 @@ export async function serve({
   sessionRoot,
   handleSignals = true,
   quiet = false,
+  // 心跳间隔：默认 20s；测试里调小，才能不必真的等 20 秒
+  beatMs = 20_000,
+  // 把 /api/events 的响应拖后这么多毫秒。只给测试用：要复现“换了连接、还没 open
+  // 就把 prompt 发出去”那个窗口，否则 localhost 上新连接总是快得看不见。
+  eventsDelayMs = 0,
 } = {}) {
   const root = path.resolve(home);
   setAttachmentRoot(paths(root).attachments);
@@ -577,14 +582,19 @@ export async function serve({
       if (req.method === 'GET' && parts[1] === 'state') return json(200, state());
 
       if (req.method === 'GET' && parts[1] === 'events') {
-        res.writeHead(200, {
-          'content-type': 'text/event-stream',
-          'cache-control': 'no-store',
-          connection: 'keep-alive',
-        });
-        res.write(': yam\n\n');
-        clients.add(res);
         req.on('close', () => clients.delete(res));
+        const open = () => {
+          if (res.destroyed || res.writableEnded) return; // 拖的那会儿客户端已经走了
+          res.writeHead(200, {
+            'content-type': 'text/event-stream',
+            'cache-control': 'no-store',
+            connection: 'keep-alive',
+          });
+          res.write(': yam\n\n');
+          clients.add(res);
+        };
+        if (eventsDelayMs > 0) setTimeout(open, eventsDelayMs);
+        else open();
         return;
       }
 
@@ -902,13 +912,17 @@ export async function serve({
   });
 
   // 心跳：SSE 长时间没数据时，中间的代理/系统会掐连接。
+  // 发成真事件而不是注释行（`: ping`）：注释行浏览器会收下但直接吞掉，页面看不见，
+  // 就只能拿“业务事件有多久没来”猜连接死没死（agent 空闲时全是误判）。
+  // 发成真事件后，页面安静 60s 就等于“连着丢了三次心跳”，是真断了。
   const beat = setInterval(() => {
+    const line = `data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`;
     for (const res of clients) {
       try {
-        res.write(': ping\n\n');
+        res.write(line);
       } catch {}
     }
-  }, 20_000);
+  }, beatMs);
   beat.unref();
 
   // 测试里用 port: 0 要一个临时端口。别直接 listen(0)：Windows 的动态端口段可能落在

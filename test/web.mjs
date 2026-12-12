@@ -1112,3 +1112,49 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// 心跳是页面判断"连接还活着吗"的唯一信号（注释行浏览器看不见），所以它必须是
+// 真事件、并且帧格式不能错：少了结尾空行，EventSource 根本不会派发。
+test('web：/api/events 的心跳是一条真事件（不是注释行）', async () => {
+  const { base, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(base, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+    beatMs: 40,
+  });
+
+  const ac = new AbortController();
+  try {
+    const res = await fetch(`http://127.0.0.1:${srv.port}/api/events?t=${srv.token}`, { signal: ac.signal });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /text\/event-stream/);
+
+    // 连接建立的那一行是注释（只用来把响应头冲出去），页面不靠它
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let seen = '';
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !seen) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const m = /^data: (\{.*\})$/m.exec(buf);
+      if (m) seen = m[1];
+    }
+    assert.ok(seen, '3 秒内该收到一条 data: 行');
+    assert.deepEqual(JSON.parse(seen), { type: 'heartbeat' });
+    assert.match(buf, /^data: .+\n\n/m, 'data 行后面必须有空行，否则浏览器不派发');
+  } finally {
+    ac.abort();
+    await srv.hub.stopAll();
+    await new Promise((res) => srv.server.close(res));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
