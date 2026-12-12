@@ -688,16 +688,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await new Promise((r) => setTimeout(r, 100));
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
-    assert.ok(
-      await page.waitFor(`(CSS.highlights.get('yam-hit')?.size || 0) > 0 || !!document.querySelector('#timeline .hit')`),
-      '跳回去时目标块要闪一下',
-    );
     await new Promise((r) => setTimeout(r, 900)); // 平滑滚动得走完
     const landed = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
-      const hl = CSS.highlights.get('yam-hit') || CSS.highlights.get('yam-mark');
       const t = tl.getBoundingClientRect();
-      const rects = [...(hl || [])].flatMap((r) => [...r.getClientRects()]);
+      const rects = [...(CSS.highlights.get('yam-mark') || [])].flatMap((r) => [...r.getClientRects()]);
       return { top: Math.round(tl.scrollTop), visible: rects.some((r) => r.bottom > t.top && r.top < t.bottom) };
     })()`);
     assert.ok(landed.top > 200, `点高亮要真的滚下去（实际 scrollTop=${landed.top}）`);
@@ -929,27 +924,6 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     })()`);
     assert.ok(stored.text.startsWith('拉取前'), '存档里的文字要是完整的那段');
     assert.equal(stored.frags.length, 1, '这一行应该只落在一个块里');
-
-    // 点列表跳回来：蓝色指示框必须罩住整段高亮（跨行/行内代码时一行一个框），
-    // 不能只框住起点所在的那个行内 span。
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 里要有这一条');
-    await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
-    assert.ok(
-      await page.waitFor(`(CSS.highlights.get('yam-hit')?.size || 0) > 0`),
-      '跳回来时整段高亮要先亮一下',
-    );
-    const flash = await page.evaluate(`(() => {
-      const texts = (h) => [...(h || [])].map((r) => r.toString());
-      return { mark: texts(CSS.highlights.get('yam-mark')), hit: texts(CSS.highlights.get('yam-hit')) };
-    })()`);
-    assert.deepEqual(flash.hit, flash.mark, '闪的那层要和黄色高亮覆盖同一段（不是另画一个框）');
-    await new Promise((r) => setTimeout(r, 1400));
-    assert.equal(
-      await page.evaluate(`CSS.highlights.get('yam-hit')?.size || 0`),
-      0,
-      '闪完要自己摘掉，不能一直亮着',
-    );
 
     // 修复旧数据：旧版本存下来的是"起点大了一格、指纹按错位那段算"。
     // 下次打开应该能靠整条文字把它挪回正确位置，而不是继续缺第一个字。

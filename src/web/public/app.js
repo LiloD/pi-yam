@@ -1995,14 +1995,9 @@ function addMark(range) {
   const base = marksBase(key);
   const dup = base.find((m) => sameFrags(m.frags, got.frags));
   if (dup) {
-    // 同一段再标一次不该多出一条记录：把内存跟存档对齐，再闪一下原来那条
+    // 同一段再标一次不该多出一条记录：把内存跟存档对齐就好。
+    // 颜色本来就在那儿，不需要再闪/再滚。
     adoptMarks(base);
-    const el = anchorElOf(dup);
-    const box = anchorBoxOf(el, dup.frags[0]);
-    if (box) {
-      box.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      if (!flashMark(dup)) flashAnchor(box);
-    }
     return;
   }
   const id = Math.max(S.markSeq, nextMarkId(base)) + 1;
@@ -2050,45 +2045,6 @@ function anchorBoxOf(el, frag) {
   return node && node !== msg && node.getClientRects().length ? node : msg;
 }
 
-// 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显。
-// 不去画边框框：一行里有行内代码时，getClientRects 会把同一行切成好几段，
-// 框出来像一串补丁。直接用同一组 Range 再叠一层更亮的 Highlight，染在原文上——
-// 跨行、跨块、行内代码，覆盖范围和黄色高亮一模一样，也不会多出任何 DOM。
-const HIT_PAINT = 'yam-hit';
-const HIT_MS = 1200;
-
-function clearHitPaint() {
-  clearTimeout(clearHitPaint.timer);
-  globalThis.CSS?.highlights?.delete(HIT_PAINT);
-}
-
-// 返回有没有闪起来。锚点在收起的组里 / 原文对不上时没法闪，调用方可以退回首字块闪烁。
-function flashMark(mark, state = null) {
-  if (!globalThis.CSS?.highlights) return false;
-  const s = state || { indexes: new Map(), dirty: false };
-  const ranges = [];
-  for (const f of mark?.frags || []) {
-    const r = resolveFrag(f, s, mark);
-    if (r?.range) ranges.push(r.range);
-  }
-  if (s.dirty) saveMarksQuiet();
-  if (!ranges.length) return false;
-  clearHitPaint();
-  CSS.highlights.set(HIT_PAINT, new Highlight(...ranges));
-  clearHitPaint.timer = setTimeout(() => CSS.highlights.delete(HIT_PAINT), HIT_MS);
-  return true;
-}
-
-// 兜底：整块闪一下（高亮在收起的组里、或者 Range 暂时量不出来时）
-function flashAnchor(el) {
-  if (!el) return;
-  el.classList.remove('hit');
-  void el.offsetWidth; // 强制回流，重新开始动画
-  el.classList.add('hit');
-  clearTimeout(el.hitTimer);
-  el.hitTimer = setTimeout(() => el.classList.remove('hit'), HIT_MS);
-}
-
 // 从「高亮」列表点一条：切回对话、把目标滚到眼前。
 // 高亮落在收起的思考/工具组里时先把组打开——不然滚到了也看不出标的是哪段。
 function jumpToMark(id) {
@@ -2111,11 +2067,11 @@ function jumpToMark(id) {
       fillToolBody(box); // lazy 的正文要这一刻才进 DOM
     }
     if (opened) paintMarks();
-    // 滚到"有盒子的那块"，不是锚点本身（.md 是 display:contents）
+    // 滚到"有盒子的那块"，不是锚点本身（.md 是 display:contents）。
+    // 不额外闪：黄色高亮本身就是"到这儿了"的指示。
     const box = anchorBoxOf(el, mark.frags[0]);
     if (!box) return;
     box.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    if (!flashMark(mark)) flashAnchor(box);
   });
 }
 

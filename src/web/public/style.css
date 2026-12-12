@@ -1096,12 +1096,6 @@ body.row-dragging {
   background-color: rgba(240, 200, 96, 0.3);
   color: #ffedb8;
 }
-/* 从列表跳回来时先亮一下：同一组 Range 叠一层更亮的底色，1.2 秒后摘掉。
-   不画边框：行内代码会把一行切成好几段，框子看起来像一串补丁。 */
-::highlight(yam-hit) {
-  background-color: rgba(255, 214, 96, 0.5);
-  color: #fff2c0;
-}
 
 /* 卡片序号：和文本里的 <图片N> / <文件N> 一一对应 */
 .composer .acard .n {
