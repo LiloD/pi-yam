@@ -106,6 +106,65 @@ process.stdin.on('end', () => process.exit(0));
   await rpc.stop();
 });
 
+// 看图的会话能长到几十 MB，而 get_entries 的响应是**一整行**——管道按 64KB 分块送过来。
+// 以前每来一块就往同一个字符串上 += 再 indexOf 一遍，是 O(n²)：31MB 要 3.8 秒，
+// 表现就是点开会话时卡在“读取 workspace…”。这条用例把 32MB 的单行钉住。
+test('pi-rpc：32MB 的单行响应分块到达也只按线性时间切', async () => {
+  const dir = tmp('yam-rpc-big-');
+  const script = path.join(dir, 'big-pi.mjs');
+  const BIG = 32 * 1024 * 1024;
+  fs.writeFileSync(
+    script,
+    `
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'big') {
+      // 和真 pi 一样一次写出整行（管道还是会把它切成几百块）
+      process.stdout.write(JSON.stringify({ type: 'before_big' }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: 'big', success: true, data: { text: 'x'.repeat(${BIG}) } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'after_big' }) + '\\n');
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: cmd.type, success: true }) + '\\n');
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+    'utf8',
+  );
+
+  const rpc = new PiRpc({ exe: script, cwd: dir, args: [] }).start();
+  const events = [];
+  rpc.onEvent((rec) => events.push(rec));
+  try {
+    const started = Date.now();
+    const res = await rpc.request('big');
+    const elapsed = Date.now() - started;
+    assert.equal(res.success, true);
+    assert.equal(res.data.text.length, BIG, '大行不能被截断或拼错');
+    assert.equal(events[0]?.type, 'before_big', '大行之前的事件先到');
+    // 修之前这里约 3.9 秒（32MB）；修之后几十毫秒。留足余量，只用来抓退化。
+    assert.ok(elapsed < 2000, `32MB 的单行不该退化成 O(n²)，实际 ${elapsed}ms`);
+
+    // 大行之后紧跟的那一行不能丢：它证明“攒块 -> 切行”之后残余状态是干净的
+    await rpc.request('ping');
+    assert.ok(
+      events.some((e) => e.type === 'after_big'),
+      '大行后面那一行（还没凑满下一块时留下的残余）不能丢',
+    );
+  } finally {
+    await rpc.stop();
+  }
+});
+
 // ---- agent 记账 ----
 
 test('agents：按 (workspace, session) 复用，fresh 每次新建', async () => {

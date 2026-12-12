@@ -17,7 +17,9 @@ export class PiRpc {
     this.args = args;
     this.env = env;
     this.child = null;
-    this.buf = '';
+    // 还没凑满一行的块。攒成数组、等真看见 \n 再 join：一整行可能有几十 MB、
+    // 分几百块到达，每块都往同一个字符串上 += 再 indexOf 一遍是 O(n²)。
+    this.parts = [];
     this.nextId = 0;
     this.pending = new Map();
     this.listeners = new Set();
@@ -109,30 +111,43 @@ export class PiRpc {
     return this.stderr;
   }
 
+  // 没有换行的块只是攒着，一次 indexOf 扫这一块就够；看见换行才把攒下的拼成一段。
+  // 拼接成本因此是线性的：31MB 的一行（整条会话的 get_entries）从 3.8s 降到几毫秒。
   _feed(chunk) {
-    this.buf += chunk;
-    let i;
-    while ((i = this.buf.indexOf('\n')) >= 0) {
-      let line = this.buf.slice(0, i);
-      this.buf = this.buf.slice(i + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      if (!line) continue;
-
-      let rec;
-      try {
-        rec = JSON.parse(line);
-      } catch {
-        continue; // 协议坏行不该把整个会话拖死；stderr 里会有诊断
-      }
-
-      if (rec.type === 'response' && rec.id && this.pending.has(rec.id)) {
-        const { resolve } = this.pending.get(rec.id);
-        this.pending.delete(rec.id);
-        resolve(rec);
-        continue;
-      }
-      for (const fn of this.listeners) fn(rec);
+    if (chunk.indexOf('\n') < 0) {
+      this.parts.push(chunk);
+      return;
     }
+    const text = this.parts.length ? this.parts.join('') + chunk : chunk;
+    this.parts = [];
+    let start = 0;
+    let i;
+    while ((i = text.indexOf('\n', start)) >= 0) {
+      this._line(text.slice(start, i));
+      start = i + 1;
+    }
+    // 最后一行还没写完：留到下一块，别丢
+    if (start < text.length) this.parts.push(text.slice(start));
+  }
+
+  _line(line) {
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (!line) return;
+
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      return; // 协议坏行不该把整个会话拖死；stderr 里会有诊断
+    }
+
+    if (rec.type === 'response' && rec.id && this.pending.has(rec.id)) {
+      const { resolve } = this.pending.get(rec.id);
+      this.pending.delete(rec.id);
+      resolve(rec);
+      return;
+    }
+    for (const fn of this.listeners) fn(rec);
   }
 
   _onExit(code, signal, error) {
