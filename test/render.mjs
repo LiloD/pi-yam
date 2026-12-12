@@ -15,6 +15,7 @@ import {
   toolBody,
   ago,
   overviewHtml,
+  marksHtml,
   quoteOf,
   composeMessage,
   sessionRows,
@@ -99,7 +100,7 @@ test('render：每个 child 都是单个顶层元素（就地更新按块比对�
     assert.equal(topLevelCount(child), 1, `一个 child 只能有一个顶层元素：${child.slice(0, 100)}`);
   }
   // 正文必须包 .md：裸 markdown 会展开成 <p><h2><ol>… 多个节点
-  assert.ok(children.some((c) => c.startsWith('<div class="md">')), '正文应该包在 .md 里');
+  assert.ok(children.some((c) => c.startsWith('<div class="md"')), '正文应该包在 .md 里');
 });
 
 test('render：system / custom 消息不进对话', () => {
@@ -693,4 +694,83 @@ test('codeLinkHref：整段就是一个网址才换成链接，混了别的东�
   assert.equal(codeLinkHref('https://a.com/x y'), null);
   assert.equal(codeLinkHref(''), null);
   assert.equal(codeLinkHref(undefined), null);
+});
+
+// ---------- 高亮 ----------
+
+test('render：每条消息、每个块都带稳定的高亮锚点', () => {
+  const msgs = [
+    userMsg('问一句'),
+    assistantMsg([
+      { type: 'thinking', thinking: '想一想' },
+      { type: 'text', text: '第一段' },
+      { type: 'text', text: '第二段' },
+    ]),
+    toolResult('c9', '命令输出'),
+  ];
+  const html = buildTurns(msgs, null, false, md)
+    .map((t) => t.html)
+    .join('');
+
+  assert.match(html, /<div class="msg user" data-hl="0:u">/, '用户消息要能当锚点');
+  assert.match(html, /<div class="md" data-hl="1:t1">/, '正文块按内容块序号编号');
+  assert.match(html, /<div class="md" data-hl="1:t2">/, '同一消息的第二段不能撞名');
+  assert.match(html, /data-hl="1:h0"/, '思考也能标');
+  assert.match(html, /data-hl="2:r"/, '工具结果也能标');
+  // 锚点跟着消息下标走，不跟 DOM 顺序走
+  const shifted = buildTurns([userMsg('前面还有一句', 0), ...msgs], null, false, md)
+    .map((t) => t.html)
+    .join('');
+  assert.match(shifted, /data-hl="1:u"/);
+  assert.match(shifted, /data-hl="2:t1"/);
+});
+
+test('render：live 消息也带锚点，和它将来落定的下标一致', () => {
+  const msgs = [userMsg('问'), assistantMsg([{ type: 'text', text: '答' }])];
+  const live = { role: 'assistant', content: [{ type: 'text', text: '正在写' }], timestamp: 9 };
+  const html = buildTurns(msgs, live, true, md)
+    .map((t) => t.html)
+    .join('');
+  assert.match(html, /data-hl="2:t0" id="live-b-0"/, 'live 的下标等于它将被 append 的位置');
+});
+
+test('marksHtml：没有高亮时给一条怎么标的提示', () => {
+  const html = marksHtml([]);
+  assert.match(html, /还没有高亮/);
+  assert.match(html, /点「高亮」/, '要告诉人入口在哪儿');
+});
+
+test('marksHtml：按标记时间倒序、转义、带删除按钮', () => {
+  const list = [
+    { id: 1, at: 1000, text: '早一点标的那段', source: '回复', frags: [] },
+    { id: 2, at: 5000, text: '<script>alert(1)</script> 后面还有', source: '你', frags: [] },
+    { id: 3, at: 3000, text: '中间的', frags: [] },
+  ];
+  const html = marksHtml(list, 6000);
+  assert.ok(html.indexOf('中间的') < html.indexOf('早一点标的那段'), '越早的越往下');
+  assert.ok(html.indexOf('&lt;script&gt;') < html.indexOf('中间的'), '最新的在最上面');
+  assert.match(html, /data-mark-id="2"/);
+  assert.match(html, /data-mark-del="2"/, '每条都要能删');
+  assert.match(html, /3<\/span> 处高亮/);
+  assert.ok(!html.includes('<script>'), '文字必须转义');
+  assert.match(html, /你 · /, '来源要显示出来');
+});
+
+test('marksHtml：锚点对不上原文的，明确标出来，不安静地装作没事', () => {
+  const list = [
+    { id: 1, at: 3000, text: '还好的', source: '回复', status: 'ok', frags: [] },
+    { id: 2, at: 2000, text: '被改过的', source: '回复', status: 'stale', frags: [] },
+    { id: 3, at: 1000, text: '找不到的', source: '你', status: 'gone', frags: [] },
+    { id: 4, at: 500, text: '一半还在的', source: '工具', status: 'partial', frags: [] },
+  ];
+  const html = marksHtml(list, 4000);
+  assert.match(html, /原文已变/);
+  assert.match(html, /原文已不在/);
+  assert.match(html, /部分原文已变/);
+  assert.match(html, /class="mark-row stale"/, '失效的行要能一眼看出来');
+  assert.match(html, /class="mark-row stale gone"/, '完全找不到的再降一档');
+  assert.ok(!/mark-row stale"[^>]*>\s*<span class="mark-main">\s*<span class="mark-text">还好的/.test(html), '正常那条不该带失效标记');
+  // 失效的也留着文字和删除按钮：知道当初标了什么，也还能清掉
+  assert.match(html, /被改过的/);
+  assert.match(html, /data-mark-del="2"/);
 });
