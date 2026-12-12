@@ -52,12 +52,12 @@ function previewOf(content, n = 200) {
 }
 
 // 用户消息的 HTML 只跟消息本身有关，落定后不会变；每帧都重算 markdown 太浪费。
-function userHtml(msg, md) {
-  let html = USER_CACHE.get(msg);
-  if (html === undefined) {
-    html = userMessageHtml(msg.content, md);
-    if (html.length <= CACHE_MAX) USER_CACHE.set(msg, html);
-  }
+// 缓存里连消息下标一起记：高亮锚点写在 DOM 上，换了个位置就得重新渲染。
+function userHtml(msg, md, mi = -1) {
+  const slot = USER_CACHE.get(msg);
+  if (slot && slot.mi === mi) return slot.html;
+  const html = userMessageHtml(msg.content, md);
+  if (html.length <= CACHE_MAX) USER_CACHE.set(msg, { mi, html });
   return html;
 }
 
@@ -86,11 +86,11 @@ export function fmtTokens(n) {
 
 // 上下文压缩在时间流里留的一刀。它不是一个"消息"，但用户必须看得见——
 // 否则只会觉得"老消息莫名其妙少了一截"。摘要默认收起（通常很长）。
-function compactSepHtml(m, si) {
+function compactSepHtml(m, si, mi = -1) {
   const before = fmtTokens(m.tokensBefore);
   const head = before ? `上下文已压缩 · 此前 ${before} tokens` : '上下文已压缩';
   const body = String(m.summary || '').trim();
-  return `<div class="compact-sep"><details data-k="cmp:${si}"><summary>${esc(head)}${
+  return `<div class="compact-sep"><details data-k="cmp:${si}"${anchorAttr(mi, 'c')}><summary>${esc(head)}${
     body ? '<span class="tip">看摘要</span>' : ''
   }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
 }
@@ -98,6 +98,12 @@ function compactSepHtml(m, si) {
 export function buildTurns(messages, live, running, md) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
+  // 消息对象 -> 它在时间流里的下标。高亮锚点用这个下标认消息：
+  // 会话只往后追加，同一条消息的下标不会变，重绘多少次都找得到。
+  const msgIndex = new Map();
+  all.forEach((m, i) => {
+    if (m && !msgIndex.has(m)) msgIndex.set(m, i);
+  });
 
   // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
   // 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 turnHtml，那一步有缓存。
@@ -139,20 +145,29 @@ export function buildTurns(messages, live, running, md) {
   }
 
   return segs.map((s) => {
-    if (s.kind === 'user') return { html: `<div class="msg user">${userHtml(s.msg, md)}</div>` };
+    if (s.kind === 'user') {
+      const mi = msgIndex.get(s.msg) ?? -1;
+      return { html: `<div class="msg user"${anchorAttr(mi, 'u')}>${userHtml(s.msg, md, mi)}</div>` };
+    }
     // 不给 children：它不是"一轮"，没有就地更新的需求，整块替换一次就够。
-    if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si) };
-    return turnHtml(s, ctx, live, md);
+    if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
+    return turnHtml(s, ctx, live, md, msgIndex);
   });
 }
 
+// 高亮锚点：消息下标 + 块名。块名在一条消息里必须稳定（重绘前后同一个块同名），
+// 所以用内容块自己的序号，而不是 DOM 顺序。
+const anchorAttr = (mi, block) => (mi >= 0 ? ` data-hl="${mi}:${block}"` : '');
+
 // 一轮的 HTML。跑着的那一轮每次都变（有"用时 X 秒"和正在长的正文），不缓存；
 // 其余轮的 HTML 只跟它自己的消息有关，而消息落定后不再变，所以可以一直复用。
-function turnHtml(turn, ctx, live, md) {
+function turnHtml(turn, ctx, live, md, msgIndex) {
   const lastMsg = turn.msgs[turn.msgs.length - 1];
+  // 缓存里连这一轮开头的下标一起记：锚点写进 HTML 了，位置变了就不能复用。
+  const startMi = msgIndex.get(turn.msgs[0]) ?? -1;
   if (!turn.running) {
     const hit = TURN_CACHE.get(lastMsg);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined && hit.startMi === startMi) return hit;
   }
 
   const parts = [];
@@ -160,8 +175,9 @@ function turnHtml(turn, ctx, live, md) {
   for (const m of turn.msgs) {
     const at = (m.timestamp || 0) + (m.durationMs || 0);
     if (at > end) end = at;
-    if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti, md));
-    else parts.push(toolPart(m, ctx, turn.ti));
+    const mi = msgIndex.get(m) ?? -1;
+    if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti, md, mi));
+    else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
   // children 是这一轮最外层的几个块（折叠组 / 正文），最后一轮就地更新时按块比对。
@@ -175,12 +191,12 @@ function turnHtml(turn, ctx, live, md) {
   // 那种轮次是跑完了的，再挂一句“模型调用失败”就是把话说反了。
   const tail = turn.msgs[turn.msgs.length - 1];
   if (tail?.role === 'assistant' && tail.stopReason === 'error') children.push(errorNoticeHtml(tail));
-  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children };
+  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children, startMi };
   if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
   return entry;
 }
 
-function toolPart(m, ctx, ti) {
+function toolPart(m, ctx, ti, mi = -1) {
   // 工具开始的时间 ≈ 结果时间 - 执行耗时
   const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
   const call = ctx.calls.get(m.toolCallId);
@@ -193,7 +209,7 @@ function toolPart(m, ctx, ti) {
     brief,
     label: brief ? `${name} ${brief}` : name,
     at,
-    html: renderToolResult(m, ctx, ti),
+    html: renderToolResult(m, ctx, ti, mi),
   };
 }
 
@@ -344,6 +360,47 @@ export function overviewHtml(items = [], now = Date.now()) {
     ${head}
     ${rows}
     <div class="ov-tip">点一条接着聊，或在下面直接输入开新会话。</div>
+  </div>`;
+}
+
+// ---------- 高亮 ----------
+
+// 一行里放多少字：再长就把行撑成一面墙，回溯时反而扫不动
+const MARK_SNIPPET = 180;
+
+// 高亮 tab：这条会话里标过的段落。
+//
+// 时间线越来越长，重要的那几句不该只靠滚回去找。按标记时间倒序排：
+// 回溯时先看到最近标的，越往下越早。点一条由 app 负责跳回原文。
+// source 是给这里看的（"你 / 回复 / 工具"），由调用方按消息算好。
+export function marksHtml(list = [], now = Date.now()) {
+  const items = (Array.isArray(list) ? list : []).filter((m) => m && typeof m.text === 'string');
+  if (!items.length) {
+    return `<div class="marks">
+      <div class="marks-empty">
+        <div class="marks-empty-title">还没有高亮</div>
+        <div class="marks-empty-tip">在对话里选中一段文字，点「高亮」就能记下来；以后再从这一页跳回去。</div>
+      </div>
+    </div>`;
+  }
+  const rows = [...items]
+    .sort((a, b) => (b.at || 0) - (a.at || 0))
+    .map((m) => {
+      const one = oneLine(m.text);
+      const shown = one.length > MARK_SNIPPET ? `${one.slice(0, MARK_SNIPPET)}…` : one;
+      const bits = [m.source, ago(m.at, now)].filter(Boolean).map(esc).join(' · ');
+      return `<div class="mark-row" data-mark-id="${esc(m.id)}" role="button" tabindex="0">
+        <span class="mark-main">
+          <span class="mark-text">${esc(shown || '(没有文字)')}</span>
+          <span class="mark-meta">${bits}</span>
+        </span>
+        <button class="mark-del" data-mark-del="${esc(m.id)}" title="删掉这处高亮（只删标记，不动原文）" aria-label="删掉这处高亮">×</button>
+      </div>`;
+    })
+    .join('');
+  return `<div class="marks">
+    <div class="marks-head"><span class="marks-n">${items.length}</span> 处高亮<span class="spacer"></span><span class="marks-tip">点一条跳回原文</span></div>
+    ${rows}
   </div>`;
 }
 
@@ -626,24 +683,26 @@ function toolContext(messages) {
   return { calls, answered };
 }
 
-function renderToolResult(m, ctx, ti = 0) {
+function renderToolResult(m, ctx, ti = 0, mi = -1) {
   const call = ctx.calls.get(m.toolCallId);
   const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
   const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
   TOOL_BODIES.set(key, m);
   // 正文不在这里生成：折叠组默认收起，等用户真的展开再塞进去（大输出能省一大截）。
-  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1">
+  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1"${anchorAttr(mi, 'r')}>
     <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}</summary>
   </details>`;
 }
 
 // 一条 assistant 消息拆成"正文"和"动作"，动作回头会被收进折叠组。
 // live=true 时给每个块打上 id，流式增量只重画"正在长"的那一个。
-function assistantParts(m, ctx, live = false, ti = 0, md) {
+function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
   const blocks = Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }];
   const out = [];
   blocks.forEach((b, i) => {
     const id = live ? ` id="live-b-${i}"` : '';
+    // 块名：正文 / 思考 / 工具调用各自带内容块序号，互不撞车。
+    const anchor = (name) => anchorAttr(mi, name);
     if (b.type === 'text') {
       if (!b.text || !b.text.trim()) return;
       // live 那条每帧都在长，只能现场算；其余消息算一次就记住。
@@ -651,7 +710,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
       // 正文一律包一层：这样"一个部分"正好对应"一个 DOM 节点"，
       // 最后一轮就地更新时才能按块比对。以前非流式是直接塞 markdown 的 HTML，
       // 一段文字会展开成 <p><h2><ol> 好几个节点，按块删多余节点时会把后半截吃掉。
-      out.push({ kind: 'text', html: `<div class="md"${id}>${html}</div>`, at: m.timestamp || Date.now() });
+      out.push({ kind: 'text', html: `<div class="md"${anchor(`t${i}`)}${id}>${html}</div>`, at: m.timestamp || Date.now() });
       return;
     }
     if (b.type === 'thinking') {
@@ -663,7 +722,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
         label: '思考',
         at: m.timestamp || Date.now(),
         // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
-        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${anchor(`h${i}`)}${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
       });
       return;
     }
@@ -680,7 +739,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md) {
         brief: String(brief).slice(0, 120),
         label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
         at: m.timestamp || Date.now(),
-        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
+        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"${anchor(`c${i}`)}><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
       });
     }
   });

@@ -427,10 +427,10 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     const tab = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
     const shown = (sel) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return !!el && el.offsetParent !== null; })()`;
 
-    // 1. 默认停在对话：三个 tab、输入框在
+    // 1. 默认停在对话：四个 tab、输入框在
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
-      ['对话', 'AGENTS.md', '文件'],
+      ['对话', '高亮', 'AGENTS.md', '文件'],
     );
     assert.equal(await page.evaluate(tab), 'chat');
     assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
@@ -591,7 +591,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     const compact = await page.evaluate(`(() => { const b = document.getElementById('btn-compact'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
     assert.deepEqual(compact, { disabled: true, title: '先连接 agent 才能压缩' });
 
-    // 8. tab 栏自己不该有滚动条：三个 tab 放得下就别给自己留一条
+    // 8. tab 栏自己不该有滚动条：四个 tab 放得下就别给自己留一条
     assert.deepEqual(
       await page.evaluate(`(() => { const n = document.getElementById('tabs-nav'); return { h: n.scrollHeight - n.clientHeight, w: n.scrollWidth - n.clientWidth }; })()`),
       { h: 0, w: 0 },
@@ -625,6 +625,77 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       ['repo', 'sub'],
       '目录也要接回离开时那个',
     );
+
+    // 12. 高亮：在对话里选中一段 → 点「高亮」→ 高亮 tab 留下一条记录 → 点它跳回原文
+    //     （选区和高亮只有真浏览器有，Node 里没有 Range / CSS Highlight API）
+    await page.evaluate(`${sess('s1')}.click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md').length > 0`), 's1 要重新渲染出来');
+    // s1 上次停在文件 tab，先切回对话：隐藏的面板量不出选区位置，菜单不会弹
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    // 滚到顶：要选的那段得在可视区里，否则菜单会因为它滚出去了而不弹
+    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    const picked = await page.evaluate(`(() => {
+      const p = document.querySelector('#timeline .msg.assistant .md p');
+      if (!p || !p.firstChild || p.firstChild.nodeType !== 3) return '';
+      const r = document.createRange();
+      r.setStart(p.firstChild, 0);
+      r.setEnd(p.firstChild, Math.min(4, p.firstChild.data.length));
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      document.dispatchEvent(new Event('selectionchange'));
+      return r.toString();
+    })()`);
+    assert.ok(picked.length > 0, '要能选中一段文字');
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '选中之后要弹出引用/高亮菜单');
+    assert.equal(await page.evaluate(`!!document.getElementById('q-mark')`), true, '菜单里要有「高亮」');
+    await page.evaluate(`document.getElementById('q-mark').click(), true`);
+
+    const stored = `(() => {
+      const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
+      if (!key) return null;
+      const list = JSON.parse(localStorage.getItem(key));
+      return { key, n: list.length, text: list[0]?.text, frags: list[0]?.frags };
+    })()`;
+    assert.ok(await page.waitFor(`!!(${stored})`), '高亮要落进 localStorage');
+    const saved = await page.evaluate(stored);
+    assert.equal(saved.n, 1);
+    assert.equal(saved.text, picked, '存下来的文字就是选中的那段');
+    assert.ok(saved.frags.length >= 1 && Number.isInteger(saved.frags[0].m), '锚点要有消息下标和偏移');
+    assert.ok(
+      await page.evaluate(`(CSS.highlights.get('yam-mark')?.size || 0) >= 1`),
+      '颜色要立刻画回正文上',
+    );
+
+    // 刷新之后还得在：锚点是按消息下标存的，重新读一遍会话也要把颜色画回同一段
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md').length > 0`), '刷新后要回到这条会话');
+    assert.ok(
+      await page.waitFor(`(CSS.highlights.get('yam-mark')?.size || 0) >= 1`),
+      '刷新后高亮要重新画回原文',
+    );
+
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 要列出这一条');
+    assert.ok(
+      await page.evaluate(`document.querySelector('#pane-marks .mark-row .mark-text').textContent.includes(${JSON.stringify(picked.slice(0, 4))})`),
+      '列表里要能读出标的是哪段',
+    );
+
+    await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '点一条要回到对话');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .hit')`), '跳回去时目标块要闪一下');
+
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-marks .mark-del').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 0`), '删掉之后列表要空');
+    assert.equal(
+      await page.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('yam-marks:')).length`),
+      0,
+      '最后一处删掉，那格存档也不该留着',
+    );
+    assert.equal(await page.evaluate(`CSS.highlights.get('yam-mark')?.size || 0`), 0, '删掉之后颜色也要没');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

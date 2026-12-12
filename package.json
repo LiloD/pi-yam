@@ -10,7 +10,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node scripts/test.mjs test/run.mjs test/web.mjs test/render.mjs test/file-kind.mjs test/drafts.mjs test/unread.mjs test/ws-order.mjs test/last-view.mjs test/notify.mjs test/browser.mjs",
+    "test": "node scripts/test.mjs test/run.mjs test/web.mjs test/render.mjs test/file-kind.mjs test/drafts.mjs test/marks.mjs test/unread.mjs test/ws-order.mjs test/last-view.mjs test/notify.mjs test/browser.mjs",
     "test:browser": "node scripts/test.mjs test/browser.mjs"
   },
   "keywords": [

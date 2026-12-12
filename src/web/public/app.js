@@ -16,6 +16,7 @@ import {
   toolBody,
   clearToolBodies,
   overviewHtml,
+  marksHtml,
   quoteOf,
   composeMessage,
   sessionRows,
@@ -30,6 +31,16 @@ import {
   stripAttachmentPaths,
 } from './render.js';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
+import {
+  MARK_TEXT_MAX,
+  MARKS_MAX,
+  marksKeyOf,
+  readMarks,
+  writeMarks,
+  removeMarks,
+  removeMarksOf,
+  nextMarkId,
+} from './marks.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
@@ -136,6 +147,10 @@ const S = {
   // 引用块的内容（full 是发送用的 markdown 原文），draft 里只放 id
   quotes: [],
   quoteSeq: 0,
+  // 这条会话里标过的高亮（见 marks.mjs）。锚点是消息下标 + 块名 + 块内偏移，
+  // 重绘多少次都能把颜色重新画回原处。
+  marks: [],
+  markSeq: 0,
   // 粘进来的文件和图片。draft 里只放 id，路径和缩略图都在这里。
   atts: [],
   attSeq: 0,
@@ -425,6 +440,7 @@ function init() {
       if (d.open) {
         S.openDetails.add(d.dataset.k);
         fillToolBody(d); // 展开的这一刻才把正文转义进来
+        paintMarks(); // 收起时跳过的锚点，展开后要补上颜色
       } else {
         S.openDetails.delete(d.dataset.k);
       }
@@ -531,6 +547,7 @@ function build() {
     </div>
     <div class="qmenu" id="qmenu" hidden>
       <button id="q-ref" title="把选中的这段引用到输入框">引用</button>
+      <button id="q-mark" title="把选中的这段标成高亮，之后从「高亮」里跳回来">高亮</button>
     </div>
     <div class="lightbox" id="lightbox" hidden>
       <img alt="" />
@@ -1292,6 +1309,7 @@ function newSession() {
   S.live = null;
   S.streaming = false;
   S.agentKey = null;
+  S.marks = [];
   clearQueued();
   S.banner = null;
   S.cost = 0;
@@ -1409,13 +1427,15 @@ async function deleteSession(wsId, file) {
   }
 
   const wasCurrent = S.view.kind === 'ws' && S.view.id === wsId && S.view.session === file;
-  // 会话文件没了，它那格草稿、附件目录（服务端一并删）和 tab 存档也就没人引用了
+  // 会话文件没了，它那格草稿、高亮、附件目录（服务端一并删）和 tab 存档也就没人引用了
   removeDraft(draftKeyOf(wsId, file));
+  removeMarks(marksKeyOf(wsId, file));
   forgetPaneMemo(wsId, file);
   if (wasCurrent) {
     S.draft = [];
     S.quotes = [];
     S.atts = [];
+    S.marks = [];
   }
   // 先把 state 刷一遍：清单和侧栏都是照着它画的，不刷的话刚删掉的那条还挂在那儿
   await refreshSidebarOnly();
@@ -1448,11 +1468,13 @@ async function deleteWorkspace() {
   S.view = { kind: 'empty' };
   clearLastView(); // 记着的就是它，删了就别再往回跳
   forgetPaneMemo(id); // tab 存档也一样，留着只会白占位
-  // 这个 workspace 的草稿一齐清掉：附件目录服务端会跟着删，留着就是一堆坏图
+  // 这个 workspace 的草稿和高亮一齐清掉：附件目录服务端会跟着删，留着就是一堆坏图
   removeDraftsOf(id);
+  removeMarksOf(id);
   S.draft = [];
   S.quotes = [];
   S.atts = [];
+  S.marks = [];
   S.detail = null;
   S.messages = [];
   S.live = null;
@@ -1481,11 +1503,13 @@ let hideQuoteMenu = () => {};
 function wireQuoteMenu() {
   const menu = document.getElementById('qmenu');
   const btn = document.getElementById('q-ref');
-  if (!menu || !btn) return;
+  const markBtn = document.getElementById('q-mark');
+  if (!menu || !btn || !markBtn) return;
   let pointerDown = false;
-  // 点按钮会让选区塌掉，文字得在弹菜单的那一刻就取好
+  // 点按钮会让选区塌掉，文字和范围都得在弹菜单的那一刻就取好
   let picked = '';
-  // 菜单尺寸是固定的（就一个按钮）：显示出来量一次就记住，
+  let pickedRange = null;
+  // 菜单尺寸是固定的（就两个按钮）：显示出来量一次就记住，
   // 否则每次定位都是"写完 hidden 立刻读 offsetWidth"，白白多一次整页重排。
   let menuW = 0;
   let menuH = 0;
@@ -1497,6 +1521,7 @@ function wireQuoteMenu() {
 
   const hide = () => {
     if (!menu.hidden) menu.hidden = true;
+    pickedRange = null;
     // 下次弹出来重新量一次：字体/样式真变了也不会用错尺寸
     menuW = 0;
     menuH = 0;
@@ -1535,6 +1560,9 @@ function wireQuoteMenu() {
     const text = selectionText(range);
     if (!text.trim()) return hide();
     picked = text;
+    // cloneRange 是独立的：点按钮（或选区塌掉）都不会带走这两个边界，
+    // 高亮要的正好是范围，而不是那串文字。
+    pickedRange = range.cloneRange();
     place(range);
   };
 
@@ -1576,6 +1604,10 @@ function wireQuoteMenu() {
   menu.addEventListener('pointerdown', (e) => e.preventDefault());
   btn.onclick = () => {
     if (picked) insertQuote(picked);
+    hide();
+  };
+  markBtn.onclick = () => {
+    if (pickedRange) addMark(pickedRange);
     hide();
   };
 }
@@ -1669,18 +1701,23 @@ const editorText = (root) => editorIndex(root).text;
 
 // 字符偏移 → Range（只给 Highlight 用）。索引来自同一次遍历，块级换行也算在里头。
 function rangeInIndex(segs, start, end) {
+  // 偏移落在"块尾部那个合成换行"上时没有对应的文本节点，这时夹到最近的位置：
+  // 高亮存档里的偏移是相对整块算的，末尾多一格不该让整条高亮画不出来。
   const point = (offset) => {
+    let best = null;
     for (const s of segs) {
-      const index = () => [...s.br.parentNode.childNodes].indexOf(s.br);
       if (s.br) {
+        const index = () => [...s.br.parentNode.childNodes].indexOf(s.br);
         if (offset === s.start) return [s.br.parentNode, index()];
-        if (offset === s.start + 1) return [s.br.parentNode, index() + 1];
+        if (offset > s.start) best = [s.br.parentNode, index() + 1];
         continue;
       }
       if (!s.node.data.length) continue;
-      if (offset >= s.start && offset <= s.start + s.node.data.length) return [s.node, offset - s.start];
+      const end = s.start + s.node.data.length;
+      if (offset >= s.start && offset <= end) return [s.node, offset - s.start];
+      if (offset > end) best = [s.node, s.node.data.length];
     }
-    return null;
+    return best;
   };
   const a = point(start);
   const b = point(end);
@@ -1707,6 +1744,227 @@ function paintRefs() {
   }
   CSS.highlights.set('yam-att', new Highlight(...att));
   CSS.highlights.set('yam-quote', new Highlight(...quote));
+}
+
+// ---------- 高亮 ----------
+//
+// 在对话里选中一段 → 菜单里的「高亮」→ 记下锚点和文字，颜色立刻画回去。
+// 颜色走 CSS Highlight API（和输入框里的引用占位符同一套），DOM 一个节点都不动：
+// 重绘、折叠、代码高亮都不会把它冲掉，重画时按锚点重新算 Range 就能长回原处。
+//
+// 锚点见 marks.mjs：消息下标 + 块名 + 块内字符偏移。
+
+const MARK_PAINT = 'yam-mark';
+
+// 选中的范围 -> 每个块各自的偏移。一个选区可以跨好几条消息，所以是一组片段，
+// 而不是一个范围。只收真正和选区相交的块。
+function markFromRange(range) {
+  const tl = document.getElementById('timeline');
+  if (!tl || !range) return null;
+  const frags = [];
+  for (const el of tl.querySelectorAll('[data-hl]')) {
+    let hit = false;
+    try {
+      hit = range.intersectsNode(el);
+    } catch {
+      hit = false;
+    }
+    if (!hit) continue;
+    const at = String(el.dataset.hl || '');
+    const cut = at.indexOf(':');
+    const m = Number(at.slice(0, cut));
+    const b = at.slice(cut + 1);
+    if (!Number.isInteger(m) || m < 0 || !b) continue;
+    // 索引和文字必须来自同一次遍历：块的换行、<br> 都算在偏移里
+    const { text, segs } = editorIndex(el);
+    if (!text) continue;
+    const start = el.contains(range.startContainer) ? offsetOfPoint(segs, text, range.startContainer, range.startOffset) : 0;
+    const end = el.contains(range.endContainer) ? offsetOfPoint(segs, text, range.endContainer, range.endOffset) : text.length;
+    if (end <= start) continue;
+    frags.push({ m, b, start, end });
+  }
+  const text = selectionText(range).trim();
+  if (!frags.length || !text) return null;
+  return { text, frags };
+}
+
+// DOM 里的一个点 -> editorIndex 那套字符偏移。
+// 偏移到点是 rangeInIndex 的事，反过来的映射是单调的，二分就能找到（选中一次而已，不贵）。
+function offsetOfPoint(segs, text, container, offset) {
+  const probe = document.createRange();
+  try {
+    probe.setStart(container, offset);
+    probe.collapse(true);
+  } catch {
+    return text.length;
+  }
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const at = rangeInIndex(segs, mid, mid);
+    if (!at) {
+      hi = mid;
+      continue;
+    }
+    // probe 在 at 之后 → 目标偏移还在右边
+    if (probe.compareBoundaryPoints(Range.START_TO_END, at) > 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const sameFrags = (a, b) =>
+  a.length === b.length &&
+  a.every((f, i) => f.m === b[i].m && f.b === b[i].b && f.start === b[i].start && f.end === b[i].end);
+
+// 把当前会话的高亮重新画回时间线。
+// 每个锚点元素只算一次索引（同一条消息里可能标了好几处），收起里的工具/思考先跳过：
+// 正文还没渲染，量出来的偏移是错的，等用户展开时再补。
+function paintMarks() {
+  if (!globalThis.CSS?.highlights) return;
+  const ranges = [];
+  const indexes = new Map();
+  for (const mark of S.marks || []) {
+    for (const f of mark.frags || []) {
+      const el = document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
+      if (!el) continue;
+      const box = el.closest('details');
+      if (box && !box.open) continue;
+      let index = indexes.get(el);
+      if (!index) {
+        index = editorIndex(el);
+        indexes.set(el, index);
+      }
+      const r = rangeInIndex(index.segs, f.start, f.end);
+      if (r) ranges.push(r);
+    }
+  }
+  CSS.highlights.set(MARK_PAINT, new Highlight(...ranges));
+}
+
+let markWarned = false;
+
+function saveMarks() {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  const r = writeMarks(marksKeyOf(S.view.id, S.view.session), S.marks);
+  if ((!r.ok || r.skipped) && !markWarned) {
+    markWarned = true;
+    S.banner = '高亮没能存下来（浏览器不让写 localStorage 或这一格太大）：切走或刷新就没了';
+    paintHead();
+  }
+}
+
+function addMark(range) {
+  const got = markFromRange(range);
+  if (!got) return;
+  const dup = (S.marks || []).find((m) => sameFrags(m.frags, got.frags));
+  if (dup) {
+    // 同一段再标一次不该多出一条记录：闪一下原来那条，让人知道它已经在了
+    const el = anchorElOf(dup);
+    if (el) {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      flashAnchor(el);
+    }
+    return;
+  }
+  const mark = { id: ++S.markSeq, at: Date.now(), text: got.text.slice(0, MARK_TEXT_MAX), frags: got.frags };
+  S.marks.push(mark);
+  // 和存档的上限对齐：内存里也别无限攒着
+  if (S.marks.length > MARKS_MAX) S.marks.splice(0, S.marks.length - MARKS_MAX);
+  saveMarks();
+  // 选区压着就看不见刚标上的颜色，标完就撤掉
+  document.getSelection()?.removeAllRanges();
+  paintMarks();
+  if (S.pane.tab === 'marks') renderPane();
+}
+
+function removeMark(id) {
+  const next = S.marks.filter((m) => Number(m.id) !== Number(id));
+  if (next.length === S.marks.length) return;
+  S.marks = next;
+  saveMarks();
+  paintMarks();
+  if (S.pane.tab === 'marks') renderPane();
+}
+
+function anchorElOf(mark) {
+  const f = mark?.frags?.[0];
+  if (!f) return null;
+  return document.querySelector(`[data-hl="${f.m}:${f.b}"]`);
+}
+
+// 跳回去时闪一下：平滑滚动过去要几百毫秒，光靠位置不明显
+function flashAnchor(el) {
+  if (!el) return;
+  el.classList.remove('hit');
+  void el.offsetWidth; // 强制回流，重新开始动画
+  el.classList.add('hit');
+  clearTimeout(el.hitTimer);
+  el.hitTimer = setTimeout(() => el.classList.remove('hit'), 1800);
+}
+
+// 从「高亮」列表点一条：切回对话、把目标滚到眼前。
+// 高亮落在收起的思考/工具组里时先把组打开——不然滚到了也看不出标的是哪段。
+function jumpToMark(id) {
+  const mark = S.marks.find((m) => Number(m.id) === Number(id));
+  if (!mark) return;
+  S.follow = false; // 别让切回对话那一下又贴到最新
+  setPaneTab('chat');
+  requestAnimationFrame(() => {
+    const el = anchorElOf(mark);
+    if (!el) return;
+    // 一路往上把套着的组都展开：工具结果常常在「这一轮的动作」组里，
+    // 只开里面那层，外面还收着，滚过去也看不见。
+    let opened = false;
+    for (let box = el.closest('details'); box; box = box.parentElement?.closest('details') || null) {
+      if (box.dataset.k) S.openDetails.add(box.dataset.k);
+      if (!box.open) {
+        box.open = true;
+        opened = true;
+      }
+      fillToolBody(box); // lazy 的正文要这一刻才进 DOM
+    }
+    if (opened) paintMarks();
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    flashAnchor(el);
+  });
+}
+
+function markSourceOf(mark) {
+  const f = mark?.frags?.[0];
+  const m = f ? S.messages?.[f.m] : null;
+  if (!m) return '';
+  if (m.role === 'user') return '你';
+  if (m.role === 'compactionSummary') return '压缩摘要';
+  if (f.b === 'r') return '工具';
+  if (f.b.startsWith('h')) return '思考';
+  if (f.b.startsWith('c')) return '工具';
+  return '回复';
+}
+
+function renderMarksView() {
+  if (!S.view.session) return '<div class="empty">选一条会话，再在对话里选中文字标高亮。</div>';
+  return `<div class="pane-body">${marksHtml((S.marks || []).map((m) => ({ ...m, source: markSourceOf(m) })))}</div>`;
+}
+
+function wireMarks(el) {
+  for (const row of el.querySelectorAll('[data-mark-id]')) {
+    const id = Number(row.dataset.markId);
+    const open = () => jumpToMark(id);
+    row.onclick = open;
+    row.onkeydown = (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      open();
+    };
+  }
+  for (const b of el.querySelectorAll('[data-mark-del]')) {
+    b.onclick = (e) => {
+      e.stopPropagation(); // 别把“删”变成“跳过去”
+      removeMark(Number(b.dataset.markDel));
+    };
+  }
 }
 
 // ---------- 附件 ----------
@@ -2319,7 +2577,7 @@ function renderWorkspaceShell(loading) {
     </div>
     <div class="tabs">
       <div class="tabs-nav" id="tabs-nav" role="tablist">
-        ${tabBtn('chat', '对话')}${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}
+        ${tabBtn('chat', '对话')}${tabBtn('marks', '高亮')}${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}
       </div>
       <span class="spacer"></span>
       <span class="actions">
@@ -2357,6 +2615,7 @@ function renderWorkspaceShell(loading) {
         </div>
       </div>
     </section>
+    <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
     <section class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
   `;
@@ -2558,11 +2817,11 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-// ---------- 主区域的 tab：对话 / AGENTS.md / 文件 ----------
+// ---------- 主区域的 tab：对话 / 高亮 / AGENTS.md / 文件 ----------
 // AGENTS.md 是 yam 的产物：它到底给 agent 看了什么，得能直接看见。
 // 文件浏览限定在 workspace 和它的资源根里，只读。
 
-const PANE_TABS = ['chat', 'agents', 'files'];
+const PANE_TABS = ['chat', 'marks', 'agents', 'files'];
 const PANE_MEMO_KEY = 'yam-pane';
 
 // 每个 workspace 记一份“上次停在哪个 tab / 哪个目录”，切回来、刷新之后接着看。
@@ -2637,6 +2896,9 @@ function resetPane(id, session = S.view.session) {
     loaded: false,
     loading: false,
   };
+  // 高亮跟着会话走：换会话时从 localStorage 把这条会话标过的读回来。
+  S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
+  S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
   savePaneMemo(); // 这一格现在的状态就是"停在这里"，顺手把 LRU 也更新一下
 }
 
@@ -2673,7 +2935,7 @@ function defaultRoot() {
   return (roots.find((r) => r.id !== 'workspace') || roots[0])?.path || null;
 }
 
-// 三个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
+// 四个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
 // 而且滚动位置也留不住。代价是隐藏时 scrollTop 会归零，回来得按 S.follow 重新贴底/复位。
 
 // 面板自己的滚动位置（"tab\0目录\0文件" -> scrollTop）：shell 整块重绘时不要跳回顶部
@@ -2681,6 +2943,7 @@ const paneScroll = new Map();
 let paintedPaneKey = '';
 
 function paneKey() {
+  if (S.pane.tab === 'marks') return 'marks';
   if (S.pane.tab === 'agents') return 'agents';
   if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
   return 'chat';
@@ -2693,26 +2956,32 @@ function paneScroller(el) {
 function renderPane() {
   const chat = document.querySelector('.pane[data-pane="chat"]');
   if (!chat) return; // 还没进 workspace：没有 tab 可画
-  const agents = document.getElementById('pane-agents');
-  const files = document.getElementById('pane-files');
+  const panes = {
+    agents: document.getElementById('pane-agents'),
+    files: document.getElementById('pane-files'),
+    marks: document.getElementById('pane-marks'),
+  };
   for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) {
     const on = b.dataset.pane === S.pane.tab;
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
   }
   chat.hidden = S.pane.tab !== 'chat';
-  agents.hidden = S.pane.tab !== 'agents';
-  files.hidden = S.pane.tab !== 'files';
-  if (S.pane.tab === 'agents' || S.pane.tab === 'files') {
-    const el = S.pane.tab === 'agents' ? agents : files;
+  for (const [name, el] of Object.entries(panes)) if (el) el.hidden = S.pane.tab !== name;
+  if (S.pane.tab !== 'chat') {
+    const el = panes[S.pane.tab];
+    if (!el) return;
     // 重画之前先把这一屏的滚动位置存下来：比如别的标签页起了 agent 触发的整块重绘
     if (paintedPaneKey) {
       const prev = paneScroller(el);
       if (prev) paneScroll.set(paintedPaneKey, prev.scrollTop);
       if (paneScroll.size > 200) paneScroll.clear();
     }
-    el.innerHTML = S.pane.tab === 'agents' ? renderAgentsView() : renderFiles();
-    wirePane(el);
+    el.innerHTML =
+      S.pane.tab === 'agents' ? renderAgentsView() : S.pane.tab === 'files' ? renderFiles() : renderMarksView();
+    // 高亮列表没有文件那种异步加载，点了就能跳；其它两个面板的点击各自接在 wirePane 里。
+    if (S.pane.tab === 'marks') wireMarks(el);
+    else wirePane(el);
     paintedPaneKey = paneKey();
     const next = paneScroller(el);
     const top = paneScroll.get(paintedPaneKey);
@@ -2986,13 +3255,22 @@ function paintLiveBlock() {
     const pre = el.querySelector('pre');
     if (!pre) return false;
     pre.textContent = b.thinking ?? b.text ?? '';
+    paintLiveMarks();
     return true;
   }
   if (b.type === 'text') {
     el.innerHTML = md(b.text || '');
+    paintLiveMarks();
     return true;
   }
   return false;
+}
+
+// 只改了正在长的那一块，其它块的 Range 还活着。只有当高亮确实落在这条 live 消息上时
+// 才重算一遍：没有就直接跳过，别让每帧都白扫一遍。
+function paintLiveMarks() {
+  const at = S.messages.length; // live 将来会落在下标 messages.length 的位置上
+  if ((S.marks || []).some((m) => m.frags?.some((f) => f.m === at))) paintMarks();
 }
 
 function paintTimeline() {
@@ -3007,6 +3285,7 @@ function paintTimeline() {
   // 这时候就该切回对话，不能继续摆着清单。
   if (S.view.kind === 'ws' && !S.view.session && !S.messages.length && !S.live) {
     paintOverview(box);
+    paintMarks(); // 清单里没有错点，把上一条会话的高亮清掉
     return;
   }
   // 从清单切进某条会话：清单是直接写进 timeline 的，得先清掉，否则会挂在对话上面
@@ -3023,6 +3302,7 @@ function paintTimeline() {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
     S.rendered = { count: 0, last: '', lastChildren: null };
     paintInserted(box);
+    paintMarks();
     if (S.follow) pinToBottom(box);
     else restoreScroll(box);
     return;
@@ -3071,6 +3351,9 @@ function paintTimeline() {
     restoreOpen(node);
   }
   paintInserted(box);
+  // 节点刚重建过（流式那一轮整块换掉、切会话整块重铺），旧的 Range 都指向扔掉的节点了：
+  // 按锚点把颜色重新画回原处。
+  paintMarks();
   if (S.follow) pinToBottom(box);
   else restoreScroll(box);
 }

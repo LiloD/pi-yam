@@ -893,6 +893,102 @@ details.actions[open] .sum-row .mark::before {
   line-height: 2;
 }
 
+/* ---- 高亮 tab ---- */
+/* 一条会话里标过的段落。一行一条：文字、来源/时间、删除。
+   点一行回原文，删除按钮吃掉冒泡，不会顺手跳走。 */
+.marks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.marks-head {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0 2px 2px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.marks-head .spacer {
+  flex: 1;
+}
+.marks-n {
+  color: var(--text);
+  font-family: var(--mono);
+}
+.marks-tip {
+  font-size: 12px;
+}
+.marks-empty {
+  margin: auto;
+  padding: 40px 12px;
+  text-align: center;
+  color: var(--dim);
+  line-height: 1.9;
+}
+.marks-empty-title {
+  color: var(--text);
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+.marks-empty-tip {
+  font-size: 12.5px;
+}
+.mark-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  /* 长路径、连续字母不许把一行撑宽 */
+  overflow-wrap: anywhere;
+}
+.mark-row:hover {
+  border-color: var(--accent);
+}
+.mark-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mark-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mark-text {
+  font-size: 13px;
+  line-height: 1.5;
+  /* 最多三行：回溯时扫的是一行行开头，不是整段原文 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.mark-meta {
+  font-size: 11px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+.mark-del {
+  flex: none;
+  padding: 0 6px;
+  font-size: 15px;
+  line-height: 1.2;
+  color: var(--dim);
+  background: none;
+  border-color: transparent;
+}
+.mark-del:hover {
+  color: var(--err);
+  background: #3a1d22;
+  border-color: #8d3a42;
+}
+
 /* ---- 输入 ---- */
 
 .composer {
@@ -979,6 +1075,12 @@ body.row-dragging {
 ::highlight(yam-quote) {
   background-color: rgba(224, 175, 104, 0.22);
   color: #f2d29c;
+}
+/* 对话里标下的高亮：比输入框里的引用占位符亮一档，一眼能在成段正文里认出来。
+   只看颜色，没有边框/圆角（::highlight 本来也不支持），长段落不会变成一块块补丁。 */
+::highlight(yam-mark) {
+  background-color: rgba(240, 200, 96, 0.3);
+  color: #ffedb8;
 }
 
 /* 卡片序号：和文本里的 <图片N> / <文件N> 一一对应 */
@@ -1153,6 +1255,11 @@ body.row-dragging {
   content: '❝' / '';
   font-size: 11px;
   opacity: 0.85;
+}
+/* 高亮用一支竖笔尖，和“引用”的引号分开 */
+#q-mark::before {
+  content: '▍' / '';
+  font-size: 12px;
 }
 
 /* 图片预览：整页压暗，图居中，点哪儿都关。
@@ -1464,7 +1571,9 @@ body.row-dragging {
 }
 .tabs-nav button {
   flex: none;
-  padding: 7px 10px;
+  /* 四个 tab（对话/高亮/AGENTS.md/文件）要挤得下：横向 padding 收一点，
+     宁可紧凑也别让 tab 栏自己出现一条横向滚动条 */
+  padding: 7px 7px;
   background: none;
   border: none;
   border-radius: 0;
@@ -1498,7 +1607,7 @@ body.row-dragging {
 }
 
 /* ---- 主区域面板 ---- */
-/* 三个面板都常驻，只切 hidden：对话那块一重建就要重画整条时间线。 */
+/* 四个面板都常驻，只切 hidden：对话那块一重建就要重画整条时间线。 */
 .pane {
   flex: 1;
   min-height: 0;
