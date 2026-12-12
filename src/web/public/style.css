@@ -641,6 +641,26 @@ details.actions[open] .sum-row .mark::before {
   align-self: flex-start;
   margin: 2px 0;
 }
+/* 一轮因为上游出错没跑成：光一条"已完成"会让人以为回复丢了，所以摆出原因。
+   跟中止提示同一套骨相，只是换成告警色、允许换行（错误正文可能是一整段 HTML）。 */
+.notice.error {
+  color: var(--err);
+  border-color: var(--err);
+  max-width: min(100%, 760px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.notice.error pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.notice.error .notice-hint {
+  color: var(--dim);
+}
 /* 上下文被压缩过：时间流里的一刀。用虚线全宽横条，别跟消息气泡混在一起。
    摘要默认收起——它通常很长，多数时候用户只想确认“这件事发生过”。
    注意 .timeline 本身是 flex column + gap，所以这里不再加纵向 margin。 */

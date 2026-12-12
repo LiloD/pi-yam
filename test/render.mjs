@@ -207,6 +207,49 @@ test('render：被中止的那一轮在时间流里标“已被主动终止”',
   assert.ok(!done.map((t) => t.html).join('').includes('已被主动终止'));
 });
 
+test('render：模型调用失败的那一轮要把原因摆出来（否则看着像回复丢了）', () => {
+  // pi 失败时收成一条 content 为空、stopReason=error 的消息，原因在 errorMessage
+  const failed = assistantMsg([], { stopReason: 'error', errorMessage: '522 status code (no body)' });
+  const turn = buildTurns([userMsg('看下这个'), failed], null, false, md).find((t) => t.children);
+  assert.match(turn.html, /模型调用失败/);
+  assert.match(turn.html, /522 status code/);
+  const notice = turn.children.find((c) => c.includes('notice error'));
+  assert.ok(notice, '错误提示应该是一个块');
+  assert.equal(topLevelCount(notice), 1);
+
+  // 错误正文要转义：上游回的可能是一整段 HTML
+  const xss = assistantMsg([], { stopReason: 'error', errorMessage: '<img src=x onerror=alert(1)>' });
+  const escaped = buildTurns([userMsg('问'), xss], null, false, md)
+    .map((t) => t.html)
+    .join('');
+  assert.ok(!escaped.includes('<img src=x'), '错误正文必须转义');
+  assert.match(escaped, /&lt;img src=x/);
+
+  // 正常收尾、被主动中止都不该挂这条
+  const done = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '答' }])], null, false, md);
+  assert.ok(!done.map((t) => t.html).join('').includes('模型调用失败'));
+});
+
+test('render：中途失败、pi 自动重试成功的那种轮次不算“没跑完”', () => {
+  // pi 的自动重试会把失败的尝试留在原始历史里（_prepareRetry），成功的那条跟在后面。
+  // 这一轮是跑完了的，再挂“模型调用失败”就是把话说反了。
+  const failed = assistantMsg([], { stopReason: 'error', errorMessage: '503 Service Unavailable' });
+  const ok = assistantMsg([{ type: 'text', text: '重试之后的回答' }], { stopReason: 'stop', timestamp: 3 });
+  const turn = buildTurns([userMsg('问'), failed, ok], null, false, md).find((t) => t.children);
+  assert.ok(turn.html.includes('重试之后的回答'));
+  assert.ok(!turn.html.includes('模型调用失败'), '最后一条不是错误，就不该挂错误提示');
+});
+
+test('render：错误正文太长只摆前一段', () => {
+  // 上游可能回一整张 HTML 错误页：整段塞进时间流会把页面撑开、缓存也跟着胀
+  const huge = assistantMsg([], { stopReason: 'error', errorMessage: `开头\n${'x'.repeat(5000)}` });
+  const turn = buildTurns([userMsg('问'), huge], null, false, md).find((t) => t.children);
+  const notice = turn.children.find((c) => c.includes('notice error'));
+  assert.ok(notice.length < 4000, `提示不该把整段错误搬进来，实际 ${notice.length} 字`);
+  assert.match(notice, /只显示前 2000 字/);
+  assert.match(notice, /<pre>开头/);
+});
+
 test('render：插进去还没发出去的消息，气泡加一行说明', () => {
   const html = queuedHtml(['插一句', '  ', ''], md);
   assert.equal((html.match(/class="msg user queued"/g) || []).length, 1, '空字符串不该摆一个空气泡');

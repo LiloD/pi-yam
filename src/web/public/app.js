@@ -145,6 +145,12 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
+  // 这一句 prompt 正发到一半（从按下发送到拿到响应）。挡住重入：
+  // 换连接时 ensureLiveOpen() 最多等 3s，这段时间再发一条会让乐观回显的认领错位。
+  sending: false,
+  // 自己发出去、还没等到 pi 的 message_end 的那条气泡（乐观回显）。
+  // 真消息到了按对象认领替换，不按文本猜——猜错了就会摆出两个一模一样的气泡。
+  echoed: null,
   // 正在压缩（手动或阈值自动都算）：按钮跟着置灰，别让人以为点不动
   compacting: false,
   lightboxFrom: null, // 打开图片预览前焦点在哪儿，关掉之后放回去
@@ -440,7 +446,19 @@ function init() {
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
+  setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
+}
+
+// 事件连接僵死时页面自己不会知道：TCP 还挂着、readyState 还是 OPEN，事件却不再来。
+// 表现是「agent 明明在跑，时间流一动不动，只有标题里的用时在涨」——看着就像渲染坏了。
+// 定期摸一下：安静太久了就换条连接，必要时按服务端的现状重铺。
+function checkLive() {
+  if (Date.now() - lastEventAt < STALE_MS) return;
+  const gap = ensureLive();
+  // 断开那段时间里可能正好有一轮跑完了。手里还挂着“在跑 / 在写”（或者断得够久），
+  // 就按服务端现状重铺一次；纯看历史时 refreshTranscriptIfIdle 一直在替我们对齐。
+  if (S.streaming || S.live || S.pendingConnect || gap >= RESYNC_MS) resyncFromServer();
 }
 
 // 跑着的那一轮，每秒只改标题里的用时，不动 DOM 结构。
@@ -479,11 +497,16 @@ function build() {
 // 这条长连接会变成"僵尸"：TCP 还挂着、readyState 还是 OPEN，事件却不再派发。
 // 机器休眠过、或者窗口长时间在后台之后最容易这样（Zen/Firefox 上尤其），而它自己不会重连 ——
 // 页面就一直听不见：agent 明明在跑，时间流一动不动，切一下会话（走普通请求）才看得见。
-// 服务端每 20 秒发的心跳是 SSE 注释行，客户端看不到，所以只能自己按"多久没收到东西"判断。
+// 服务端每 20 秒发一条 heartbeat 真事件（不是 SSE 注释行：注释行浏览器直接吞掉，
+// 页面看不见，就只能拿"业务事件有多久没来"去猜，agent 空闲时全是误判）。
+// 所以 STALE_MS 的含义就是"连着丢了三次心跳"——真断了，不是它闲着。
 let lastEventAt = Date.now();
 const STALE_MS = 60_000;
 // 断得够久才值得重铺：只是切走一分钟回来，换个连接就够，别每次都把历史重拉一遍。
 const RESYNC_MS = 5 * 60_000;
+
+// 断过没有：EventSource 重连成功时靠它决定要不要按服务端现状重铺
+let hadError = false;
 
 function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
@@ -495,19 +518,27 @@ function connect() {
     } catch {
       return;
     }
+    // 心跳只用来回答"这条连接还活着吗"，不是业务事件，别往时间流里送
+    if (data?.type === 'heartbeat') return;
     onEvent(data);
   };
   es.onerror = () => {
     // EventSource 自己会重连；这里只提示一下
     S.streaming = false;
+    // 断开期间的事件不会补发（EventSource 重连也不补）。记一笔，连上了按服务端现状对齐。
+    hadError = true;
   };
   es.onopen = () => {
     lastEventAt = Date.now();
+    // 只在“断过又连上”时重铺：首次打开页面不用，刚发完言的那次重连也已经对齐过了。
+    if (!hadError) return;
+    hadError = false;
+    resyncFromServer();
   };
   S.es = es;
 }
 
-// 觉得连接可能死了就换一条。返回"多久没收到东西"（0 = 没换）。
+// 觉得连接可能死了就换一条。返回“多久没收到东西”（0 = 没换）。
 function ensureLive() {
   const gap = Date.now() - lastEventAt;
   if (gap < STALE_MS) return 0;
@@ -515,7 +546,25 @@ function ensureLive() {
     S.es?.close();
   } catch {}
   connect();
+  // 刚换过就当“此刻是新鲜的”：新连接真正开好之前，同一轮里连着调两次
+  // （send → ensureLiveOpen）不能把刚建的那条又关掉。onopen 会再刷一次。
+  lastEventAt = Date.now();
   return gap;
+}
+
+// 换连接是异步的：close 之后，新的 EventSource 要等 TCP 连上、响应头回来才算真的在听。
+// 这段窗口里服务端广播的事件一律丢。发消息时正好撞上它，这一句的 message_start /
+// message_end（时间流里“我发的消息”的唯一来源）就没了——界面表现为刚发的消息不回显，
+// 紧接着的流式增量又被并到上一轮里，写着“正在运行中，用时 X”，X 还从上一句话算起。
+// 所以发之前不光要换连接，还得等它开好；等不到也别死等，直接发。
+async function ensureLiveOpen({ timeout = 3000 } = {}) {
+  ensureLive();
+  const started = Date.now();
+  while (S.es?.readyState !== EventSource.OPEN) {
+    if (Date.now() - started >= timeout) return false;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
 }
 
 // 换连接之前丢的事件不会补发，所以按服务端的现状重铺一遍：
@@ -1036,13 +1085,32 @@ async function selectWorkspace(id, session) {
 }
 
 // 已经连着的会话：从服务端拿"历史 + 正在写的那条"，而不是只读文件。
+// 快照是“请求那一刻”的：往返期间还在往 S.live 里叠 delta，直接拿快照覆盖会让
+// 已经显示出来的字往回跳。同一条消息就留内容更全的那份（message_end 会带权威全文），
+// 不是同一条则以服务端为准。
+function liveWeight(m) {
+  const c = Array.isArray(m?.content) ? m.content : [];
+  return c.reduce((n, b) => n + String(b?.text ?? b?.thinking ?? '').length, 0);
+}
+
+function pickLive(mine, theirs) {
+  // 服务端说“现在没有正在写的那条”：以它为准。手里那份只是还没被 message_end
+  // 清掉的残留，留着会让时间流永远停在“正在写”。
+  if (!theirs) return null;
+  if (!mine) return theirs;
+  if (mine.timestamp !== theirs.timestamp) return theirs;
+  return liveWeight(mine) >= liveWeight(theirs) ? mine : theirs;
+}
+
 async function attachSnapshot(file) {
   const snap = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
     method: 'POST',
     body: JSON.stringify({ session: file }),
   });
   S.messages = snap.messages || [];
-  S.live = snap.live || null;
+  // 整块换成了服务端的版本：乐观气泡的“认领”跟着作废，不然真正的那条到了会多摆一个
+  S.echoed = null;
+  S.live = pickLive(S.live, snap.live || null);
   S.agentKey = snap.key;
   S.streaming = Boolean(snap.streaming);
   S.cost = sumCost(S.messages);
@@ -1112,6 +1180,8 @@ async function loadTranscript(file) {
   }
   const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/transcript?session=${encodeURIComponent(file)}`);
   S.messages = r.messages || [];
+  // 文件里这份是权威的；刚才乐观摆上的那条（如果已经被写进去了）不再单独认领
+  S.echoed = null;
   S.cost = sumCost(S.messages);
 }
 
@@ -1130,6 +1200,7 @@ async function connectAgent() {
       rememberView(); // 刚起的新会话也算“我停在这儿”，刷新后回来的是它
     }
     S.messages = a.messages || S.messages;
+    S.echoed = null;
     S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
@@ -3196,6 +3267,14 @@ function onEvent(ev) {
     case 'message_end': {
       const msg = ev.message;
       if (!msg || msg.role === 'system') break;
+      // 这条就是刚才乐观摆上去的那句：原地换成正主，别叠出两个
+      if (msg.role === 'user' && S.echoed && S.messages[S.messages.length - 1] === S.echoed) {
+        S.messages[S.messages.length - 1] = msg;
+        S.echoed = null;
+        schedulePaint();
+        break;
+      }
+      S.echoed = null;
       if (S.live && msg.role === 'assistant') {
         S.messages.push(msg);
         S.live = null;
@@ -3250,6 +3329,9 @@ function onEvent(ev) {
         S.compacting = false;
         S.stats = null;
         clearQueued();
+        // 进程没了，那条“等回执”的乐观气泡不会再等到 message_end：认领作废，
+        // 气泡留着（说了什么是用户自己知道的），退出原因走 banner。
+        S.echoed = null;
       }
       if (ev.type === 'agent_exit') {
         const msg = [ev.error, ev.code ? `退出码 ${ev.code}` : '', (ev.stderr || '').trim()].filter(Boolean).join('\n');
@@ -3297,7 +3379,31 @@ function applyDelta(e) {
 
 // ---------- 动作 ----------
 
+// 我发出去的这句话先摆上（乐观回显）：服务端的 message_end 正常几毫秒就到，
+// 但连接刚换过时它可能整条丢掉——那时界面上就是“我明明发了，什么都没出现”，
+// 紧跟着流进来的回复又并到上一轮里，写着“正在运行中，用时 X”，X 还从上一句话算起。
+// 真消息到了按对象认领替换（见 message_end），所以不会摆出两个。
+function echoPrompt(message) {
+  const msg = { role: 'user', content: [{ type: 'text', text: message }], timestamp: Date.now() };
+  S.messages.push(msg);
+  S.echoed = msg;
+  schedulePaint();
+  return msg;
+}
+
+// 没发出去：乐观气泡也撤掉，不然它会一直挂在那儿当成真的发过
+function dropEcho(msg) {
+  if (S.echoed === msg) S.echoed = null;
+  const i = S.messages.indexOf(msg);
+  if (i < 0) return; // 已经不在里面了（比如被快照整块换掉）：什么也不用动
+  S.messages.splice(i, 1);
+  schedulePaint();
+}
+
 async function send() {
+  // 上一句还在发：刚换连接时最多要等 3s，别叠第二条（否则时间流上会多出一条
+  // 永远等不到回执的重复气泡）。编辑器里的字不会丢，等这次结束再发就好。
+  if (S.sending) return;
   // 发之前先把链路确认一遍：连接要是僵尸，这一轮的消息就全收不到了。
   // 只换连接、不重拉历史——页面上的东西本来就在，白白拉一遍全量太贵。
   ensureLive();
@@ -3332,8 +3438,17 @@ async function send() {
   renderAtts();
   S.editorRange = null;
   updatePlaceholder();
+  // 空闲时发：这句就是下一轮的开头，先摆上去。
+  // 跑着时发是“插入”：pi 要到这轮边界才认，现在摆上去会跑到正在跑的这轮下面（
+  // 队列条已经说明了它在等），所以不摆。代价：S.streaming 万一是过期的 true（丢过
+  // agent_settled），这一句就先不摆——但它不会丢，等它自己的 message_end 长出来。
+  const echoed = S.streaming ? null : echoPrompt(message);
   S.pendingConnect = true;
+  S.sending = true;
   try {
+    // 换过连接的话（刚才是僵尸）得等它真的开好再发：这一步之前都是同步的，
+    // 把等待放在这里，才不会把上面 askPermission 的用户手势等丢掉。
+    await ensureLiveOpen();
     // 服务端在 prompt 里顺手连上（没连的话），并把 key 带回来。
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, {
       method: 'POST',
@@ -3363,6 +3478,7 @@ async function send() {
     refreshSidebarOnly();
   } catch (err) {
     showError(err);
+    if (echoed) dropEcho(echoed);
     // 没发出去就别把用户打的东西弄丢（引用块和附件也一起还原）
     if (!readEditor().length) {
       S.draft = draft;
@@ -3375,6 +3491,7 @@ async function send() {
     paintHead();
   } finally {
     S.pendingConnect = false;
+    S.sending = false;
   }
 }
 
@@ -3413,6 +3530,7 @@ async function restartAgent() {
     });
     S.agentKey = a.key;
     S.messages = a.messages || [];
+    S.echoed = null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     // AGENTS.md 变了：正在看的那个 tab 跟着重读；顺带刷新 agents 列表
