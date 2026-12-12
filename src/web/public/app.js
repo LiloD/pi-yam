@@ -151,7 +151,9 @@ const S = {
   // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
   // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
   queue: { steering: [], followUp: [] },
-  drawer: { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined },
+  // 主区域停在哪个 tab（对话 / AGENTS.md / 文件），以及文件浏览的当前位置。
+  // 每个 workspace 记一份在 localStorage 里，切回来、刷新之后接着看。
+  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined, loaded: false, loading: false },
 };
 
 // ---------- 基础 ----------
@@ -1006,7 +1008,8 @@ async function selectWorkspace(id, session) {
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
-  S.drawer = { open: false, tab: 'agents', root: null, path: null, crumbs: [], entries: [], file: null, error: null, truncated: false, agentsMd: undefined };
+  // 按这一格（workspace 或这条会话）自己的存档复原：离开时停在文件，回来还是文件
+  resetPane(id, session || null);
   renderSidebar();
   renderWorkspaceShell(true);
 
@@ -1029,6 +1032,7 @@ async function selectWorkspace(id, session) {
   if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
+  ensurePaneLoaded();
 }
 
 // 已经连着的会话：从服务端拿"历史 + 正在写的那条"，而不是只读文件。
@@ -1082,8 +1086,11 @@ async function selectSession(file) {
   }
   S.cost = sumCost(S.messages);
   markSessionSeen(file);
+  // 这条会话也各记各的 tab：新会话没档就落在对话，回来过的会话还是它上次那个 tab
+  resetPane(S.view.id, file);
   renderSidebar();
   renderWorkspaceShell(false);
+  ensurePaneLoaded();
 }
 
 // 只读一份会话文件。读不到就空着并说明原因：宁可空，也别留一条不知道哪来的旧对话。
@@ -1172,6 +1179,9 @@ function newSession() {
   clearQueued();
   S.banner = null;
   S.cost = 0;
+  // 回到清单就是要看清单：这一格也记成对话
+  S.pane.tab = 'chat';
+  savePaneMemo();
   renderSidebar();
   renderWorkspaceShell(false);
   document.getElementById('input')?.focus();
@@ -1283,8 +1293,9 @@ async function deleteSession(wsId, file) {
   }
 
   const wasCurrent = S.view.kind === 'ws' && S.view.id === wsId && S.view.session === file;
-  // 会话文件没了，它那格草稿和附件目录（服务端一并删）也就没人引用了
+  // 会话文件没了，它那格草稿、附件目录（服务端一并删）和 tab 存档也就没人引用了
   removeDraft(draftKeyOf(wsId, file));
+  forgetPaneMemo(wsId, file);
   if (wasCurrent) {
     S.draft = [];
     S.quotes = [];
@@ -1320,6 +1331,7 @@ async function deleteWorkspace() {
   }
   S.view = { kind: 'empty' };
   clearLastView(); // 记着的就是它，删了就别再往回跳
+  forgetPaneMemo(id); // tab 存档也一样，留着只会白占位
   // 这个 workspace 的草稿一齐清掉：附件目录服务端会跟着删，留着就是一堆坏图
   removeDraftsOf(id);
   S.draft = [];
@@ -2038,7 +2050,9 @@ const timelineKeys = new WeakMap(); // timeline 元素 -> 它当时属于哪个�
 const viewKey = () => `${S.view.id}\u0000${S.view.session || ''}`;
 
 function pinToBottom(box) {
-  if (!box) return;
+  // 面板被切走（display:none）的时候 scrollHeight 是 0：这时候贴底会记一笔错账，
+  // 回到对话时再按 S.follow 补一次。
+  if (!box || !box.offsetParent) return;
   const before = box.scrollTop;
   box.scrollTop = box.scrollHeight; // 想设多大都行，浏览器会夹到最大值
   // 位置真变了才会有 scroll 事件；没变就别留一个过期的账
@@ -2174,49 +2188,57 @@ function renderWorkspaceShell(loading) {
       }</h1>
       ${
         S.view.session
-          ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip"><span class="dot ${
+          ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip" role="img" aria-label="${S.agentKey ? '已连接' : '未连接'}" title="${S.agentKey ? '已连接' : '未连接'}"><span class="dot ${
               S.agentKey ? 'on' : ''
-            }" style="animation-delay:${breatheDelay()}"></span><span class="chip-text">${S.agentKey ? '已连接' : '未连接'}</span></span>`
+            }" style="animation-delay:${breatheDelay()}"></span></span>`
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
       <span class="spacer"></span>
+      <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
+    </div>
+    <div class="tabs">
+      <div class="tabs-nav" id="tabs-nav" role="tablist">
+        ${tabBtn('chat', '对话')}${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}
+      </div>
+      <span class="spacer"></span>
       <span class="actions">
         ${
           // "连接 / reload" 都是针对某一条会话的；停在清单上时没有对象可连，
-          // 发第一条消息服务端自己会连，用不着这两个按钮。
+          // 发第一条消息服务端自己会连，用不着这几个按钮。
           S.view.session
             ? `<button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>`
             : ''
         }
-        <button id="btn-drawer" title="看这个 workspace 里的 AGENTS.md 和文件">AGENTS.md / 文件</button>
         ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
         ${
-          // 压缩必须有一个真的 agent 在跑，没连上就不给入口
-          S.agentKey
-            ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）">${S.compacting ? '压缩中…' : '压缩'}</button>`
+          // 压缩得有 agent 才能干（服务端会拒），但按钮一直在：连上 / 断开时位置不跳
+          S.view.session
+            ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）"${S.agentKey ? '' : ' disabled'}>${S.compacting ? '压缩中…' : '压缩'}</button>`
             : ''
         }
-        <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
       </span>
     </div>
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
-    <div class="timeline" id="timeline"></div>
+    <section class="pane" data-pane="chat" id="pane-chat" role="tabpanel" aria-labelledby="tab-chat" ${S.pane.tab === 'chat' ? '' : 'hidden'}>
+      <div class="timeline" id="timeline"></div>
     <div class="composer">
-      <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
-      <div class="atts" id="atts" hidden></div>
-      <div class="field">
-        <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
+        <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
+        <div class="atts" id="atts" hidden></div>
+        <div class="field">
+          <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
+        </div>
+        <div class="row">
+          <span id="status"></span>
+          <span class="spacer"></span>
+          <span class="cost" id="cost"></span>
+          <button id="btn-abort" class="danger" disabled>中止</button>
+          <button id="btn-send" class="primary">发送</button>
+        </div>
       </div>
-      <div class="row">
-        <span id="status"></span>
-        <span class="spacer"></span>
-        <span class="cost" id="cost"></span>
-        <button id="btn-abort" class="danger" disabled>中止</button>
-        <button id="btn-send" class="primary">发送</button>
-      </div>
-    </div>
-    <aside class="drawer" id="drawer" hidden></aside>
+    </section>
+    <section class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden></section>
+    <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
   `;
 
   document.getElementById('btn-send').onclick = send;
@@ -2231,7 +2253,20 @@ function renderWorkspaceShell(loading) {
   if (btnCompact) btnCompact.onclick = compactContext;
   paintCompactBtn();
   document.getElementById('btn-del-ws').onclick = deleteWorkspace;
-  document.getElementById('btn-drawer').onclick = () => toggleDrawer('agents');
+  for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) b.onclick = () => setPaneTab(b.dataset.pane);
+  // tab 的键盘操作：左右方向键、Home / End。焦点走、选中也跟着走（自动激活）
+  const nav = document.getElementById('tabs-nav');
+  if (nav)
+    nav.onkeydown = (e) => {
+      const keys = { ArrowLeft: -1, ArrowRight: 1, Home: -PANE_TABS.length, End: PANE_TABS.length };
+      if (!(e.key in keys)) return;
+      e.preventDefault();
+      const i = Math.max(0, PANE_TABS.indexOf(S.pane.tab));
+      const next = PANE_TABS[Math.min(PANE_TABS.length - 1, Math.max(0, i + keys[e.key]))];
+      if (next === S.pane.tab) return;
+      setPaneTab(next);
+      document.getElementById(`tab-${next}`)?.focus();
+    };
 
   const ta = document.getElementById('input');
   // 输入法拼字期间不要动高亮：拼字过程中重算 Range 会打断候选词
@@ -2315,7 +2350,7 @@ function renderWorkspaceShell(loading) {
   paintTimeline();
   paintStatus();
   paintHead();
-  renderDrawer();
+  renderPane();
 }
 
 function banner() {
@@ -2345,11 +2380,11 @@ function paintHead() {
   if (chip) {
     const on = Boolean(S.agentKey);
     chip.classList.toggle('on', on);
-    // 只改 class / 文字，别重建节点：重建会把呼吸动画打回第一帧
+    // 只改 class / 属性，别重建节点：重建会把呼吸动画打回第一帧
+    chip.title = on ? '已连接' : '未连接';
+    chip.setAttribute('aria-label', on ? '已连接' : '未连接');
     const dot = chip.querySelector('.dot');
     if (dot) dot.classList.toggle('on', on);
-    const text = chip.querySelector('.chip-text');
-    if (text) text.textContent = on ? '已连接' : '未连接';
   }
   const b = document.getElementById('banner');
   if (b) {
@@ -2364,11 +2399,13 @@ function paintCompactBtn() {
   if (!b) return;
   // pi 的手动压缩会先 abort 当前这一轮（agent-session：compact() 开头就是 await abort()），
   // 所以跑着的时候不给点，免得点一下就把正在生成的回答悄悄搞掉了。
-  b.disabled = Boolean(S.compacting || S.streaming);
+  b.disabled = Boolean(S.compacting || S.streaming || !S.agentKey);
   b.textContent = S.compacting ? '压缩中…' : '压缩';
-  b.title = S.streaming
-    ? '正在跑这一轮，压缩会中止它，等跑完再点'
-    : '把老消息摘要掉腾出上下文（有损，写进会话文件）';
+  b.title = !S.agentKey
+    ? '先连接 agent 才能压缩'
+    : S.streaming
+      ? '正在跑这一轮，压缩会中止它，等跑完再点'
+      : '把老消息摘要掉腾出上下文（有损，写进会话文件）';
 }
 
 // 输入框的提示语：不在某条会话里时是在开新会话，连没连 agent 说法也不一样
@@ -2401,65 +2438,273 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-// ---------- 右侧抽屉：AGENTS.md / 文件 ----------
+// ---------- 主区域的 tab：对话 / AGENTS.md / 文件 ----------
 // AGENTS.md 是 yam 的产物：它到底给 agent 看了什么，得能直接看见。
+// 文件浏览限定在 workspace 和它的资源根里，只读。
 
-function toggleDrawer(tab) {
-  S.drawer.open = !(S.drawer.open && S.drawer.tab === tab);
-  S.drawer.tab = tab;
-  if (S.drawer.open && tab === 'files' && !S.drawer.path) {
-    // 默认落到第一个资源根：workspace 目录里通常只有 AGENTS.md 和 .yam.json，
-    // 真正想翻的是仓库。
-    const root = S.detail?.roots?.find((r) => r.id !== 'workspace')?.path || S.detail?.roots?.[0]?.path;
-    if (root) return loadTree(root);
+const PANE_TABS = ['chat', 'agents', 'files'];
+const PANE_MEMO_KEY = 'yam-pane';
+
+// 每个 workspace 记一份“上次停在哪个 tab / 哪个目录”，切回来、刷新之后接着看。
+// 只记目录不记当前打开的文件：那个文件可能已经被 agent 改了或删了，重新点一下更诚实。
+function readPaneMemo() {
+  try {
+    const v = JSON.parse(localStorage.getItem(PANE_MEMO_KEY) || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
   }
-  // AGENTS.md 也是一样：真打开这个页签才去读，没看过就不读（切会话时也不需要）。
-  if (S.drawer.open && tab === 'agents' && S.drawer.agentsMd === undefined) return loadAgentsMd();
-  renderDrawer();
+}
+
+// 存档按 (workspace, 会话) 分开记：每一条会话各自记得自己停在哪个 tab、哪个目录。
+// 没有选中会话时用 workspace 那一格（会话清单 + 文件）。
+const paneKeyOf = (id, session) => (session ? `${id}\u0000${session}` : id);
+
+function savePaneMemo() {
+  if (S.view.kind !== 'ws') return;
+  const all = readPaneMemo();
+  const v = { tab: S.pane.tab, path: S.pane.path || null, t: Date.now() };
+  all[paneKeyOf(S.view.id, S.view.session)] = v;
+  // 同时也记到 workspace 一级：从会话切回清单（或删掉当前会话）时，看到的还是刚才那个 tab
+  all[S.view.id] = v;
+  // 会话越积越多，这份记录只留最近用过的 100 格
+  const keys = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
+  for (const k of keys.slice(100)) delete all[k];
+  try {
+    localStorage.setItem(PANE_MEMO_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+// workspace（或它下面某一条会话）没了，对应的存档也该清掉
+function forgetPaneMemo(id, session = null) {
+  const all = readPaneMemo();
+  const keys = session ? [paneKeyOf(id, session)] : Object.keys(all).filter((k) => k === id || k.startsWith(`${id}\u0000`));
+  let dirty = false;
+  for (const k of keys) {
+    if (!(k in all)) continue;
+    delete all[k];
+    dirty = true;
+  }
+  if (!dirty) return;
+  try {
+    localStorage.setItem(PANE_MEMO_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+// 每换一次 workspace 就 +1。异步回包靠它认出“我已经不是当初那个 workspace 了”，
+// 不然切过去的一瞬间，上一个 workspace 的目录/AGENTS.md 会落在新 workspace 的面板上。
+let paneGen = 0;
+// 目录/文件请求的代次：连点两个目录时只认最后发出的那个，旧回包晚到也不会覆盖新的。
+let treeSeq = 0;
+
+// 换 workspace / 换会话时把 pane 重置回"这一格"上次停的地方，数据缓存一律不跨过去。
+function resetPane(id, session = S.view.session) {
+  paneGen++;
+  const memo = readPaneMemo()[paneKeyOf(id, session)];
+  const tab = PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
+  S.pane = {
+    tab,
+    // 目录位置不管当前停在哪个 tab 都留着：先看 AGENTS.md 再回文件 tab，不用重新找
+    path: typeof memo?.path === 'string' && memo.path ? memo.path : null,
+    crumbs: [],
+    entries: [],
+    file: null,
+    error: null,
+    truncated: false,
+    agentsMd: undefined,
+    // 目录列表到底拉过没有：记着 path 不等于拉过——刷新回来 path 在、内容还没到
+    loaded: false,
+    loading: false,
+  };
+  savePaneMemo(); // 这一格现在的状态就是"停在这里"，顺手把 LRU 也更新一下
+}
+
+function tabBtn(id, label) {
+  const on = S.pane.tab === id;
+  return `<button data-pane="${id}" id="tab-${id}" class="${on ? 'on' : ''}" role="tab"
+    aria-controls="pane-${id}" aria-selected="${on}">${label}</button>`;
+}
+
+function setPaneTab(tab) {
+  if (!PANE_TABS.includes(tab) || S.pane.tab === tab) return;
+  // 对话面板要藏起来了：先把滚动位置记下来，回来时好接着看
+  if (S.pane.tab === 'chat') rememberScroll(document.getElementById('timeline'));
+  S.pane.tab = tab;
+  savePaneMemo();
+  renderPane();
+  ensurePaneLoaded();
+}
+
+// 真打开这个 tab 才去读：没看过就不读，切会话时也不需要。
+function ensurePaneLoaded() {
+  if (S.pane.tab === 'agents' && S.pane.agentsMd === undefined) return loadAgentsMd();
+  // 放宽到“还没拉过列表”，不只是“没路径”：刷新/切回来时 path 记着，内容得重新读。
+  if (S.pane.tab === 'files' && !S.pane.loaded && !S.pane.loading) {
+    const p = S.pane.path || defaultRoot();
+    if (p) loadTree(p);
+  }
+}
+
+// 默认落到第一个资源根：workspace 目录里通常只有 AGENTS.md 和 .yam.json，
+// 真正想翻的是仓库。
+function defaultRoot() {
+  const roots = S.detail?.roots || [];
+  return (roots.find((r) => r.id !== 'workspace') || roots[0])?.path || null;
+}
+
+// 三个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
+// 而且滚动位置也留不住。代价是隐藏时 scrollTop 会归零，回来得按 S.follow 重新贴底/复位。
+
+// 面板自己的滚动位置（"tab\0目录\0文件" -> scrollTop）：shell 整块重绘时不要跳回顶部
+const paneScroll = new Map();
+let paintedPaneKey = '';
+
+function paneKey() {
+  if (S.pane.tab === 'agents') return 'agents';
+  if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
+  return 'chat';
+}
+
+function paneScroller(el) {
+  return el.querySelector('.pane-body') || el.querySelector('.preview');
+}
+
+function renderPane() {
+  const chat = document.querySelector('.pane[data-pane="chat"]');
+  if (!chat) return; // 还没进 workspace：没有 tab 可画
+  const agents = document.getElementById('pane-agents');
+  const files = document.getElementById('pane-files');
+  for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) {
+    const on = b.dataset.pane === S.pane.tab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  chat.hidden = S.pane.tab !== 'chat';
+  agents.hidden = S.pane.tab !== 'agents';
+  files.hidden = S.pane.tab !== 'files';
+  if (S.pane.tab === 'agents' || S.pane.tab === 'files') {
+    const el = S.pane.tab === 'agents' ? agents : files;
+    // 重画之前先把这一屏的滚动位置存下来：比如别的标签页起了 agent 触发的整块重绘
+    if (paintedPaneKey) {
+      const prev = paneScroller(el);
+      if (prev) paneScroll.set(paintedPaneKey, prev.scrollTop);
+      if (paneScroll.size > 200) paneScroll.clear();
+    }
+    el.innerHTML = S.pane.tab === 'agents' ? renderAgentsView() : renderFiles();
+    wirePane(el);
+    paintedPaneKey = paneKey();
+    const next = paneScroller(el);
+    const top = paneScroll.get(paintedPaneKey);
+    if (next && top) next.scrollTop = top;
+  }
+  if (S.pane.tab === 'chat') restoreTimelineView();
+}
+
+// 从别的 tab 回到对话：贴底的补一次贴底，滚上去看历史的回原位。
+function restoreTimelineView() {
+  const box = document.getElementById('timeline');
+  if (!box) return;
+  if (S.follow) pinToBottom(box);
+  else restoreScroll(box);
+}
+
+function wirePane(el) {
+  for (const r of el.querySelectorAll('[data-root]')) r.onclick = () => loadTree(r.dataset.root);
+  for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(c.dataset.crumb);
+  for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(d.dataset.dir);
+  for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(f.dataset.file);
+  // 每个 tab 的刷新只管自己：重读这份文件 / 这个目录，不碰会话连接（那是 Reload 的事）
+  el.querySelector('#agents-refresh')?.addEventListener('click', () => loadAgentsMd());
+  // 还没拉到目录时（path 为空）从默认根开始，别真去请求一个 null
+  el.querySelector('#files-refresh')?.addEventListener('click', () => loadTree(S.pane.path || defaultRoot()));
+  el.querySelector('#file-back')?.addEventListener('click', () => {
+    S.pane.file = null;
+    renderPane();
+  });
+  el.querySelector('#file-open')?.addEventListener('click', () => openInOs(S.pane.file.path));
+  highlightAll(el);
 }
 
 async function loadAgentsMd() {
+  const gen = paneGen;
   const dir = String(S.detail?.dir || '').replace(/[\\/]+$/, '');
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(`${dir}/AGENTS.md`)}`);
-    S.drawer.agentsMd = r.binary ? '' : r.text;
+    if (gen !== paneGen) return; // 已经换了 workspace：这份是别人家的
+    S.pane.agentsMd = r.binary ? '' : r.text;
   } catch {
+    if (gen !== paneGen) return;
     // 没有这个文件（或读不了）：当成空的，页面上的说法和以前一样。
-    S.drawer.agentsMd = '';
+    S.pane.agentsMd = '';
   }
-  renderDrawer();
+  renderPane();
 }
 
-function activeRoot(p = S.drawer.path) {
+// 比路径之前统一一下：Windows 上同一个目录可能写成 C:/a/b 或 C:\\a\\b
+// （profile 里的 root 是手写的，服务端回的是 realpath），大小写也不可靠。
+function normPath(p) {
+  return String(p || '')
+    .toLowerCase()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+}
+
+// 哪个资源根里包含这个路径。匹配不到就返回 null（宁可不高亮，也别指到错的根上）。
+function activeRoot(p = S.pane.path) {
+  if (!p) return null;
   const roots = S.detail?.roots || [];
-  const low = (s) => String(s || '').toLowerCase();
-  return roots.find((r) => low(p) === low(r.path) || low(p).startsWith(low(r.path))) || roots[0] || null;
+  const target = normPath(p);
+  return (
+    roots.find((r) => {
+      const root = normPath(r.path);
+      return target === root || target.startsWith(root + '/');
+    }) || null
+  );
 }
 
-async function loadTree(p) {
+async function loadTree(p, { retry = true } = {}) {
+  const gen = paneGen;
+  const seq = ++treeSeq;
+  S.pane.loading = true;
+  renderPane(); // 先把“读取中…”摆出来，别让人先看到上一轮的“空目录”
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/tree?path=${encodeURIComponent(p)}`);
-    S.drawer.path = r.path;
-    S.drawer.crumbs = r.crumbs || [];
-    S.drawer.entries = r.entries || [];
-    S.drawer.truncated = r.truncated;
-    S.drawer.file = null;
-    S.drawer.error = null;
+    if (gen !== paneGen || seq !== treeSeq) return; // 换了 workspace，或者又点了别的目录
+    S.pane.path = r.path;
+    S.pane.crumbs = r.crumbs || [];
+    S.pane.entries = r.entries || [];
+    S.pane.truncated = r.truncated;
+    S.pane.file = null;
+    S.pane.error = null;
+    S.pane.loaded = true;
+    // 目录变了就把这次的位置记下来：切 tab、刷新都从这儿接着看
+    savePaneMemo();
   } catch (err) {
-    S.drawer.error = err.message;
+    if (gen !== paneGen || seq !== treeSeq) return;
+    // 存着的目录可能已经不在了（资源改了、目录删了）：退回默认根，别卡在报错上
+    const fallback = defaultRoot();
+    if (retry && fallback && normPath(p) !== normPath(fallback)) return loadTree(fallback, { retry: false });
+    S.pane.error = err.message;
+  } finally {
+    if (gen === paneGen && seq === treeSeq) S.pane.loading = false;
   }
-  renderDrawer();
+  renderPane();
 }
 
 async function openFile(p) {
+  const gen = paneGen;
+  // 和目录共用代次：边翻目录边点文件，只认最后那一下
+  const seq = ++treeSeq;
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(p)}`);
-    S.drawer.file = r;
-    S.drawer.error = null;
+    if (gen !== paneGen || seq !== treeSeq) return;
+    S.pane.file = r;
+    S.pane.error = null;
   } catch (err) {
-    S.drawer.error = err.message;
+    if (gen !== paneGen || seq !== treeSeq) return;
+    S.pane.error = err.message;
   }
-  renderDrawer();
+  renderPane();
 }
 
 function kb(n) {
@@ -2468,93 +2713,65 @@ function kb(n) {
   return `${(n / 1024 / 1024).toFixed(1)}M`;
 }
 
-function renderDrawer() {
-  const el = document.getElementById('drawer');
-  if (!el) return;
-  if (!S.drawer.open) {
-    el.hidden = true;
-    return;
-  }
-  el.hidden = false;
-
-  const tabBtn = (id, label) => `<button data-tab="${id}" class="${S.drawer.tab === id ? 'on' : ''}">${label}</button>`;
-  const body = S.drawer.tab === 'agents' ? renderAgentsView() : renderFiles();
-
-  el.innerHTML = `
-    <div class="drawer-head">
-      <span class="title">${esc(S.view.id)}</span>
-      <button class="icon" id="drawer-close" title="关闭">×</button>
-    </div>
-    <div class="drawer-tabs">${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}</div>
-    <div class="drawer-body">${body}</div>
-  `;
-  highlightAll(el.querySelector('.drawer-body'));
-
-  el.querySelector('#drawer-close').onclick = () => {
-    S.drawer.open = false;
-    el.hidden = true;
-  };
-  for (const b of el.querySelectorAll('[data-tab]')) b.onclick = () => toggleDrawer(b.dataset.tab);
-  for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(c.dataset.crumb);
-  for (const r of el.querySelectorAll('[data-root]')) r.onclick = () => loadTree(r.dataset.root);
-  for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(d.dataset.dir);
-  for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(f.dataset.file);
-  const back = el.querySelector('#file-back');
-  if (back)
-    back.onclick = () => {
-      S.drawer.file = null;
-      renderDrawer();
-    };
-  const openBtn = el.querySelector('#file-open');
-  if (openBtn) openBtn.onclick = () => openInOs(S.drawer.file.path);
-}
-
 async function openInOs(p) {
+  const gen = paneGen;
   try {
     await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify({ path: p }) });
   } catch (err) {
-    S.drawer.error = err.message;
-    renderDrawer();
+    if (gen !== paneGen) return;
+    S.pane.error = err.message;
+    renderPane();
   }
 }
 
 function renderAgentsView() {
-  const text = S.drawer.agentsMd;
-  if (text === undefined) return '<div class="empty">读取中…</div>';
-  if (!text) return '<div class="empty">这个 workspace 里没有 AGENTS.md</div>';
-  return `<div class="preview">${md(text)}</div>`;
+  const text = S.pane.agentsMd;
+  // 还在读的时候不让点：那一下只会再发一个同样的请求
+  const bar = `<div class="panebar"><span class="panebar-title">AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这份文件（不动会话连接）"${
+    text === undefined ? ' disabled' : ''
+  }>↻</button></div>`;
+  if (text === undefined) return `${bar}<div class="empty">读取中…</div>`;
+  if (!text) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
+  return `${bar}<div class="preview">${md(text)}</div>`;
 }
 
 function renderFiles() {
   const roots = S.detail?.roots || [];
   if (!roots.length) return '<div class="empty">没有可浏览的目录</div>';
 
-  const root = activeRoot();
+  const root = activeRoot(S.pane.path || defaultRoot());
   const chips = roots
     .map((r) => `<button data-root="${esc(r.path)}" class="${root && r.path === root.path ? 'on' : ''}">${esc(r.id)}</button>`)
     .join('');
-  const crumbs = (S.drawer.crumbs || [])
+  // 资源根常驻在上沿：翻到很深的目录里也还能一步换根、一键重读
+  const bar = `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span><button class="icon" id="files-refresh" title="重新读取这个目录"${
+    S.pane.loading ? ' disabled' : ''
+  }>↻</button></div>`;
+
+  if (S.pane.error) return `${bar}<div class="pane-body"><div class="banner">${esc(S.pane.error)}</div></div>`;
+  // 刚开始拉（刷新回来常这样）：先说实话，别写“空目录”让人以为这个目录真是空的
+  if (S.pane.loading && !S.pane.entries.length) return `${bar}<div class="empty">读取中…</div>`;
+
+  const crumbs = (S.pane.crumbs || [])
     .map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`)
     .join('<span class="sep">/</span>');
 
-  if (S.drawer.error) return `<div class="rootbar">${chips}</div><div class="banner">${esc(S.drawer.error)}</div>`;
-
-  if (S.drawer.file) {
-    const f = S.drawer.file;
-    return `
-      <div class="rootbar">${chips}</div>
-      <div class="crumbs">${crumbs}</div>
-      <div class="filemeta">
-        <span class="p">${esc(f.path)}</span>
-        <span>${kb(f.size)}${f.truncated ? ' · 只显示前 512KB' : ''}</span>
-        <button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>
-        <button id="file-back">← 返回目录</button>
-      </div>
-      ${f.binary ? '<div class="empty">二进制文件，不预览</div>' : `<pre class="fileview">${esc(f.text)}</pre>`}
-    `;
+  if (S.pane.file) {
+    const f = S.pane.file;
+    return `${bar}
+      <div class="pane-body">
+        <div class="crumbs">${crumbs}</div>
+        <div class="filemeta">
+          <span class="p">${esc(f.path)}</span>
+          <span>${kb(f.size)}${f.truncated ? ' · 只显示前 512KB' : ''}</span>
+          <button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>
+          <button id="file-back">← 返回目录</button>
+        </div>
+        ${f.binary ? '<div class="empty">二进制文件，不预览</div>' : `<pre class="fileview">${esc(f.text)}</pre>`}
+      </div>`;
   }
 
-  const entries = S.drawer.entries
+  const entries = S.pane.entries
     .map(
       (e) => `<div class="entry" ${e.dir ? `data-dir="${esc(e.path)}"` : `data-file="${esc(e.path)}"`}>
         <span class="mark">${e.dir ? '▸' : '·'}</span>
@@ -2564,12 +2781,12 @@ function renderFiles() {
     )
     .join('');
 
-  return `
-    <div class="rootbar">${chips}</div>
-    <div class="crumbs">${crumbs}</div>
-    <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
-    ${S.drawer.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
-  `;
+  return `${bar}
+    <div class="pane-body">
+      <div class="crumbs">${crumbs}</div>
+      <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
+      ${S.pane.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
+    </div>`;
 }
 
 // ---------- 消息渲染 ----------
@@ -3198,11 +3415,12 @@ async function restartAgent() {
     S.messages = a.messages || [];
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
-    // AGENTS.md 变了，抽屉里那份也要跟着更新；顺带刷新 agents 列表
-    S.drawer.agentsMd = undefined;
+    // AGENTS.md 变了：正在看的那个 tab 跟着重读；顺带刷新 agents 列表
+    S.pane.agentsMd = undefined;
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
     refreshSidebarOnly();
     renderWorkspaceShell(false);
+    ensurePaneLoaded();
   } catch (err) {
     showError(err);
     renderWorkspaceShell(false);

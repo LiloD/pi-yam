@@ -239,7 +239,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  // AGENTS.md 不再跟着详情接口返回，改成真打开抽屉时走文件接口读
+  // AGENTS.md 不再跟着详情接口返回，改成真打开那个 tab 时走文件接口读
   assert.equal(detail.agentsMd, undefined);
   const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
   assert.ok(agentsMd.text.includes('### repo'));
@@ -1061,4 +1061,54 @@ test('web: Enter 才打开浏览器，Ctrl+C 仍然能退出', () => {
   piped.isTTY = false;
   openOnEnterKey({ stdin: piped, url: 'u', onOpen: () => assert.fail('非 TTY 不该打开浏览器') })();
   assert.equal(piped.listenerCount('data'), 0);
+});
+
+// 文件面板的"还有更多"只该因为真的还有条目才出现。
+// 上一版拿 readdir 的总数跟筛过的条目数比，结果是：目录里只要有个 .git，
+// 12 个条目的目录也会写"目录太大，只列了前 400 项"。
+test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才算）', async () => {
+  const { base, home, repo } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(base, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    // 一个 .git + 三个文件：条目数是 3，不该报"还有更多"
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    for (const n of ['a.txt', 'b.txt', 'c.txt']) fs.writeFileSync(path.join(repo, n), 'x', 'utf8');
+
+    const tree = async (p) => (await fetch(`${url}/api/ws/w1/tree?path=${encodeURIComponent(p)}`, { headers: H })).json();
+
+    let r = await tree(repo);
+    assert.equal(r.entries.length, 3, '.git 不算条目');
+    assert.equal(r.truncated, false, '只有 .git 之外没东西了，不能报截断');
+
+    // 再塞到 400 条以上：列表停在 400，并且如实说还有更多
+    for (let i = 0; i < 400; i++) fs.writeFileSync(path.join(repo, `f${String(i).padStart(3, '0')}.txt`), 'x', 'utf8');
+    r = await tree(repo);
+    assert.equal(r.entries.length, 400, '上限 400 条');
+    assert.equal(r.truncated, true, '超过上限要标记截断');
+
+    // 空目录也是"没有截断"，别让空目录显示"还有更多"
+    const empty = path.join(repo, 'empty');
+    fs.mkdirSync(empty);
+    r = await tree(empty);
+    assert.equal(r.entries.length, 0);
+    assert.equal(r.truncated, false);
+  } finally {
+    await srv.hub.stopAll();
+    await new Promise((res) => srv.server.close(res));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

@@ -5,7 +5,7 @@
 //
 // 没装 Edge / Chrome 时自动 skip（CI 常见），不会把别人的 npm test 搞红；
 // 想指定浏览器就 YAM_BROWSER=/path/to/chrome，想把截图留下来就 YAM_BROWSER_SHOT=/tmp/shots。
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,10 +13,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
-import { findBrowser, openBrowser } from './cdp.mjs';
+import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
+
+// 整个文件的浏览器用例共用一间无头浏览器（每条用例各开一页），跑完统一关掉。
+// 一条用例一片浏览器的话，光是冷启动就要多花好几秒。
+after(async () => {
+  await closeBrowser();
+});
 
 // 一份 home + 一个空 repo，够 serve() 认出一个 workspace 的资源根
 function makeHome() {
@@ -34,7 +40,7 @@ function makeHome() {
 }
 
 // 会话文件按 pi 的编码规则落在 sessionRoot 下（和 web.mjs 里同一个做法）
-function writeSession(sessionsRoot, wsDir, messages) {
+function writeSession(sessionsRoot, wsDir, messages, name = 'test') {
   const dir = path.join(sessionsRoot, encodeSessionDir(fs.realpathSync.native(wsDir)));
   fs.mkdirSync(dir, { recursive: true });
   const lines = [
@@ -47,7 +53,7 @@ function writeSession(sessionsRoot, wsDir, messages) {
       message,
     })),
   ];
-  const file = path.join(dir, '2026-01-01T00-00-00-000Z_test.jsonl');
+  const file = path.join(dir, `2026-01-01T00-00-00-000Z_${name}.jsonl`);
   fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
   return file;
 }
@@ -248,7 +254,14 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
       await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`),
       '同一个会话换了实例，时间流照样要跟上（key 过期不该等于丢消息）',
     );
-    assert.equal(await page.evaluate(`document.querySelector('#agent-chip .chip-text').textContent`), '已连接');
+    // 连接状态只剩一颗点：文字挪到了 title 里，可见信号是 chip / dot 上的 on
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const c = document.getElementById('agent-chip');
+        return { title: c.title, on: c.classList.contains('on'), dotOn: c.querySelector('.dot').classList.contains('on') };
+      })()`),
+      { title: '已连接', on: true, dotOn: true },
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
@@ -315,6 +328,172 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     // （假 pi 的快照只来自它自己的内存，所以这里不断言磁盘上那份历史）
     const text = await page.evaluate(`document.getElementById('timeline').innerText`);
     assert.ok(text.includes('echo: 第一句'), '重铺不能把这一轮之前的内容弄丢');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 主区域是 tab：对话 / AGENTS.md / 文件。这条用例只钉"只有真浏览器才看得出来"的那几条：
+// 面板可见性、切 tab 之后时间线位置还在不在、刷新之后 tab 与目录能不能复原、
+// 列表重绘会不会把滚动位置弹回顶部、未连接时压缩按钮是不是灰的。
+test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const repo = path.join(base, 'repo');
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  // 资源根里铺够条目，让文件列表真的能滚；再留一个子目录用来验面包屑
+  for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(repo, `n${String(i).padStart(3, '0')}.txt`), 'x', 'utf8');
+  fs.mkdirSync(path.join(repo, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'sub', 'keep.txt'), 'x', 'utf8');
+
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    // 第二个 workspace：用来验"每个 workspace 各记各的 tab"
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w2' }) });
+
+    // 会话长到时间线能滚，才有"切走再回来位置还在不在"可谈
+    const messages = [];
+    for (let i = 0; i < 30; i++) {
+      messages.push({ role: 'user', content: [{ type: 'text', text: `第 ${i} 句` }] });
+      messages.push({ role: 'assistant', content: [{ type: 'text', text: `回答 ${i}\n\n${'这一行只是把时间线撑长。\n'.repeat(6)}` }] });
+    }
+    writeSession(sessionsRoot, created.workspace, messages, 's1');
+    // 第二条会话：验"每条会话各记各的 tab"
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: '另一条会话' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '在另一条里' }] },
+      ],
+      's2',
+    );
+
+    page = await openBrowser({ tag: 'pane', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '侧栏里要列出两条会话');
+    const sess = (n) => `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_${n}'))`;
+    await page.evaluate(`${sess('s1')}.click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .turn').length > 0`), '会话要渲染出来');
+    await new Promise((r) => setTimeout(r, 400));
+
+    const tab = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
+    const shown = (sel) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return !!el && el.offsetParent !== null; })()`;
+
+    // 1. 默认停在对话：三个 tab、输入框在
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
+      ['对话', 'AGENTS.md', '文件'],
+    );
+    assert.equal(await page.evaluate(tab), 'chat');
+    assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
+    assert.equal(await page.evaluate(shown('#timeline')), true);
+
+    // 2. 滚到顶 → 切 AGENTS.md → 切回来：位置还在顶上（别一回来就贴底）
+    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), 'AGENTS.md 要真读出来');
+    assert.equal(await page.evaluate(shown('.composer')), false, 'AGENTS.md 里不该有输入框');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-refresh')`), true, 'AGENTS.md 有自己的一键重读');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.equal(await page.evaluate(`Math.round(document.getElementById('timeline').scrollTop)`), 0, '切 tab 回来，时间线该停在原处');
+
+    // 3. 文件 tab：列的是资源根、默认落在根上、↻ 在、没有输入框
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].map((b) => b.textContent)`),
+      ['workspace', 'repo'],
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
+      ['repo'],
+      '高亮要跟着内容走（默认落在资源根，不是 workspace）',
+    );
+    assert.equal(await page.evaluate(shown('.composer')), false, '文件里不该有输入框');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #files-refresh')`), true);
+
+    // 4. 列表自己重画（这里是点 ↻ 重读同一个目录）不该把滚动位置弹回顶部
+    const scrolled = await page.evaluate(`(() => { const b = document.querySelector('#pane-files .pane-body'); b.scrollTop = 120; return Math.round(b.scrollTop); })()`);
+    assert.ok(scrolled > 0, '这个目录得真的能滚');
+    await page.evaluate(`document.querySelector('#pane-files #files-refresh').click(), true`);
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(
+      await page.evaluate(`Math.round(document.querySelector('#pane-files .pane-body').scrollTop)`),
+      scrolled,
+      '重读同一目录，列表位置不该跳',
+    );
+
+    // 5. 进子目录 → 刷新：tab 和目录都回来，而且内容真的加载了（不是"空目录"）
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-dir]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '要能进子目录');
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tabs-nav')`), '刷新后要回到 workspace');
+    assert.equal(await page.evaluate(tab), 'files', '刷新后还停在文件 tab');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '刷新后目录内容要真的加载出来');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .crumbs button')].map((b) => b.textContent)`),
+      ['repo', 'sub'],
+      '刷新后要回到上次那个目录',
+    );
+
+    // 6. 没连 agent 时「压缩」在，但点不了（别让它消失，否则连上/断开按钮会跳位置）
+    const compact = await page.evaluate(`(() => { const b = document.getElementById('btn-compact'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
+    assert.deepEqual(compact, { disabled: true, title: '先连接 agent 才能压缩' });
+
+    // 7. tab 栏自己不该有滚动条：三个 tab 放得下就别给自己留一条
+    assert.deepEqual(
+      await page.evaluate(`(() => { const n = document.getElementById('tabs-nav'); return { h: n.scrollHeight - n.clientHeight, w: n.scrollWidth - n.clientWidth }; })()`),
+      { h: 0, w: 0 },
+      'tab 栏不该出现滚动条（取巧的负边距 / 竖向 auto 都会顶出一条）',
+    );
+
+    // 8. s1 停在文件 + sub。切到另一条会话 s2：它没来过，落在对话（不然点了像没反应）
+    await page.evaluate(`${sess('s2')}.click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`), '没来过的会话要落在对话');
+    assert.equal(await page.evaluate(shown('.composer')), true);
+    assert.equal(await page.evaluate(shown('#timeline')), true);
+
+    // 9. 切回 s1：这条会话自己记得停在文件 + sub，不能掉回对话
+    await page.evaluate(`${sess('s1')}.click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'files'`), '回到 s1 要恢复它的文件 tab');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '目录也要接回离开时那个');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .crumbs button')].map((b) => b.textContent)`),
+      ['repo', 'sub'],
+    );
+
+    // 10. workspace 一级也各记各的：w1 停在文件，切去 w2（没来过 → 对话）再切回 w1 还是文件
+    await page.evaluate(`document.querySelector('[data-ws="w2"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w2') && !!document.querySelector('#tabs-nav')`), '要切到 w2');
+    assert.equal(await page.evaluate(tab), 'chat', '没来过的 workspace 默认停在对话');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w1') && !!document.querySelector('#tabs-nav')`), '要切回 w1');
+    assert.equal(await page.evaluate(tab), 'files', '切回来要恢复 w1 上次停的那个 tab');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .crumbs button')].map((b) => b.textContent)`),
+      ['repo', 'sub'],
+      '目录也要接回离开时那个',
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

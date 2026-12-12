@@ -336,12 +336,14 @@ export async function serve({
     return {
       ...row,
       agents,
-      // AGENTS.md 不在这里读：切会话用不上它，等真点开抽屉再走 /file 接口取。
+      // AGENTS.md 不在这里读：切会话用不上它，等真点开那个 tab 再走 /file 接口取。
       // 直接复用上面那次扫描的结果（已经带好 attached / streaming），不再单独扫一遍。
       sessionsList: row.sessions.items,
+      // 和 /tree 回来的 path 用同一种写法（realpath）：profile 里的 root 是手写的，
+      // 可能是短路径（C:\\Users\\ZHIZHU~1\\...）或正斜杠，前端拿它对不上 crumbs。
       roots: [
-        { id: 'workspace', path: dir },
-        ...resourcesOf(meta),
+        { id: 'workspace', path: realish(dir) },
+        ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
   }
@@ -349,6 +351,16 @@ export async function serve({
   // ---- 只读文件浏览 ----
   // 只看 workspace 目录和它引用的资源根：这个页面能驱动 agent 跑命令，
   // 不能再变成一个任意读盘的接口。
+
+  // 同一个目录的另一种写法（短路径 / 正斜杠）会让前端的比较全部落空，
+  // 所以对外给的路径一律走一遍 realpath；目录没了就退回原样，让 /tree 去报错。
+  const realish = (p) => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
 
   function browseRoots(dir) {
     const meta = readMeta(dir);
@@ -388,15 +400,20 @@ export async function serve({
       throw new Error(`读不了目录: ${err.message}`);
     }
     const entries = [];
+    let cut = false;
     for (const d of names) {
+      // .git 不算条目：它既不该占名额，也不该被算进“还有更多”
       if (d.name === '.git') continue;
+      if (entries.length >= 400) {
+        cut = true;
+        break;
+      }
       const full = path.join(real, d.name);
       let st = null;
       try {
         st = fs.statSync(full);
       } catch {}
       entries.push({ name: d.name, dir: d.isDirectory(), size: st?.size ?? 0, path: full });
-      if (entries.length >= 400) break;
     }
     entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     const roots = browseRoots(dir);
@@ -409,7 +426,7 @@ export async function serve({
       if (parent === cur) break;
       cur = parent;
     }
-    return { path: real, crumbs, entries, truncated: names.length > entries.length };
+    return { path: real, crumbs, entries, truncated: cut };
   }
 
   // 会话名的一个 record 只能这么长，两条写入路（pi 写 / 自己写）用同一套清洗。
@@ -894,10 +911,27 @@ export async function serve({
   }, 20_000);
   beat.unref();
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolve);
-  });
+  // 测试里用 port: 0 要一个临时端口。别直接 listen(0)：Windows 的动态端口段可能落在
+  // 1024-15000，里面有一批 Node 自带 fetch（undici）拒连的"危险端口"（6000、6665-6669、
+  // 6697、10080…），一旦分到，连着几条测试都会报 “fetch failed: bad port”，
+  // 看起来像是别的地方坏了。自己挑高位端口，撞上了再换一个。
+  const bind = (p) =>
+    new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(p, '127.0.0.1', resolve);
+    });
+  if (port === 0) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await bind(20000 + Math.floor(Math.random() * 30000));
+        break;
+      } catch (err) {
+        if (err.code !== 'EADDRINUSE' || attempt >= 20) throw err;
+      }
+    }
+  } else {
+    await bind(port);
+  }
   actualPort = server.address().port;
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;

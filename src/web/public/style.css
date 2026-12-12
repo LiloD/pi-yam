@@ -308,7 +308,7 @@ body.ws-dragging {
 .chip .dot.running {
   width: 10px;
   height: 10px;
-  margin: 0 -2px;
+  margin: 0;
 }
 @media (prefers-reduced-motion: reduce) {
   /* 系统里关了动效。呼吸是纯装饰，停掉；但转圈是“在干活”的唯一信号 ——
@@ -335,12 +335,15 @@ body.ws-dragging {
 }
 
 .head {
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--line);
+  padding: 12px 18px 4px;
   display: flex;
   align-items: center;
   gap: 12px;
-  flex-wrap: wrap;
+  /* 不换行：标题长、窗口窄的时候，“更新于”和“删除”各自换一行会把这个头撑成三行 */
+  flex-wrap: nowrap;
+  flex: none;
+  /* 主区窄了先让“更新于”下来。用容器查询而不是媒体查询：主区宽度还取决于侧栏拖多宽 */
+  container-type: inline-size;
 }
 .head h1 {
   font-size: 16px;
@@ -353,6 +356,9 @@ body.ws-dragging {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 0 1 auto;
+  /* 挤不下时裁在自己这一块里，别让名字压到旁边的点和按钮上 */
+  overflow: hidden;
   max-width: min(58vw, 780px);
 }
 .head h1.title > span {
@@ -362,8 +368,9 @@ body.ws-dragging {
   white-space: nowrap;
 }
 .head h1.title .ws {
-  /* workspace 名是定位用的，不参与压缩；真长到 40vw 才截它 */
-  flex: 0 0 auto;
+  /* workspace 名是定位用的：先截会话名，实在挤到 8ch 以下才轮到它 */
+  flex: 0 1 auto;
+  min-width: 8ch;
   max-width: 40vw;
 }
 .head h1.title .sep {
@@ -372,7 +379,8 @@ body.ws-dragging {
   color: var(--dim);
 }
 .head h1.title .sname {
-  flex: 0 1 auto;
+  /* 会话名是那一整句话，优先让它让位：basis 0 + 可长可缩，剩下的宽度都归它 */
+  flex: 1 1 0;
   /* 会话名常是中文句子，用界面字体比等宽字体好读 */
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   font-size: 15px;
@@ -384,17 +392,25 @@ body.ws-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 不参与压缩：让它被压成“更…”反而更占地方还读不出信息，
+     宽度不够就让标题自己去省略 */
+  flex: none;
   max-width: 28vw;
 }
-.head .actions {
+/* 页头的按钮跟标题同行的字差不多大即可，不必跟正文一个号 */
+.head > button {
   flex: none;
+  font-size: 12.5px;
+  padding: 3px 9px;
 }
 .head .spacer {
   flex: 1;
 }
-.head .actions {
-  display: flex;
-  gap: 8px;
+/* 窄到这个程度就让“更新于”消失：标题、连接状态、操作按钮都更要紧 */
+@container (max-width: 560px) {
+  .head .meta {
+    display: none;
+  }
 }
 
 .banner {
@@ -1303,6 +1319,12 @@ body.row-dragging {
   font-size: 12.5px;
   color: #c6c6c6;
 }
+/* AGENTS.md 是一份文档：宽屏上别把一行拉到一千多 px 长 */
+.pane[data-pane='agents'] .preview {
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+}
 .role-status {
   padding: 8px 14px;
   border-top: 1px solid var(--line);
@@ -1364,16 +1386,16 @@ body.row-dragging {
   padding-left: 4px;
 }
 
+/* 连接状态只留一颗点：头部那一行窄下来时，“已连接”三个字会被挤成竖排的三行。
+   文字放进 title，断没断开旁边的按钮也说得清楚。 */
 .chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-family: var(--mono);
-  color: var(--dim);
+  gap: 0;
   border: 1px solid var(--line);
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 4px;
+  flex: none;
 }
 /* 和侧栏、动作组用同一颗呼吸绿点 */
 .chip .dot {
@@ -1381,62 +1403,105 @@ body.row-dragging {
   height: 6px;
 }
 .chip.on {
-  color: #9fd9b3;
   border-color: #2f5b45;
 }
+/* ---- 主区域的 tab ---- */
+/* 左边是 tab，右边是会话级操作。窗口窄了只滚 tab，按钮原地不动。 */
+.tabs {
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.tabs .spacer {
+  flex: 1;
+}
+.tabs-nav {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  /* 一个轴 auto、另一个轴 visible 会被算成 auto：明确写死，别在竖方向也开滚动条 */
+  overflow-y: hidden;
+  /* 溢出时保留那条细滚动条：tab 不多，真滚起来得让人看得出来 */
+  scrollbar-width: thin;
+}
+.tabs-nav button {
+  flex: none;
+  padding: 7px 10px;
+  background: none;
+  border: none;
+  border-radius: 0;
+  color: var(--dim);
+  font-size: 13px;
+  white-space: nowrap;
+  /* 指示线用内阴影画：不占布局，不会把内容顶出盒子去换一条滚动条 */
+  box-shadow: inset 0 -2px 0 transparent;
+}
+.tabs-nav button:hover {
+  color: var(--text);
+  background: none;
+  border-color: transparent;
+  box-shadow: inset 0 -2px 0 var(--line);
+}
+.tabs-nav button.on {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.tabs .actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 0;
+}
+/* tab 旁边的会话按钮：比正文小一号，别把 tab 那行撑得发胖 */
+.tabs .actions button {
+  font-size: 12.5px;
+  padding: 3px 9px;
+}
 
-.drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 440px;
-  max-width: 70vw;
-  background: var(--bg-2);
-  border-left: 1px solid var(--line);
+/* ---- 主区域面板 ---- */
+/* 三个面板都常驻，只切 hidden：对话那块一重建就要重画整条时间线。 */
+.pane {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  z-index: 20;
-  box-shadow: -12px 0 30px rgba(0, 0, 0, 0.35);
 }
-.drawer[hidden] {
+.pane[hidden] {
   display: none;
 }
-.drawer-head {
+/* 面板顶栏：文件是资源根 + 重读，AGENTS.md 是标题 + 重读 */
+.panebar {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 8px 18px;
   border-bottom: 1px solid var(--line);
 }
-.drawer-head .title {
+.panebar .spacer {
   flex: 1;
-  font-family: var(--mono);
+}
+.panebar .rootbar {
+  margin-bottom: 0;
+}
+.panebar-title {
   font-size: 12px;
   color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-family: var(--mono);
 }
-.drawer-tabs {
-  display: flex;
-  gap: 6px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
+.pane-body {
+  flex: 1;
+  overflow: auto;
+  padding: 12px 18px;
 }
-.drawer-tabs button {
-  font-size: 12px;
-  padding: 2px 8px;
-}
-.drawer-tabs button.on,
 .rootbar button.on {
   background: #22304a;
   border-color: #3b5b8c;
-}
-.drawer-body {
-  flex: 1;
-  overflow: auto;
-  padding: 10px 12px;
 }
 .rootbar {
   display: flex;
@@ -1471,6 +1536,8 @@ body.row-dragging {
 .entries {
   display: flex;
   flex-direction: column;
+  /* 列表按条目宽度读：主区域宽到 1400px 时，大小那一列和名字中间会空出一大片 */
+  max-width: 760px;
 }
 .entry {
   display: flex;
@@ -1931,7 +1998,7 @@ body,
   scrollbar-gutter: stable;
 }
 
-/* 改名弹窗。z-index 要比 drawer(20) 和 qmenu(70) 都高，不然会被侧栏抽屉压住。
+/* 改名弹窗。z-index 要比 qmenu(70) 高，不然会被引用菜单和图片预览压住。
    遮罩用半透明黑而不是 var(--bg)：底下的内容还得看得见轮廓，才不会失去上下文。 */
 .modal {
   position: fixed;
