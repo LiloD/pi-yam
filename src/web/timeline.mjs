@@ -53,8 +53,9 @@ export function foldEntries(entries, leafId) {
 // 一条看图多的会话随便就几十 MB——但时间流从来不渲染工具结果里的图
 // （render.js 只认 text 块），这几十 MB 却要过 RPC 管道 -> HTTP -> 浏览器 JSON.parse 三道。
 //
-// 所以出进程之前把 data 换成体积：前端照旧只看到那行文本，将来真要显示图，
-// 按 toolCallId + 块序号回来取那一张就是（mimeType / bytes 都还在）。
+// 所以出进程之前把 data 换成体积：前端照旧只看到那行文本，真要显示图的时候
+// 按 (角色, 消息时间戳, 块序号) 走 GET /api/ws/<id>/session-image 回来取那一张
+// （mimeType / bytes 都还留着）。
 const bytesOfBase64 = (data) => Math.round((data.length * 3) / 4); // 4 个 base64 字符 = 3 字节
 
 export function stripImageData(message) {
