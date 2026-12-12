@@ -8,6 +8,11 @@ import path from 'node:path';
 const RULES =
   '动手前先读资源目录里的 `AGENTS.md`（若有）和 `README`；改之前确认 `git status` 没有未提交改动。';
 
+// 模型习惯往 `/tmp` 丢草稿，但那在 git bash 里是 %TEMP%，换成 node、python 直接跑就是 ENOENT。
+// 草稿留在 workspace 里才看得见、清得掉，所以这条不分有没有资源，一律写。
+const SCRATCH =
+  '临时脚本和一次性文件放这个 AGENTS.md 所在目录下的 `tmp/`，不要写进 worktree，也不要用 `/tmp`——那在 git bash 里映射到别处，换成 node、python 跑会直接 ENOENT；用完删掉。';
+
 // yam 不管 git，这句只是告诉模型该怎么用：要动代码就自己开一份副本，别在源仓库里改。
 const WORKTREE =
   '要做任何修改（修 bug、加功能、重构），先在当前 workspace 目录下用 `git worktree add` 建一份副本，之后所有工作都在那个目录里做——源仓库只用来读和建副本。目录名和分支名按这次要处理的事情取（比如 `issue-3`），不要用随机名。只读分析不用建。';
@@ -19,6 +24,8 @@ export function renderAgentsMd({ role, instance, prompt, resources, append }) {
   for (const r of resources) out.push(...renderResource(r));
   // 通用要求里那句"读资源目录里的 AGENTS.md"在没有资源时无从谈起，就不写。
   if (resources.length > 0) out.push(RULES, '');
+  // 临时文件放哪跟资源无关：没有资源的 role 一样会写草稿。
+  out.push(SCRATCH, '');
   // append 原样贴在最末尾：role 作者补自己的话的出口，不参与排版
   // （不加句号、不进列表），放在通用要求之后——它是模型最后读到的东西。
   if (append) out.push(...append.split('\n'), '');
