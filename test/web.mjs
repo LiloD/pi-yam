@@ -212,6 +212,15 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     assert.equal((await fetch(`${origin}/api/state?t=${first}`)).status, 200);
     await stop(b);
 
+    // 文件被放宽过权限：读回来的时候顺手收紧
+    if (process.platform !== 'win32') {
+      fs.chmodSync(file, 0o644);
+      const wide = await start();
+      assert.equal(wide.token, first, '改权限不影响 token 本身');
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600, '旧的宽权限要收紧');
+      await stop(wide);
+    }
+
     // 文件被截断 / 手改坏了：就地改写成合法的，别让之后每次重启都换 token
     fs.writeFileSync(file, 'not-a-token', 'utf8');
     const c = await start();
@@ -219,8 +228,27 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     assert.equal(fs.readFileSync(file, 'utf8').trim(), c.token);
     await stop(c);
 
-    // 删文件 = 唯一一种换 token 的办法
-    fs.rmSync(file);
+    // .token 是软链时不跟着它写：换掉目录项本身，不能把软链指的文件冲掉
+    const victim = path.join(home, 'victim.txt');
+    fs.writeFileSync(victim, '别动我', 'utf8');
+    let linked = false;
+    try {
+      fs.rmSync(file);
+      fs.symlinkSync(victim, file);
+      linked = true;
+    } catch {
+      // Windows 没开发者模式建不了软链：这段跳过
+    }
+    if (linked) {
+      const s = await start();
+      assert.equal(fs.readFileSync(victim, 'utf8'), '别动我', '不能写穿软链');
+      assert.equal(fs.lstatSync(file).isSymbolicLink(), false, '.token 应该换成一个普通文件');
+      assert.equal(fs.readFileSync(file, 'utf8').trim(), s.token);
+      await stop(s);
+    }
+
+    // 删文件 = 唯一一种换 token 的办法（上一步建不了软链时文件已经不在，所以 force）
+    fs.rmSync(file, { force: true });
     const d = await start();
     assert.notEqual(d.token, c.token);
     await stop(d);
@@ -232,6 +260,21 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     assert.equal(fs.readFileSync(path.join(other.home, '.token'), 'utf8').trim(), e.token);
     await stop(e);
     fs.rmSync(other.base, { recursive: true, force: true });
+
+    // .token 这个位置被目录占了：写不进去也别把控制台弄挂，退回内存 token，
+    // 并且不许把一个目录换成文件、也不许在 home 里留 .tmp 垃圾。
+    fs.rmSync(file, { force: true });
+    fs.mkdirSync(file);
+    const f = await start();
+    assert.match(f.token, /^[0-9a-f]{24}$/);
+    assert.ok(fs.statSync(file).isDirectory(), '占位的东西不该被冲掉');
+    assert.equal((await fetch(`http://127.0.0.1:${f.port}/api/state?t=${f.token}`)).status, 200, '内存 token 照样能用');
+    assert.deepEqual(
+      fs.readdirSync(home).filter((n) => n.includes('.tmp')),
+      [],
+      '临时文件要收干净',
+    );
+    await stop(f);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

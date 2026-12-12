@@ -56,9 +56,10 @@ function loadOrCreateToken(file, { quiet = false } = {}) {
 
   const saved = read();
   if (saved) {
-    // 能收紧就收紧（Windows 上 chmod 基本是空操作，不为它报错）
+    // 能收紧就收紧（Windows 上 chmod 基本是空操作，不为它报错）。
+    // 只动普通文件：软链就顺着别人走，改的是别人的权限。
     try {
-      fs.chmodSync(file, 0o600);
+      if (fs.lstatSync(file).isFile()) fs.chmodSync(file, 0o600);
     } catch {}
     return saved;
   }
@@ -75,8 +76,16 @@ function loadOrCreateToken(file, { quiet = false } = {}) {
       if (e.code !== 'EEXIST') throw e;
       const theirs = read();
       if (theirs) return theirs;
-      // 文件在但内容是坏的（截断、手改过）：覆盖掉，别让它每次重启都换 token
-      fs.writeFileSync(file, fresh, { mode: 0o600 });
+      // 文件在但内容是坏的（截断、手改过、或者是个软链）：用临时文件 + rename 换掉这个
+      // 目录项本身。rename 换的是 .token 这个名字，不跟着软链写过去，也不会让人读到半截。
+      const tmp = `${file}.${process.pid}.tmp`;
+      try {
+        fs.writeFileSync(tmp, fresh, { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } finally {
+        // 写一半失败也别在 home 里留 .token.<pid>.tmp 这种垃圾
+        fs.rmSync(tmp, { force: true });
+      }
       return fresh;
     }
   } catch (e) {
