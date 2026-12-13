@@ -102,8 +102,8 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     const ws = path.join(home, 'workspaces', 'backend-dev');
     // 身份和资源地图进 role 那份（系统提示）。
     const md = roleMd(home, 'backend-dev');
-    assert.match(md, /### repoA（仅在改 API时读）/);
-    assert.match(md, /只在确认对外语义时读|仅在确认对外语义时读/);
+    assert.match(md, /### repoA（仅在 改 API 时读）/);
+    assert.match(md, /（仅在 确认对外语义 时读）/);
     assert.match(md, /不是当前工作目录/);
     assert.match(md, /源仓库：/);
     assert.match(md, /只读，不要修改/);

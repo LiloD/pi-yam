@@ -82,7 +82,9 @@ function renderResource(r) {
   const git = !file && inGitRepo(r.root);
 
   // 触发条件挂标题上，不单独占一段。
-  out.push(`### ${r.id}（仅在${trimShi(r.when)}时读）`);
+  // when 是作者自由输入，可能是「改 yam」这种以英文收尾的短语；两边各留一个空格，
+  // 中文和英文都不粘连。
+  out.push(`### ${r.id}（仅在 ${trimShi(r.when)} 时读）`);
 
   const items = [];
   if (r.about) items.push(period(r.about));
