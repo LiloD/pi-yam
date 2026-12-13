@@ -183,7 +183,7 @@ const S = {
   queue: { steering: [], followUp: [] },
   // 主区域停在哪个 tab（对话 / AGENTS.md / 文件），以及文件浏览的当前位置。
   // 每个 workspace 记一份在 localStorage 里，切回来、刷新之后接着看。
-  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, notice: null, truncated: false, agentsMd: undefined, loaded: false, loading: false },
+  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, notice: null, truncated: false, agentsMd: undefined, agentsWhich: 'role', loaded: false, loading: false },
 };
 
 // ---------- 基础 ----------
@@ -332,9 +332,10 @@ function fileHtml(f) {
 // /api/file 单次最多回这么多（和 server 的 MAX_VIEW_BYTES 对齐）：过了就不是“预览”了。
 const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 
-// 文件 tab 的内容区：图片不看字节，交给 /api/file 原样回（markdown 里的图走的是同一条，
+// 只读预览的内容区：图片不看字节，交给 /api/file 原样回（markdown 里的图走的是同一条，
 // 带 mtime 版本号，不带 CSP 以外的额外头）；其它二进制说清楚不预览；剩下的当源码。
 // 加载失败由全局那个捕获阶段的 error 监听换成一行字（imgAlt），不会留一个空框。
+// 文件 tab 和 AGENTS.md tab 都走这一个函数：同一份东西两边长得不一样，只能是因为分了两份代码。
 function previewHtml(f) {
   if (isImage(f.path)) {
     if (f.size > MAX_IMAGE_BYTES) return '<div class="empty">图片太大（超过 64MB），用系统程序打开看</div>';
@@ -343,11 +344,13 @@ function previewHtml(f) {
     return `<img class="fileimg" src="${esc(src)}" alt="${esc(f.path)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
   }
   if (f.binary) return '<div class="empty">二进制文件，不预览</div>';
-  return `<pre class="fileview">${fileHtml(f)}</pre>`;
+  // 文档（markdown）另给一个类：宽屏上正文别拉成一长条；代码和配置照旧用满宽度
+  const doc = langOf(f.path) === 'markdown' ? ' doc' : '';
+  return `<pre class="fileview${doc}">${fileHtml(f)}</pre>`;
 }
 
 // renderPane() 会因为切 tab、回执出现/消失反复重画同一份文件——高亮算一次就够，
-// 结果挂在文件对象上（它随每次 openFile 换新），不额外维护缓存表。
+// 结果挂在文件对象上（它随每次 openFile / /agents 读取换新），不额外维护缓存表。
 function previewHtmlCached(f) {
   if (typeof f.html !== 'string') f.html = previewHtml(f);
   return f.html;
@@ -3444,6 +3447,8 @@ function resetPane(id, session = S.view.session) {
     notice: null,
     truncated: false,
     agentsMd: undefined,
+    // AGENTS.md 那个 tab 现在看的是哪一份（role / workspace）：两份一份一份看
+    agentsWhich: 'role',
     // 目录列表到底拉过没有：记着 path 不等于拉过——刷新回来 path 在、内容还没到
     loaded: false,
     loading: false,
@@ -3467,6 +3472,9 @@ function setPaneTab(tab) {
   // 对话面板要藏起来了：先把滚动位置记下来，回来时好接着看
   if (S.pane.tab === 'chat') rememberScroll(document.getElementById('timeline'));
   S.pane.tab = tab;
+  // 报错是“这一屏”的事：换 tab 就别把上一个面板的错误带过来（多半也已经过时了），
+  // 回来时 ensurePaneLoaded 会重新拉一次。
+  S.pane.error = null;
   savePaneMemo();
   renderPane();
   ensurePaneLoaded();
@@ -3482,11 +3490,10 @@ function ensurePaneLoaded() {
   }
 }
 
-// 默认落到第一个资源根：workspace 目录里通常只有 AGENTS.md 和 .yam.json，
-// 真正想翻的是仓库。
+// 默认落到顶栏第一个 chip：workspace 目录本身。agent 开的副本（git worktree）、草稿都在
+// 它下面，而资源根是只读的源仓库；高亮跟着第一个 chip 走，点开 tab 一眼就能对上。
 function defaultRoot() {
-  const roots = S.detail?.roots || [];
-  return (roots.find((r) => r.id !== 'workspace') || roots[0])?.path || null;
+  return (S.detail?.roots || [])[0]?.path || null;
 }
 
 // 四个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
@@ -3498,7 +3505,7 @@ let paintedPaneKey = '';
 
 function paneKey() {
   if (S.pane.tab === 'marks') return 'marks';
-  if (S.pane.tab === 'agents') return 'agents';
+  if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}`;
   if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
   return 'chat';
 }
@@ -3561,6 +3568,10 @@ function wirePane(el) {
   el.querySelector('#dir-open')?.addEventListener('click', () => openInOs(S.pane.path || defaultRoot()));
   // 每个 tab 的刷新只管自己：重读这份文件 / 这个目录，不碰会话连接（那是 Reload 的事）
   el.querySelector('#agents-refresh')?.addEventListener('click', () => loadAgentsMd());
+  // AGENTS.md 的两份文本一次只看一份，用 chip 切（和文件 tab 换资源根一个手势）
+  for (const b of el.querySelectorAll('[data-agents]')) b.onclick = () => selectAgentsPart(b.dataset.agents);
+  // 交给系统打开的是当前这一份；两份都在服务端认得（role 那份不在 workspace 里，不能当普通路径传）
+  el.querySelector('#agents-open')?.addEventListener('click', () => openInOs({ which: agentsWhich() }));
   // 还没拉到目录时（path 为空）从默认根开始，别真去请求一个 null
   el.querySelector('#files-refresh')?.addEventListener('click', () => loadTree(S.pane.path || defaultRoot()));
   el.querySelector('#file-back')?.addEventListener('click', () => {
@@ -3677,14 +3688,16 @@ function notice(text) {
   renderPane();
 }
 
-async function openInOs(p) {
+async function openInOs(target) {
   const gen = paneGen;
+  // 普通文件/目录传路径；AGENTS.md 那两份传 { which }（role 那份不在 workspace 范围内）
+  const body = typeof target === 'string' ? { path: target } : target;
   try {
-    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify({ path: p }) });
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify(body) });
     if (gen !== paneGen) return;
     // 只说“交给谁了”。开在前还是后是系统说了算（见 server 里 openCommandFor 那段），
     // 这里不下结论，免得写一句不一定成立的话。
-    notice(`已交给系统打开：${r.path || p}`);
+    notice(`已交给系统打开：${r.path || body.path || body.which}`);
   } catch (err) {
     if (gen !== paneGen) return;
     S.pane.error = err.message;
@@ -3692,34 +3705,84 @@ async function openInOs(p) {
   }
 }
 
+// 文件 tab 和 AGENTS.md tab 是同一套只读预览：顶栏 chips + 右侧按钮、正文里「路径 + 体积 +
+// 交给系统打开」那一条、然后是内容。两边各写一份的话，字号、间距、按钮顺序迟早会各走各的，
+// 所以骨架只写一遍，两个面板往里填自己那一格的数据。
+function paneBar(chips, actions = '') {
+  return `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span>${actions}</div>`;
+}
+
+// 交给系统打开的回执 / 报错：两个面板都摆在顶栏和正文之间，说法和位置都一致。
+// 别塞进 .pane-body 里：那是滚动区，滚到下面就看不见了（这条回执的全部意义就是“看得见”），
+// 而且它自带 18px 横向 margin，进去会变成双层缩进。
+function paneNotice() {
+  if (S.pane.error) return `<div class="banner">${esc(S.pane.error)}</div>`;
+  if (S.pane.notice) return `<div class="notice">${esc(S.pane.notice)}</div>`;
+  return '';
+}
+
+// 预览条：完整路径进 title，显示用服务端 ~ 缩短过的那个；体积；右边是这一份能做的事。
+// note 是 AGENTS.md 那边专用的通道说明（这一份从哪进 agent、谁跟着它变）。
+function paneMeta(file, { actions = '', note = '' } = {}) {
+  // 图片不看字节（走的是二进制那条路），所以“只显示前 512KB”不能挂在它下面
+  const truncated = file.truncated && !isImage(file.path);
+  const size = `${kb(file.size)}${truncated ? ' · 只显示前 512KB' : ''}`;
+  return `<div class="filemeta">
+    <span class="p" title="${esc(file.path)}">${esc(file.display || file.path)}</span>
+    <span>${size}</span>
+    ${actions}
+    ${note ? `<span class="fm-note">${esc(note)}</span>` : ''}
+  </div>`;
+}
+
+// AGENTS.md 那个 tab：agent 拿到两份文本，一份一份看（默认 role 那份）。
+// 它们的通道、寿命、可定制性都不一样，所以拿 chip 分开，而不是把两段正文摞在一页上；
+// 正文和文件 tab 里 .md 的预览是同一段代码（previewHtmlCached）贴出来的，用不着各写一份。
+const AGENTS_PARTS = [
+  { id: 'role', label: 'role', note: '进系统提示 · 同一 role 的所有 workspace 共用', missing: 'role 文件不在了' },
+  { id: 'workspace', label: 'workspace', note: '按 cwd 自动加载 · 所有 workspace 逐字相同', missing: '这个文件被删了' },
+];
+
+function agentsWhich() {
+  return S.pane.agentsWhich === 'workspace' ? 'workspace' : 'role';
+}
+
+// 切到另一份文本。两份是一起读回来的，切过去不用再发请求。
+function selectAgentsPart(which) {
+  const next = which === 'workspace' ? 'workspace' : 'role';
+  if (agentsWhich() === next) return;
+  S.pane.agentsWhich = next;
+  renderPane();
+}
+
 function renderAgentsView() {
   const both = S.pane.agentsMd;
+  const which = agentsWhich();
+  const part = AGENTS_PARTS.find((p) => p.id === which) || AGENTS_PARTS[0];
+  const chips = AGENTS_PARTS.map(
+    (p) => `<button data-agents="${p.id}" class="${p.id === which ? 'on' : ''}">${p.label}</button>`,
+  ).join('');
   // 还在读的时候不让点：那一下只会再发一个同样的请求
-  const bar = `<div class="panebar"><span class="panebar-title">agent 拿到的两份 AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
-    both === undefined ? ' disabled' : ''
-  }>↻</button></div>`;
+  const bar = paneBar(
+    chips,
+    `<button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
+      both === undefined ? ' disabled' : ''
+    }>↻</button>`,
+  );
   if (both === undefined) return `${bar}<div class="empty">读取中…</div>`;
   if (!both.role && !both.workspace) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
-  // 两份分开列：它们的通道、寿命、可定制性都不一样，混成一段就看不出来了。
-  // 第一份不在 workspace 里，所以路径必须写出来，不然看不出读的是哪个文件。
-  const part = (title, note, file, missing) =>
-    `<div class="part-title">${title}<span class="part-note">${esc(note || '')}</span></div>` +
-    (file ? `<div class="preview">${md(file.text)}</div>` : `<div class="empty">没有（${missing}）</div>`);
-  return (
-    bar +
-    part(
-      '系统提示 · role',
-      `${both.role?.display || '路径未知'} · 同一 role 的所有 workspace 共用`,
-      both.role,
-      'role 文件不在了',
-    ) +
-    part(
-      '工作区 AGENTS.md · 按 cwd 自动加载',
-      `${both.workspace?.display || '路径未知'} · 与 role 无关，所有 workspace 逐字相同`,
-      both.workspace,
-      '这个文件被删了',
-    )
-  );
+
+  const file = both[which];
+  // 哪一份没了就直说哪一份；另一份还在，切过去就能看。
+  if (!file) return `${bar}<div class="pane-body"><div class="empty">没有（${part.missing}）</div></div>`;
+  return `${bar}${paneNotice()}
+    <div class="pane-body">
+      ${paneMeta(file, {
+        actions: '<button id="agents-open" title="用系统默认程序打开这份文本">用系统程序打开</button>',
+        note: part.note,
+      })}
+      ${previewHtmlCached(file)}
+    </div>`;
 }
 
 function renderFiles() {
@@ -3731,37 +3794,45 @@ function renderFiles() {
     .map((r) => `<button data-root="${esc(r.path)}" class="${root && r.path === root.path ? 'on' : ''}">${esc(r.id)}</button>`)
     .join('');
   // 资源根常驻在上沿：翻到很深的目录里也还能一步换根、一键重读
-  const bar = `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span><button class="icon" id="dir-open" title="用系统程序打开这个目录" aria-label="用系统程序打开这个目录"${
-    S.pane.loading ? ' disabled' : ''
-  }>${ICON_OPEN}</button><button class="icon" id="files-refresh" title="重新读取这个目录"${
-    S.pane.loading ? ' disabled' : ''
-  }>↻</button></div>`;
+  const bar = paneBar(
+    chips,
+    `<button class="icon" id="dir-open" title="用系统程序打开这个目录" aria-label="用系统程序打开这个目录"${
+      S.pane.loading ? ' disabled' : ''
+    }>${ICON_OPEN}</button><button class="icon" id="files-refresh" title="重新读取这个目录"${
+      S.pane.loading ? ' disabled' : ''
+    }>↻</button>`,
+  );
 
-  const crumbs = (S.pane.crumbs || [])
-    .map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`)
-    .join('<span class="sep">/</span>');
+  // 面包屑只到资源根为止；根上面那段也写出来（不可点），这一行合起来就是一条完整路径。
+  // 根那份的 display 是服务端 ~ 缩短过的（不在用户目录里就还是完整路径），title 里始终是真路径。
+  const crumbs = S.pane.crumbs || [];
+  const first = crumbs[0];
+  const prefix =
+    first?.display && first.display.endsWith(first.name) ? first.display.slice(0, -first.name.length) : '';
+  // 分隔符跟路径本身走：Windows 上这一段是 `\`，别和 `~` 缩短后的前缀掺成两种斜杠
+  const sep = first?.path.includes('\\') ? '\\' : '/';
+  const crumbHtml =
+    (prefix ? `<span class="pre">${esc(prefix)}</span>` : '') +
+    crumbs.map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`).join(`<span class="sep">${sep}</span>`);
 
-  // 交给系统那一下的回执：Windows 上新窗口不一定抢焦点，没这句话就像“点了没反应”。
-  const line = S.pane.notice ? `<div class="notice">${esc(S.pane.notice)}</div>` : '';
-
-  // 面包屑放在报错前面：读文件失败时也得有一条路退回去，不用只靠重读整个目录。
+  // 读文件失败时也得留一条退回去的路，不用只靠重读整个目录。
   if (S.pane.error) {
-    return `${bar}<div class="pane-body"><div class="crumbs">${crumbs}</div><div class="banner">${esc(S.pane.error)}</div></div>`;
+    return `${bar}${paneNotice()}<div class="pane-body"><div class="crumbs">${crumbHtml}</div></div>`;
   }
   // 刚开始拉（刷新回来常这样）：先说实话，别写“空目录”让人以为这个目录真是空的
   if (S.pane.loading && !S.pane.entries.length) return `${bar}<div class="empty">读取中…</div>`;
 
   if (S.pane.file) {
     const f = S.pane.file;
-    return `${bar}${line}
+    // 文件已经待在自己的完整路径上（下面那一条），再压一行目录 path 只是把同一个东西说两遍，
+    // 而且两行字号还不一样。要回去就用「← 返回目录」（目录停在原地，不做重置）。
+    return `${bar}${paneNotice()}
       <div class="pane-body">
-        <div class="crumbs">${crumbs}</div>
-        <div class="filemeta">
-          <span class="p">${esc(f.path)}</span>
-          <span>${kb(f.size)}${f.truncated && !isImage(f.path) ? ' · 只显示前 512KB' : ''}</span>
-          <button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>
-          <button id="file-back">← 返回目录</button>
-        </div>
+        ${paneMeta(f, {
+          actions:
+            '<button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>' +
+            '<button id="file-back">← 返回目录</button>',
+        })}
         ${previewHtmlCached(f)}
       </div>`;
   }
@@ -3776,9 +3847,9 @@ function renderFiles() {
     )
     .join('');
 
-  return `${bar}${line}
+  return `${bar}${paneNotice()}
     <div class="pane-body">
-      <div class="crumbs">${crumbs}</div>
+      <div class="crumbs">${crumbHtml}</div>
       <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
       ${S.pane.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
     </div>`;

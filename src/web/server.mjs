@@ -379,6 +379,19 @@ export async function serve({
     }
   }
 
+  // agent 拿到的两份 AGENTS.md：role 那份进系统提示，workspace 那份由 pi 按 cwd 自动加载。
+  // meta.role 是磁盘上的内容：非法（比如 ../..）就当没有，别让它把路径带出 home。
+  function agentsFilesOf(dir) {
+    let role = null;
+    try {
+      const meta = readMeta(dir);
+      role = meta ? roleAgentsOf(root, meta.role) : null;
+    } catch {
+      role = null;
+    }
+    return { role, workspace: path.join(dir, 'AGENTS.md') };
+  }
+
   // sessionLimit：要列几条会话。工作区列表（/api/state）只要最近几条，
   // 进了某个工作区要看得更远，所以让它由调用方决定，不要扫两遍。
   function workspaceRow(row, sessionLimit = 12) {
@@ -525,7 +538,7 @@ export async function serve({
     const crumbs = [];
     let cur = real;
     for (;;) {
-      crumbs.unshift({ name: path.basename(cur) || cur, path: cur });
+      crumbs.unshift({ name: path.basename(cur) || cur, path: cur, display: tilde(cur) });
       if (roots.some((r) => fold(r) === fold(cur))) break;
       const parent = path.dirname(cur);
       if (parent === cur) break;
@@ -586,6 +599,8 @@ export async function serve({
       const binary = data.includes(0);
       return {
         path: real,
+        // 显示用的路径（用户目录下用 ~ 缩短）；判断、打开、缓存一律用上面的真路径
+        display: tilde(real),
         size: st.size,
         truncated: st.size > n,
         binary,
@@ -888,24 +903,17 @@ export async function serve({
         // agent 到底被交了什么：两份文本一次拿全（role 那份进系统提示，workspace 那份按 cwd）。
         // 前端“AGENTS.md”那个 tab 靠这条，不必再自己拼两份路径去读。
         if (req.method === 'GET' && action === 'agents') {
-          const dir = wsDir(id);
-          const meta = readMeta(dir);
-          // meta.role 是磁盘上的内容：非法（比如 ../..）就当没有，别让它把路径带出 home。
-          let roleFile = null;
-          try {
-            roleFile = meta ? roleAgentsOf(root, meta.role) : null;
-          } catch {
-            roleFile = null;
-          }
+          const files = agentsFilesOf(wsDir(id));
           const read = (file) => {
             if (!file) return null;
             try {
-              return { path: file, display: tilde(file), text: fs.readFileSync(file, 'utf8') };
+              // size 用文件的真实字节数：文本解码过一道，非法 UTF-8 会被换成 U+FFFD（3 字节）
+              return { path: file, display: tilde(file), size: fs.statSync(file).size, text: fs.readFileSync(file, 'utf8') };
             } catch {
               return null;
             }
           };
-          return json(200, { role: read(roleFile), workspace: read(path.join(dir, 'AGENTS.md')) });
+          return json(200, { role: read(files.role), workspace: read(files.workspace) });
         }
         if (req.method === 'GET' && action === 'transcript') {
           const file = url.searchParams.get('session');
@@ -940,6 +948,18 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'open') {
           const body = await readJson(req);
+          // AGENTS.md 那个 tab 要看的两份文本里，role 那份不在 workspace 里（在 ~/.yam/roles/<role>/），
+          // 走不了 browsePath 那套“只能开 workspace 范围内”。所以按 which 认这两个已知文件；
+          // 其余情况仍旧只按路径、只认 workspace 范围。
+          if (body.which !== undefined) {
+            if (body.which !== 'role' && body.which !== 'workspace') {
+              return json(400, { error: 'which 只能是 role 或 workspace' });
+            }
+            const file = agentsFilesOf(wsDir(id))[body.which];
+            if (!file || !fs.existsSync(file)) return json(404, { error: '这份 AGENTS.md 不在了' });
+            open(file);
+            return json(200, { ok: true, path: file });
+          }
           const real = browsePath(wsDir(id), body.path);
           open(real);
           return json(200, { ok: true, path: real });

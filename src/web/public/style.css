@@ -1644,12 +1644,6 @@ body.row-dragging {
   font-size: 12.5px;
   color: #c6c6c6;
 }
-/* AGENTS.md 是一份文档：宽屏上别把一行拉到一千多 px 长 */
-.pane[data-pane='agents'] .preview {
-  width: 100%;
-  max-width: 920px;
-  margin: 0 auto;
-}
 .role-status {
   padding: 8px 14px;
   border-top: 1px solid var(--line);
@@ -1801,7 +1795,7 @@ body.row-dragging {
 .pane[hidden] {
   display: none;
 }
-/* 面板顶栏：文件是资源根 + 重读，AGENTS.md 是标题 + 重读 */
+/* 面板顶栏：文件是资源根 + 重读，AGENTS.md 是两份文本 + 重读 */
 .panebar {
   flex: none;
   display: flex;
@@ -1815,11 +1809,6 @@ body.row-dragging {
 }
 .panebar .rootbar {
   margin-bottom: 0;
-}
-.panebar-title {
-  font-size: 12px;
-  color: var(--dim);
-  font-family: var(--mono);
 }
 .pane-body {
   flex: 1;
@@ -1837,28 +1826,45 @@ body.row-dragging {
   margin-bottom: 10px;
 }
 .rootbar button {
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 8px;
   font-family: var(--mono);
 }
+/* 目录 path 这一行和预览条上的文件 path（`.filemeta .p`）是同一个东西的两种状态：
+   同一套等宽字体、同一个字号、左边从同一个 x 起、纵向也在同一行。差一点点，眼睛就看得出来。
+   段与段之间靠分隔符分开；按钮不留横向 padding，否则第一个字就会比下一行的路径右移几 px。
+   行高显式写成 22px：行里的文字盒子都按这个高度摆，path 的位置就只由它自己决定。 */
 .crumbs {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px;
-  align-items: center;
+  gap: 0;
+  align-items: flex-start;
+  min-height: 24px;
+  font-family: var(--mono);
   font-size: 12px;
+  line-height: 22px;
   color: var(--dim);
   margin-bottom: 8px;
 }
 .crumbs button {
-  padding: 1px 5px;
+  padding: 0;
   font-size: 12px;
+  line-height: 22px;
   background: none;
   border: none;
   color: var(--accent);
 }
+/* 能点的段要看得出来能点：没有边框的按钮，悬停只能靠下划线 */
+.crumbs button:hover {
+  text-decoration: underline;
+}
 .crumbs .sep {
   color: var(--dim);
+}
+/* 资源根上面那段（不可点）：和后面那些按钮合起来是一条完整路径 */
+.crumbs .pre {
+  color: var(--dim);
+  overflow-wrap: anywhere;
 }
 .entries {
   display: flex;
@@ -1869,11 +1875,14 @@ body.row-dragging {
 .entry {
   display: flex;
   gap: 8px;
+  /* 左边那 5px 用负 margin 抵掉：条目开头那个 ▸/· 和上面那行路径从同一个 x 起，
+     悬停底色照旧铺满。字号跟预览正文一样是 12px（列表和预览不该各用一档）。 */
   padding: 3px 5px;
+  margin-left: -5px;
   border-radius: 4px;
   cursor: pointer;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 .entry:hover {
   background: var(--bg-3);
@@ -1890,16 +1899,26 @@ body.row-dragging {
 .entry .sz {
   margin-left: auto;
   color: var(--dim);
-  font-size: 11px;
 }
+/* 和目录那行 path（.crumbs）是同一个位置的另一个状态：同一个行高、同样从行顶开始排，
+   路径的纵向位置就只由这一行的排版决定，不会因为旁边按钮高一点就往下挪。
+   行里所有盒子都做成 22px 高：文字（line-height: 22px）和按钮（20px 内容 + 上下各 1px 边框）
+   的文字基线落在同一条线上。 */
 .filemeta {
   display: flex;
   gap: 10px;
-  align-items: center;
-  font-size: 11px;
+  align-items: flex-start;
+  min-height: 24px;
+  font-size: 12px;
+  line-height: 22px;
   color: var(--dim);
   margin-bottom: 8px;
   flex-wrap: wrap;
+}
+.filemeta button {
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 20px;
 }
 .filemeta .p {
   font-family: var(--mono);
@@ -1908,12 +1927,22 @@ body.row-dragging {
   white-space: nowrap;
   max-width: 60%;
 }
+/* 这一份文本从哪条路进 agent、谁跟着它变：跟在路径后面当一行注释 */
+.filemeta .fm-note {
+  flex-basis: 100%;
+  font-family: var(--mono);
+}
 .fileview {
   font-family: var(--mono);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
   color: #c6c6c6;
+}
+/* 文档（markdown）在宽屏上别把一行拉到一千多 px 长；代码、配置照旧用满宽度。
+   这个类由 previewHtml 按扩展名给，文件 tab 和 AGENTS.md tab 走的是同一段逻辑。 */
+.fileview.doc {
+  max-width: 920px;
 }
 /* 图片预览：不超宽，也不让一张长图把整个面板顶出滚动条 */
 .fileimg {
@@ -1924,7 +1953,7 @@ body.row-dragging {
 }
 .more {
   color: var(--dim);
-  font-size: 11px;
+  font-size: 12px;
   padding: 6px 4px;
 }
 
