@@ -456,6 +456,8 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   assert.ok(both.role?.text.includes('测试用。'));
   assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
   assert.ok(both.role.display.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
+  // 体积是文件 tab 那套预览条要用的（路径 + 体积 + 打开），按文件的真实字节数
+  assert.equal(both.role.size, fs.statSync(path.join(home, 'roles', 'dev', 'AGENTS.md')).size);
 
   // role 那份被删：role 归 null，workspace 那份照旧（它本来就不依赖 role）
   const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
@@ -1629,6 +1631,26 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
     // ../ 这种写法同理（服务端 resolve 之后再判断）
     assert.notEqual((await open(path.join(repo, '..', '..'))).status, 200);
     assert.equal(opened.length, 2);
+
+    // AGENTS.md 那两份：role 那份在 ~/.yam/roles/<role>/ 下，不在 workspace 范围里，
+    // 所以不能按路径传，只能按 which 认这两个已知文件
+    const openWhich = (which) =>
+      fetch(`${url}/api/ws/w1/open`, { method: 'POST', headers: H, body: JSON.stringify({ which }) });
+    const wsAgents = path.join(home, 'workspaces', 'w1', 'AGENTS.md');
+    assert.equal((await openWhich('workspace')).status, 200);
+    assert.equal(opened.at(-1), wsAgents, '交给系统的得是 workspace 里那份');
+    const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
+    assert.equal((await openWhich('role')).status, 200);
+    assert.equal(opened.at(-1), roleAgents, 'role 那份也要真的能开');
+    // 写错的值不许静默落到 role 那份（客户端打错一个字母，不该打开另一份还回 ok）
+    const before400 = opened.length;
+    assert.equal((await openWhich('workspac')).status, 400);
+    assert.equal(opened.length, before400);
+    // 文件不在了就说清楚，别去开一个不存在的路径
+    fs.rmSync(roleAgents);
+    const before = opened.length;
+    assert.equal((await openWhich('role')).status, 404);
+    assert.equal(opened.length, before);
   } finally {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));

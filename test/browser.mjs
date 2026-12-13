@@ -439,24 +439,56 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), 'AGENTS.md 要真读出来');
     assert.equal(await page.evaluate(shown('.composer')), false, 'AGENTS.md 里不该有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-refresh')`), true, 'AGENTS.md 有自己的一键重读');
-    // 两份文本要分得出来，且它们来自哪份文件得写出来（role 那份不在 workspace 里，路径不写就看不出来）。
-    // 标题不用 pane-title：那个类 uppercase，会把路径和 flag 改写得面目全非。
+    // 两份文本用 chip 一份一份看（不摊在一页上），默认停在 role 那份。
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-title')].map((el) => el.firstChild.textContent)`),
-      ['系统提示 · role', '工作区 AGENTS.md · 按 cwd 自动加载'],
+      await page.evaluate(`[...document.querySelectorAll('#pane-agents .rootbar button')].map((b) => b.textContent)`),
+      ['role', 'workspace'],
     );
-    const notes = await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-note')].map((el) => el.textContent)`);
-    assert.match(notes[0], /[\\/]roles[\\/]dev[\\/]AGENTS\.md · /, `role 那份要带路径，实际：${notes[0]}`);
-    assert.match(notes[1], /AGENTS\.md · 与 role 无关/, 'workspace 那份要标明它跟 role 无关');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-agents .rootbar button.on')].map((b) => b.textContent)`),
+      ['role'],
+      '默认看 role 那份（它进系统提示）',
+    );
+    // 版式跟文件预览一致：路径 + 体积 + 交给系统打开，正文按原样贴。
+    // role 那份不在 workspace 里，路径必须写出来，不然看不出读的是哪个文件。
     assert.match(
-      await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-title')].map((el) => getComputedStyle(el).textTransform).join()`),
-      /^none,none$/,
-      '分段标题不能 uppercase：里面是路径和 flag',
+      await page.evaluate(`document.querySelector('#pane-agents .filemeta .p').textContent`),
+      /[\\/]roles[\\/]dev[\\/]AGENTS\.md$/,
+      'role 那份要带路径',
     );
+    assert.match(await page.evaluate(`document.querySelector('#pane-agents .fm-note').textContent`), /进系统提示/);
+    assert.match(await page.evaluate(`document.querySelector('#pane-agents .filemeta').textContent`), /\d+(\.\d)?[BKM]/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-open')`), true, '要能交给系统打开');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents pre.fileview')`), true, '正文按原样贴，不渲染 markdown');
+    // 但正文是 markdown，要像文件 tab 里 .md 那样上色（标题、列表、反引号都是 hljs 的 span）
+    assert.ok(
+      await page.evaluate(`document.querySelectorAll('#pane-agents .fileview [class^="hljs-"]').length >= 2`),
+      'AGENTS.md 要有语法高亮',
+    );
+
+    // 切到 workspace 那份：路径、说明、正文全跟着换（两份不是一页上的两段）
+    await page.evaluate(`document.querySelector('#pane-agents .rootbar button[data-agents="workspace"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-agents').innerText.includes('这里是你的 workspace')`),
+      'workspace 那份要真读出来',
+    );
+    assert.match(
+      await page.evaluate(`document.querySelector('#pane-agents .filemeta .p').textContent`),
+      /[\\/]workspaces[\\/].*[\\/]AGENTS\.md$/,
+      '切过去路径也得换',
+    );
+    assert.match(await page.evaluate(`document.querySelector('#pane-agents .fm-note').textContent`), /按 cwd 自动加载/);
+    assert.doesNotMatch(
+      await page.evaluate(`document.querySelector('#pane-agents').innerText`),
+      /测试用/,
+      '看 workspace 那份时，role 那份的正文不该还留在页上',
+    );
+    await page.evaluate(`document.querySelector('#pane-agents .rootbar button[data-agents="role"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), '切回去还能看到 role 那份');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.equal(await page.evaluate(`Math.round(document.getElementById('timeline').scrollTop)`), 0, '切 tab 回来，时间线该停在原处');
 
-    // 3. 文件 tab：列的是资源根、默认落在根上、↻ 在、没有输入框
+    // 3. 文件 tab：列的是资源根、默认落在第一个 chip（workspace 目录）、↻ 在、没有输入框
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
     assert.deepEqual(
@@ -465,17 +497,116 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
-      ['repo'],
-      '高亮要跟着内容走（默认落在资源根，不是 workspace）',
+      ['workspace'],
+      '默认落在排在最前面那个（workspace），高亮不能和第一个 chip 对不上',
     );
+    assert.ok(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'AGENTS.md')`),
+      'workspace 目录里该看到 AGENTS.md',
+    );
+    // 面包屑只到资源根；根上面那段也要写在同一条线上，不然这一行看不出完整路径
+    assert.match(
+      await page.evaluate(`document.querySelector('#pane-files .crumbs').textContent`),
+      /[\\/]workspaces[\\/]/,
+      '面包屑那行要带上根上面那段路径',
+    );
+    // 记下这行 path 的字号、起点和纵向位置：它和打开文件后那行 path 必须是同一个位置
+    // （字号差一号、左右差几 px、上下差几 px，切换时都看得出来）
+    await page.evaluate(`window.__crumbsStyle = (() => {
+      const el = document.querySelector('#pane-files .crumbs');
+      const s = getComputedStyle(el);
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = walker.nextNode())) if (n.textContent.trim()) break;
+      const r = document.createRange();
+      r.selectNodeContents(n);
+      return {
+        fontSize: s.fontSize,
+        fontFamily: s.fontFamily,
+        left: Math.round(el.getBoundingClientRect().left),
+        textTop: Math.round(r.getBoundingClientRect().top * 10) / 10,
+      };
+    })()`);
     assert.equal(await page.evaluate(shown('.composer')), false, '文件里不该有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #files-refresh')`), true);
 
+    // 两个 tab 是同一套只读预览：把同一个文件摆到两边，路径条和正文的计算样式得逐个相等
+    // （字号、行高、内边距、max-width 都算）。分开写两份代码，这种漂移就会一直长回来。
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="AGENTS.md"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '文件 tab 要能打开 AGENTS.md');
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const pick = (root, sel) => {
+          const el = document.querySelector(root + ' ' + sel);
+          if (!el) return sel + ': 缺失';
+          const s = getComputedStyle(el);
+          return sel + ': ' + ['fontSize', 'fontFamily', 'lineHeight', 'color', 'padding', 'margin', 'maxWidth', 'whiteSpace']
+            .map((k) => s[k]).join('|');
+        };
+        return ['.filemeta', '.filemeta .p', '.fileview']
+          .map((sel) => (pick('#pane-files', sel) === pick('#pane-agents', sel) ? null : pick('#pane-files', sel) + '  ≠  ' + pick('#pane-agents', sel)))
+          .filter(Boolean);
+      })()`),
+      [],
+      'AGENTS.md 和文件 tab 的预览样式不能各走各的',
+    );
+    // 文档限宽只对 markdown 生效（这条规则从 [data-pane='agents'] 挪成了按扩展名给，
+    // 只比“两边一样”是箍不住的：一起删掉也会一起一样）
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.querySelector('#pane-files .fileview')).maxWidth`),
+      '920px',
+      'markdown 正文要限宽',
+    );
+    // 目录 path 和文件 path 是同一个东西的两种状态：字号、字体、左右和上下都得一样
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const el = document.querySelector('#pane-files .filemeta .p');
+        const s = getComputedStyle(el);
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        return {
+          fontSize: s.fontSize,
+          fontFamily: s.fontFamily,
+          left: Math.round(el.getBoundingClientRect().left),
+          textTop: Math.round(r.getBoundingClientRect().top * 10) / 10,
+        };
+      })()`),
+      await page.evaluate(`window.__crumbsStyle`),
+      '列目录那行 path 和文件预览那行 path 要在同一个位置（左右上下都不能挪）',
+    );
+    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+
     // 4. 文件预览：认得的扩展名上色，认不得的就是纯文本；目录也能交给系统
     // （高亮只有真浏览器能回答：Node 里跑不跑 hljs 不是这层要验的东西）
+    // 想翻源仓库就点它的 chip（它是第二个，默认不停在这儿）
+    await page.evaluate(
+      `[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'repo').click(), true`,
+    );
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry[data-file]')].some((e) => e.dataset.file.endsWith('conf.yaml'))`),
+      '切到 repo 要看到它的文件',
+    );
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #dir-open')`), true, '目录要能交给系统打开');
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="conf.yaml"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '要能看到文件内容');
+    // 打开文件以后只剩一条路径：文件自己那条。目录那条（crumbs）别再压在上面，
+    // 否则同一个东西说两遍，而且两行字号还不一样。
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#pane-files .crumbs')`),
+      false,
+      '文件预览里不该同时摆目录的 path',
+    );
+    assert.match(
+      await page.evaluate(`document.querySelector('#pane-files .filemeta .p').textContent`),
+      /conf\.yaml$/,
+      '那一条得是文件自己的完整路径',
+    );
+    // 代码/配置不受文档那档限宽
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.querySelector('#pane-files .fileview')).maxWidth`),
+      'none',
+      'yaml 不该套文档的限宽',
+    );
     assert.ok(
       await page.evaluate(`document.querySelectorAll('#pane-files .fileview .hljs-attr, #pane-files .fileview .hljs-string').length >= 2`),
       'yaml 要真的高亮出键和值',
@@ -554,10 +685,23 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       };
       return true;
     })()`);
+    // AGENTS.md 那两份不能按路径传（role 那份不在 workspace 里），发出去的是 { which }
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-agents #agents-open')`), 'AGENTS.md 也要能交给系统打开');
+    await page.evaluate(`document.querySelector('#pane-agents #agents-open').click(), true`);
+    assert.ok(
+      await page.waitFor(`window.__opened.some((r) => JSON.parse(r.body).which === 'role')`),
+      '发出去的得是当前那一份（默认 role）',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-agents .notice')?.textContent.includes('已交给系统打开')`),
+      'AGENTS.md 这边也要有回执，不能默默什么都没变',
+    );
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
     await page.evaluate(`document.querySelector('#pane-files #dir-open').click(), true`);
     assert.ok(await page.waitFor(`window.__opened.length > 0`), '按钮要真的发请求');
     assert.ok(
-      await page.evaluate(`JSON.parse(window.__opened[0].body).path.replace(/\\\\/g, '/').endsWith('/repo')`),
+      await page.evaluate(`window.__opened.some((r) => (JSON.parse(r.body).path || '').replace(/\\\\/g, '/').endsWith('/repo'))`),
       '发出去的得是当前这个目录（默认落在资源根 repo，不是 workspace）',
     );
     // 点完得说一声：Windows 上新窗口不一定抢焦点，没回执就像“点了没反应”
