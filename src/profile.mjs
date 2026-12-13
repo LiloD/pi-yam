@@ -27,10 +27,15 @@ export function normalizeProfile(raw, file) {
   const rawResources = raw.resources ?? [];
   if (!Array.isArray(rawResources)) throw bad('resources 必须是数组');
 
+  // init: 已经移除。留着不管的话，写过的 role 会静默少一条开场白，谁都不知道。
+  if (raw.init !== undefined) {
+    throw bad('init 已移除：yam 不再替你发第一条消息。要开场白就用 `yam up <id> -- -p "..."`');
+  }
+
   const seen = new Set();
   const resources = rawResources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  return { id, prompt: str(raw.prompt), init: str(raw.init), append: str(raw.append), resources, file };
+  return { id, prompt: str(raw.prompt), append: str(raw.append), resources, file };
 }
 
 function normalizeResource(r, i, file, seen) {

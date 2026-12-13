@@ -4,18 +4,20 @@
 
 Pi 之上的角色与资源层。
 
-`pi` 本身已经够用，缺的是**开工前的准备**：这个 agent 是谁、该读哪些仓库和文档、哪些目录可以改。yam 把这些写成文件、渲染成一份 `AGENTS.md`，然后把终端交给 `pi`。
+`pi` 本身已经够用，缺的是**开工前的准备**：这个 agent 是谁、该读哪些仓库和文档、哪些目录可以改。yam 把这些写成文件，然后把终端交给 `pi`。
 
-- 只通过一个通道接入 Pi（`AGENTS.md`），不调它的 API、不碰 agent loop、不藏状态
+- 只通过**两份文本**接入 Pi，不调它的 API、不碰 agent loop、不藏状态：一份随 `--append-system-prompt` 进系统提示（身份 + 资源地图），一份是 workspace 里的 `AGENTS.md`（目录纪律）
 - role 是模板，workspace 是实例；一个 role 可以开好几个 workspace 并行干活
 - 零依赖，装好 Node 就能跑
 
 ```
 ~/.yam/
-├── roles/<role>/profile.yaml
+├── roles/<role>/
+│   ├── profile.yaml   # 你写的
+│   └── AGENTS.md      # 生成：身份 + 资源地图，用 --append-system-prompt 交给 pi
 ├── .token               # 控制台 token（首次 yam web 生成；删掉就换一个）
 └── workspaces/<id>/
-    ├── AGENTS.md        # 生成，每次 init/up 重写
+    ├── AGENTS.md        # 生成：目录纪律，所有 workspace 逐字相同，每次 init/up 重写
     ├── .yam.json        # 身份（role、instance）
     └── ...              # worktree 之类由 agent 自己建，yam 不管
 ```
@@ -77,8 +79,8 @@ yam up my-dev-7k2m4q
 ## 命令
 
 ```
-yam init <role> [<id>] [--force]       建 workspace：目录 + .yam.json + AGENTS.md
-yam up <id> [--init "<text>"] [--new] [-- <pi 参数>]
+yam init <role> [<id>] [--force]       建 workspace：目录 + .yam.json + 两处 AGENTS.md
+yam up <id> [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace（整个目录，不看 git）
 yam web [--port 7777] [--idle 60] [--no-open]
@@ -89,7 +91,7 @@ yam web [--port 7777] [--idle 60] [--no-open]
 - `up` 需要在终端里跑。默认带 `-c`（接着这个目录最近一次会话）；`--new` 不接；`--` 之后的参数原样交给 pi，例如 `-- -r` 挑旧会话、`-- --model deepseek/deepseek-v4-pro`。
 - 非交互环境（脚本、CI）里必须显式 `-- -p "..."` 或 `--mode json`，否则 yam 直接报错——不然 pi 会悄悄退回 print 模式，等于偷偷跑一轮模型。
 - `--home <dir>` 或 `YAM_HOME` 可以换 yam home，默认 `~/.yam`（跟用户走，不跟 cwd 走）。
-- `up` 的初始 message（`--init` 或 profile 里的 `init:`）会写成工作区里的 `.yam-init.md`，用 Pi 的 `@file` 传进去——中文、引号和 `%` 走 argv 在 Windows 的 `cmd` 里会被吃掉。代价是模型看到的是一个 `<file>` 块。
+- **yam 不会替你发第一条消息**：开局就是 `pi` 的界面，任务在那儿说；脚本里用 `-- -p "..."`。
 
 ## role 文件
 
@@ -98,9 +100,6 @@ yam web [--port 7777] [--idle 60] [--no-open]
 ```yaml
 prompt: |
   你负责 repoA 的后端服务。
-
-init: |
-  读一遍 resources，回答：入口在哪、怎么跑测试、哪里有坑。
 
 append: |
   回答用中文；改完跑 scripts/check.sh。
@@ -126,32 +125,73 @@ resources:
 | `read_only` | 只是告知（渲染成「只读，不要修改」），不强制；也不会让它去开副本 |
 | `routing` | `<场景>` → 相对 `root` 的路径，可以写块状数组 |
 
-`append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在生成结果的最末尾——通用要求之后，不加句号、不进列表。
+`append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在 role 那份文本的最末尾——通用要求之后，不加句号、不进列表。
 
-两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`init`、`append` 都能省。
+（老的 `init:` 字段已经移除：yam 不再替你发第一条消息，profile 里还写着它的话 `init` 会直接报错，不会静默少一段。）
+
+两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`append` 都能省。
+
+**role 文件是唯一真源，没有兜底副本。** `profile.yaml` 被删掉或改坏之后，`yam up` 和 web 连接仍然会把 workspace 那份 `AGENTS.md` 写回去（它不依赖 role），但这次启动**没有身份和资源地图**，只在 stderr 给一行警告。想留一份身份，就保留 `roles/<role>/AGENTS.md`（它是生成物，会被下一次重渲染覆盖）。
 
 `resources` 也能省（或写 `resources: []`）：这时就是一个只有身份和 `append` 的 role，不写资源相关的那句通用要求。`prompt` 也省的话，身份用 role 名兜底：「你是 `<role>` 的开发者。」
 
-## 渲染出来的 AGENTS.md
+## 两份 AGENTS.md
+
+yam 把同一份 profile 渲染成两份文本，落到两条不同的通道上。它们的寿命和权威不一样，所以要分开看：
+
+| 落点 | 内容 | 怎么交给 pi | 谁共用 |
+|---|---|---|---|
+| `~/.yam/roles/<role>/AGENTS.md` | 身份、资源地图、routing、`append` | `pi --append-system-prompt <这个文件>` | 同一个 role 的所有 workspace |
+| `<workspace>/AGENTS.md` | 目录纪律：副本建在这里、草稿放 `tmp/`、用完清理、命令先 `cd` 进仓库 | pi 按 cwd 自动加载 | 所有 role、所有 workspace（逐字相同） |
+
+为什么要分：`--append-system-prompt` 进的是**系统提示**，所以它跨压缩、每次请求都在；而 cwd 下的 `AGENTS.md` 是**项目上下文**，谁都能看见。前者装的是「你是谁、去哪读」（同一个 role 开五个 workspace 只该有一份），后者装的是「这片目录怎么用」（跟你是谁无关，所以它是一段常量）。
+
+### role 那份（进系统提示）
 
 和 Pi 自己的 docs section 同构：标题挂触发条件，下面一组**扁平列表**，每项一句人话，不嵌套、不写字段标签。
 
 ```markdown
+你负责 repoA 的后端服务。
+
 ### repoA（仅在改 API、数据层、部署脚本时读）
 - 后端服务仓库；不要在里面写文档。
 - 源仓库：`/Users/me/repos/projA`
 - 改 API / 加接口：`docs/api.md`、`src/routes/`。
-- 这里的相对路径都相对上面这个目录，不是当前工作目录。
-- 要做任何修改……先在当前 workspace 目录下用 `git worktree add`
-  建一份副本，之后工作都在那里做。
+- 改它之前先开一份副本（怎么开见工作区 `AGENTS.md`），别直接改源仓库；只读分析不用开。
+
+### docs（仅在确认对外语义时读）
+- 源仓库（只读，不要修改）：`/Users/me/repos/docs`
+
+资源路径都是绝对路径；routing 里给的路径相对各自那个资源根，不是当前工作目录。
+动手前先读资源目录里的 `AGENTS.md`（若有）和 `README`；改之前确认 `git status` 干净。
 ```
 
-- 顺序固定：说明 → 路径 → 路由 → 解析规则；解析规则紧挨路径，挪远了模型遵守率会掉。
+- 顺序固定：说明 → 路径 → 路由 → 副本要求。解析规则只写一遍（`资源路径都是绝对路径…` 那句），不逐条重复——三个资源各写一行是纯噪音，而且「这里的相对路径」指代不清（资源路径其实是绝对的）。
 - 写的是源仓库在哪，再加一句「要改就自己开一份副本」——副本路径和分支名由 agent 按当次任务取，不写死。
-- 只有「能改的 git 资源」才写那句建副本的要求：只读的、不是仓库的不写。判断只查文件系统（往上找 `.git`），不调 git。
-- 只读资源在路径后补一句「（只读，不要修改）」。
+- 只有「能改的 git 资源」才写那句开副本的要求：只读的、不是仓库的不写。判断只查文件系统（往上找 `.git`），不调 git。
+- 只读标注贴在名词后面（`源仓库（只读，不要修改）：…`），不放行尾——长路径之后、行尾的约束最容易被跳读。
 - 通用要求（先读资源里的 `AGENTS.md`、改前 `git status` 干净）在文末单独一句，不进列表。
-- `append` 的内容写在通用要求之后，是整份文件的最后一段；没有资源时没有那句通用要求，它直接跟在身份后面。
+- 两份文本都不带「由 yam 生成」这类头部注释：markdown 渲染看不见，只会白占一行上下文。
+- `append` 的内容写在通用要求之后，是整份 role 文本的最后一段；没有资源时没有那句通用要求，它直接跟在身份后面。
+- **这份里不能出现实例指代**（workspace id、某份副本的路径）：同一个 role 的每个 workspace 拿到的都是这一份。
+
+### workspace 那份（按 cwd 加载）
+
+```markdown
+这里是你的 workspace：一块专门给 agent 干活的目录，它本身不是一个项目仓库。
+
+- 要改代码，就把源仓库开一份副本放到这里：`git -C <源仓库> worktree add <副本目录> -b <分支>`
+  （这条命令在源仓库里执行，不是在这里）。改动都在副本里做，源仓库只用来读。
+- 副本的目录名和分支名按这次要处理的事情取（比如 `issue-3`），不要用随机名……
+- 命令不要假设 cwd 就是仓库：先 `cd` 进去，或者一律用绝对路径……
+- 临时脚本、草稿、一次性文件放在这里的 `tmp/` 下，不要写进副本。也别用 `/tmp`……
+- 用完就清：不再需要的副本、`tmp/` 里的临时文件……
+- 这里的 `AGENTS.md` 和 `.yam.json` 是 yam 的，别改也别删，每次启动会被重写。
+```
+
+它是一段常量：任何一个 workspace 打开都是这段文字。想改它就改 yam（`src/render.mjs`），因为 `yam up` 和每次 web 连接都会重写它。
+
+**它靠 context files 加载，所以 `pi -nc / --no-context-files` 能把它整个关掉**（role 那份走 `--append-system-prompt`，关不掉）。往这份里加「绝对不能违反」的规矩之前先想想这一点：现在真正的写边界（要改先开副本、别改源仓库）在 role 每条里也有一份。
 
 ## workspace 与会话
 
@@ -190,7 +230,7 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 
 它管的是 **yam 的对象**：
 
-- **role**：左边 YAML 编辑器（行号、语法高亮、括号自动闭合，`Ctrl+S` 等同「保存并应用」）、右边实时渲染这个 role 下所有 workspace 的 AGENTS.md（Markdown 源码带高亮），保存后立刻重渲染
+- **role**：左边 YAML 编辑器（行号、语法高亮、括号自动闭合，`Ctrl+S` 等同「保存并应用」）、右边实时渲染出两份文本（进了系统提示的那份 + 走 cwd 的那份，Markdown 源码带高亮），保存后立刻重渲染
 - **workspace**：`+` 新建——选 role、id 自动生成、资源与最终路径先摊开给你看，资源缺失或 id 不合法时按钮直接禁用；页头的「删除」走的是同一个 `rm`，整个目录一起删
 - **会话**：侧栏每个 workspace 展开就是它的历史会话，**直接读 pi 的 JSONL，不启动进程**；点 workspace 先在消息区列出它的所有会话，点一条只读查看，直接在下面对话框里输入就是新开一条。绿点表示这条会话正连着 agent（空闲时慢慢呼吸，干活时转圈）
 - **侧栏展开**：打开页面默认展开全部 workspace；标题栏的 `⇈` 一键收起、`⇊` 一键展开。收起时，有 agent 连着的 workspace 会留着，只列那几条连着的会话，其余整块折起来；展开则是全部展开。手动点开某个 workspace 就列它的全部会话
@@ -203,7 +243,7 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 - **回到上次**：刷新页面、重启 `yam web` 之后直接回到你上次停的那条会话（没选会话就回那个 workspace 的会话清单），不用再从侧栏找一遍。记在浏览器本地（`localStorage` 的 `yam-last-view`），role 编辑页和新建页不记；那条会话文件没了就退到它的 workspace 清单，workspace 删了就回空白页
 - **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 60 分钟自动回收
 - **一轮没跑完会说为什么**：模型调用失败（断网、上游 5xx、限流）时，pi 会把这一轮收成一条空正文的消息——以前时间流里就只剩一个「已完成」，谁看都像回复丢了。现在会摆出它带回来的原因（比如 `522 status code (no body)`），并告诉你「消息都还在，原样再发一次就会重试」
-- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`高亮` 是这条会话里标过的段落（按标记时间倒序，点一条跳回原文）；`AGENTS.md` 看渲染后的那份文件，`文件` 是只读浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——文件预览条上和目录顶栏各有一个，macOS 上是 `open`、Windows 上是 `explorer`、Linux 上是 `xdg-open`；点完页面上会挂一条“已交给系统打开”的回执，5 秒后自己消失。新窗口是开在浏览器前面还是后面由系统决定（拉它的是后台进程，抢不到前台），回执先告诉你事情已经办了。预览分三种：图片（png / jpg / gif / webp / bmp / avif）直接显示，走的是消息里 `![](路径)` 那条 `/api/file`（不读成文本，上限 64MB）；其它二进制说清楚「不预览」；文本认得扩展名（yaml / json / sh / toml / diff / sql / md …）就用 markdown 代码块那套 highlight.js 顺手上一遍色，认不出的和超过 256KB 的一律纯文本，不多加载一个字节。svg 算文本，按 xml 高亮看源码（这几个阈值以 `app.js` 的 `MAX_HL` 和 `MAX_IMAGE_BYTES` 为准）。后两个 tab 的顶栏各有一个 ↻，只重读这一份 / 这个目录；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
+- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`高亮` 是这条会话里标过的段落（按标记时间倒序，点一条跳回原文）；`AGENTS.md` 把 agent 真正拿到的两份文本上下摆出来（上：进系统提示的 role 那份；下：按 cwd 加载的 workspace 那份），每段标题下面带一行文件路径（在用户目录里用 `~` 缩短），`文件` 是只读浏览（限定在 workspace 和它的资源根内），可以「用系统程序打开」——文件预览条上和目录顶栏各有一个，macOS 上是 `open`、Windows 上是 `explorer`、Linux 上是 `xdg-open`；点完页面上会挂一条“已交给系统打开”的回执，5 秒后自己消失。新窗口是开在浏览器前面还是后面由系统决定（拉它的是后台进程，抢不到前台），回执先告诉你事情已经办了。预览分三种：图片（png / jpg / gif / webp / bmp / avif）直接显示，走的是消息里 `![](路径)` 那条 `/api/file`（不读成文本，上限 64MB）；其它二进制说清楚「不预览」；文本认得扩展名（yaml / json / sh / toml / diff / sql / md …）就用 markdown 代码块那套 highlight.js 顺手上一遍色，认不出的和超过 256KB 的一律纯文本，不多加载一个字节。svg 算文本，按 xml 高亮看源码（这几个阈值以 `app.js` 的 `MAX_HL` 和 `MAX_IMAGE_BYTES` 为准）。后两个 tab 的顶栏各有一个 ↻，只重读这一份 / 这个目录；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
 
@@ -211,10 +251,10 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 
 ## worktree
 
-**yam 不管 worktree。** 它只把 `root` 写进 `AGENTS.md`，再用一句话告诉 agent：要改这个仓库，就在当前 workspace 目录下自己开一份副本。
+**yam 不管 worktree。** 它只把 `root` 写进 role 那份文本，再用一句话告诉 agent：要改这个仓库，就在当前 workspace 目录下自己开一份副本。
 
-- 副本建在哪、叫什么、用哪个分支，由 agent 按当次任务取（比如 `issue-3`）；`AGENTS.md` 只要求两件事：建在当前 workspace 目录下、名字别用随机串。
-- 只读分析、跑测试不用开副本，`AGENTS.md` 里也这么写。
+- 副本建在哪、叫什么、用哪个分支，由 agent 按当次任务取（比如 `issue-3`）；workspace 的 `AGENTS.md` 只要求两件事：建在当前 workspace 目录下、名字别用随机串。
+- 只读分析、跑测试不用开副本，两份文本里都这么写。
 - 一个 workspace 下同时放几份 worktree 是正常的：每份对应一件事，`ls` 一下就知道有哪些。
 - `yam rm` 删的是整个目录，不看 `git status`，也不碰分支。主仓库里那份 worktree 记录要自己清：`git worktree prune`。
 - 想让某份副本活下来，就别删它的目录——或者先自己 commit / 推上去。
@@ -243,7 +283,7 @@ npm test        # 全量：逻辑 + HTTP + 真浏览器，约 16 秒
 
 `npm test` 走的是 `scripts/test.mjs`，它只做一件额外的事：给子进程摘掉编辑器注入的调试器（VS Code 的 auto attach 会往 `NODE_OPTIONS` 里塞 js-debug 的 bootloader，`node --test` 每个测试文件一个子进程，子进程退出时要等调试器断开，命令就迟迟不返回——看起来像卡死）。顺带在 Node ≥ 22.7 上加 `--test-timeout`，真有卡住的用例按超时失败而不是无限等。
 
-`test/run.mjs` 覆盖 YAML 解析、init / 重复 init / 多 workspace、ls / rm（不看 git）、AGENTS.md 渲染（只读资源不要求开副本）、role 改了之后 `up` 重写 AGENTS.md、`up` 的参数拼装、Windows shim 解析、报错路径。
+`test/run.mjs` 覆盖 YAML 解析、init / 重复 init / 多 workspace、ls / rm（不看 git）、两份文本各归各位（只读资源不要求开副本、workspace 那份对所有 role 逐字相同）、role 改了之后重渲染、`up` 的参数拼装（`--append-system-prompt` 只在文件真存在时传）、Windows shim 解析、报错路径。
 
 `test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、单行几十 MB 的响应按线性时间切分（比的是随数据量的增长，不是绝对耗时）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界、图片 base64 不随快照与事件出进程（含老版本 pi 退回 `get_messages` 那条路）、按需取图的路由（正取 / 别的块 / 别的消息 / 越界）、「用系统程序打开」只在范围内交 realpath（注入假 opener，不真开窗口）、以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
 

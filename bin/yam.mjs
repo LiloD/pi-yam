@@ -7,7 +7,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
 
 用法:
   yam init <role> [<id>] [--force]      按 role 建一个 workspace；不给 id 就起一个 <role>-xxxxxx
-  yam up <id> [选项] [-- <pi 参数>]     渲染 AGENTS.md 并启动 pi
+  yam up <id> [选项] [-- <pi 参数>]     渲染两份 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
   yam rm <id>                           删 workspace（整个目录，不检查 git 状态）
   yam web [--port 7777] [--idle 60] [--no-open]
@@ -15,13 +15,12 @@ const USAGE = `yam — Pi 之上的角色与资源层
                                         启动只打印 URL，按 Enter 才打开浏览器；--no-open 连 Enter 也不理
 
 up 的选项:
-  --init "<text>"   这一次的初始 message，覆盖 profile 里的 init
   --new             不接上次的会话，开一个新的
   --pi <path>       指定 pi 可执行文件
   -- <pi 参数>      原样交给 pi，例如 -- -r、-- --model deepseek/deepseek-v4-pro
 
 up 需要终端。默认带 -c，接着这个 workspace 上一次的会话。会话是 pi 的数据，yam 不存。
-在脚本 / CI 里跑要显式加 -- -p "..."（或 --mode json），否则直接报错退出。
+yam 不会替你发第一条消息：要的话在对话里说，或者脚本里用 -- -p "..."（或 --mode json）。
 
 全局:
   --home <dir>   指定 yam home（默认 ~/.yam，可用 YAM_HOME）
@@ -48,7 +47,7 @@ async function main(argv) {
         console.log(`${r.instance}  ${r.created ? '(new)' : '(refresh)'}`);
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.path}`);
-        console.log('\nAGENTS.md 已生成');
+        console.log('\nAGENTS.md 已生成（工作区那份；role 那份在 roles/' + arg + '/AGENTS.md）');
         return;
       }
 
@@ -77,7 +76,6 @@ async function main(argv) {
         const child = up({
           home,
           instance: arg,
-          init: values.init,
           pi: values.pi,
           piArgs: rest,
           fresh: values.new,
@@ -119,7 +117,6 @@ function parseCli(argv) {
       allowPositionals: true,
       options: {
         home: { type: 'string', short: 'H' },
-        init: { type: 'string' },
         pi: { type: 'string' },
         new: { type: 'boolean' },
         port: { type: 'string', short: 'p' },

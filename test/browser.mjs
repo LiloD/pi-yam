@@ -443,6 +443,20 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), 'AGENTS.md 要真读出来');
     assert.equal(await page.evaluate(shown('.composer')), false, 'AGENTS.md 里不该有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-refresh')`), true, 'AGENTS.md 有自己的一键重读');
+    // 两份文本要分得出来，且它们来自哪份文件得写出来（role 那份不在 workspace 里，路径不写就看不出来）。
+    // 标题不用 pane-title：那个类 uppercase，会把路径和 flag 改写得面目全非。
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-title')].map((el) => el.firstChild.textContent)`),
+      ['系统提示 · role', '工作区 AGENTS.md · 按 cwd 自动加载'],
+    );
+    const notes = await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-note')].map((el) => el.textContent)`);
+    assert.match(notes[0], /[\\/]roles[\\/]dev[\\/]AGENTS\.md · /, `role 那份要带路径，实际：${notes[0]}`);
+    assert.match(notes[1], /AGENTS\.md · 与 role 无关/, 'workspace 那份要标明它跟 role 无关');
+    assert.match(
+      await page.evaluate(`[...document.querySelectorAll('#pane-agents .part-title')].map((el) => getComputedStyle(el).textTransform).join()`),
+      /^none,none$/,
+      '分段标题不能 uppercase：里面是路径和 flag',
+    );
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.equal(await page.evaluate(`Math.round(document.getElementById('timeline').scrollTop)`), 0, '切 tab 回来，时间线该停在原处');
 

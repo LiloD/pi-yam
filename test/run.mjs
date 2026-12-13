@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareWorkspace, prepareInitArg, buildPiArgs, resolveShimEntry, generatedId, wantsNonInteractive, defaultHome } from '../src/commands.mjs';
+import { init, list, remove, prepareWorkspace, buildPiArgs, resolveShimEntry, generatedId, wantsNonInteractive, defaultHome, roleAgentsOf, roleFileOf } from '../src/commands.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -24,6 +24,11 @@ function writeRole(home, name, lines) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'profile.yaml'), lines.join('\n') + '\n', 'utf8');
 }
+
+// 两份文本：role 那份进系统提示（同一 role 所有 workspace 共用）。
+const roleMd = (home, role) => fs.readFileSync(roleAgentsOf(home, role), 'utf8');
+// workspace 那份按 cwd 自动加载，内容对所有 role 相同。
+const wsMd = (ws) => fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
 
 test('yaml 子集：块字面量、行内数组、序列映射', () => {
   const doc = parseYaml(
@@ -71,8 +76,6 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
       'id: backend-dev',
       'prompt: |',
       '  你负责 repoA。',
-      'init: |',
-      '  读一遍 resources。',
       'resources:',
       '  - id: repoA',
       `    root: ${repoA}`,
@@ -95,18 +98,29 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.equal(r1.rows.find((x) => x.id === 'repoB').path, repoB);
 
     const ws = path.join(home, 'workspaces', 'backend-dev');
-    const md = fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
-    assert.match(md, /### repoA（仅在改 API时读）/);
-    assert.match(md, /只在确认对外语义时读|仅在确认对外语义时读/);
+    // 身份和资源地图进 role 那份（系统提示）。
+    const md = roleMd(home, 'backend-dev');
+    assert.match(md, /### repoA（仅在 改 API 时读）/);
+    assert.match(md, /（仅在 确认对外语义 时读）/);
     assert.match(md, /不是当前工作目录/);
     assert.match(md, /源仓库：/);
     assert.match(md, /只读，不要修改/);
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
-    // 临时文件放哪跟资源无关：接在通用要求后面，每份 AGENTS.md 都有。
-    assert.match(md, /没有未提交改动。\n\n临时脚本和一次性文件放这个 AGENTS\.md 所在目录下的 `tmp\/`/);
-    // 要改的两个资源各一条“先建副本”，只读的 docs 不写。
-    assert.equal(md.match(/git worktree add/g).length, 2);
+    // 要改的两个资源各一条“先开副本”，只读的 docs 不写。
+    assert.equal(md.match(/开一份副本/g).length, 2);
+    // 解析规则只写一遍：三个资源各写一行纯属噪音。
+    assert.equal(md.match(/不是当前工作目录/g).length, 1);
+    // 两份文本都不带“由 yam 生成”这类头部注释：模型读了没用，人看不见。
+    assert.doesNotMatch(md, /^<!--/m);
+    assert.doesNotMatch(wsMd(ws), /^<!--/m);
+
+    // workspace 那份只讲目录纪律：一个资源名都不该出现。
+    const wsmd = wsMd(ws);
+    assert.match(wsmd, /worktree add/);
+    assert.match(wsmd, /`tmp\/`/);
+    assert.match(wsmd, /用完就清/);
+    assert.doesNotMatch(wsmd, /repoA|repoB|docs/);
     // yam 自己不碰 git：工作区里只有 AGENTS.md 和身份文件。
     assert.deepEqual(fs.readdirSync(ws).sort(), ['.yam.json', 'AGENTS.md']);
 
@@ -159,13 +173,16 @@ test('只有能改的 git 资源才要求开副本', () => {
     ]);
 
     const r = init({ home, role: 'ro' });
-    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
+    const md = roleMd(home, 'ro');
     assert.match(md, /### docs[\s\S]*?只读，不要修改/);
     // 只读的不要求开副本，不是 git 仓库的也不要求，只有 other 要。
-    assert.equal(md.match(/git worktree add/g).length, 1);
-    assert.match(md, /### other[\s\S]*?git worktree add/);
+    assert.equal(md.match(/开一份副本/g).length, 1);
+    assert.match(md, /### other[\s\S]*?开一份副本/);
     // 不是仓库的目录直接叫“目录”，不叫“源仓库”。
     assert.match(md, /### plain[\s\S]*?- 目录：/);
+    // 副本怎么建统一在 workspace 那份里说，role 那份只点名“这个要开副本”。
+    assert.doesNotMatch(md, /worktree add/);
+    assert.match(wsMd(r.workspace), /worktree add/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -182,8 +199,8 @@ test('root 是仓库子目录时也要求开副本', () => {
 
     writeRole(home, 'sub', ['id: sub', 'resources:', '  - id: cli', `    root: ${sub}`, '    when: 改命令行']);
     const r = init({ home, role: 'sub' });
-    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
-    assert.match(md, /git worktree add/, '往上找 .git，子目录也算在仓库里');
+    const md = roleMd(home, 'sub');
+    assert.match(md, /开一份副本/, '往上找 .git，子目录也算在仓库里');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -210,7 +227,7 @@ test('routing 里的反斜杠统一成 /', () => {
   }
 });
 
-test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
+test('append：原样接在 role 那份的最后，空白值等于没写', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-append-'));
   try {
     const home = path.join(root, '.yam');
@@ -226,7 +243,8 @@ test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
       '  npm test',
       '  ```',
     ]);
-    const md = fs.readFileSync(path.join(init({ home, role: 'with' }).workspace, 'AGENTS.md'), 'utf8');
+    init({ home, role: 'with' });
+    const md = roleMd(home, 'with');
     assert.ok(md.endsWith('```\n'), 'append 应原样收尾');
     assert.match(md, /动手前先读资源目录[\s\S]*\n\n所有回答用中文。\n\n```sh\nnpm test\n```/);
     assert.doesNotMatch(md, /\n{3,}/, '块之间只留一个空行');
@@ -240,9 +258,9 @@ test('append：原样贴在 AGENTS.md 最后，空白值等于没写', () => {
       'append: "   "',
     ]);
     assert.equal(loadProfile(path.join(home, 'roles', 'blank', 'profile.yaml')).append, undefined);
-    const md2 = fs.readFileSync(path.join(init({ home, role: 'blank' }).workspace, 'AGENTS.md'), 'utf8');
-    assert.ok(md2.endsWith('用完删掉。\n'), '没写 append 就还是临时文件那句收尾');
-    assert.match(md2, /没有未提交改动。\n\n临时脚本/);
+    init({ home, role: 'blank' });
+    const md2 = roleMd(home, 'blank');
+    assert.ok(md2.endsWith('git status` 干净。\n'), '没写 append 就还是那句通用要求收尾');
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -257,17 +275,19 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     writeRole(home, 'bare', ['prompt: 帮忙整理笔记。']);
     assert.deepEqual(loadProfile(path.join(home, 'roles', 'bare', 'profile.yaml')).resources, []);
 
-    const md = fs.readFileSync(path.join(init({ home, role: 'bare' }).workspace, 'AGENTS.md'), 'utf8');
+    const bare = init({ home, role: 'bare' });
+    const md = roleMd(home, 'bare');
     assert.match(md, /帮忙整理笔记。/);
     assert.doesNotMatch(md, /^### /m, '没有资源就不该有资源小节');
     assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
-    // 没有资源的 role 一样会写草稿，这条不跟着资源一起消失。
-    assert.match(md, /帮忙整理笔记。\n\n临时脚本和一次性文件/);
-    assert.ok(md.endsWith('用完删掉。\n'));
+    assert.ok(md.endsWith('帮忙整理笔记。\n'));
+    // 目录纪律跟 role 无关：没有资源的 role 也有同样一份 workspace 文件。
+    assert.match(wsMd(bare.workspace), /临时脚本、草稿、一次性文件/);
 
     // 连 prompt 都没有：用 role 名兜一句，append 仍然是最后一段
     writeRole(home, 'bare2', ['resources: []', 'append: 收尾。']);
-    const md2 = fs.readFileSync(path.join(init({ home, role: 'bare2' }).workspace, 'AGENTS.md'), 'utf8');
+    init({ home, role: 'bare2' });
+    const md2 = roleMd(home, 'bare2');
     assert.match(md2, /你是 bare2 的开发者。/);
     assert.ok(md2.trimEnd().endsWith('收尾。'));
   } finally {
@@ -300,8 +320,7 @@ test('id 可省略：role 用目录名，resource 用路径最后一截', () => 
 
     const r = init({ home, role: 'no-id' });
     assert.match(r.instance, /^no-id-[a-z0-9]{6}$/, '不给 id 就起一个 role-xxxxxx');
-    const md = fs.readFileSync(path.join(r.workspace, 'AGENTS.md'), 'utf8');
-    assert.match(md, /你是 projA 的开发者。/);
+    assert.match(roleMd(home, 'no-id'), /你是 projA 的开发者。/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -352,17 +371,33 @@ test('默认 home 在用户目录下', () => {
   assert.equal(defaultHome(), path.join(os.homedir(), '.yam'));
 });
 
-test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c', () => {
+test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，role 那份进系统提示', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-up-'));
   try {
-    assert.deepEqual(buildPiArgs(root, ''), ['-c'], '默认接上次会话');
-    assert.deepEqual(buildPiArgs(root, '开工'), ['-c', '@.yam-init.md']);
-    assert.deepEqual(buildPiArgs(root, '', { fresh: true }), [], '--new 不接');
-    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['-r'] }), ['-r'], '-r 已指定会话');
-    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--resume'] }), ['--resume']);
-    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--session=abc'] }), ['--session=abc']);
-    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['--model', 'x'] }), ['-c', '--model', 'x'], '普通参数后面补 -c');
-    assert.deepEqual(buildPiArgs(root, '', { piArgs: ['-p', '--', 'hi'] }), ['-c', '-p', '--', 'hi']);
+    const roleAgents = path.join(root, 'role-AGENTS.md');
+    fs.writeFileSync(roleAgents, '身份\n', 'utf8');
+    const role = ['--append-system-prompt', roleAgents];
+
+    assert.deepEqual(buildPiArgs(), ['-c'], '没 role 文件也默认接上次会话');
+    assert.deepEqual(buildPiArgs({ roleAgents: path.join(root, 'nope.md') }), ['-c'], '文件不在就不传：pi 会拿路径当文本');
+    assert.deepEqual(buildPiArgs({ roleAgents }), [...role, '-c'], '默认接上次会话');
+    assert.deepEqual(buildPiArgs({ roleAgents, fresh: true }), role, '--new 不接');
+    assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['-r'] }), [...role, '-r'], '-r 已指定会话');
+    assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['--resume'] }), [...role, '--resume']);
+    assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['--session=abc'] }), [...role, '--session=abc']);
+    assert.deepEqual(
+      buildPiArgs({ roleAgents, piArgs: ['--model', 'x'] }),
+      [...role, '-c', '--model', 'x'],
+      '普通参数后面补 -c',
+    );
+    // 用户自己的 append 不去重也不合并：两个都生效，yam 的在前。
+    assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['--append-system-prompt', 'mine.md'] }), [
+      ...role,
+      '-c',
+      '--append-system-prompt',
+      'mine.md',
+    ]);
+    assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['-p', '--', 'hi'] }), [...role, '-c', '-p', '--', 'hi']);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -429,20 +464,102 @@ test('一个 role 可以起多个 workspace', () => {
   }
 });
 
-test('init message 落成文件，argv 里只有 @file', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-msg-'));
+test('两份文本各归各位：workspace 那份对所有 role 逐字相同', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-split-'));
   try {
-    assert.deepEqual(prepareInitArg(root, ''), []);
-    const args = prepareInitArg(root, '读一遍 resources，注意 "引号" 和 %PATH%');
-    assert.deepEqual(args, ['@.yam-init.md']);
-    assert.equal(
-      fs.readFileSync(path.join(root, '.yam-init.md'), 'utf8'),
-      '读一遍 resources，注意 "引号" 和 %PATH%',
-    );
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
 
-    // 下一次没 message，就别留着上次那份。
-    assert.deepEqual(prepareInitArg(root, ''), []);
-    assert.ok(!fs.existsSync(path.join(root, '.yam-init.md')));
+    writeRole(home, 'a', ['prompt: 你是 A。', 'resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
+    writeRole(home, 'b', ['prompt: 你是 B。', 'append: 收尾一句。']);
+
+    const a = init({ home, role: 'a', as: 'a1' });
+    const a2 = init({ home, role: 'a', as: 'a2' });
+    const b = init({ home, role: 'b', as: 'b1' });
+
+    // 同 role 不同实例：两份文本都一模一样（role 那份共用，workspace 那份是常量）。
+    assert.equal(wsMd(a.workspace), wsMd(a2.workspace));
+    // 不同 role：目录纪律那份也得一模一样。
+    assert.equal(wsMd(a.workspace), wsMd(b.workspace));
+    // 但 role 那份不同，而且里面没有实例名。
+    assert.notEqual(roleMd(home, 'a'), roleMd(home, 'b'));
+    for (const inst of ['a1', 'a2']) assert.ok(!roleMd(home, 'a').includes(inst), 'role 那份不能提到实例');
+    // workspace 那份也不该出现 role 名或实例名。
+    assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('--init 的残留文件会在进 workspace 时清掉', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-stale-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'dev', ['prompt: hi']);
+    const { workspace } = init({ home, role: 'dev', as: 'w1' });
+
+    const stale = path.join(workspace, '.yam-init.md');
+    fs.writeFileSync(stale, '老版本留下的首条消息', 'utf8');
+    prepareWorkspace(home, workspace);
+    assert.ok(!fs.existsSync(stale), '不再发任何首条消息，文件也别留着误导人');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('init: 已移除，profile 里写着就直接报错，别静默少一段', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-init-field-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'old', ['prompt: hi', 'init: |', '  读一遍 resources。']);
+    assert.throws(
+      () => loadProfile(path.join(home, 'roles', 'old', 'profile.yaml')),
+      /init 已移除/,
+      '老配置要炸出来，而不是少发一条消息也照常跑',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('role 文件没了：workspace 那份照写，role 那份给 null 加警告', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-norole-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'gone', ['prompt: 我先存在。']);
+    const { workspace } = init({ home, role: 'gone', as: 'w1' });
+
+    fs.rmSync(path.join(home, 'roles', 'gone', 'profile.yaml'));
+    const out = prepareWorkspace(home, workspace);
+
+    assert.equal(out.roleAgents, null, '没有 role 就没有给 --append-system-prompt 的路径');
+    assert.equal(out.profile, null);
+    assert.match(out.warning, /没有身份和资源地图/);
+    // 目录纪律跟 role 无关：role 没了它照样被重写。
+    assert.match(wsMd(workspace), /这里是你的 workspace/);
+    // 而且不能把一条不存在的路径交给 pi（那会被当成 prompt 正文）。
+    assert.deepEqual(buildPiArgs({ roleAgents: out.roleAgents, fresh: true }), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('meta 里的 role 被写坏时不许把路径带出 home', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-badrole-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'ok', ['prompt: hi']);
+    const { workspace } = init({ home, role: 'ok', as: 'w1' });
+
+    const metaFile = path.join(workspace, '.yam.json');
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    fs.writeFileSync(metaFile, JSON.stringify({ ...meta, role: '../..' }), 'utf8');
+
+    assert.throws(() => roleAgentsOf(home, '../..'), /role 名不合法/);
+    assert.throws(() => roleFileOf(home, '../..'), /role 名不合法/);
+    // up 走的就是 prepareWorkspace：坏 role 不能变成"读到 home 外面那份 AGENTS.md"
+    assert.throws(() => prepareWorkspace(home, workspace), /role 名不合法/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -466,7 +583,7 @@ test('资源不存在时报错，且不留下空 workspace', () => {
   }
 });
 
-test('role 的资源变了，up 会按新配置重写 AGENTS.md', () => {
+test('role 的资源变了，up 会按新配置重写 role 那份', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-changed-'));
   try {
     const home = path.join(root, '.yam');
@@ -477,7 +594,7 @@ test('role 的资源变了，up 会按新配置重写 AGENTS.md', () => {
 
     writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
     const { workspace } = init({ home, role: 'r', as: 'w1' });
-    const agentsMd = () => fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8');
+    const agentsMd = () => roleMd(home, 'r');
     assert.doesNotMatch(agentsMd(), /### extra/);
 
     // 多一个资源
@@ -490,13 +607,13 @@ test('role 的资源变了，up 会按新配置重写 AGENTS.md', () => {
       `    root: ${root}`,
       '    when: 任何',
     ]);
-    prepareWorkspace(home, workspace, 'w1');
+    prepareWorkspace(home, workspace);
     assert.match(agentsMd(), /### extra/);
 
-    // 同一个 id、不同 root：AGENTS.md 跟着换到新路径
+    // 同一个 id、不同 root：role 那份跟着换到新路径
     writeRole(home, 'r', ['resources:', '  - id: proj', `    root: ${repo2}`, '    when: 任何']);
-    prepareWorkspace(home, workspace, 'w1');
-    assert.ok(agentsMd().includes(repo2.replace(/\\/g, '/')), 'AGENTS.md 要指向新的 root');
+    prepareWorkspace(home, workspace);
+    assert.ok(agentsMd().includes(repo2.replace(/\\/g, '/')), 'role 那份要指向新的 root');
     assert.doesNotMatch(agentsMd(), /### extra/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

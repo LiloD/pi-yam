@@ -3,6 +3,7 @@
 // 所以这里按 (workspace, session) 记账：同一个 workspace 下可以同时有好几个 agent，
 // 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
 // 或发出第一条消息时才 spawn。
+import fs from 'node:fs';
 import { PiRpc } from './pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData } from './timeline.mjs';
 
@@ -80,7 +81,7 @@ export class AgentHub {
     return this.listByWs(ws).map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false }) {
+  async start({ ws, dir, session, fresh = false, roleAgents = null }) {
     // 新会话每次都是一个新进程；其余情况按 (ws, session) 复用。
     if (!fresh) {
       const existing = this.findFor(ws, session);
@@ -92,13 +93,16 @@ export class AgentHub {
       ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
       : `${ws}::${session || 'latest'}`;
     if (this.starting.has(key)) return this.starting.get(key);
-    const job = this._start({ key, ws, dir, session, kind, fresh }).finally(() => this.starting.delete(key));
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents }).finally(() => this.starting.delete(key));
     this.starting.set(key, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh }) {
+  async _start({ key, ws, dir, session, kind, fresh, roleAgents }) {
     const args = ['--mode', 'rpc'];
+    // role 那份文本进系统提示。和 `yam up` 拼的是同一个参数，两边不能各写一份。
+    // 文件不在就不传：pi 会把不存在的路径当成 prompt 文本塞进去。
+    if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c'); // 不指定会话也不要求新开：接最近一次
 

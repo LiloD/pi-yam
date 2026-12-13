@@ -12,6 +12,8 @@ let streaming = false; // 正在跑（'slow' 那条不自己收尾，等 abort�
 let steering = []; // 等在这轮后面发的“插入”消息（只有文本）
 
 const argv = process.argv.slice(2);
+// 测试用：把自己的 argv 落成一行，好在断言里看 yam 到底传了什么。
+if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
 const sessionArg = argv.indexOf('--session');
 const sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
 
