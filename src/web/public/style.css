@@ -1537,6 +1537,20 @@ body.row-dragging {
   letter-spacing: 0.08em;
   border-bottom: 1px solid var(--line);
 }
+/* 分段标题：不能 uppercase —— 里面要写路径和 --append-system-prompt 这种不该被改写的字。 */
+.part-title {
+  padding: 12px 14px 2px;
+  font-size: 12px;
+  color: #c6c6c6;
+}
+.part-title .part-note {
+  display: block;
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
 .role-edit textarea {
   flex: 1;
   background: var(--bg);

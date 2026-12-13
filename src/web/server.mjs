@@ -205,6 +205,16 @@ export async function serve({
     }
   }
 
+  // 给人看的路径：在用户目录里就用 ~ 缩一下（yam home 默认就是 ~/.yam）。
+  // 只用于显示，判断和读写一律用真路径。
+  function tilde(p) {
+    const home = os.homedir();
+    const fold = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+    if (fold(p) === fold(home)) return '~';
+    if (fold(p).startsWith(fold(home) + path.sep)) return `~${p.slice(home.length)}`;
+    return p;
+  }
+
   // pi 的会话目录按 cwd 编码：先去掉开头的分隔符，再把每个 ':' '\' '/' 换成 '-'，两头加 '--'。
   // 少了"去掉开头分隔符"这一步，POSIX 上会多出一个 '-'（---Users-…），整个目录就找不到了。
   function sessionDir(dir) {
@@ -886,7 +896,7 @@ export async function serve({
           const read = (file) => {
             if (!file) return null;
             try {
-              return { path: file, text: fs.readFileSync(file, 'utf8') };
+              return { path: file, display: tilde(file), text: fs.readFileSync(file, 'utf8') };
             } catch {
               return null;
             }

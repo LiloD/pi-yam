@@ -3695,21 +3695,30 @@ async function openInOs(p) {
 function renderAgentsView() {
   const both = S.pane.agentsMd;
   // 还在读的时候不让点：那一下只会再发一个同样的请求
-  const bar = `<div class="panebar"><span class="panebar-title">AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
+  const bar = `<div class="panebar"><span class="panebar-title">agent 拿到的两份 AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
     both === undefined ? ' disabled' : ''
   }>↻</button></div>`;
   if (both === undefined) return `${bar}<div class="empty">读取中…</div>`;
   if (!both.role && !both.workspace) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
   // 两份分开列：它们的通道、寿命、可定制性都不一样，混成一段就看不出来了。
-  const part = (title, file) =>
-    `<div class="pane-title">${title}</div>` +
-    (file
-      ? `<div class="preview">${md(file.text)}</div>`
-      : `<div class="empty">没有（${title.includes('role') ? 'role 文件不在了' : '这个文件被删了'}）</div>`);
+  // 第一份不在 workspace 里，所以路径必须写出来，不然看不出读的是哪个文件。
+  const part = (title, note, file, missing) =>
+    `<div class="part-title">${title}<span class="part-note">${esc(note || '')}</span></div>` +
+    (file ? `<div class="preview">${md(file.text)}</div>` : `<div class="empty">没有（${missing}）</div>`);
   return (
     bar +
-    part('系统提示 · role（--append-system-prompt，与 workspace 无关）', both.role) +
-    part('工作区 AGENTS.md（按 cwd 自动加载）', both.workspace)
+    part(
+      '系统提示 · role',
+      `${both.role?.display || '路径未知'} · 同一 role 的所有 workspace 共用`,
+      both.role,
+      'role 文件不在了',
+    ) +
+    part(
+      '工作区 AGENTS.md · 按 cwd 自动加载',
+      `${both.workspace?.display || '路径未知'} · 与 role 无关，所有 workspace 逐字相同`,
+      both.workspace,
+      '这个文件被删了',
+    )
   );
 }
 
@@ -4752,7 +4761,7 @@ function renderRole() {
         <textarea id="role-yaml" spellcheck="false"></textarea>
       </div>
       <div>
-        <div class="pane-title">渲染出的 AGENTS.md（两份）</div>
+        <div class="pane-title">渲染出的两份文本</div>
         <div class="preview" id="role-md"></div>
       </div>
     </div>
@@ -4789,10 +4798,10 @@ function paintRolePreview() {
     const p = S.rolePreview;
     // 两份文本分开显示：左边改的是 role，但生成物有两份，别只给看一份。
     mdEl.innerHTML = p
-      ? `<div class="pane-title">系统提示 · role（与 workspace 无关，同一 role 共用）</div><pre>${highlightSource(
+      ? `<div class="part-title">系统提示 · role<span class="part-note">进 system prompt，同一 role 的所有 workspace 共用</span></div><pre>${highlightSource(
           p.role,
           'markdown',
-        )}</pre><div class="pane-title">工作区 AGENTS.md（所有 workspace 逐字相同）</div><pre>${highlightSource(
+        )}</pre><div class="part-title">工作区 AGENTS.md<span class="part-note">按 cwd 自动加载，所有 workspace 逐字相同</span></div><pre>${highlightSource(
           p.workspace,
           'markdown',
         )}</pre>`
