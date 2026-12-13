@@ -487,7 +487,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const both = await (await get('/api/ws/w1/agents')).json();
   assert.ok(both.role.text.includes('### repo'), 'role 那份要带资源地图');
   assert.ok(both.role.path.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
-  assert.ok(both.workspace.text.includes('git worktree add'), 'workspace 那份要讲怎么开副本');
+  assert.ok(both.workspace.text.includes('worktree add'), 'workspace 那份要讲怎么开副本');
   assert.doesNotMatch(both.workspace.text, /### repo/, 'workspace 那份不该出现资源小节');
   // 物理文件仍然能直接读（文件 tab 靠它）
   const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
@@ -583,7 +583,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.ok(preview.md.includes('### repo'));
   assert.ok(preview.md.includes('改过的提示'), '预览该用编辑器里的内容');
   assert.ok(preview.md.trimEnd().endsWith('只在本地跑测试。'), '预览该带上 append');
-  assert.ok(preview.workspace.includes('git worktree add'), '预览也要给出 workspace 那份（常量）');
+  assert.ok(preview.workspace.includes('worktree add'), '预览也要给出 workspace 那份（常量）');
   assert.doesNotMatch(preview.workspace, /### repo/, 'workspace 那份跟 role 无关');
   assert.equal(fs.readFileSync(roleFile, 'utf8'), roleYaml, '预览不该改 profile.yaml');
   assert.equal(fs.readFileSync(agentsFile, 'utf8'), agentsBefore, '预览不该重写 workspace 里的 AGENTS.md');

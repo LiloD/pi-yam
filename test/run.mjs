@@ -29,6 +29,8 @@ function writeRole(home, name, lines) {
 const roleMd = (home, role) => fs.readFileSync(roleAgentsOf(home, role), 'utf8');
 // workspace 那份按 cwd 自动加载，内容对所有 role 相同。
 const wsMd = (ws) => fs.readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
+// 同一份的别名：有些用例里 wsMd 还没定义到手上的目录，先留一个明显的名字。
+const wsmdOf = wsMd;
 
 test('yaml 子集：块字面量、行内数组、序列映射', () => {
   const doc = parseYaml(
@@ -109,10 +111,15 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.doesNotMatch(md, /^- 动手前：/m);
     // 要改的两个资源各一条“先开副本”，只读的 docs 不写。
     assert.equal(md.match(/开一份副本/g).length, 2);
+    // 解析规则只写一遍：三个资源各写一行纯属噪音。
+    assert.equal(md.match(/不是当前工作目录/g).length, 1);
+    // 两份文本都不带“由 yam 生成”这类头部注释：模型读了没用，人看不见。
+    assert.doesNotMatch(md, /^<!--/m);
+    assert.doesNotMatch(wsmdOf(ws), /^<!--/m);
 
     // workspace 那份只讲目录纪律：一个资源名都不该出现。
     const wsmd = wsMd(ws);
-    assert.match(wsmd, /git worktree add/);
+    assert.match(wsmd, /worktree add/);
     assert.match(wsmd, /`tmp\/`/);
     assert.match(wsmd, /用完就清/);
     assert.doesNotMatch(wsmd, /repoA|repoB|docs/);
@@ -176,8 +183,8 @@ test('只有能改的 git 资源才要求开副本', () => {
     // 不是仓库的目录直接叫“目录”，不叫“源仓库”。
     assert.match(md, /### plain[\s\S]*?- 目录：/);
     // 副本怎么建统一在 workspace 那份里说，role 那份只点名“这个要开副本”。
-    assert.doesNotMatch(md, /git worktree add/);
-    assert.match(wsMd(r.workspace), /git worktree add/);
+    assert.doesNotMatch(md, /worktree add/);
+    assert.match(wsMd(r.workspace), /worktree add/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -255,8 +262,40 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
     assert.equal(loadProfile(path.join(home, 'roles', 'blank', 'profile.yaml')).append, undefined);
     init({ home, role: 'blank' });
     const md2 = roleMd(home, 'blank');
-    assert.ok(md2.endsWith('没有未提交改动。\n'), '没写 append 就还是那句通用要求收尾');
+    assert.ok(md2.endsWith('git status` 干净。\n'), '没写 append 就还是那句通用要求收尾');
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('read_first: false 就不写“先读资源里的 AGENTS.md”那句', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-readfirst-'));
+  try {
+    const home = path.join(root, '.yam');
+    const repo = path.join(root, 'proj');
+    makeRepo(repo);
+
+    writeRole(home, 'on', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
+    init({ home, role: 'on' });
+    assert.match(roleMd(home, 'on'), /动手前先读资源目录/);
+
+    writeRole(home, 'off', [
+      'read_first: false',
+      'resources:',
+      '  - id: proj',
+      `    root: ${repo}`,
+      '    when: 任何',
+    ]);
+    init({ home, role: 'off' });
+    const md = roleMd(home, 'off');
+    assert.doesNotMatch(md, /动手前先读资源目录/, '关掉就不该出现');
+    // 别的一句都不能跟着消失。
+    assert.match(md, /资源路径都是绝对路径/);
+    assert.match(md, /### proj/);
+
+    writeRole(home, 'bad', ['read_first: 是']);
+    assert.throws(() => loadProfile(path.join(home, 'roles', 'bad', 'profile.yaml')), /read_first 必须是 true \/ false/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
