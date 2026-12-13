@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
-import { renderAgentsMd } from './render.mjs';
+import { renderRolePrompt, renderWorkspaceRules } from './render.mjs';
 
 export const META = '.yam.json';
 
@@ -27,6 +27,13 @@ export function paths(home) {
 // role 文件的位置是固定的：知道 role 名就找得到，不用在 meta 里存绝对路径。
 export function roleFileOf(home, role) {
   return path.join(paths(home).roles, role, 'profile.yaml');
+}
+
+// role 渲染出来的那份文本，和 profile.yaml 放在一起：一个 role 目录就是完整的。
+// 它靠 `pi --append-system-prompt` 进系统提示，所以同一个 role 的所有 workspace
+// 共用这一份——跟具体是哪个 workspace 无关。
+export function roleAgentsOf(home, role) {
+  return path.join(path.dirname(roleFileOf(home, role)), 'AGENTS.md');
 }
 
 export function init({ home, role, as, force }) {
@@ -56,7 +63,8 @@ export function init({ home, role, as, force }) {
   }
   fs.mkdirSync(wsDir, { recursive: true });
 
-  writeAgents(profile, instance, wsDir);
+  writeRoleAgents(home, role, profile);
+  writeWorkspaceAgents(wsDir);
   writeMeta(wsDir, { role, instance });
 
   return {
@@ -113,14 +121,14 @@ export function remove({ home, instance }) {
 }
 
 // fresh: 不接上次的会话；piArgs: `--` 之后原样交给 pi 的参数。
-export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh }) {
+export function up({ home, instance, pi: piCmd, piArgs, fresh }) {
   // 会话目录名就是 cwd 字符串编码出来的，所以每次都要传同一个写法。
   const wsDir = realpathOr(paths(home).workspace(instance));
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
-  // 先校验，再动手写文件。role 没了就沿用旧 AGENTS.md。
-  const { profile, warning } = prepareWorkspace(home, wsDir, instance);
+  // 先校验，再动手写文件。role 没了就只剩 workspace 那份（没有身份）。
+  const { roleAgents, warning } = prepareWorkspace(home, wsDir, instance);
   if (warning) console.error(`yam: ${warning}`);
 
   // pi 在非 TTY 下会退回 print 模式，等于偷偷跑一轮模型；脚本里要显式说要。
@@ -128,13 +136,10 @@ export function up({ home, instance, init: initText, pi: piCmd, piArgs, fresh })
     throw new Error('不是交互终端。要在脚本里跑，用 `yam up <id> -- -p "<prompt>"`（或 --mode json）');
   }
 
-  let message = initText || null;
-  if (!message && profile) message = profile.init || null;
-
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
-  const args = buildPiArgs(wsDir, message, { piArgs, fresh });
+  const args = buildPiArgs({ roleAgents, piArgs, fresh });
   return launch(exe, args, { cwd: wsDir, stdio: 'inherit' });
 }
 
@@ -186,12 +191,16 @@ export function wantsNonInteractive(piArgs = []) {
 
 // 默认接上这个目录最近一次会话：任务只在对话里，不接就等于让它失忆。
 // 用户自己指定了会话（-r / --session …）或要新开（--new）时，不塞 -c。
-export function buildPiArgs(wsDir, message, { piArgs = [], fresh = false } = {}) {
+//
+// roleAgents：role 渲染出的那份文本。用 `--append-system-prompt` 交给 pi，进系统提示
+// （不像 `@file` 那样只是首条消息，压缩一次就没了）。文件不存在时不传——pi 对不存在的
+// 路径不会报错，而是把路径字符串当成 prompt 文本塞进系统提示。
+export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false } = {}) {
   const args = [...piArgs];
   const picked = args.some((a) => SESSION_FLAGS.some((f) => a === f || a.startsWith(`${f}=`)));
   // 放最前面：透传参数里可能有 `--`，放后面会被当成 message。
   if (!fresh && !picked) args.unshift('-c');
-  args.push(...prepareInitArg(wsDir, message));
+  if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
   return args;
 }
 
@@ -203,48 +212,58 @@ function realpathOr(p) {
   }
 }
 
-// init message 不直接进 argv：中文、引号、%VAR% 在 Windows 的 cmd 里都容易被吃掉。
-// 落成文件，用 Pi 的 @file 语法交给它。
-export function prepareInitArg(wsDir, message) {
-  const file = path.join(wsDir, '.yam-init.md');
-  if (!message) {
-    // 上一次 --init 留下的文件，这次没 message 就别留着误导人。
-    fs.rmSync(file, { force: true });
-    return [];
-  }
-  fs.writeFileSync(file, message, 'utf8');
-  return ['@.yam-init.md'];
-}
-
-// 进 workspace 前的准备：按 role 现在的配置把 AGENTS.md 重新渲染一遍。
+// 进 workspace 前的准备：按 role 现在的配置把两份文本重新渲染一遍。
 // up 和 web 都走这里，避免"两个入口各自记得刷新"这种约定。
+//
+// 返回的 roleAgents 是给 `--append-system-prompt` 的路径；role 没了就是 null ——
+// 这时 workspace 里那份还在，但它只讲目录规矩，身份和资源地图都没有了。
 export function prepareWorkspace(home, wsDir, instance) {
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 workspace（缺 ${META}）: ${wsDir}`);
+
+  // 这是 --init 时代的残留：以前每次 up 都往这儿写首条消息，现在不再发任何东西。
+  fs.rmSync(path.join(wsDir, '.yam-init.md'), { force: true });
+
+  writeWorkspaceAgents(wsDir);
 
   const roleFile = roleFileOf(home, meta.role);
   if (!fs.existsSync(roleFile)) {
     return {
       meta,
       profile: null,
-      warning: `找不到 role 文件，直接用工作区里现有的 AGENTS.md（${roleFile}）`,
+      roleAgents: null,
+      warning: `找不到 role 文件，这次启动没有身份和资源地图（${roleFile}）`,
     };
   }
 
   const profile = loadProfile(roleFile);
-  writeAgents(profile, instance, wsDir);
-  return { meta, profile };
+  const roleAgents = writeRoleAgents(home, meta.role, profile);
+  return { meta, profile, roleAgents };
 }
 
-function writeAgents(profile, instance, wsDir) {
-  const md = renderAgentsMd({
+// workspace 那份：内容跟 role 无关，所有 workspace 一个字不差。
+function writeWorkspaceAgents(wsDir) {
+  fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), renderWorkspaceRules(), 'utf8');
+  return path.join(wsDir, 'AGENTS.md');
+}
+
+// role 那份：进系统提示，同一个 role 的所有 workspace 共用。
+// 写失败（role 目录只读之类）不该挡住开工：warn 之后照常启动，只是没有身份。
+function writeRoleAgents(home, role, profile) {
+  const file = roleAgentsOf(home, role);
+  const md = renderRolePrompt({
     role: profile.id,
-    instance,
     prompt: profile.prompt,
     append: profile.append,
     resources: profile.resources,
   });
-  fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), md, 'utf8');
+  try {
+    fs.writeFileSync(file, md, 'utf8');
+  } catch (e) {
+    console.error(`yam: 写不了 role 渲染结果（${file}）：${e.message}`);
+    return fs.existsSync(file) ? file : null;
+  }
+  return file;
 }
 
 function writeMeta(wsDir, data) {

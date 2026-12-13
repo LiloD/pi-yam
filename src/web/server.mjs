@@ -11,9 +11,9 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { list, paths, prepareWorkspace, roleFileOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
-import { renderAgentsMd } from '../render.mjs';
+import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentHub } from './agents.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
@@ -593,12 +593,12 @@ export async function serve({
   async function startAgent(id, { session, fresh = false } = {}) {
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
-    // 和 up 走同一条准备逻辑：把 AGENTS.md 重新渲染一遍再起 pi。
-    prepareWorkspace(root, real, id);
+    // 和 up 走同一条准备逻辑：把两份 AGENTS.md 重新渲染一遍再起 pi。
+    const { roleAgents } = prepareWorkspace(root, real, id);
     // 不指定会话时明确接最近一条（除非要求新开）：否则两个进程都用 -c 会落到同一个
     // 会话文件上，而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
     const target = session || (fresh ? null : listSessions(dir, 1).items[0]?.file) || null;
-    return hub.start({ ws: id, dir: real, session: target, fresh });
+    return hub.start({ ws: id, dir: real, session: target, fresh, roleAgents });
   }
 
   function agentKey(id, session) {
@@ -744,14 +744,13 @@ export async function serve({
           const body = await readJson(req);
           try {
             const profile = normalizeProfile(parseYaml(body.yaml || ''), path.join(paths(root).roles, body.name || 'preview', 'profile.yaml'));
-            const md = renderAgentsMd({
+            const md = renderRolePrompt({
               role: profile.id,
-              instance: body.instance || '<id>',
               prompt: profile.prompt,
               append: profile.append,
               resources: profile.resources,
             });
-            return json(200, { ok: true, md });
+            return json(200, { ok: true, md, workspace: renderWorkspaceRules() });
           } catch (err) {
             return json(200, { ok: false, error: err.message });
           }
@@ -878,6 +877,22 @@ export async function serve({
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
+        // agent 到底被交了什么：两份文本一次拿全（role 那份进系统提示，workspace 那份按 cwd）。
+        // 前端“AGENTS.md”那个 tab 靠这条，不必再自己拼两份路径去读。
+        if (req.method === 'GET' && action === 'agents') {
+          const dir = wsDir(id);
+          const meta = readMeta(dir);
+          const roleFile = meta ? roleAgentsOf(root, meta.role) : null;
+          const read = (file) => {
+            if (!file) return null;
+            try {
+              return { path: file, text: fs.readFileSync(file, 'utf8') };
+            } catch {
+              return null;
+            }
+          };
+          return json(200, { role: read(roleFile), workspace: read(path.join(dir, 'AGENTS.md')) });
+        }
         if (req.method === 'GET' && action === 'transcript') {
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });

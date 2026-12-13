@@ -3573,15 +3573,15 @@ function wirePane(el) {
 
 async function loadAgentsMd() {
   const gen = paneGen;
-  const dir = String(S.detail?.dir || '').replace(/[\\/]+$/, '');
   try {
-    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(`${dir}/AGENTS.md`)}`);
+    // 一次拿两份：role 那份进系统提示，workspace 那份按 cwd 自动加载。
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/agents`);
     if (gen !== paneGen) return; // 已经换了 workspace：这份是别人家的
-    S.pane.agentsMd = r.binary ? '' : r.text;
+    S.pane.agentsMd = { role: r.role, workspace: r.workspace };
   } catch {
     if (gen !== paneGen) return;
-    // 没有这个文件（或读不了）：当成空的，页面上的说法和以前一样。
-    S.pane.agentsMd = '';
+    // 读不了：当成空的，页面上的说法和以前一样。
+    S.pane.agentsMd = { role: null, workspace: null };
   }
   renderPane();
 }
@@ -3693,14 +3693,24 @@ async function openInOs(p) {
 }
 
 function renderAgentsView() {
-  const text = S.pane.agentsMd;
+  const both = S.pane.agentsMd;
   // 还在读的时候不让点：那一下只会再发一个同样的请求
-  const bar = `<div class="panebar"><span class="panebar-title">AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这份文件（不动会话连接）"${
-    text === undefined ? ' disabled' : ''
+  const bar = `<div class="panebar"><span class="panebar-title">AGENTS.md</span><span class="spacer"></span><button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
+    both === undefined ? ' disabled' : ''
   }>↻</button></div>`;
-  if (text === undefined) return `${bar}<div class="empty">读取中…</div>`;
-  if (!text) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
-  return `${bar}<div class="preview">${md(text)}</div>`;
+  if (both === undefined) return `${bar}<div class="empty">读取中…</div>`;
+  if (!both.role && !both.workspace) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
+  // 两份分开列：它们的通道、寿命、可定制性都不一样，混成一段就看不出来了。
+  const part = (title, file) =>
+    `<div class="pane-title">${title}</div>` +
+    (file
+      ? `<div class="preview">${md(file.text)}</div>`
+      : `<div class="empty">没有（${title.includes('role') ? 'role 文件不在了' : '这个文件被删了'}）</div>`);
+  return (
+    bar +
+    part('系统提示 · role（--append-system-prompt，与 workspace 无关）', both.role) +
+    part('工作区 AGENTS.md（按 cwd 自动加载）', both.workspace)
+  );
 }
 
 function renderFiles() {
@@ -4742,8 +4752,8 @@ function renderRole() {
         <textarea id="role-yaml" spellcheck="false"></textarea>
       </div>
       <div>
-        <div class="pane-title">渲染出的 AGENTS.md</div>
-        <div class="preview"><pre id="role-md"></pre></div>
+        <div class="pane-title">渲染出的 AGENTS.md（两份）</div>
+        <div class="preview" id="role-md"></div>
       </div>
     </div>
     <div class="role-status" id="role-status"></div>
@@ -4766,7 +4776,7 @@ async function preview() {
     });
     if (seq !== previewSeq) return;
     S.roleError = r.ok ? null : r.error;
-    S.rolePreview = r.ok ? r.md : '';
+    S.rolePreview = r.ok ? { role: r.md, workspace: r.workspace } : null;
   } catch (err) {
     S.roleError = err.message;
   }
@@ -4775,14 +4785,26 @@ async function preview() {
 
 function paintRolePreview() {
   const mdEl = document.getElementById('role-md');
-  if (mdEl) mdEl.innerHTML = highlightSource(S.rolePreview, 'markdown');
+  if (mdEl) {
+    const p = S.rolePreview;
+    // 两份文本分开显示：左边改的是 role，但生成物有两份，别只给看一份。
+    mdEl.innerHTML = p
+      ? `<div class="pane-title">系统提示 · role（与 workspace 无关，同一 role 共用）</div><pre>${highlightSource(
+          p.role,
+          'markdown',
+        )}</pre><div class="pane-title">工作区 AGENTS.md（所有 workspace 逐字相同）</div><pre>${highlightSource(
+          p.workspace,
+          'markdown',
+        )}</pre>`
+      : '';
+  }
   const st = document.getElementById('role-status');
   if (!st) return;
   if (S.roleError) {
     st.innerHTML = `<span class="bad">${esc(S.roleError)}</span>`;
   } else {
     const affected = S.roleAffected?.length ? ` · 已应用到 ${S.roleAffected.map((a) => a.id).join('、')}` : '';
-    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
+    st.innerHTML = `<span class="ok">语法 OK</span><span>保存会重写 role 自己的 AGENTS.md，和这个 role 下所有 workspace 的 AGENTS.md${esc(affected)}</span>`;
   }
 }
 

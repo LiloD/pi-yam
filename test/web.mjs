@@ -483,8 +483,15 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
   // AGENTS.md 不再跟着详情接口返回，改成真打开那个 tab 时走文件接口读
   assert.equal(detail.agentsMd, undefined);
+  // 两份文本一次拿全：role 那份进系统提示（身份 + 资源），workspace 那份只讲目录规矩。
+  const both = await (await get('/api/ws/w1/agents')).json();
+  assert.ok(both.role.text.includes('### repo'), 'role 那份要带资源地图');
+  assert.ok(both.role.path.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
+  assert.ok(both.workspace.text.includes('git worktree add'), 'workspace 那份要讲怎么开副本');
+  assert.doesNotMatch(both.workspace.text, /### repo/, 'workspace 那份不该出现资源小节');
+  // 物理文件仍然能直接读（文件 tab 靠它）
   const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
-  assert.ok(agentsMd.text.includes('### repo'));
+  assert.equal(agentsMd.text, both.workspace.text);
 
   // 文件浏览限定在 workspace / 资源根内
   const outside = path.join(home, '..', 'outside.txt');
@@ -495,9 +502,17 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal((await post('/api/workspaces', { role: 'dev', id: 'w2' }, { origin: 'http://evil.example' })).status, 403);
 
   // 新会话 + 发消息（假 pi）
+  // 顺手把 spawn 的 argv 抓下来：两个入口（up / web）必须给 pi 同一条系统提示参数。
+  const argvLog = path.join(dir, 'argv.jsonl');
+  process.env.FAKE_PI_ARGV_FILE = argvLog;
   const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
   assert.match(started.key, /^w1::new-/);
   assert.deepEqual(started.messages, []);
+  const spawnArgv = JSON.parse(fs.readFileSync(argvLog, 'utf8').trim().split('\n').pop());
+  const at = spawnArgv.indexOf('--append-system-prompt');
+  assert.ok(at >= 0, `web 起 pi 时要带 --append-system-prompt，实际：${spawnArgv.join(' ')}`);
+  assert.equal(spawnArgv[at + 1], path.join(home, 'roles', 'dev', 'AGENTS.md'));
+  delete process.env.FAKE_PI_ARGV_FILE;
 
   const prompted = await (await post('/api/ws/w1/prompt', { message: 'hi', key: started.key })).json();
   assert.equal(prompted.disposition, 'started');
@@ -568,6 +583,8 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.ok(preview.md.includes('### repo'));
   assert.ok(preview.md.includes('改过的提示'), '预览该用编辑器里的内容');
   assert.ok(preview.md.trimEnd().endsWith('只在本地跑测试。'), '预览该带上 append');
+  assert.ok(preview.workspace.includes('git worktree add'), '预览也要给出 workspace 那份（常量）');
+  assert.doesNotMatch(preview.workspace, /### repo/, 'workspace 那份跟 role 无关');
   assert.equal(fs.readFileSync(roleFile, 'utf8'), roleYaml, '预览不该改 profile.yaml');
   assert.equal(fs.readFileSync(agentsFile, 'utf8'), agentsBefore, '预览不该重写 workspace 里的 AGENTS.md');
 
