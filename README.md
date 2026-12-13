@@ -83,7 +83,7 @@ yam init <role> [<id>] [--force]       建 workspace：目录 + .yam.json + 两�
 yam up <id> [--new] [-- <pi 参数>]
 yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace（整个目录，不看 git）
-yam web [--port 7777] [--idle 60] [--no-open]
+yam web [--port 7777] [--idle 60]
                                         控制台：看/改 role、看 workspace、连 agent
 ```
 
@@ -218,13 +218,12 @@ yam up issue-42
 ## 控制台（web）
 
 ```bash
-yam web              # 起在 127.0.0.1:7777，按 Enter 才打开浏览器
+yam web              # 起在 127.0.0.1:7777，只打印 URL
 yam web --port 7780  # 端口被占用时换一个
-yam web --no-open    # 不要「按 Enter 打开」：只打印 URL
 yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 ```
 
-只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。token 存在 `~/.yam/.token`（首次启动生成，启动日志里会打出它的位置；POSIX 上是 `0600`，Windows 上 `chmod` 不生效、靠用户目录 ACL），**重启还是同一个**——老标签页刷新就活，收藏的 URL 也不会作废；想换一个就删掉这个文件再起。启动不自动开浏览器：按 Enter 打开；不想让它理 Enter 就加 `--no-open`，自己把终端里那行 URL 复制过去。
+只绑本机，启动时打印带 token 的 URL，token 会写进 cookie 再清掉地址栏。token 存在 `~/.yam/.token`（首次启动生成，启动日志里会打出它的位置；POSIX 上是 `0600`，Windows 上 `chmod` 不生效、靠用户目录 ACL），**重启还是同一个**——老标签页刷新就活，收藏的 URL 也不会作废；想换一个就删掉这个文件再起。启动只打印 URL，自己不跳浏览器——把那行粘到浏览器里就行（它带着 token，别转给别人）。
 
 第一次打开大概是空的：侧栏只有一个 `+`。侧栏只列名字和状态：会话数、资源数这类计数不显示，有未提交改动时才在名字右边写「有改动」。先在「[五分钟](#五分钟)」那节写一个 role，再回网页里建 workspace；没有 role 时新建页会直接告诉你先去写一个。
 
@@ -273,7 +272,7 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 - workspace 路径先 `realpath`：Windows 的 `ZHIZHU~1` 短名和长名会存成两套会话。
 - 渲染时把 `\` 统一成 `/`。
 - Windows 上 `.cmd` 不能直接 spawn，交给 `cmd.exe` 又会被它二次解析（带空格的路径 + 带空格的参数会在空格处断开）。所以从 npm shim 里找出真正的 js 入口，直接用 node 启动。
-- 控制台的「用系统程序打开」按平台选命令：macOS `open`、Windows `explorer`、Linux `xdg-open`。页面本身不依赖构建和 CDN，离线也能用。
+- 控制台的「用系统程序打开」按平台选命令：macOS `open`、Windows `explorer`、Linux `xdg-open`，路径走参数数组不过 shell。Windows 上特别不要用 `cmd /c start` + `windowsHide`：前者会被 cmd 再解析一遍，后者会把 `SW_HIDE` 交给子进程（Windows 上新开的窗口于是在 Alt+Tab 里列得出来、却切不过去也关不掉；cmd 还可能卡在一个看不见的对话框上不退，桌面就多一个幽灵窗口）。页面本身不依赖构建和 CDN，离线也能用。
 
 ## 测试
 

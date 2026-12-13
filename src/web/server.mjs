@@ -129,8 +129,6 @@ function loadOrCreateToken(file, { quiet = false } = {}) {
 export async function serve({
   home,
   port = 7777,
-  // 启动不自动跳浏览器：终端里按 Enter 才打开（非 TTY 时只打印 URL）。
-  openOnEnter = true,
   pi,
   idleMs = 60 * 60_000,
   sessionRoot,
@@ -1147,21 +1145,16 @@ export async function serve({
   actualPort = server.address().port;
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
-  // 非 TTY（管道 / CI）里没人能按 Enter，那就连提示都不提。
-  const enterable = openOnEnter && Boolean(process.stdin?.isTTY);
   if (!quiet) {
     console.log(`yam web  ${url}`);
     console.log(`  home  ${root}`);
     // token 落在盘上，得让人知道它在哪、怎么换（只有这一个入口）
     console.log(`  token ${tokenFile}${tokenReused ? '（复用）' : '（新生成，删掉可换）'}`);
     console.log(`  pi    ${exe}`);
-    if (enterable) console.log('  Enter 打开浏览器');
     console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
   }
 
-  let releaseEnter = () => {};
   const shutdown = async () => {
-    releaseEnter();
     clearInterval(beat);
     hub.dispose();
     for (const res of clients) {
@@ -1178,8 +1171,9 @@ export async function serve({
     process.once('SIGTERM', shutdown);
   }
 
-  // raw mode 下的 Ctrl+C 不走 SIGINT，这里接管后交回同一套清理（否则会丢下在跑的 agent）。
-  if (enterable) releaseEnter = openOnEnterKey({ url, onInterrupt: shutdown });
+  // 启动只打印 URL：自己按需粘到浏览器里。以前这里抢过 stdin（→ raw 模式）等一个 Enter
+  // 再把 URL 交给系统，等于把终端从 Ctrl+C 手里接过去、还多一条子进程路径；
+  // 这不是控制台该管的事，删掉。
   return { server, url, hub, port: actualPort, token, shutdown };
 }
 
@@ -1244,6 +1238,13 @@ function readJson(req) {
 // 新开的文件夹窗口就是“不可见”的：Alt+Tab 里列得出来、点不过去、也关不掉，
 // 而任务管理器里只有那个早已退出的 explorer，看着像幽灵。用户看到的就是“点了没反应”。
 //
+// 所以“交给系统”只有这一条路：文件、目录都走它。以前控制台还单开过另一套
+// `cmd /c start "" <url>` + windowsHide，两个毛病都不该有：
+//   - cmd 会把参数再解析一遍（pi 的 open-browser 注释里写着，`&` `|` `^` 都能下手）；
+//   - 同一个 windowsHide 还能让 cmd 卡在一个看不见的对话框上不退——
+//     于是桌面多一个“切不过去、也关不掉”的窗口，正是上面那种幽灵。
+// （按 Enter 开浏览器那个功能一起去掉了：启动只打印 URL。）
+//
 // explorer 比 cmd start 少一层引号解析；它成功时也可能返回 1，所以不看退出码。
 export function openCommandFor(target, platform = process.platform) {
   const cmd = platform === 'win32' ? 'explorer.exe' : platform === 'darwin' ? 'open' : 'xdg-open';
@@ -1254,50 +1255,5 @@ function openExternal(target) {
   const { cmd, args, options } = openCommandFor(target);
   try {
     spawn(cmd, args, options).unref();
-  } catch {}
-}
-
-// 等一次 Enter 再打开浏览器。
-// raw 模式下 Ctrl+C 不再产生 SIGINT，所以 \x03 得自己接住，否则终端按 Ctrl+C 没反应。
-// 非 TTY（管道 / CI / 测试）不接管 stdin，返回值是空的清理函数。
-export function openOnEnterKey({ stdin = process.stdin, url, onOpen = openBrowser, onInterrupt } = {}) {
-  if (!stdin?.isTTY) return () => {};
-  const onData = (chunk) => {
-    const s = String(chunk);
-    if (s.includes('\x03')) {
-      cleanup();
-      onInterrupt?.();
-      return;
-    }
-    if (/[\r\n]/.test(s)) {
-      cleanup();
-      onOpen(url);
-    }
-  };
-  function cleanup() {
-    stdin.off('data', onData);
-    try {
-      stdin.setRawMode(false);
-    } catch {}
-    try {
-      stdin.pause();
-    } catch {}
-  }
-  try {
-    stdin.setRawMode(true);
-  } catch {
-    return () => {};
-  }
-  stdin.setEncoding?.('utf8');
-  stdin.on('data', onData);
-  stdin.resume();
-  return cleanup;
-}
-
-function openBrowser(url) {
-  const cmd =
-    process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
-  try {
-    spawn(cmd[0], cmd[1], { stdio: 'ignore', windowsHide: true, detached: true }).unref();
   } catch {}
 }

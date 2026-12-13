@@ -10,9 +10,9 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam up <id> [选项] [-- <pi 参数>]     渲染两份 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
   yam rm <id>                           删 workspace（整个目录，不检查 git 状态）
-  yam web [--port 7777] [--idle 60] [--no-open]
+  yam web [--port 7777] [--idle 60]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
-                                        启动只打印 URL，按 Enter 才打开浏览器；--no-open 连 Enter 也不理
+                                        启动只打印 URL，自己不跳浏览器
 
 up 的选项:
   --new             不接上次的会话，开一个新的
@@ -95,7 +95,6 @@ async function main(argv) {
           home,
           port: values.port ? Number(values.port) : 7777,
           idleMs: values.idle === undefined ? 60 * 60_000 : Number(values.idle) * 60_000,
-          openOnEnter: !values['no-open'],
           pi: values.pi,
         });
         return;
@@ -121,6 +120,8 @@ function parseCli(argv) {
         new: { type: 'boolean' },
         port: { type: 'string', short: 'p' },
         idle: { type: 'string' },
+        // 以前用它关掉「按 Enter 打开浏览器」。那个功能没了，这里收下不做事：
+        // 老脚本/老肌肉记忆不该因为一个已经多余的开关直接报错。
         'no-open': { type: 'boolean' },
         force: { type: 'boolean', short: 'f' },
         help: { type: 'boolean', short: 'h' },

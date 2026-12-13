@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
-import { serve, encodeSessionDir, openOnEnterKey, openCommandFor } from '../src/web/server.mjs';
+import { serve, encodeSessionDir, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData } from '../src/web/timeline.mjs';
@@ -311,7 +311,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
   const sessionRoot = path.join(dir, 'pi-sessions');
   const file = path.join(home, '.token');
   const start = (h = home) =>
-    serve({ home: h, port: 0, openOnEnter: false, pi: FAKE, idleMs: 0, sessionRoot, handleSignals: false, quiet: true });
+    serve({ home: h, port: 0, pi: FAKE, idleMs: 0, sessionRoot, handleSignals: false, quiet: true });
   const stop = async (srv) => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
@@ -407,7 +407,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     console.log = (...a) => logs.push(a.join(' '));
     let g;
     try {
-      g = await serve({ home, port: 0, openOnEnter: false, pi: FAKE, idleMs: 0, sessionRoot, handleSignals: false });
+      g = await serve({ home, port: 0, pi: FAKE, idleMs: 0, sessionRoot, handleSignals: false });
     } finally {
       console.log = realLog;
     }
@@ -428,7 +428,7 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(dir, 'pi-sessions'),
@@ -494,7 +494,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -679,7 +679,7 @@ test('web：改 role 的资源之后，workspace 重渲染成功，历史还在'
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -733,7 +733,7 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -784,7 +784,7 @@ test('web：会话按「最后一次用户提问的时间」排序，改名和 a
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -869,7 +869,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1001,7 +1001,7 @@ test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1069,7 +1069,7 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1181,7 +1181,7 @@ test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1231,7 +1231,7 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1288,7 +1288,7 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1438,7 +1438,7 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1480,47 +1480,6 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   await post('/api/ws/w1/stop', { key: started.key });
 });
 
-// 启动不该自己跳浏览器：按 Enter 才开，raw 模式下的 Ctrl+C 也要照旧退出。
-// 用假 stdin 跑，免得测试环境一起被设成 raw。
-test('web: Enter 才打开浏览器，Ctrl+C 仍然能退出', () => {
-  const fake = new EventEmitter();
-  fake.isTTY = true;
-  fake.setEncoding = () => {};
-  fake.resume = () => {};
-  fake.pause = () => {};
-  let raw = null;
-  fake.setRawMode = (v) => {
-    raw = v;
-  };
-
-  const opened = [];
-  let interrupted = 0;
-  const cleanup = openOnEnterKey({ stdin: fake, url: 'http://127.0.0.1:1/?t=x', onOpen: (u) => opened.push(u), onInterrupt: () => interrupted++ });
-  assert.equal(raw, true, '要先抢进 raw，才能只等一个键');
-
-  fake.emit('data', 'x');
-  assert.deepEqual(opened, [], '别的键不该打开');
-
-  fake.emit('data', '\r');
-  assert.deepEqual(opened, ['http://127.0.0.1:1/?t=x']);
-  assert.equal(raw, false, '打开后把终端还回去');
-  assert.equal(interrupted, 0);
-  cleanup();
-
-  const ctrlC = new EventEmitter();
-  Object.assign(ctrlC, { isTTY: true, setEncoding() {}, resume() {}, pause() {}, setRawMode() {} });
-  const second = openOnEnterKey({ stdin: ctrlC, url: 'u', onOpen: () => assert.fail('Ctrl+C 不该打开浏览器'), onInterrupt: () => interrupted++ });
-  ctrlC.emit('data', '\u0003');
-  assert.equal(interrupted, 1);
-  second();
-
-  // 非 TTY（管道 / CI）：不接管 stdin，也不打开
-  const piped = new EventEmitter();
-  piped.isTTY = false;
-  openOnEnterKey({ stdin: piped, url: 'u', onOpen: () => assert.fail('非 TTY 不该打开浏览器') })();
-  assert.equal(piped.listenerCount('data'), 0);
-});
-
 // 文件面板的"还有更多"只该因为真的还有条目才出现。
 // 上一版拿 readdir 的总数跟筛过的条目数比，结果是：目录里只要有个 .git，
 // 12 个条目的目录也会写"目录太大，只列了前 400 项"。
@@ -1529,7 +1488,7 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
@@ -1578,7 +1537,7 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
@@ -1618,7 +1577,7 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
 });
 
 // 「用系统程序打开」到底交给谁。看着是琐事，但 Windows 上传错一个 flag 的后果是
-// 一堆“看不见、切不过去、也关不掉”的资源管理器窗口——所以这里把 windowsHide 钉住。
+// 一堆“看不见、切不过去、也关不掉”的窗口——所以这里把 windowsHide 钉住。
 test('web：交给系统的命令按平台来，且不许藏窗口', () => {
   const win = openCommandFor('C:\\a b\\c', 'win32');
   assert.equal(win.cmd, 'explorer.exe');
@@ -1648,7 +1607,7 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
   const srv = await serve({
     home,
     port: 0,
-    openOnEnter: false,
+
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
