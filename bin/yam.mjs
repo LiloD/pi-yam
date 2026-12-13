@@ -13,6 +13,7 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam web [--port 7777] [--idle 60]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
                                         启动只打印 URL，自己不跳浏览器
+                                        --no-open 已废弃，收下不做事（老脚本不报错）
 
 up 的选项:
   --new             不接上次的会话，开一个新的
