@@ -84,7 +84,6 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -202,7 +201,6 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -281,7 +279,6 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -382,7 +379,6 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -752,7 +748,6 @@ test('web：高亮跨标签页同步、原文变了要标出来（真浏览器�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -912,7 +907,6 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1106,7 +1100,6 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1234,7 +1227,6 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1311,7 +1303,6 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1412,7 +1403,6 @@ test('web：历史改写后按消息时间戳找回高亮（真浏览器）', as
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1505,7 +1495,6 @@ test('web：消息里的原始 HTML 不能伪造 data-hl / data-k（真浏览器
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -1568,7 +1557,6 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,

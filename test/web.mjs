@@ -7,7 +7,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EventEmitter } from 'node:events';
 
 import { serve, encodeSessionDir, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
@@ -428,7 +427,6 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(dir, 'pi-sessions'),
@@ -494,7 +492,6 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -679,7 +676,6 @@ test('web：改 role 的资源之后，workspace 重渲染成功，历史还在'
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: sessionsRoot,
@@ -733,7 +729,6 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -784,7 +779,6 @@ test('web：会话按「最后一次用户提问的时间」排序，改名和 a
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -869,7 +863,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1001,7 +994,6 @@ test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1069,7 +1061,6 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: path.join(dir, 'sessions'),
     handleSignals: false,
@@ -1181,7 +1172,6 @@ test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1231,7 +1221,6 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1288,7 +1277,6 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1438,7 +1426,6 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     sessionRoot: sessionsRoot,
     handleSignals: false,
@@ -1488,7 +1475,6 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
@@ -1537,7 +1523,6 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
@@ -1607,7 +1592,6 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
   const srv = await serve({
     home,
     port: 0,
-
     pi: FAKE,
     idleMs: 0,
     sessionRoot: path.join(base, 'pi-sessions'),
