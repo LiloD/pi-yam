@@ -131,6 +131,8 @@ resources:
 
 两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`append` 都能省。
 
+**role 文件是唯一真源，没有兜底副本。** `profile.yaml` 被删掉或改坏之后，`yam up` 和 web 连接仍然会把 workspace 那份 `AGENTS.md` 写回去（它不依赖 role），但这次启动**没有身份和资源地图**，只在 stderr 给一行警告。想留一份身份，就保留 `roles/<role>/AGENTS.md`（它是生成物，会被下一次重渲染覆盖）。
+
 `resources` 也能省（或写 `resources: []`）：这时就是一个只有身份和 `append` 的 role，不写资源相关的那句通用要求。`prompt` 也省的话，身份用 role 名兜底：「你是 `<role>` 的开发者。」
 
 ## 两份 AGENTS.md

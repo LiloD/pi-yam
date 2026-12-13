@@ -423,6 +423,63 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
 
 // ---- HTTP ----
 
+test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，别端上一份假的', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    openOnEnter: false,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(dir, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const created = await (
+    await fetch(`${base}/api/workspaces`, {
+      method: 'POST',
+      headers: { ...H, 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'dev', id: 'w1' }),
+    })
+  ).json();
+  const wsDir = created.workspace;
+
+  // 两份都在
+  let both = await (await get('/api/ws/w1/agents')).json();
+  assert.ok(both.role?.text.includes('测试用。'));
+  assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
+  assert.ok(both.role.display.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
+
+  // role 那份被删：role 归 null，workspace 那份照旧（它本来就不依赖 role）
+  const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
+  fs.rmSync(roleAgents);
+  both = await (await get('/api/ws/w1/agents')).json();
+  assert.equal(both.role, null, '没有就返回 null，不要拿别的文件顶上');
+  assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
+
+  // workspace 那份被删：反过来
+  fs.writeFileSync(roleAgents, '重新生成的 role 文本\n', 'utf8');
+  fs.rmSync(path.join(wsDir, 'AGENTS.md'));
+  both = await (await get('/api/ws/w1/agents')).json();
+  assert.ok(both.role?.text.includes('重新生成的 role 文本'));
+  assert.equal(both.workspace, null);
+
+  // 两份都没了：前端据此显示"这个 workspace 里没有 AGENTS.md"
+  fs.rmSync(roleAgents);
+  both = await (await get('/api/ws/w1/agents')).json();
+  assert.deepEqual(both, { role: null, workspace: null });
+});
+
+
 test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {
   const { base: dir, home, repo } = makeHome();
   const sessionsRoot = path.join(dir, 'pi-sessions');

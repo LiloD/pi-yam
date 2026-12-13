@@ -4643,6 +4643,10 @@ function paintNewPreview() {
         return `<div class="row"><span class="id">${esc(r.id)}</span>${ok}<span class="root" title="${esc(target)}">${esc(target)}</span></div>`;
       })
       .join('') +
+    // 两份文本都会落盘：role 那份是这次 init 顺带写/重写的，不提一句会被当成没动过。
+    `<div class="row"><span class="id">role</span><span class="root">${esc(
+      `${S.state.home}${sep}roles${sep}${role.name}${sep}AGENTS.md`,
+    )}</span></div>` +
     `<div class="row"><span class="id">AGENTS.md</span><span class="root">${esc(wsDir + sep + 'AGENTS.md')}</span></div>`;
 
   const badId = !/^[a-z0-9][a-z0-9._-]*$/.test(newWs.id);
@@ -4781,7 +4785,7 @@ async function preview() {
   try {
     const r = await api('/api/roles/preview', {
       method: 'POST',
-      body: JSON.stringify({ yaml: S.roleYaml, name: S.view.name, instance: '<id>' }),
+      body: JSON.stringify({ yaml: S.roleYaml, name: S.view.name }),
     });
     if (seq !== previewSeq) return;
     S.roleError = r.ok ? null : r.error;

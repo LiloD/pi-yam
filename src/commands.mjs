@@ -128,7 +128,7 @@ export function up({ home, instance, pi: piCmd, piArgs, fresh }) {
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
   // 先校验，再动手写文件。role 没了就只剩 workspace 那份（没有身份）。
-  const { roleAgents, warning } = prepareWorkspace(home, wsDir, instance);
+  const { roleAgents, warning } = prepareWorkspace(home, wsDir);
   if (warning) console.error(`yam: ${warning}`);
 
   // pi 在非 TTY 下会退回 print 模式，等于偷偷跑一轮模型；脚本里要显式说要。
@@ -217,7 +217,8 @@ function realpathOr(p) {
 //
 // 返回的 roleAgents 是给 `--append-system-prompt` 的路径；role 没了就是 null ——
 // 这时 workspace 里那份还在，但它只讲目录规矩，身份和资源地图都没有了。
-export function prepareWorkspace(home, wsDir, instance) {
+// 只需要 workspace 目录：身份从 .yam.json 里读，不用调用方再传一遍。
+export function prepareWorkspace(home, wsDir) {
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 workspace（缺 ${META}）: ${wsDir}`);
 

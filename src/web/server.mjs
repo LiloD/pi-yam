@@ -604,7 +604,7 @@ export async function serve({
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
     // 和 up 走同一条准备逻辑：把两份 AGENTS.md 重新渲染一遍再起 pi。
-    const { roleAgents } = prepareWorkspace(root, real, id);
+    const { roleAgents } = prepareWorkspace(root, real);
     // 不指定会话时明确接最近一条（除非要求新开）：否则两个进程都用 -c 会落到同一个
     // 会话文件上，而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
     const target = session || (fresh ? null : listSessions(dir, 1).items[0]?.file) || null;
@@ -776,7 +776,7 @@ export async function serve({
           for (const row of list({ home: root })) {
             if (row.role !== parts[2]) continue;
             try {
-              prepareWorkspace(root, row.workspace, row.instance);
+              prepareWorkspace(root, row.workspace);
               affected.push({ id: row.instance, ok: true });
             } catch (err) {
               affected.push({ id: row.instance, ok: false, error: err.message });
