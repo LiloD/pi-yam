@@ -30,12 +30,7 @@ export function normalizeProfile(raw, file) {
   const seen = new Set();
   const resources = rawResources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  // read_first: false 只是不写“动手前先读资源里的 AGENTS.md”那句：资源根那份很大时
-  // （monorepo 很常见），每个会话开头都读一遍会白吃一大块上下文。
-  const readFirst = raw.read_first ?? true;
-  if (typeof readFirst !== 'boolean') throw bad('read_first 必须是 true / false');
-
-  return { id, prompt: str(raw.prompt), append: str(raw.append), readFirst, resources, file };
+  return { id, prompt: str(raw.prompt), append: str(raw.append), resources, file };
 }
 
 function normalizeResource(r, i, file, seen) {

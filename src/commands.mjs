@@ -256,7 +256,6 @@ function writeRoleAgents(home, role, profile) {
     role: profile.id,
     prompt: profile.prompt,
     append: profile.append,
-    readFirst: profile.readFirst,
     resources: profile.resources,
   });
   try {

@@ -758,7 +758,6 @@ export async function serve({
               role: profile.id,
               prompt: profile.prompt,
               append: profile.append,
-              readFirst: profile.readFirst,
               resources: profile.resources,
             });
             return json(200, { ok: true, md, workspace: renderWorkspaceRules() });

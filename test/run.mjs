@@ -269,38 +269,6 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
   }
 });
 
-test('read_first: false 就不写“先读资源里的 AGENTS.md”那句', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-readfirst-'));
-  try {
-    const home = path.join(root, '.yam');
-    const repo = path.join(root, 'proj');
-    makeRepo(repo);
-
-    writeRole(home, 'on', ['resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
-    init({ home, role: 'on' });
-    assert.match(roleMd(home, 'on'), /动手前先读资源目录/);
-
-    writeRole(home, 'off', [
-      'read_first: false',
-      'resources:',
-      '  - id: proj',
-      `    root: ${repo}`,
-      '    when: 任何',
-    ]);
-    init({ home, role: 'off' });
-    const md = roleMd(home, 'off');
-    assert.doesNotMatch(md, /动手前先读资源目录/, '关掉就不该出现');
-    // 别的一句都不能跟着消失。
-    assert.match(md, /资源路径都是绝对路径/);
-    assert.match(md, /### proj/);
-
-    writeRole(home, 'bad', ['read_first: 是']);
-    assert.throws(() => loadProfile(path.join(home, 'roles', 'bad', 'profile.yaml')), /read_first 必须是 true \/ false/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('resources 可省略：只有 prompt / append 也能 init', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-bare-'));
   try {

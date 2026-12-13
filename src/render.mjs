@@ -26,8 +26,6 @@ const WORKSPACE_LINES = [
   '- 这里的 `AGENTS.md` 和 `.yam.json` 是 yam 的，别改也别删，每次启动会被重写。',
 ];
 
-// read_first: false 时不写这句。资源根里的 AGENTS.md 很大时（比如一个 monorepo），
-// "先读一遍"会让每次开工都白吃一大块上下文，交给 role 作者自己权衡。
 const RULES =
   '动手前先读资源目录里的 `AGENTS.md`（若有）和 `README`；改之前确认 `git status` 干净。';
 
@@ -39,7 +37,7 @@ const WORKTREE =
 
 // ---- role 层：进 system prompt，与 workspace 无关 ----
 
-export function renderRolePrompt({ role, prompt, resources, append, readFirst = true }) {
+export function renderRolePrompt({ role, prompt, resources, append }) {
   // 不写"本文件由 yam 生成"的头部注释：它是给模型读的，而人对它无感，
   // 纯属每次请求都要付的一行上下文。
   const out = [];
@@ -51,7 +49,7 @@ export function renderRolePrompt({ role, prompt, resources, append, readFirst = 
   if (resources.length > 0) {
     out.push('资源路径都是绝对路径；routing 里给的路径相对各自那个资源根，不是当前工作目录。', '');
     // 通用要求里那句"读资源目录里的 AGENTS.md"在没有资源时无从谈起，就不写。
-    if (readFirst) out.push(RULES, '');
+    out.push(RULES, '');
   }
   // append 原样贴在最末尾：role 作者补自己的话的出口，不参与排版
   // （不加句号、不进列表），放在通用要求之后——它是模型最后读到的东西。
