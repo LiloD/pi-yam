@@ -24,8 +24,18 @@ export function paths(home) {
   };
 }
 
+// role 名就是 roles/ 下的目录名。必须校验：meta.role 是从 .yam.json 里读出来的，
+// 被写成 "../../.." 就能把路径带到 home 外面去（那条是读，AGENTS.md 那条是写）。
+const ROLE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function assertRoleName(role) {
+  if (typeof role !== 'string' || !ROLE_NAME_RE.test(role) || role.includes('..')) {
+    throw new Error(`role 名不合法: ${role}`);
+  }
+}
+
 // role 文件的位置是固定的：知道 role 名就找得到，不用在 meta 里存绝对路径。
 export function roleFileOf(home, role) {
+  assertRoleName(role);
   return path.join(paths(home).roles, role, 'profile.yaml');
 }
 
@@ -63,7 +73,9 @@ export function init({ home, role, as, force }) {
   }
   fs.mkdirSync(wsDir, { recursive: true });
 
-  writeRoleAgents(home, role, profile);
+  // init 是唯一"必须成功"的地方：role 那份写不出来，这个 workspace 就没有身份，
+  // 与其返回成功再让每次 up 去警告，不如现在就报错。
+  writeRoleAgents(home, role, profile, { strict: true });
   writeWorkspaceAgents(wsDir);
   writeMeta(wsDir, { role, instance });
 
@@ -250,7 +262,7 @@ function writeWorkspaceAgents(wsDir) {
 
 // role 那份：进系统提示，同一个 role 的所有 workspace 共用。
 // 写失败（role 目录只读之类）不该挡住开工：warn 之后照常启动，只是没有身份。
-function writeRoleAgents(home, role, profile) {
+function writeRoleAgents(home, role, profile, { strict = false } = {}) {
   const file = roleAgentsOf(home, role);
   const md = renderRolePrompt({
     role: profile.id,
@@ -261,6 +273,8 @@ function writeRoleAgents(home, role, profile) {
   try {
     fs.writeFileSync(file, md, 'utf8');
   } catch (e) {
+    if (strict) throw new Error(`写不了 role 渲染结果（${file}）：${e.message}`);
+    // up / web 不该因为 role 目录只读就开不了工：警告之后照常启动，只是没有身份。
     console.error(`yam: 写不了 role 渲染结果（${file}）：${e.message}`);
     return fs.existsSync(file) ? file : null;
   }

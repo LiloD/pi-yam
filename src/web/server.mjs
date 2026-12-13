@@ -892,7 +892,13 @@ export async function serve({
         if (req.method === 'GET' && action === 'agents') {
           const dir = wsDir(id);
           const meta = readMeta(dir);
-          const roleFile = meta ? roleAgentsOf(root, meta.role) : null;
+          // meta.role 是磁盘上的内容：非法（比如 ../..）就当没有，别让它把路径带出 home。
+          let roleFile = null;
+          try {
+            roleFile = meta ? roleAgentsOf(root, meta.role) : null;
+          } catch {
+            roleFile = null;
+          }
           const read = (file) => {
             if (!file) return null;
             try {

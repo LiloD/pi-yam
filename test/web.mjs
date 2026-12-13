@@ -477,6 +477,14 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   fs.rmSync(roleAgents);
   both = await (await get('/api/ws/w1/agents')).json();
   assert.deepEqual(both, { role: null, workspace: null });
+
+  // .yam.json 里的 role 被写成 ../..：不许顺着它读到 home 外面，当成没有 role。
+  const metaFile = path.join(wsDir, '.yam.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  fs.writeFileSync(metaFile, JSON.stringify({ ...meta, role: '../..' }), 'utf8');
+  fs.writeFileSync(path.join(home, 'AGENTS.md'), 'HOME 外面的 AGENTS.md\n', 'utf8');
+  both = await (await get('/api/ws/w1/agents')).json();
+  assert.equal(both.role, null, '坏 role 不能变成读到 home 外面那份');
 });
 
 

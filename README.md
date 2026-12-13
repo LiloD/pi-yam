@@ -127,6 +127,8 @@ resources:
 
 `append` 是顶层字段（不属于某个资源）：非必填，内容原样贴在 role 那份文本的最末尾——通用要求之后，不加句号、不进列表。
 
+（老的 `init:` 字段已经移除：yam 不再替你发第一条消息，profile 里还写着它的话 `init` 会直接报错，不会静默少一段。）
+
 两个 id 都不用写：role 用文件夹名，resource 用 `root` 的最后一截。`prompt`、`append` 都能省。
 
 **role 文件是唯一真源，没有兜底副本。** `profile.yaml` 被删掉或改坏之后，`yam up` 和 web 连接仍然会把 workspace 那份 `AGENTS.md` 写回去（它不依赖 role），但这次启动**没有身份和资源地图**，只在 stderr 给一行警告。想留一份身份，就保留 `roles/<role>/AGENTS.md`（它是生成物，会被下一次重渲染覆盖）。
