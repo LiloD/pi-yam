@@ -612,6 +612,103 @@ details.actions[open] .sum-row .mark::before {
 .msg.user .who {
   display: none;
 }
+/* 用户消息 = 气泡 + 气泡下面那行（时间 / 复制 / 从这里重新开始）。
+   动作挂在气泡**外面**：塞进气泡里的话，一句话的气泡会被撑成两行。 */
+.msg-row {
+  align-self: flex-end;
+  max-width: 70%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.msg-row .msg.user {
+  align-self: auto; /* 由上面那行的 align-items 管 */
+  max-width: 100%;
+}
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.msg-time {
+  margin-right: 4px;
+}
+.msg-act {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: var(--dim);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.msg-act svg {
+  display: block;
+}
+.msg-act:hover {
+  color: var(--accent);
+  border-color: var(--line);
+}
+.msg-act.err {
+  color: var(--err);
+  border-color: var(--err);
+}
+/* 原地编辑一条自己发过的消息：它就长在那个气泡的位置上（靠右、同样限宽），
+   前后的对话一字不动。 */
+.msg-row.editing {
+  max-width: 100%;
+  width: 100%;
+}
+.msg-row.editing .msg.user.editing {
+  /* 气泡里要放下多行正文、提示和两个按钮，比一句话的气泡宽一点 */
+  max-width: min(760px, 100%);
+}
+.msg.user.editing .edit-tip {
+  font-size: 12px;
+  color: var(--dim);
+  margin-bottom: 6px;
+}
+.msg.user.editing .edit-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 56px;
+  max-height: 420px;
+  resize: none;
+  overflow-y: auto;
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.msg.user.editing .edit-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+/* 正在把文件拖到编辑框上 */
+.msg.user.editing .edit-input.dropping {
+  border-color: var(--accent);
+  border-style: dashed;
+}
+.msg.user.editing .edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.msg.user.editing .edit-note {
+  flex: 1;
+  font-size: 12px;
+  color: var(--dim);
+}
 /* 插进去但还没轮到发送的消息：气泡长得和普通用户消息一样，只是淡一点，
    上面一行说明它其实还在 pi 的队列里排着。 */
 .msg.user.queued {

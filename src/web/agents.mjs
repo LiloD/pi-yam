@@ -241,6 +241,58 @@ export class AgentHub {
     return res.data;
   }
 
+  // 从某条历史 user 消息分叉：pi 会把这条连接搬到**新**的会话文件上
+  // （历史截到那条消息之前），原文由 pi 带回来，上层拿去填输入框。
+  // 旧会话文件不动，所以这一步是可逆的——不满意就回去接着用旧的。
+  // 正在跑的话 pi 会先把这一轮中止（它自己就在换会话），所以不需要在调用方拦。
+  async fork(key, timestamp) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    a.lastAt = Date.now();
+    const entryId = await this._userEntryId(a, timestamp);
+    const res = await a.rpc.request('fork', { entryId });
+    if (!res.success) throw new Error(res.error || 'fork 失败');
+    if (res.data?.cancelled) throw new Error('fork 被扩展取消了');
+    // fork 的响应只有原文，不带新会话路径；换过会话之后进程上的东西全变了，
+    // 会话文件 / id / 计数都得以 get_state 为准，不然快照和后面的 prompt 还指着旧文件。
+    const state = await a.rpc.request('get_state').catch((err) => ({ success: false, error: err.message }));
+    if (!state.success) {
+      // 连新会话是哪个都不知道，这条连接的状态已经不可信：停掉它，
+      // 别让一个“进程在新会话、map 里写的是旧会话”的妖怪留着。
+      await this.stop(a.key).catch(() => {});
+      throw new Error(`fork 之后读不到新会话：${state.error || 'get_state 失败'}`);
+    }
+    a.sessionFile = state.data.sessionFile || a.sessionFile;
+    a.sessionId = state.data.sessionId || a.sessionId;
+    a.messageCount = state.data.messageCount || 0;
+    a.live = null;
+    a.streaming = false;
+    a.cost = 0;
+    // 连接现在属于新会话，键也要跟着换：否则旧文件的键还占着这个进程，
+    // 回头再给旧会话起 agent 会把 map 里这条覆盖掉，进程就成了没人管的孤儿。
+    const newKey = `${a.ws}::${a.sessionFile}`;
+    if (newKey !== a.key && !this.agents.has(newKey)) {
+      this.agents.delete(a.key);
+      a.key = newKey;
+      this.agents.set(newKey, a);
+    }
+    return { key: a.key, sessionFile: a.sessionFile, text: res.data?.text || '' };
+  }
+
+  // 前端手里只有“哪条消息”（时间戳），pi 的 fork 只认 entry id：在这里换。
+  // 用消息自己的 timestamp（不是 entry 上那个时间）：会话文件里存的也是它。
+  async _userEntryId(a, timestamp) {
+    const res = await a.rpc.request('get_entries').catch((err) => ({ success: false, error: err.message }));
+    if (!res.success) throw new Error(res.error || 'get_entries 失败');
+    const ts = Number(timestamp);
+    const hit = res.data.entries.find(
+      (e) => e.type === 'message' && e.message?.role === 'user' && Number(e.message.timestamp) === ts,
+    );
+    // 刚发出去的那句可能还没被写进会话文件；助手消息压根不是分叉点
+    if (!hit) throw new Error('找不到这条消息（可能还没写进会话文件，或者它不是你自己发的），等这一轮开始后再试');
+    return hit.id;
+  }
+
   async abort(key) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');

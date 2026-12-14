@@ -3,6 +3,8 @@
 // 用来在测试里把 yam web 的整条链路跑通。
 //
 // 支持的参数：--session <file>（只影响上报的 sessionFile），其余忽略。
+// --session 指向的文件确实存在时，里面的 message 条目会被当成“会话历史”读进来：
+// 真实 pi 接上一条会话就是这个样子，“看历史 -> 从这里分叉”才测得出来。
 
 import fs from 'node:fs';
 
@@ -15,7 +17,30 @@ const argv = process.argv.slice(2);
 // 测试用：把自己的 argv 落成一行，好在断言里看 yam 到底传了什么。
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
 const sessionArg = argv.indexOf('--session');
-const sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
+let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
+
+// 会话文件里的历史（只看 message 条目；头、session_info 这些不影响对话）
+function loadHistory(file) {
+  try {
+    return fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter((e) => e && e.type === 'message' && e.message)
+      .map((e) => e.message);
+  } catch {
+    return [];
+  }
+}
+
+messages = loadHistory(sessionFile);
 
 const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
@@ -68,6 +93,34 @@ function handle(cmd) {
       });
     }
 
+    // fork：真 pi 会把历史截到这条 user 消息之前，写成**新**会话文件，再把进程搬到新文件上。
+    // 只认 user 消息（和真 pi 一样），其余一律拒。
+    case 'fork': {
+      const idx = messages.findIndex((m, i) => `e${i + 1}` === cmd.entryId);
+      if (idx < 0 || messages[idx].role !== 'user') {
+        return out({ id: cmd.id, type: 'response', command: 'fork', success: false, error: 'Invalid entry ID for forking' });
+      }
+      const text = (messages[idx].content || []).map((c) => c.text || '').join('');
+      const kept = messages.slice(0, idx);
+      const next = sessionFile.replace(/\.jsonl$/, '') + '-fork.jsonl';
+      const lines = [
+        { type: 'session', version: 3, id: 'fake-fork', cwd: process.cwd(), timestamp: new Date().toISOString() },
+        ...kept.map((m, i) => ({
+          type: 'message',
+          id: `e${i + 1}`,
+          parentId: i ? `e${i}` : null,
+          timestamp: new Date(m.timestamp || Date.now()).toISOString(),
+          message: m,
+        })),
+      ];
+      try {
+        fs.writeFileSync(next, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+      } catch {}
+      sessionFile = next;
+      messages = kept;
+      return out({ id: cmd.id, type: 'response', command: 'fork', success: true, data: { text, cancelled: false } });
+    }
+
     // 手动压缩：真 pi 会摘要 -> 写一条 compaction entry -> 回 result，事件先发。
     // 这里不真改 messages：测试只关心"按钮 -> 路由 -> RPC -> 事件"这条链路通不通。
     case 'compact': {
@@ -85,6 +138,8 @@ function handle(cmd) {
     case 'set_session_name': {
       // 真 pi 会往会话文件末尾追加一条 session_info，这里照做：测试要能看出
       // 名字到底是 pi 写的还是 yam 自己写的。
+      // parentId 要接在当前叶子上（真 pi 也是这么写）：接成 null 等于开了第二个根，
+      // 读文件铺历史时从叶子往回走就只剩这条 session_info 了。
       try {
         if (fs.existsSync(sessionFile)) {
           fs.appendFileSync(
@@ -92,7 +147,7 @@ function handle(cmd) {
             `${JSON.stringify({
               type: 'session_info',
               id: `n${Date.now()}`,
-              parentId: null,
+              parentId: messages.length ? `e${messages.length}` : null,
               timestamp: new Date().toISOString(),
               name: cmd.name,
             })}\n`,

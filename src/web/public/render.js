@@ -63,6 +63,69 @@ function userHtml(msg, md, mi = -1) {
 
 const ABORT_NOTICE = '<div class="notice abort">本轮已被主动终止</div>';
 
+// 图标用内联 SVG，不用 ⧉ / 📋 这类字符：那两种字形各平台差异极大（macOS 走文字、
+// Android 走彩色 emoji、Windows 有的字体直接缺字），而这套页面里没有任何图标字体。
+export const ICON_COPY =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
+  '<rect x="5.75" y="5.75" width="7.5" height="7.5" rx="1.4"/>' +
+  '<path d="M10.25 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v5.75A1.5 1.5 0 0 0 3 10.25h.5"/></svg>';
+export const ICON_DONE =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
+  '<path d="M3 8.6l3.1 3.1L13 4.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// 「从这里重新开始」：pi 的 fork 只认 user 消息（而且只认 entry id），所以只有用户消息上有这个按钮。
+// 图形是 git 那种分支（一条主干 + 岔出去一个节点）：对称的“两腿”画法在小尺寸下会被看成小人。
+const ICON_FORK =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" ' +
+  'stroke-linecap="round" aria-hidden="true">' +
+  '<path d="M4 2.7v10.6"/>' +
+  '<circle cx="11.6" cy="4" r="1.9"/>' +
+  '<circle cx="4" cy="13.3" r="1.9"/>' +
+  '<path d="M11.6 5.9a5.3 5.3 0 0 1-5.4 5.5"/></svg>';
+
+// 气泡下面那行的时间，和 dsh 一个写法：12 月 4 日 17:27
+export function msgTime(ts) {
+  const t = Number(ts);
+  if (!Number.isFinite(t) || t <= 0) return '';
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// 能不能从这条消息分叉。除了角色和时间戳，还要求它整条都是文字：
+// 编辑器是纯文本，从终端 `@图片` 发的那种消息里是 image 块，
+// 硬改会把那一块静默丢掉。
+export function forkable(msg) {
+  if (!msg || msg.role !== 'user' || !Number(msg.timestamp)) return false;
+  const content = msg.content;
+  return !Array.isArray(content) || content.every((b) => !b || b.type === 'text');
+}
+
+// 一条用户消息 = 气泡 + 气泡**下面**那行（时间 / 复制 / 从这里重新开始）。
+// 动作放在气泡外面：塞进去的话，一句话的气泡会被撑成两行。
+// 下标写在按钮上（不是时间戳）：气泡可能是乐观回显时渲染的，之后 pi 的真消息把它原地
+// 换掉（时间戳差几毫秒），DOM 不会再重画一次——写死的时间戳就跟着过期了。下标不会变。
+export function userBubbleHtml(msg, mi, md, { fork = true } = {}) {
+  const anchor = mi >= 0 ? ` data-hl="${mi}:u"` : '';
+  const time = msgTime(msg.timestamp);
+  const acts = [];
+  if (time) acts.push(`<span class="msg-time">${esc(time)}</span>`);
+  if (mi >= 0) {
+    acts.push(
+      `<button type="button" class="msg-act" data-act="copy" data-mi="${mi}" title="复制这条消息" aria-label="复制这条消息">${ICON_COPY}</button>`,
+    );
+    if (fork && forkable(msg)) {
+      acts.push(
+        `<button type="button" class="msg-act" data-act="fork" data-mi="${mi}" title="从这里重新开始" aria-label="从这里重新开始">${ICON_FORK}</button>`,
+      );
+    }
+  }
+  return `<div class="msg-row">
+    <div class="msg user"${anchor}>${userHtml(msg, md, mi)}</div>
+    ${acts.length ? `<div class="msg-actions">${acts.join('')}</div>` : ''}
+  </div>`;
+}
+
 // 模型调用本身失败（断网、上游 5xx、限流）：pi 会用一条 content 为空、
 // stopReason=error 的 assistant 消息收尾，原因在 errorMessage 里。
 // 不摆出来，用户看到的就是"我的消息在上面、下面写着已完成，回复却不见了"——
@@ -95,7 +158,25 @@ function compactSepHtml(m, si, mi = -1) {
   }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
 }
 
-export function buildTurns(messages, live, running, md) {
+// 原地编辑：这条消息自己在那个位置变成一个编辑器。正文由 app.js 填进去（走 HTML 的话
+// 转义、光标、多行长度都得重来一遍）。
+export function editSlotHtml(mi) {
+  return `<div class="msg-row editing" data-edit="${mi}">
+    <div class="msg user editing">
+      <div class="edit-tip">改完发送，就从这条消息开一条新分支；原来的对话一个字都不动</div>
+      <textarea class="edit-input" rows="2" spellcheck="false" placeholder="改完按 ⌘/Ctrl + Enter 发送"></textarea>
+      <div class="edit-actions">
+        <span class="edit-note">粘贴或拖入图片会先存成附件，插进来的是它的路径</span>
+        <button type="button" class="edit-cancel">取消</button>
+        <button type="button" class="edit-send primary">发送</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+// opts.edit = 消息下标：正在原地改这一条，它就换成编辑器（前后的内容都还在原位）。
+// opts.fork = false：不要再摆分叉入口。
+export function buildTurns(messages, live, running, md, opts = {}) {
   const all = live ? [...messages, live] : messages;
   const ctx = toolContext(all);
   // 消息对象 -> 它在时间流里的下标。高亮锚点用这个下标认消息：
@@ -147,7 +228,8 @@ export function buildTurns(messages, live, running, md) {
   return segs.map((s) => {
     if (s.kind === 'user') {
       const mi = msgIndex.get(s.msg) ?? -1;
-      return { html: `<div class="msg user"${anchorAttr(mi, 'u')}>${userHtml(s.msg, md, mi)}</div>` };
+      if (opts.edit !== undefined && opts.edit === mi) return { html: editSlotHtml(mi) };
+      return { html: userBubbleHtml(s.msg, mi, md, { fork: opts.fork !== false }) };
     }
     // 不给 children：它不是"一轮"，没有就地更新的需求，整块替换一次就够。
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };

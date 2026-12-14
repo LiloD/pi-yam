@@ -244,6 +244,23 @@ export async function serve({
     for (const key of sessionCache.keys()) if (fold(key) === want) sessionCache.delete(key);
   }
 
+  // 侧栏里那条会话显示的名字：起过的名 → 第一条用户消息（和前端显示的规矩一致）。
+  // 分叉时拿它当父标题用。
+  function sessionTitle(file) {
+    const s = file ? scanSession(file) : null;
+    return s ? s.name || s.preview || '' : '';
+  }
+
+  // 改名交给 pi 写：它握着会话文件，自己接得上会话树。
+  async function nameSession(agent, raw) {
+    const name = normalizeSessionName(raw);
+    if (!agent?.rpc || !name) return null;
+    const res = await agent.rpc.request('set_session_name', { name }).catch((err) => ({ success: false, error: err.message }));
+    if (!res?.success) return null;
+    setCachedName(agent.sessionFile, name);
+    return name;
+  }
+
   // 改名之后先把缓存里的名字换掉：pi 那边可能还没落盘，界面不该闪回旧名字。
   // 等文件真的长出来了，下一轮整读会再确认一次。
   function setCachedName(file, name) {
@@ -1030,8 +1047,33 @@ export async function serve({
           // 已经连上就直接发；没连就先连——发消息本身就是"要一个 agent"的信号。
           const existing = body.key ? hub.agents.get(body.key) : null;
           const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) }));
-          const d = await hub.prompt(agent.key, String(body.message));
-          return json(200, { key: agent.key, sessionFile: agent.sessionFile, disposition: d.disposition });
+          // 从某条自己发过的消息分叉：先让 pi 把这条会话分出去（新会话文件 + 进程搬过去），
+          // 再把这句话发出去。合成一个请求，免得"fork 成功、prompt 失败"留下一条空分支。
+          let key = agent.key;
+          if (body.forkAt) {
+            // 分叉出来的会话历史是从父会话拄的，第一条用户消息一样 → 侧栏里两条会同名。
+            // 叫 `fork - <父标题>`，一眼看出来是从哪条分出来的。父会话还没标题（没起名也没
+            // 问过话）就不乱起。
+            const parentTitle = sessionTitle(agent.sessionFile);
+            try {
+              key = (await hub.fork(key, body.forkAt)).key;
+            } catch (err) {
+              return json(400, { error: err.message });
+            }
+            if (parentTitle) await nameSession(hub.agents.get(key), `fork - ${parentTitle}`);
+          }
+          let d;
+          try {
+            d = await hub.prompt(key, String(body.message));
+          } catch (err) {
+            // 分叉已经生效了（进程已经在新会话上）：把新会话一并回给前端，
+            // 让它切过去、把没发出去的文字放回输入框；否则用户会停在旧会话里重试，
+            // 一重试又在旧会话上“分叉”一次，多出一条没人用的会话。
+            const a = hub.agents.get(key) || agent;
+            return json(500, { error: err.message, key, sessionFile: a.sessionFile });
+          }
+          const a = hub.agents.get(key) || agent;
+          return json(200, { key, sessionFile: a.sessionFile, disposition: d.disposition });
         }
         // 手动压缩：pi 的 compact 命令。只对已经连着的 agent 做——
         // 没连的时候没进程可压，前端也不会给这个入口。
