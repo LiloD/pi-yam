@@ -15,6 +15,7 @@ import {
   userBubbleHtml,
   editSlotHtml,
   forkable,
+  lastTextOf,
   ICON_COPY,
   ICON_DONE,
   queuedHtml,
@@ -4567,13 +4568,11 @@ function onTimelineClick(e) {
   if (act === 'copy') return copyMessage(btn, mi);
 }
 
-// 复制这条消息发出去的原文（含附件路径）。成了把图标换成勾，和代码块那个按钮一个规矩。
-async function copyMessage(btn, mi) {
-  const msg = S.messages[mi];
-  if (!msg) return;
+// 复制一段文本。成了把图标换成勾，和代码块那个按钮一个规矩。
+async function copyText(btn, text) {
   let ok = true;
   try {
-    await navigator.clipboard.writeText(textOf(msg.content));
+    await navigator.clipboard.writeText(text);
   } catch {
     ok = false;
   }
@@ -4584,6 +4583,13 @@ async function copyMessage(btn, mi) {
     btn.innerHTML = ICON_COPY;
     btn.classList.remove('err');
   }, 1200);
+}
+
+// 复制这条消息的正文：自己发的就是原文（含附件路径），回复只拿最后那段正文。
+function copyMessage(btn, mi) {
+  const msg = S.messages[mi];
+  if (!msg) return;
+  return copyText(btn, msg.role === 'assistant' ? lastTextOf(msg) : textOf(msg.content));
 }
 
 // ---------- 原地编辑某条消息，发送时才分叉 ----------

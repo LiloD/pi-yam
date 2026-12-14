@@ -37,6 +37,7 @@ import {
   attachmentCard,
   stripAttachmentPaths,
   fmtTokens,
+  msgTime,
 } from '../src/web/public/render.js';
 
 // 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
@@ -104,6 +105,88 @@ test('render：每个 child 都是单个顶层元素（就地更新按块比对�
   }
   // 正文必须包 .md：裸 markdown 会展开成 <p><h2><ol>… 多个节点
   assert.ok(children.some((c) => c.startsWith('<div class="md"')), '正文应该包在 .md 里');
+});
+
+// 一轮回复下面那行：时间（结束时刻）+ 复制，只挂在最后一段正文下面
+test('render：回复的动作行挂在最后一段正文下面，跑着和没正文的轮不摆', () => {
+  const one = buildTurns(
+    [userMsg('问', 1), assistantMsg([{ type: 'text', text: '答' }], { timestamp: 1000, durationMs: 5000 })],
+    null,
+    false,
+    md,
+  );
+  const turn = one[1];
+  const last = turn.children[turn.children.length - 1];
+  assert.match(last, /class="msg-actions"/);
+  assert.ok(last.includes(msgTime(1000 + 5000)), '时间取结束时刻：timestamp + durationMs');
+  assert.match(last, /data-act="copy"/);
+  assert.equal(last.includes('data-act="fork"'), false, '回复上没有分叉入口');
+
+  // 两段正文（中间夹工具）：只挂一个，而且排在最后一段正文之后
+  const two = buildTurns(
+    [
+      userMsg('问', 1),
+      assistantMsg([{ type: 'text', text: '第一段' }], { timestamp: 100 }),
+      assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: 200 }),
+      toolResult('c1', 'ok', 300),
+      assistantMsg([{ type: 'text', text: '第二段' }], { timestamp: 400, durationMs: 50 }),
+    ],
+    null,
+    false,
+    md,
+  );
+  const t = two.find((x) => x.children);
+  assert.equal(t.children.filter((c) => c.includes('msg-actions')).length, 1, '一轮只挂一个');
+  assert.match(t.children[t.children.length - 1], /msg-actions/, '排在最后一段正文之后');
+  assert.ok(t.children[t.children.length - 1].includes(msgTime(450)), '时间用最后那段正文的结束时刻');
+
+  // 跑着的这一轮不摆（内容还在长）
+  const running = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '在写' }])], null, true, md);
+  assert.equal(running.find((s) => s.children).html.includes('msg-actions'), false, '跑着的时候不摆');
+
+  // 只有工具调用、没有正文的轮不摆
+  const toolsOnly = buildTurns(
+    [
+      userMsg('问'),
+      assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }]),
+      toolResult('c1', 'ok', 300),
+    ],
+    null,
+    false,
+    md,
+  );
+  assert.equal(toolsOnly.find((s) => s.children).html.includes('msg-actions'), false, '没正文就不摆');
+
+  // 被中止的一轮：动作行紧跟在最后一段正文后面，不排到「本轮已终止」的提示下面
+  const aborted = buildTurns(
+    [
+      userMsg('问', 1),
+      assistantMsg([{ type: 'text', text: '说到一半' }], { timestamp: 100, durationMs: 10, stopReason: 'aborted' }),
+    ],
+    null,
+    false,
+    md,
+  );
+  const ab = aborted.find((x) => x.children);
+  const at = ab.children.findIndex((c) => c.includes('msg-actions'));
+  const textAt = ab.children.findIndex((c) => c.startsWith('<div class="md"'));
+  assert.equal(at, textAt + 1, '动作行贴着正文，在提示之前');
+  assert.ok(ab.children[at + 1]?.includes('abort'), '中止提示排在动作行后面');
+
+  // 没有 durationMs（老消息）：时间退回 timestamp，不是空白
+  const noDur = buildTurns([userMsg('问', 1), assistantMsg([{ type: 'text', text: '答' }], { timestamp: 1000, durationMs: undefined })], null, false, md);
+  const nd = noDur.find((x) => x.children).children.find((c) => c.includes('msg-actions'));
+  assert.ok(nd.includes(msgTime(1000)), '没有 durationMs 就用 timestamp');
+
+  // 多轮：data-mi 是全局消息下标，不是轮内序号
+  const turns = buildTurns(
+    [userMsg('问1', 1), assistantMsg([{ type: 'text', text: '答1' }], { timestamp: 10 }), userMsg('问2', 20), assistantMsg([{ type: 'text', text: '答2' }], { timestamp: 30 })],
+    null,
+    false,
+    md,
+  );
+  const mis = [...turns.map((x) => x.html || '').join('').matchAll(/data-act="copy" data-mi="(\d+)"/g)].map((m) => m[1]);
+  assert.deepEqual(mis, ['0', '1', '2', '3'], '两轮对话下标依次是 0/1/2/3');
 });
 
 // fork 入口：按钮上只带消息下标，真正的时间戳点的时候才去 S.messages 拿
