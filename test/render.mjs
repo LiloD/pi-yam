@@ -21,7 +21,6 @@ import {
   unquoteQuote,
   composeMessage,
   sessionRows,
-  breatheDelay,
   spinDelay,
   markdownImageUrl,
   codeLinkHref,
@@ -327,11 +326,11 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(html.includes('修个 bug'));
   assert.ok(html.includes('看看这个接口'));
 
-  // 状态：在跑的是转圈环，连着的是实心绿点，没 agent 的灰点
+  // 状态：在跑的是转圈环（带相位 delay），连着的是实心绿点、没 agent 的灰点（都静止）
   const DOT = 'style="animation-delay:-[\\d.]+s"';
   assert.match(html, new RegExp(`<span class="dot running" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
-  assert.match(html, new RegExp(`<span class="dot on" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">看看这个接口`));
-  assert.match(html, new RegExp(`<span class="dot " ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">\\(空会话\\)`));
+  assert.match(html, /<span class="dot on"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/);
+  assert.match(html, /<span class="dot "><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
 
   // 每条都带点信息量：消息条数 + 多久以前
   assert.ok(html.includes('12 条消息 · 5 分钟前'));
@@ -484,17 +483,10 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   assert.equal(items.length, 4, '不该改原数组');
 });
 
-test('breatheDelay / spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
-  assert.match(breatheDelay(), /^-\d+\.\d{2}s$/);
-  assert.match(breatheDelay('a/file.jsonl'), /^-\d+\.\d{2}s$/);
-  assert.notEqual(breatheDelay('a'), breatheDelay('b'));
-  // 相位必须在 0 ~ 1.4s 之间（呼吸一圈），否则动画会整段跳过
-  const sec = Number(breatheDelay('x').slice(0, -1));
-  assert.ok(sec <= 0 && sec > -1.4);
-
-  // 转圈的周期跟呼吸不一样，相位也得落在转一圈的 0.9s 里，不能借呼吸的 1.4s
+test('spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
   assert.match(spinDelay(), /^-\d+\.\d{2}s$/);
   assert.notEqual(spinDelay('a'), spinDelay('b'));
+  // 相位必须落在转一圈的 0.9s 里，否则动画会整段跳过
   const turn = Number(spinDelay('x').slice(0, -1));
   assert.ok(turn <= 0 && turn > -0.9, `转圈相位越界：${turn}`);
 });
