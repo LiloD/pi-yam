@@ -1469,6 +1469,175 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   await post('/api/ws/w1/stop', { key: started.key });
 });
 
+test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话，旧会话不动', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: wsDir },
+  ]);
+  const sdir = path.dirname(sessionFile);
+  const filesNow = () => fs.readdirSync(sdir).sort();
+
+  const started = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
+  await post('/api/ws/w1/prompt', { message: '第一句', key: started.key });
+  await post('/api/ws/w1/prompt', { message: '第二句', key: started.key });
+
+  // 页面上看到的就是这个快照：user 消息带时间戳，分叉就靠它定位（前端没有 entry id）
+  const snap = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
+  const users = snap.messages.filter((m) => m.role === 'user');
+  assert.deepEqual(
+    users.map((m) => m.content[0].text),
+    ['第一句', '第二句'],
+    '刚发出去的两句也要在快照里',
+  );
+
+  // 定位不到的消息：直接拒，而且不能顺手建出一个新会话（那才是最烦的失败方式）
+  const beforeFiles = filesNow();
+  assert.equal(
+    (await post('/api/ws/w1/prompt', { message: 'x', session: sessionFile, forkAt: 424242, key: started.key })).status,
+    400,
+  );
+  assert.deepEqual(filesNow(), beforeFiles, '定位失败不该留下任何新会话文件');
+
+  // 父会话起过名的，用它当前的名字（优先于第一条消息）
+  await post('/api/ws/w1/rename', { session: sessionFile, name: '老会话' });
+
+  const before = fs.readFileSync(sessionFile, 'utf8');
+  const r = await (await post('/api/ws/w1/prompt', { message: '改过的第一句', session: sessionFile, forkAt: users[0].timestamp, key: started.key })).json();
+  assert.equal(r.sessionFile, sessionFile.replace(/\.jsonl$/, '-fork.jsonl'), 'fork 和发送是一个请求做完的');
+  assert.equal(fs.existsSync(r.sessionFile), true, '分叉出来的会话要真落盘');
+
+  const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
+  assert.equal(named?.name, 'fork - 老会话', '父会话的名字优先于第一条消息');
+
+  // 连接跟着搬到新会话上：key 也得换，否则旧文件的键还占着这个进程
+  const detail = await (await get('/api/ws/w1')).json();
+  assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
+  assert.equal(detail.agents[0].key, `w1::${r.sessionFile}`);
+
+  // 旧会话一个字都不动
+  assert.equal(fs.readFileSync(sessionFile, 'utf8'), before);
+
+  // 接着用：消息发到新会话上
+  const again = await (await post('/api/ws/w1/prompt', { message: '再说一句', key: r.key })).json();
+  assert.equal(again.sessionFile, r.sessionFile);
+});
+
+// 只看历史（没连 agent）时点分叉：服务端顺手起一个 pi，分叉完它守在新会话上。
+test('web：只是看历史也能分叉，新会话只留分叉点之前的对话', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: '早的一问' }], timestamp: 1001 } },
+    { type: 'message', id: 'm2', parentId: 'm1', message: { role: 'assistant', content: [{ type: 'text', text: '早的一答' }], timestamp: 1002 } },
+    { type: 'message', id: 'm3', parentId: 'm2', message: { role: 'user', content: [{ type: 'text', text: '后来的一问' }], timestamp: 1003 } },
+  ]);
+
+  // 页面这条路：直接读文件渲染历史，消息上带的就是文件里的时间戳
+  const tr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
+  const users = tr.messages.filter((m) => m.role === 'user');
+  assert.deepEqual(users.map((m) => m.timestamp), [1001, 1003]);
+
+  // 助手消息不是分叉点（它的时间戳和用户消息不同）
+  assert.equal((await post('/api/ws/w1/prompt', { message: 'x', session: sessionFile, forkAt: 1002 })).status, 400);
+
+  const r = await (await post('/api/ws/w1/prompt', { message: '改过的后来的一问', session: sessionFile, forkAt: users[1].timestamp })).json();
+
+  // 分叉完连接就在新会话上了
+  const detail = await (await get('/api/ws/w1')).json();
+  assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
+
+  // 新会话自己带个名字：历史是从父会话抄的，第一条用户消息一样，不起名两侧栏会同名
+  const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
+  assert.equal(named?.name, 'fork - 早的一问', '父标题拼在 fork - 后面');
+
+  // 新会话的文件里只剩分叉点之前的两条，原来那条一字未动
+  const forkTr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(r.sessionFile)}`)).json();
+  assert.deepEqual(forkTr.messages.map((m) => m.content[0].text), ['早的一问', '早的一答']);
+  assert.match(fs.readFileSync(sessionFile, 'utf8'), /后来的一问/);
+});
+
+// 分叉成功、句子没发出去：接口要把新会话一并回给前端（否则用户会停在旧会话里重试，
+// 重试又在旧会话上再分叉一次，留下一堆孤儿会话）。
+test('web：分叉成功但发送失败时，新会话要跟着错误一起回', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const sessionFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: '早的一问' }], timestamp: 1001 } },
+  ]);
+  const started = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
+
+  // 让分叉后的那次 prompt 挂掉（fork 本身是好的）
+  srv.hub.prompt = async () => {
+    throw new Error('pi 挂了');
+  };
+  const res = await post('/api/ws/w1/prompt', { message: '改过的', session: sessionFile, forkAt: 1001, key: started.key });
+  assert.equal(res.status, 500);
+  const body = await res.json();
+  assert.match(body.error, /pi 挂了/);
+  assert.equal(body.sessionFile, sessionFile.replace(/\.jsonl$/, '-fork.jsonl'), '要把已经分出去的新会话带回来');
+  assert.equal(fs.existsSync(body.sessionFile), true);
+  assert.ok(body.key, '新会话的 agent key 也要带上');
+});
+
 // 文件面板的"还有更多"只该因为真的还有条目才出现。
 // 上一版拿 readdir 的总数跟筛过的条目数比，结果是：目录里只要有个 .git，
 // 12 个条目的目录也会写"目录太大，只列了前 400 项"。

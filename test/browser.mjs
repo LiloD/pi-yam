@@ -913,9 +913,12 @@ test('web：高亮跨标签页同步、原文变了要标出来（真浏览器�
     ]);
 
     // 选中第 n 个助手段落的前 4 个字，走和用户一样的「selectionchange -> 菜单 -> 高亮」。
+    // 先把它滚到可见区：菜单本来就不给“整段都滚出去”的选区弹（见 place 里的那行），
+    // 而这段历史现在多了用户气泡里的动作按钮，内容比视口高一点。
     const pick = (n) => `(() => {
       const p = [...document.querySelectorAll('#timeline .msg.assistant .md p')][${n}];
       if (!p || p.firstChild?.nodeType !== 3) return '';
+      p.scrollIntoView({ block: 'center' });
       const r = document.createRange();
       r.setStart(p.firstChild, 0);
       r.setEnd(p.firstChild, Math.min(4, p.firstChild.data.length));
@@ -1759,6 +1762,293 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
     await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
     await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
     assert.ok(await page.waitFor(`(() => { const i = document.querySelector('#timeline .tool-img'); return !!i && i.naturalWidth > 0; })()`));
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：原地改一条自己发过的消息，发送那一刻才分叉（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  const count = (page, sel) => page.evaluate(`document.querySelectorAll('${sel}').length`);
+  const wait = (page, expr, tries = 200) => page.waitFor(expr, { tries });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '旧问' }], timestamp: 1000 },
+      { role: 'assistant', content: [{ type: 'text', text: '旧答' }], timestamp: 2000 },
+    ]);
+    const before = fs.readFileSync(sessionFile, 'utf8');
+
+    page = await openBrowser({ tag: 'fork-edit', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await wait(page, `!!document.querySelector('[data-sess-file]')`), '侧栏里要列出磁盘上的会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await wait(page, `!!document.querySelector('[data-act="fork"]')`), '历史里的用户消息要有入口');
+
+    // 在这个页面里再发一句：它是事件推来的，前端手里没有 entry id，
+    // 分叉靠它的时间戳（服务端换成 entry id）——最容易坏的就是这种。
+    const say = async (text) => {
+      await page.evaluate(
+        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
+                  document.getElementById('btn-send').disabled = false; })()`,
+      );
+      await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    };
+    await say('新问');
+    assert.ok(await wait(page, `document.getElementById('timeline').innerText.includes('echo: 新问')`), '这一轮要跑完');
+    assert.ok(await wait(page, `document.querySelectorAll('[data-act="fork"]').length === 2`), '刚发的那句也要有入口');
+
+    // 动作那行在气泡**外面**，而且一直看得见：时间 + 复制 + 分叉
+    const row = await page.evaluate(`(() => {
+      const bubbles = [...document.querySelectorAll('.msg.user')];
+      const b = bubbles[1];
+      const acts = b.closest('.msg-row').querySelector('.msg-actions');
+      const br = b.getBoundingClientRect();
+      const ar = acts.getBoundingClientRect();
+      return {
+        below: ar.top >= br.bottom - 0.5,
+        acts: [...acts.querySelectorAll('.msg-act')].map((x) => x.dataset.act),
+        time: acts.querySelector('.msg-time')?.textContent || '',
+        inBubble: b.querySelectorAll('.msg-act').length,
+        // 一行文字的旧问：气泡高度应该就是一行（气泡里不再塞按钮）
+        h: bubbles[0].getBoundingClientRect().height,
+      };
+    })()`);
+    assert.deepEqual(row.acts, ['copy', 'fork'], '复制和分叉都在气泡下面那行');
+    assert.match(row.time, /\d+ 月 \d+ 日 \d{2}:\d{2}/, '时间也跟着带上');
+    assert.equal(row.below, true, '动作行要在气泡下面，不能长在气泡里');
+    assert.equal(row.inBubble, 0, '气泡里不该有按钮（否则一句话的气泡会被撑成两行）');
+    assert.ok(row.h < 60, `一句话的气泡不该被撑高，实际 ${row.h}px`);
+
+    const clickFork = async (n) => {
+      const btn = await page.evaluate(
+        `(() => { const r = document.querySelectorAll('[data-act="fork"]')[${n}].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+      );
+      await page.click(btn.x, btn.y);
+    };
+
+    // 复制：拿到的是这条消息发出去的原文（无头环境拿不到写权限，把 writeText 换成本地收集）
+    await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
+    const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('[data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    await page.click(copyBtn.x, copyBtn.y);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
+
+    // 1. 点一下不会立刻建会话：这条消息自己在原位变成编辑器，前后的对话都不动
+    await clickFork(1);
+    assert.ok(await wait(page, `!!document.querySelector('.msg.user.editing')`), '点完那条消息要原地变成编辑器');
+    assert.equal(await page.evaluate(`document.querySelector('.edit-input').value`), '新问', '编辑器里是这条消息原文');
+    assert.equal(await count(page, '.msg.user'), 2, '两边的内容都还在（只是被编辑的那条换了样子）');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('.msg.user')].map((e) => (e.classList.contains('editing') ? '<editor>' : (e.textContent || '').trim()))`),
+      ['旧问', '<editor>'],
+      '编辑器就长在第 2 条的位置上',
+    );
+    assert.equal(await count(page, '[data-sess-file]'), 1, '还没发送，不该建出新会话');
+
+    // 2. Esc 取消：原样回来，什么都没留下
+    await page.evaluate(`document.querySelector('.edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '取消后编辑器要收起来');
+    assert.equal(await count(page, '.msg.user'), 2, '取消后消息都回来');
+    assert.equal(await count(page, '[data-sess-file]'), 1, '取消不该建会话');
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '取消不该动旧会话');
+
+    // 3. 再进去：改字 + 粘一张图（走和用户一样的 paste），路径落在光标处
+    await clickFork(1);
+    assert.ok(await wait(page, `!!document.querySelector('.msg.user.editing')`));
+    await page.evaluate(`(() => {
+      const ta = document.querySelector('.edit-input');
+      ta.value = '新问（改过）';
+      ta.dispatchEvent(new Event('input'));
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' }));
+      ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    })()`);
+    assert.ok(
+      await wait(page, `document.querySelector('.edit-input').value.includes('shot')`),
+      '粘贴的图片要传上去，并把路径插进来',
+    );
+    const value = await page.evaluate(`document.querySelector('.edit-input').value`);
+    assert.match(value, /^新问（改过）\n+.*attachments.*shot.*\.png/, '路径独占一行跟在后面');
+
+    // 4. ⌘/Ctrl+Enter 才发送：发送那一刻才分叉
+    await page.evaluate(`document.querySelector('.edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true })), true`);
+    assert.ok(await wait(page, `document.querySelectorAll('[data-sess-file]').length === 2`), '发送后才多出一条会话');
+    assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '发完就该退出编辑态');
+    // 新会话里：分叉点之前的历史 + 刚刚这条（带图片路径）
+    const texts = await page.evaluate(`[...document.querySelectorAll('.msg.user')].map((e) => (e.textContent || '').trim())`);
+    assert.equal(texts.length, 2);
+    assert.equal(texts[0], '旧问');
+    assert.match(texts[1], /^新问（改过）/, '发出去的是改过的那句');
+    assert.match(texts[1], /shot.*\.png/, '图片路径跟着发出去了');
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '旧会话一个字都不动');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 点 fork 的时候画面不许动：用户点的是眼前这一条，编辑器就该长在同一处。
+// 上一版会整块重画时间线再贴到底，结果是"点完输入框跑到看不见的地方，得滚回去找"。
+test('web：点 fork 时时间线不跳，编辑器留在原地（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    // 够长，能滚起来
+    const lines = [];
+    for (let i = 0; i < 8; i++) {
+      lines.push({ role: 'user', content: [{ type: 'text', text: `第 ${i + 1} 问：这一段比较长，占掉一行以上，好让时间线真的能滚起来。` }], timestamp: 1000 + i * 10 });
+      lines.push({ role: 'assistant', content: [{ type: 'text', text: `第 ${i + 1} 答：好。` }], timestamp: 1005 + i * 10 });
+    }
+    writeSession(sessionsRoot, created.workspace, lines);
+
+    page = await openBrowser({ tag: 'fork-scroll', width: 1000, height: 700, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-act="fork"]').length === 8`));
+
+    // 滚到中间，别贴底（贴底时"跳到底"是看不见的，测不出这个 bug）
+    const target = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      tl.scrollTop = Math.round((tl.scrollHeight - tl.clientHeight) * 0.45);
+      const box = tl.getBoundingClientRect();
+      // 挑一条整块都在可视区里的用户消息
+      const bubbles = [...document.querySelectorAll('.msg.user')];
+      for (let i = bubbles.length - 1; i >= 0; i--) {
+        const r = bubbles[i].getBoundingClientRect();
+        if (r.top > box.top + 4 && r.bottom < box.bottom - 4) {
+          return { i, top: r.top, scrollTop: tl.scrollTop };
+        }
+      }
+      return null;
+    })()`);
+    assert.ok(target, '要能找到一条整块可见的用户消息');
+    assert.ok(target.scrollTop > 20, '先得真的滚起来，否则测不出跳');
+
+    const btn = await page.evaluate(
+      `(() => { const b = document.querySelectorAll('[data-act="fork"]')[${target.i}]; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+    );
+    await page.click(btn.x, btn.y);
+    assert.ok(await page.waitFor(`!!document.querySelector('.msg.user.editing')`), '那条消息要原地变成编辑器');
+
+    const after = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      const e = document.querySelector('.msg.user.editing').getBoundingClientRect();
+      const b = tl.getBoundingClientRect();
+      return { top: e.top, bottom: e.bottom, boxTop: b.top, boxBottom: b.bottom, scrollTop: tl.scrollTop };
+    })()`);
+    // 原来那条气泡的顶边在 target.top；它换成了编辑器，顶边应该还在原处（±2px 是边框/取整）
+    assert.ok(Math.abs(after.top - target.top) <= 2, `编辑器要留在原地：之前 ${target.top}，现在 ${after.top}`);
+    assert.ok(Math.abs(after.scrollTop - target.scrollTop) <= 2, `滚动位置不该变：${target.scrollTop} -> ${after.scrollTop}`);
+    // 而且真能看见（不用滚回来）
+    assert.ok(after.bottom <= after.boxBottom + 2 && after.top >= after.boxTop - 2, '编辑器得完整落在可视区里');
+
+    // 取消也一样：不许跳
+    await page.evaluate(`document.querySelector('.edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.msg.user.editing')`));
+    const back = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      const b = [...document.querySelectorAll('.msg.user')][${target.i}].getBoundingClientRect();
+      return { top: b.top, scrollTop: tl.scrollTop };
+    })()`);
+    assert.ok(Math.abs(back.top - target.top) <= 2, '取消后气泡也要回原位');
+    assert.ok(Math.abs(back.scrollTop - target.scrollTop) <= 2, '取消不该动滚动位置');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// fork 成功、句子没发出去（pi 那边 prompt 失败）：服务端会话已经换过去了，
+// 页面得跟着切到新分支、把文字放回输入框——停在旧会话里重试会再分叉一次。
+test('web：分叉成功但没发出去，切到新分支 + 文字回输入框（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '旧问' }], timestamp: 1000 },
+      { role: 'assistant', content: [{ type: 'text', text: '旧答' }], timestamp: 2000 },
+    ]);
+
+    page = await openBrowser({ tag: 'fork-fail', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-act="fork"]')`));
+    const btn = await page.evaluate(`(() => { const r = document.querySelector('[data-act="fork"]').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    await page.click(btn.x, btn.y);
+    assert.ok(await page.waitFor(`!!document.querySelector('.msg.user.editing')`));
+
+    // 让分叉之后的那次 prompt 挂掉（fork 本身是好的）
+    srv.hub.prompt = async () => {
+      throw new Error('pi 挂了');
+    };
+    await page.evaluate(`(() => { const ta = document.querySelector('.edit-input'); ta.value = '改过的旧问';
+      ta.dispatchEvent(new Event('input')); document.querySelector('.edit-send').click(); })()`);
+
+    assert.ok(
+      await page.waitFor(`(document.querySelector('.banner')?.innerText || '').includes('pi 挂了')`),
+      '要把失败原因摆出来',
+    );
+    assert.ok(await page.waitFor(`!document.querySelector('.msg.user.editing')`), '已经分叉了，就该退出编辑态');
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '新会话已经在侧栏里了');
+    // 文字放回底部输入框（不是丢在编辑器里），底部输入框也重新露出来
+    assert.ok(await page.waitFor(`(document.getElementById('input')?.innerText || '').trim() === '改过的旧问'`), '没发出去的文字要回输入框');
+    assert.equal(await page.evaluate(`document.querySelector('.composer').hidden`), false, '输入框要重新露出来');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

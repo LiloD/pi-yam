@@ -12,6 +12,11 @@ import {
   textOf,
   formatDuration,
   buildTurns,
+  userBubbleHtml,
+  editSlotHtml,
+  forkable,
+  ICON_COPY,
+  ICON_DONE,
   queuedHtml,
   toolBody,
   clearToolBodies,
@@ -180,6 +185,9 @@ const S = {
   // pi 那边的排队队列（queue_update 事件给的）：跑着的时候发消息会排在这里，
   // 还没真的发出去。时间流末尾照它摆“已插入”的气泡。
   queue: { steering: [], followUp: [] },
+  // 正在原地编辑某条自己发过的消息（准备从它分叉）：{ mi, ts, text, files, draftKey }。
+  // 非空时时间线只画分叉点之前的内容 + 一个编辑器，且不再跟事件刷新。
+  edit: null,
   // 主区域停在哪个 tab（对话 / AGENTS.md / 文件），以及文件浏览的当前位置。
   // 每个 workspace 记一份在 localStorage 里，切回来、刷新之后接着看。
   pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, notice: null, truncated: false, agentsMd: undefined, agentsWhich: 'role', loaded: false, loading: false },
@@ -195,6 +203,9 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.code = data.code; // 有些错误要给出对应的操作，比如"资源变了"可以就地重建
+    // 有些错误带着“下一步该去哪”：比如分叉成功但发消息失败，会话已经换过去了
+    if (data.sessionFile) err.sessionFile = data.sessionFile;
+    if (data.key) err.key = data.key;
     throw err;
   }
   return data;
@@ -365,21 +376,12 @@ function highlightAll(root) {
   }
 }
 
-// 复制按钮用内联 SVG，不用 ⧉ / 📋 这类字符：那两种字形各平台差异极大（macOS 走文字、
-// Android 走彩色 emoji、Windows 有的字体直接缺字），而这套页面里没有任何图标字体。
-const ICON_COPY =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
-  '<rect x="5.75" y="5.75" width="7.5" height="7.5" rx="1.4"/>' +
-  '<path d="M10.25 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v5.75A1.5 1.5 0 0 0 3 10.25h.5"/></svg>';
-const ICON_DONE =
-  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
-  '<path d="M3 8.6l3.1 3.1L13 4.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// 复制按钮用内联 SVG（图标在 render.js 里，气泡动作和代码块共用一套）。
 // 交给系统打开：方框加一支往外指的箭头，和「复制」一样不靠字体。
 const ICON_OPEN =
   '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
   '<path d="M12.5 9.6v3.1a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V5.3A1.3 1.3 0 0 1 3.8 4h3.1" stroke-linecap="round"/>' +
   '<path d="M9.6 2.6h3.8v3.8M13.2 2.8 7.9 8.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
 // markdown 代码块右上角的复制按钮。只挂在带 <code> 的 pre 上：那是 markdown 的围栏代码块，
 // 工具结果和压缩摘要那种裸 pre 不归这里管（它们本来就是给人看的长输出）。
 //
@@ -1151,6 +1153,7 @@ function renderEmpty() {
 // 点 workspace 进的是这个 workspace 的会话清单，不再顺手跳进最近一条——
 // 想看哪条自己点。清单下面照样有输入框，在那儿发消息就是新开一条会话。
 async function selectWorkspace(id, session) {
+  endEditQuietly(); // 换了视角，编辑中的那条就作废
   saveDraftNow(); // 先把当前这条的草稿存好，再换视图
   S.view = { kind: 'ws', id, session: session || null, fresh: !session };
   rememberView();
@@ -1237,6 +1240,7 @@ async function openSession(wsId, file) {
 
 // 只切到这条会话，读文件渲染历史。先刷新一次 detail：agent 可能是页面打开之后才起的。
 async function selectSession(file) {
+  endEditQuietly(); // 换了会话，编辑中的那条就作废
   saveDraftNow(); // 换会话前先存好这一条的草稿
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
@@ -1346,6 +1350,7 @@ async function disconnectAgent() {
 // 新会话的"状态"就是：没有选中会话、直接发消息（fresh）。
 // 现在没有单独的"新会话"按钮了，清空选择等于回到会话清单。
 function newSession() {
+  endEditQuietly(); // 回清单，编辑中的那条作废
   saveDraftNow(); // 回清单前把这条会话的草稿存好
   S.view.session = null;
   S.view.fresh = true;
@@ -2997,6 +3002,9 @@ function bindTimeline(box) {
   if (!box) return;
   timelineKeys.set(box, viewKey());
   pinnedTop = null; // 上一个 timeline 的账不能记到新的头上
+  // 长在消息上的动作按钮（现在只有 fork）：整块代理一次点击。
+  // 盒子每次都是 renderWorkspaceShell 新建的，不会重复挂。
+  box.addEventListener('click', onTimelineClick);
 }
 
 function rememberScroll(tl) {
@@ -3923,6 +3931,8 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
+  // 原地编辑某条消息：时间线只画分叉点之前的内容，末尾挂一个编辑器
+  if (S.edit) return paintEditMode(box);
   // “已插入、还没发出去”那段是贴在时间流末尾的，不属于任何一轮：每次都先摘掉，最后按 S.queue 重摆。
   box.querySelector(':scope > .queued-list')?.remove();
 
@@ -4541,6 +4551,307 @@ async function abort() {
   } catch (err) {
     S.banner = err.message;
     paintHead();
+  }
+}
+
+// 时间线里的动作按钮：气泡下面那行（时间 / 复制 / 从这里重新开始）。
+// 按钮上给的是消息下标：气泡可能是乐观回显时画的，pi 的真消息后来把它原地换了，
+// 时间戳会变、下标不会——所以时间戳到点的时候才去问。
+function onTimelineClick(e) {
+  const btn = e.target instanceof Element ? e.target.closest('.msg-act') : null;
+  if (!btn || btn.disabled) return;
+  e.preventDefault();
+  const act = btn.dataset.act;
+  const mi = Number(btn.dataset.mi);
+  if (act === 'fork') return startEdit(mi);
+  if (act === 'copy') return copyMessage(btn, mi);
+}
+
+// 复制这条消息发出去的原文（含附件路径）。成了把图标换成勾，和代码块那个按钮一个规矩。
+async function copyMessage(btn, mi) {
+  const msg = S.messages[mi];
+  if (!msg) return;
+  let ok = true;
+  try {
+    await navigator.clipboard.writeText(textOf(msg.content));
+  } catch {
+    ok = false;
+  }
+  btn.innerHTML = ok ? ICON_DONE : ICON_COPY;
+  btn.classList.toggle('err', !ok);
+  clearTimeout(btn.timer);
+  btn.timer = setTimeout(() => {
+    btn.innerHTML = ICON_COPY;
+    btn.classList.remove('err');
+  }, 1200);
+}
+
+// ---------- 原地编辑某条消息，发送时才分叉 ----------
+//
+// 不点就 fork 的原因：pi 的 fork 一调就当场写出一个新会话文件（历史整份拷过去），
+// 手一滑侧栏就多一条跟你想的不一样的副本。所以先原地把这条消息变成编辑器，
+// 等你真的按发送，才在一个请求里 fork + 发出去。
+
+function startEdit(mi) {
+  const msg = S.messages[mi];
+  if (!forkable(msg)) return;
+  if (S.edit) dropEditFiles(S.edit); // 换了分叉点：上一次传的图没用了
+  S.edit = {
+    mi,
+    ts: Number(msg.timestamp),
+    text: textOf(msg.content),
+    files: [], // 这次编辑传上来的文件，取消时删掉（发出去就留着）
+    draftKey: newDraftKey(), // 还没落到任何会话上，先落在 draft-xxx 里
+  };
+  S.echoed = null;
+  // 只把这一条气泡换成编辑器，不重画整条时间线：重画会丢掉滚动位置，
+  // 用户点的是眼前这一条，画面就不该动。（真需要重画时由 paintEditMode 兜底。）
+  const box = document.getElementById('timeline');
+  // 换的是整行（气泡 + 下面那行动作），不是里面的气泡
+  const row = box?.querySelector(`[data-hl="${mi}:u"]`)?.closest('.msg-row');
+  if (!box || !row) return paintTimeline();
+  row.outerHTML = editSlotHtml(mi);
+  box.dataset.editKey = editKeyOf();
+  wireEditBox(box);
+  showComposer(false);
+  keepInView(box, box.querySelector('.msg.user.editing'));
+}
+
+// 编辑态的 DOM 已经铺好了就别再重画（判据见 paintEditMode）
+function editKeyOf() {
+  return `${S.edit?.mi}|${S.messages.length}|${S.view.session || ''}`;
+}
+
+// 只在这块真的看不见时才滚，而且要的是"居中一点"，不是把整条时间线拽到底
+function keepInView(box, el) {
+  if (!box || !el) return;
+  const b = box.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.top >= b.top && r.bottom <= b.bottom) return;
+  box.scrollTop += r.top - b.top - (b.height - r.height) / 2;
+}
+
+// 没发出去的文件不能留在盘上（发出去的就留着，和底部输入框一个规矩）
+function dropEditFiles(e) {
+  for (const p of e?.files || []) {
+    api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => {});
+  }
+}
+
+// 换了视角（切会话 / 切 workspace / 回清单）：编辑态直接作废。
+// 这里面传过的文件没人引用了，跟着删掉。
+function endEditQuietly() {
+  if (!S.edit) return;
+  const e = S.edit;
+  S.edit = null;
+  dropEditFiles(e);
+  showComposer(true);
+}
+
+function cancelEdit() {
+  const e = S.edit;
+  if (!e) return;
+  S.edit = null;
+  dropEditFiles(e);
+  // 同样不重画：把编辑器按回成那个气泡，画面别动
+  const box = document.getElementById('timeline');
+  const slot = box?.querySelector('.msg.user.editing');
+  const msg = S.messages[e.mi];
+  if (box && slot && msg) {
+    slot.closest('.msg-row').outerHTML = userBubbleHtml(msg, e.mi, md);
+    box.dataset.editKey = '';
+  } else {
+    paintTimeline();
+  }
+  showComposer(true);
+}
+
+// 编辑态时把底部那个输入框收起来：两个输入框同时开着，只会让人不知道该往哪儿发
+function showComposer(on) {
+  const c = document.querySelector('.composer');
+  if (c) c.hidden = !on;
+}
+
+// 编辑态：整条时间线照常画（前后的对话都在原位），只把那条消息换成编辑器。
+// 这期间不再跟事件刷新——重画会把正在打字的那个框换掉。
+function paintEditMode(box) {
+  const e = S.edit;
+  const key = editKeyOf();
+  if (box.dataset.editKey === key && box.querySelector('.msg.user.editing')) return;
+
+  box.innerHTML = '';
+  box.dataset.editKey = key;
+  for (const seg of buildTurns(S.messages, null, false, md, { fork: false, edit: e.mi })) {
+    box.insertAdjacentHTML('beforeend', seg.html);
+  }
+  for (const node of box.children) {
+    highlightAll(node);
+    addCopyButtons(node);
+    restoreOpen(node);
+  }
+  wireEditBox(box);
+  showComposer(false);
+  // 滚到那条消息：它可能在历史中间，不在底部
+  keepInView(box, box.querySelector('.msg.user.editing'));
+}
+
+function growEdit(ta) {
+  // 先归零再量，否则内容变短时量到的还是上一次的高度
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight, 420)}px`;
+}
+
+function insertEditPath(ta, text) {
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? start;
+  const head = ta.value.slice(0, start);
+  const tail = ta.value.slice(end);
+  // 路径独占一行：和底部输入框里的占位符一个规矩，读起来也干净
+  const pre = head && !head.endsWith('\n') ? '\n' : '';
+  const post = tail && !tail.startsWith('\n') ? '\n' : '';
+  ta.value = `${head}${pre}${text}${post}${tail}`;
+  const at = head.length + pre.length + text.length + post.length;
+  ta.setSelectionRange(at, at);
+  ta.focus();
+  ta.dispatchEvent(new Event('input')); // 让长度、按钮状态跟着走一遍
+}
+
+async function addEditFiles(files, ta) {
+  const e = S.edit;
+  if (!e) return;
+  const max = attMax();
+  for (const file of files) {
+    if (file.size > max) {
+      S.banner = `附件太大（单个上限 ${Math.round(max / 1024 / 1024)}MB）：${file.name || '文件'}`;
+      paintHead();
+      continue;
+    }
+    try {
+      const a = await uploadAttachment({ wsId: S.view.id, draftKey: e.draftKey }, file);
+      // 传的过程中编辑已经结束了：这份没人引用，别留
+      if (S.edit !== e) {
+        api(`/api/ws/${encodeURIComponent(S.view.id)}/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }).catch(() => {});
+        continue;
+      }
+      e.files.push(a.path);
+      insertEditPath(ta, a.path);
+    } catch (err) {
+      S.banner = `附件没传上去：${err.message}`;
+      paintHead();
+    }
+  }
+}
+
+function wireEditBox(box) {
+  const e = S.edit;
+  const ta = box.querySelector('.edit-input');
+  const sendBtn = box.querySelector('.edit-send');
+  const cancelBtn = box.querySelector('.edit-cancel');
+  if (!ta || !sendBtn || !cancelBtn) return;
+
+  ta.value = e.text;
+  growEdit(ta);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length); // 光标在末尾：多是接着改
+
+  const sync = () => {
+    e.text = ta.value;
+    sendBtn.disabled = !ta.value.trim();
+  };
+  ta.addEventListener('input', () => {
+    sync();
+    growEdit(ta);
+  });
+  ta.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      cancelEdit();
+      return;
+    }
+    // 多行消息不能一按回车就发出去
+    if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+      ev.preventDefault();
+      sendEdit();
+    }
+  });
+  // 粘贴/拖进来的文件直接传：传完把路径插在光标处
+  ta.addEventListener('paste', (ev) => {
+    const files = [...(ev.clipboardData?.files || [])];
+    if (!files.length) return;
+    ev.preventDefault();
+    addEditFiles(files, ta);
+  });
+  ta.addEventListener('dragover', (ev) => {
+    if (!ev.dataTransfer?.types?.includes('Files')) return;
+    ev.preventDefault();
+    ta.classList.add('dropping');
+  });
+  ta.addEventListener('dragleave', () => ta.classList.remove('dropping'));
+  ta.addEventListener('drop', (ev) => {
+    const files = [...(ev.dataTransfer?.files || [])];
+    if (!files.length) return;
+    ev.preventDefault();
+    ta.classList.remove('dropping');
+    addEditFiles(files, ta);
+  });
+
+  sendBtn.addEventListener('click', () => sendEdit());
+  cancelBtn.addEventListener('click', () => cancelEdit());
+  sync();
+}
+
+// 发送：fork + prompt 一个请求做完。分两次发的话，中间失败会留下一条空分支。
+async function sendEdit() {
+  const e = S.edit;
+  if (!e) return;
+  const text = (e.text || '').trim();
+  if (!text) return;
+  const sendBtn = document.querySelector('.edit-send');
+  if (sendBtn) sendBtn.disabled = true;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({
+        message: text,
+        session: S.view.session || undefined,
+        forkAt: e.ts,
+        key: S.agentKey || undefined,
+      }),
+    });
+    // 已经在新分支上了：清掉编辑态再切会话（selectSession 会整块重画时间线）
+    S.edit = null;
+    showComposer(true);
+    const box = document.getElementById('timeline');
+    if (box) box.dataset.editKey = '';
+    S.rendered = { count: 0, last: '', lastChildren: null };
+    if (r?.sessionFile) await selectSession(r.sessionFile);
+    else paintTimeline();
+    await refreshSidebarOnly(); // 新会话文件刚出现，侧栏那份列表是缓存的
+    S.banner = null;
+    paintHead();
+  } catch (err) {
+    // 分叉成功、只是这句话没发出去：服务端已经把会话换过去了（错误里带着新会话）。
+    // 切到新会话、把文字放回输入框，别让用户停在旧会话里重试（重试会再分叉一次）。
+    if (err?.sessionFile) {
+      S.edit = null;
+      showComposer(true);
+      const box = document.getElementById('timeline');
+      if (box) box.dataset.editKey = '';
+      try {
+        await selectSession(err.sessionFile);
+        await refreshSidebarOnly(); // 新会话文件刚出现，侧栏那份列表是缓存的
+        S.draft = [{ kind: 'text', text }];
+        renderEditor();
+        saveDraftNow();
+      } catch {}
+      showError(err);
+      paintHead();
+      return;
+    }
+    // 没发出去也没分叉：留在编辑器里，字和图都还在
+    showError(err);
+    paintHead();
+    if (sendBtn) sendBtn.disabled = false;
   }
 }
 

@@ -106,6 +106,69 @@ test('render：每个 child 都是单个顶层元素（就地更新按块比对�
   assert.ok(children.some((c) => c.startsWith('<div class="md"')), '正文应该包在 .md 里');
 });
 
+// fork 入口：按钮上只带消息下标，真正的时间戳点的时候才去 S.messages 拿
+test('render：user 消息的 fork 按钮带消息下标', () => {
+  const one = buildTurns([userMsg('第一句', 1733234401000)], null, false, md)[0].html;
+  assert.match(one, /data-act="fork" data-mi="0"/, '下标不是时间戳：气泡会被原地换掉');
+  assert.match(one, /aria-label="从这里重新开始"/, '纯图标按钮必须自己说清是干什么的');
+  assert.equal(topLevelCount(one), 1, '气泡 + 动作那行包在一个顶层节点里');
+
+  const two = buildTurns([userMsg('一'), assistantMsg([{ type: 'text', text: '答' }]), userMsg('二')], null, false, md);
+  assert.match(two[0].html, /data-mi="0"/);
+  assert.match(two[2].html, /data-mi="2"/, '下标跟着消息位置走');
+  // 助手消息从来不是分叉点
+  assert.equal(two.find((t) => t.children).children.join('').includes('data-act="fork"'), false);
+});
+
+// 动作那行在气泡**外面**：塞进气泡里的话，一句话的气泡会被撑成两行
+test('render：动作那行（时间 / 复制 / 分叉）在气泡下面，不在气泡里', () => {
+  const html = buildTurns([userMsg('一句话的消息', 1733234401000)], null, false, md)[0].html;
+  const bubble = /<div class="msg user"[^>]*>(.*?)<\/div>/.exec(html)?.[1] || '';
+  assert.equal(bubble.includes('<button'), false, '气泡里不能有按钮');
+  assert.match(html, /<div class="msg-actions">/);
+  assert.match(html, /class="msg-time">\d+ 月 \d+ 日 \d{2}:\d{2}</, '时间照 dsh 那个写法');
+  assert.match(html, /data-act="copy"/);
+  assert.match(html, /data-act="fork"/);
+  // 动作行在气泡后面（DOM 顺序）
+  assert.ok(html.indexOf('msg-actions') > html.indexOf('msg user'));
+  // 带图片块的消息（终端 @图片 发的）：纯文本编辑器装不下，不给分叉入口，但复制还在
+  const withImg = buildTurns(
+    [{ role: 'user', content: [{ type: 'text', text: '看这张图' }, { type: 'image', data: 'xx', mimeType: 'image/png' }], timestamp: 1733234401000 }],
+    null,
+    false,
+    md,
+  )[0].html;
+  assert.equal(withImg.includes('data-act="fork"'), false, '带图片块的不给分叉入口');
+  assert.match(withImg, /data-act="copy"/, '复制不受影响');
+
+  // 没时间戳（条目写坏了）的：服务端是靠时间戳定位的，点了也分不掉，
+  // 所以不摆时间、也不给分叉入口，复制不受影响
+  const noTime = buildTurns([{ role: 'user', content: [{ type: 'text', text: 'x' }] }], null, false, md)[0].html;
+  assert.equal(noTime.includes('msg-time'), false);
+  assert.equal(noTime.includes('data-act="fork"'), false, '没时间戳就不给分叉入口');
+  assert.match(noTime, /data-act="copy"/);
+});
+
+// 原地编辑：那条消息自己在原位换成编辑器，前后的内容一字不动
+test('render：正在原地改的那条消息换成编辑器', () => {
+  const msgs = [
+    userMsg('一'),
+    assistantMsg([{ type: 'text', text: '答一' }]),
+    userMsg('二'),
+    assistantMsg([{ type: 'text', text: '答二' }]),
+  ];
+  const turns = buildTurns(msgs, null, false, md, { edit: 2, fork: false });
+  assert.equal(turns.length, 4, '时间线不截断');
+  assert.match(turns[0].html, /class="msg user"/);
+  assert.match(turns[2].html, /data-edit="2"/, '编辑器就在第 3 条的位置');
+  assert.match(turns[2].html, /class="msg user editing"/);
+  assert.match(turns[2].html, /class="edit-input"/);
+  assert.match(turns[3].html, /msg assistant/, '后面的对话还在');
+  // 编辑器里的正文由 app.js 填（走 HTML 要重做转义和光标），这里只给壳
+  assert.equal(turns[2].html.includes('分叉点'), false);
+  assert.equal(turns.some((t) => t.html.includes('data-act="fork"')), false, '编辑期间不再摆分叉入口');
+});
+
 test('render：system / custom 消息不进对话', () => {
   const msgs = [
     { role: 'system', content: '系统提示', timestamp: 0 },
