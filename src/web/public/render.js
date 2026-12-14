@@ -263,10 +263,9 @@ function summaryHtml(turn) {
   return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
 }
 
-// 两种动画的长度（毫秒级差别都会看出来，写在一处方便对照 style.css）：
-// 空闲的 .dot.on 呼吸 1.4s，在跑的 .dot.running 转一圈 0.9s；
-// 系统关了动效时那把转圈放慢到 2.4s（style.css 的 reduce 分支），相位也得跟着换周期。
-const BREATHE_CYCLE = 1.4;
+// 转圈的长度（毫秒级差别都会看出来，写在一处方便对照 style.css）：
+// 在跑的 .dot.running 转一圈 0.9s；系统关了动效时那把转圈放慢到 2.4s
+// （style.css 的 reduce 分支），相位也得跟着换周期。
 const SPIN_CYCLE = 0.9;
 const SPIN_CYCLE_REDUCED = 2.4;
 
@@ -275,7 +274,7 @@ const SPIN_CYCLE_REDUCED = 2.4;
 // 这里给个负的 animation-delay，让相位接着**页面自己的时间轴**走
 // （CSS 动画就是从 performance.timeOrigin 起算的；拿 1970 年起算的 Date.now() 去取余，
 // 重建后相位会跑偏）。seed 只是把同一屏的几颗点错开，别让它们整齐地一起闪、一起转。
-export function phaseDelay(seed = '', cycle = BREATHE_CYCLE) {
+export function phaseDelay(seed = '', cycle = SPIN_CYCLE) {
   let h = 0;
   const text = String(seed);
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
@@ -283,8 +282,7 @@ export function phaseDelay(seed = '', cycle = BREATHE_CYCLE) {
   return `-${((docTime + h / 100) % cycle).toFixed(2)}s`;
 }
 
-// 空闲的绿点：呼吸
-export const breatheDelay = (seed = '') => phaseDelay(seed, BREATHE_CYCLE);
+// 空闲的绿点是个静止的实心点，没有动画，也就没有相位要算。
 // 正在干活的绿点：转圈（系统关了动效时 CSS 会换成慢速的那一档）
 const prefersReducedMotion = () => Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 export const spinDelay = (seed = '') => phaseDelay(seed, prefersReducedMotion() ? SPIN_CYCLE_REDUCED : SPIN_CYCLE);
@@ -330,9 +328,10 @@ export function overviewHtml(items = [], now = Date.now()) {
       const when = ago(s.mtime, now);
       if (when) bits.push(when);
       const state = s.streaming ? 'running' : s.attached ? 'on' : '';
-      const delay = s.streaming ? spinDelay(s.file) : breatheDelay(s.file);
+      // 只有转圈的点需要给相位，静止的绿点不加这个属性
+      const delay = s.streaming ? ` style="animation-delay:${spinDelay(s.file)}"` : '';
       return `<div class="ov-row${s.unread ? ' unread' : ''}" data-ov-file="${esc(s.file)}">
-        <span class="dot ${state}" style="animation-delay:${delay}"></span>
+        <span class="dot ${state}"${delay}></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>
       </div>`;

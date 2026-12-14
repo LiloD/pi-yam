@@ -251,17 +251,6 @@ body.ws-dragging {
   -webkit-user-select: none;
 }
 
-/* 空闲的绿点呼吸一下。只动 opacity，合成器线程就能跑，整块重建也不会卡主线程。 */
-@keyframes live-breathe {
-  0%,
-  100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
 /* 焦点与运行状态的那颗空心点：灰一点，别在中性灰背景上发蓝 */
 .dot {
   width: 7px;
@@ -270,13 +259,12 @@ body.ws-dragging {
   flex: none;
   background: #4a4a4a;
 }
-/* 连着 agent 但此刻空闲：慢慢呼吸 */
+/* 连着 agent 但此刻空闲：实心绿点，静静亮着就行，不呼吸 */
 .dot.on {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
-  animation: live-breathe 1.4s ease-in-out infinite;
 }
-/* 连着 agent 并且正在干活：不呼吸了，换成一个真的在转的小环。
+/* 连着 agent 并且正在干活：换成一个真的在转的小环。
    环分两截颜色（暗的一整圈 + 亮的一段），转起来才看得出在转。
    .running 就一个类：侧栏的会话、会话清单、动作组标题前那颗点都用它。 */
 .dot.running {
@@ -311,13 +299,9 @@ body.ws-dragging {
   margin: 0;
 }
 @media (prefers-reduced-motion: reduce) {
-  /* 系统里关了动效。呼吸是纯装饰，停掉；但转圈是“在干活”的唯一信号 ——
-     停掉就只剩一个和空闲分不开的空心环，所以留着，只把它放慢、放柔。
+  /* 系统里关了动效。转圈是“在干活”的唯一信号 —— 停掉就只剩一个和空闲分不开的
+     空心环，所以留着，只把它放慢、放柔。
      （Windows 的“动画效果”关着时，这一支就是默认状态。） */
-  .dot.on {
-    animation: none;
-    opacity: 1;
-  }
   .dot.running {
     animation-duration: 2.4s;
   }

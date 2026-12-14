@@ -20,7 +20,6 @@ import {
   quoteOf,
   composeMessage,
   sessionRows,
-  breatheDelay,
   spinDelay,
   markdownImageUrl,
   attachmentUrl,
@@ -895,8 +894,9 @@ function renderSidebar() {
                       return `<div class="sess ${here ? 'on' : ''}${s.unread ? ' unread' : ''}"
                         data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
                         title="${esc(time(s.mtime))} · 双击改名">
-                        <span class="dot ${state}"
-                          style="animation-delay:${busy ? spinDelay(s.file) : breatheDelay(s.file)}"
+                        <span class="dot ${state}"${
+                          busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''
+                        }
                           title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
                         <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
                         <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
@@ -3119,7 +3119,7 @@ function renderWorkspaceShell(loading) {
         S.view.session
           ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip" role="img" aria-label="${S.agentKey ? '已连接' : '未连接'}" title="${S.agentKey ? '已连接' : '未连接'}"><span class="dot ${
               S.agentKey ? 'on' : ''
-            }" style="animation-delay:${breatheDelay()}"></span></span>`
+            }"></span></span>`
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
@@ -3314,7 +3314,7 @@ function paintHead() {
   if (chip) {
     const on = Boolean(S.agentKey);
     chip.classList.toggle('on', on);
-    // 只改 class / 属性，别重建节点：重建会把呼吸动画打回第一帧
+    // 只改 class / 属性，别重建节点：省一次 DOM 重建
     chip.title = on ? '已连接' : '未连接';
     chip.setAttribute('aria-label', on ? '已连接' : '未连接');
     const dot = chip.querySelector('.dot');
