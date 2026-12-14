@@ -158,6 +158,33 @@ function compactSepHtml(m, si, mi = -1) {
   }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
 }
 
+// 一条消息里「最后那段正文」的文本：最后一个非空的 text 块。
+// 复制用这个，判“本轮有没有正文”也用它——一条消息里可能有好几个 text 块，
+// 直接 textOf 会把它们粘成一串。
+export function lastTextOf(msg) {
+  const blocks = Array.isArray(msg?.content) ? msg.content : [{ type: 'text', text: textOf(msg?.content) }];
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b?.type === 'text' && String(b.text || '').trim()) return String(b.text);
+  }
+  return '';
+}
+
+// 一轮回复下面那行：时间 + 复制。时间取「这段回复结束的时刻」：
+// pi 的 timestamp 是开始，durationMs 是它跑了多久。
+export function assistantActionsHtml(msg, mi = -1) {
+  const end = (Number(msg?.timestamp) || 0) + (Number(msg?.durationMs) || 0);
+  const time = msgTime(end);
+  const acts = [];
+  if (time) acts.push(`<span class="msg-time">${esc(time)}</span>`);
+  if (mi >= 0) {
+    acts.push(
+      `<button type="button" class="msg-act" data-act="copy" data-mi="${mi}" title="复制这段回复" aria-label="复制这段回复">${ICON_COPY}</button>`,
+    );
+  }
+  return acts.length ? `<div class="msg-actions">${acts.join('')}</div>` : '';
+}
+
 // 原地编辑：这条消息自己在那个位置变成一个编辑器。正文由 app.js 填进去（走 HTML 的话
 // 转义、光标、多行长度都得重来一遍）。
 export function editSlotHtml(mi) {
@@ -273,6 +300,25 @@ function turnHtml(turn, ctx, live, md, msgIndex) {
   // 那种轮次是跑完了的，再挂一句“模型调用失败”就是把话说反了。
   const tail = turn.msgs[turn.msgs.length - 1];
   if (tail?.role === 'assistant' && tail.stopReason === 'error') children.push(errorNoticeHtml(tail));
+  // 动作行挂在最后一段正文下面（和用户消息那行一样：时间 + 复制）。
+  // 一轮里可能有「正文 -> 工具 -> 正文」几段，只在最后一段挂一个；没正文的轮不摆。
+  // 跑着的这一轮不摆：内容还在长，还没什么好复制的。
+  if (!turn.running) {
+    const lastText = [...turn.msgs].reverse().find((m) => m.role === 'assistant' && lastTextOf(m));
+    const row = lastText ? assistantActionsHtml(lastText, msgIndex.get(lastText) ?? -1) : '';
+    if (row) {
+      // 紧跟在最后一段正文后面，不排到「本轮已终止 / 模型调用失败」的提示下面
+      let at = -1;
+      for (let i = children.length - 1; i >= 0; i--) {
+        if (children[i].startsWith('<div class="md"')) {
+          at = i;
+          break;
+        }
+      }
+      if (at >= 0) children.splice(at + 1, 0, row);
+      else children.push(row);
+    }
+  }
   const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children, startMi };
   if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
   return entry;

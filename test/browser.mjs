@@ -1848,7 +1848,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
 
     // 复制：拿到的是这条消息发出去的原文（无头环境拿不到写权限，把 writeText 换成本地收集）
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
-    const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('[data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     await page.click(copyBtn.x, copyBtn.y);
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
@@ -2049,6 +2049,69 @@ test('web：分叉成功但没发出去，切到新分支 + 文字回输入框�
     // 文字放回底部输入框（不是丢在编辑器里），底部输入框也重新露出来
     assert.ok(await page.waitFor(`(document.getElementById('input')?.innerText || '').trim() === '改过的旧问'`), '没发出去的文字要回输入框');
     assert.equal(await page.evaluate(`document.querySelector('.composer').hidden`), false, '输入框要重新露出来');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 一轮回复下面那行：时间取「结束时刻」，复制拿到的是最后那段正文。
+test('web：回复下面那行 —— 时间 + 复制最后那段正文（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '问' }], timestamp: 1000 },
+      { role: 'assistant', content: [{ type: 'text', text: '第一段' }], timestamp: 2000, durationMs: 1000 },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], timestamp: 3000 },
+      { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: '工具输出' }], timestamp: 3500 },
+      { role: 'assistant', content: [{ type: 'text', text: '第二段 A' }, { type: 'text', text: '第二段 B' }], timestamp: 4000, durationMs: 120000 },
+    ]);
+
+    page = await openBrowser({ tag: 'reply-actions', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.msg.assistant.turn .msg-actions').length === 1`), '一轮只挂一个动作行');
+
+    // 时间 = 最后那段正文的结束时刻（4000 + 120000），不是开始时刻
+    const expected = (() => {
+      const d = new Date(4000 + 120000);
+      const p = (n) => String(n).padStart(2, '0');
+      return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${p(d.getHours())}:${p(d.getMinutes())}`;
+    })();
+    assert.equal(await page.evaluate(`document.querySelector('.msg.assistant.turn .msg-actions .msg-time').textContent`), expected);
+    assert.equal(await page.evaluate(`document.querySelectorAll('.msg.assistant.turn .msg-actions [data-act="fork"]').length`), 0, '回复上没有分叉入口');
+
+    // 复制：只拿最后那段正文（这条消息里有两个 text 块，只取最后那个；不含工具输出）
+    await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
+    const clickAct = async (sel) => {
+      const r = await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      await page.click(r.x, r.y);
+      await new Promise((res) => setTimeout(res, 150));
+    };
+    await clickAct('.msg.assistant.turn .msg-actions [data-act="copy"]');
+    assert.equal(await page.evaluate(`window.__copied`), '第二段 B', '只复制最后那段正文');
+    // 用户消息那行没被回复那行串味（两边都是 data-act="copy"）
+    await clickAct('.msg-row [data-act="copy"]');
+    assert.equal(await page.evaluate(`window.__copied`), '问', '点用户行复制的还是用户消息');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
