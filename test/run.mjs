@@ -107,6 +107,8 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.match(md, /只读，不要修改/);
     assert.match(md, /动手前先读资源目录/);
     assert.doesNotMatch(md, /^- 动手前：/m);
+    // yam 自己的 section：不管 role 是什么都在系统提示里。
+    assert.match(md, /## yam\n\n- .*Markdown 图片语法/);
     // 要改的两个资源各一条“先开副本”，只读的 docs 不写。
     assert.equal(md.match(/开一份副本/g).length, 2);
     // 解析规则只写一遍：三个资源各写一行纯属噪音。
@@ -260,7 +262,7 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
     assert.equal(loadProfile(path.join(home, 'roles', 'blank', 'profile.yaml')).append, undefined);
     init({ home, role: 'blank' });
     const md2 = roleMd(home, 'blank');
-    assert.ok(md2.endsWith('git status` 干净。\n'), '没写 append 就还是那句通用要求收尾');
+    assert.match(md2, /git status` 干净。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n$/, '没写 append 就由 yam 那节收尾');
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -280,7 +282,7 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     assert.match(md, /帮忙整理笔记。/);
     assert.doesNotMatch(md, /^### /m, '没有资源就不该有资源小节');
     assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
-    assert.ok(md.endsWith('帮忙整理笔记。\n'));
+    assert.match(md, /^帮忙整理笔记。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n$/, '没资源也有 yam 那节');
     // 目录纪律跟 role 无关：没有资源的 role 也有同样一份 workspace 文件。
     assert.match(wsMd(bare.workspace), /临时脚本、草稿、一次性文件/);
 

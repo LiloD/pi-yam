@@ -29,6 +29,13 @@ const WORKSPACE_LINES = [
 const RULES =
   '动手前先读资源目录里的 `AGENTS.md`（若有）和 `README`；改之前确认 `git status` 干净。';
 
+// yam 自己的规矩：跟 role、资源都无关，每个 role 的系统提示里都有这一段。
+const YAM_LINES = [
+  '## yam',
+  '',
+  '- 要给用户看本机图片或图表（比如生成的 .png / .svg），在回复里用 Markdown 图片语法 `![说明](路径)`；绝对路径或相对 workspace 的路径都行，只贴裸路径不会显示成图。',
+];
+
 // 只写在"能改的 git 仓库"那一条下面。具体怎么开副本由 workspace 的 AGENTS.md 说，
 // 这里只负责点名"这个资源需要开副本"——两处不重复同一句话。
 // 不写"这个目录的 AGENTS.md"：上面几条一直在说"资源目录"，会被读成资源根。
@@ -51,6 +58,7 @@ export function renderRolePrompt({ role, prompt, resources, append }) {
     // 通用要求里那句"读资源目录里的 AGENTS.md"在没有资源时无从谈起，就不写。
     out.push(RULES, '');
   }
+  out.push(...YAM_LINES, '');
   // append 原样贴在最末尾：role 作者补自己的话的出口，不参与排版
   // （不加句号、不进列表），放在通用要求之后——它是模型最后读到的东西。
   if (append) out.push(...append.split('\n'), '');
