@@ -493,9 +493,13 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
     writeRole(home, 'a', ['prompt: 你是 A。', 'resources:', '  - id: proj', `    root: ${repo}`, '    when: 任何']);
     writeRole(home, 'b', ['prompt: 你是 B。', 'append: 收尾一句。']);
 
-    const a = init({ home, role: 'a', as: 'a1' });
-    const a2 = init({ home, role: 'a', as: 'a2' });
-    const b = init({ home, role: 'b', as: 'b1' });
+    // 实例名用足够长的唯一串：临时目录随机后缀偶尔会包含 a1/a2 这种短串，
+    // 拿它们做 includes 检查会随机误报。
+    const instA = 'role-inst-a1-7f3c';
+    const instA2 = 'role-inst-a2-9e8d';
+    const a = init({ home, role: 'a', as: instA });
+    const a2 = init({ home, role: 'a', as: instA2 });
+    const b = init({ home, role: 'b', as: 'role-inst-b1-4b6e' });
 
     // 同 role 不同实例：两份文本都一模一样（role 那份共用，workspace 那份是常量）。
     assert.equal(wsMd(a.workspace), wsMd(a2.workspace));
@@ -503,9 +507,10 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
     assert.equal(wsMd(a.workspace), wsMd(b.workspace));
     // 但 role 那份不同，而且里面没有实例名。
     assert.notEqual(roleMd(home, 'a'), roleMd(home, 'b'));
-    for (const inst of ['a1', 'a2']) assert.ok(!roleMd(home, 'a').includes(inst), 'role 那份不能提到实例');
+    for (const inst of [instA, instA2]) assert.ok(!roleMd(home, 'a').includes(inst), 'role 那份不能提到实例');
     // workspace 那份也不该出现 role 名或实例名。
     assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
+    assert.ok(!wsMd(a.workspace).includes(instA));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

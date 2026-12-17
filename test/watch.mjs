@@ -329,7 +329,8 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     const spec = baseSpec({
       id: 't-run',
       owner: { sessionId: 'sess-1', sessionFile: '/fake', workspaceId: 'w1', workspaceDir: ws, role: 'dev' },
-      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 300, everyMs: 1000 },
+      // 正常/失败路径给足启动时间（Windows CI 上 node 冷启动偶尔会超过 300ms）；超时路径单独用短超时。
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 3000, everyMs: 1000 },
     });
     const ok = await runCheck({ home, spec });
     assert.equal(ok.ok, true);
@@ -349,7 +350,7 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     assert.equal(failed.stderr, 'bad\n');
 
     fs.writeFileSync(path.join(ws, 'mode.txt'), 'hang', 'utf8');
-    const hung = await runCheck({ home, spec });
+    const hung = await runCheck({ home, spec: { ...spec, check: { ...spec.check, timeoutMs: 300 } } });
     assert.equal(hung.ok, false);
     assert.match(hung.error, /超时/);
 
