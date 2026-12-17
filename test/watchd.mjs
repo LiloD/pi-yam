@@ -32,8 +32,19 @@ function yam(args, { cwd, env } = {}) {
 }
 
 // Windows 上子进程刚退出时目录/文件句柄可能晚一点释放：清理临时目录带重试，别让测试收尾偶发 EBUSY。
-function rmTree(dir) {
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 });
+async function rmTree(dir) {
+  let last = null;
+  for (let i = 0; i < 80; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (e) {
+      last = e;
+      if (!['EBUSY', 'EPERM', 'ENOTEMPTY', 'EMFILE', 'ENFILE'].includes(e.code)) throw e;
+      await sleep(50);
+    }
+  }
+  throw last;
 }
 
 function cliEnv(sid = 'sess-cli') {
@@ -177,7 +188,7 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
   t.diagnostic('ok');
 });
@@ -221,11 +232,11 @@ test('CLI：缺会话信息 / --every 太小 / 没有命令都直接报错', asy
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
-test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁可接管，不留临时文件', () => {
+test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁可接管，不留临时文件', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-lock-'));
   const home = path.join(root, '.yam');
   try {
@@ -248,7 +259,7 @@ test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁�
     const leftovers = fs.readdirSync(path.join(home, 'watches')).filter((n) => n.endsWith('.tmp'));
     assert.deepEqual(leftovers, [], '临时文件要清掉');
   } finally {
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
@@ -267,7 +278,7 @@ test('daemon：没有 active watch 时空闲自动退出并清锁', async () => 
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
@@ -320,7 +331,7 @@ test('daemon：停止时杀掉在跑的检查进程组、不算失败、清锁�
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
@@ -358,7 +369,7 @@ test('daemon：长睡期间能被 .wake 立刻唤醒去处理新 watch', async (
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
@@ -387,11 +398,11 @@ test('daemon：边跑边 rm 不会 ENOTEMPTY，也不会把目录复活', async 
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
-test('daemon.log 每行带时间；空闲退出日志也能看出原因', () => {
+test('daemon.log 每行带时间；空闲退出日志也能看出原因', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-log-'));
   const home = path.join(root, '.yam');
   try {
@@ -406,7 +417,7 @@ test('daemon.log 每行带时间；空闲退出日志也能看出原因', () => 
     assert.ok(lines.some((l) => /idle 80ms/.test(l)));
     assert.ok(lines.some((l) => /stopped pid=/.test(l)));
   } finally {
-    rmTree(root);
+    await rmTree(root);
   }
 });
 
@@ -418,7 +429,7 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
   try {
     const st = await ensureDaemon(home);
     assert.equal(st.running, true);
-    await waitFor(() => !daemonStatus(home).running, { timeout: 4000 });
+    await waitFor(() => !daemonStatus(home).running && !isAlive(st.pid), { timeout: 4000 });
     assert.equal(fs.existsSync(lockFile(home)), false, '空闲退出后锁要清掉');
     const again = await ensureDaemon(home);
     assert.equal(again.running, true, '再次 ensureDaemon 应拉起新进程');
@@ -430,6 +441,6 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
     try {
       await stopDaemon(home);
     } catch {}
-    rmTree(root);
+    await rmTree(root);
   }
 });
