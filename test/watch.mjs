@@ -333,7 +333,14 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     });
     const ok = await runCheck({ home, spec });
     assert.equal(ok.ok, true);
-    assert.equal(ok.stdout, `${ws}|t-run|${fs.realpathSync.native(ws)}|one`);
+    // Windows 的临时目录可能同时出现 8.3 短名（RUNNER~1）和长名（runneradmin）：
+    // YAM_WORKSPACE 保留登记时的原样路径，process.cwd() 可能被系统解析成另一种写法，
+    // 比较 cwd 时先做 realpath 归一化。
+    const [envWs, watchId, runCwd, mode] = ok.stdout.split('|');
+    assert.equal(envWs, ws);
+    assert.equal(watchId, 't-run');
+    assert.equal(fs.realpathSync.native(runCwd), fs.realpathSync.native(ws));
+    assert.equal(mode, 'one');
 
     fs.writeFileSync(path.join(ws, 'mode.txt'), 'fail', 'utf8');
     const failed = await runCheck({ home, spec });

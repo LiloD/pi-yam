@@ -259,7 +259,7 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 agent 干活时经常要「过一会儿再看」：MR 有没有新 review comment、部署/CI 跑完没有、跑到成功还是报错。
 不要让它用 `sleep` 占着这一轮——那是 yam 的事：**watch 是 yam 的持久对象，不是 agent 进程里的定时器**。
 
-给 agent 的系统提示只要求它使用前先读 `yam watch --help`；选项、脚本约定、什么时候该 `rm` 这些使用姿势都放在 help 和本节里，不再塞进 prompt。
+给 agent 的系统提示只讲什么时候该把“等外部状态”路由到 watch、并要求使用前先读 `yam watch --help`；选项、脚本约定、什么时候该 `rm` 这些使用姿势都放在 help 和本节里，不再塞进 prompt。
 
 - **登记**：agent 用 bash 调 `yam watch add`，owner（会话 id、workspace）自动从 pi 给的 `PI_SESSION_ID` / `PI_SESSION_FILE` 和 cwd 往上的 `.yam.json` 取，然后正常结束本轮。
 - **轮询**：`yam watchd`（每个 yam home 一个，`watch add` 会自动拉起，锁在 `watches/daemon.lock`）定时跑检查命令。它不依赖 `yam web` 在跑，终端关了也照跑。空闲时不忙等：睡到最近的 `nextTickAt`，期间靠 `fs.watch` 监听 `watches/` 目录（新增/删除 watch、CLI 写的 `.wake`）和检查完成回调唤醒；已结束 watch 的状态按 mtime 缓存，不重复读 JSON。没有任何 active watch 持续 10 分钟（`--idle <时长>` / `YAM_WATCH_IDLE_MS` 可调，`0` 关掉）后 daemon 自己退出，下次 `watch add` / `resume` 再拉起。

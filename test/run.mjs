@@ -265,9 +265,10 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
     const md2 = roleMd(home, 'blank');
     assert.match(
       md2,
-      /git status` 干净。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*yam watch --help[^\n]*\n$/,
-      '没写 append 就由 yam 那节收尾（图片和 watch 两条；watch 只指向 help）',
+      /git status` 干净。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
+      '没写 append 就由 yam 那节收尾（图片 + watch 路由 + help 指针三条）',
     );
+    assert.match(md2, /路由到 `yam watch`[^\n]*不要用 `sleep`/, 'prompt 要讲清什么时候该用 watch');
     assert.doesNotMatch(md2, /--every|--once|--file/, 'watch 的详细选项放在 yam watch --help 里，不塞进系统提示');
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
   } finally {
@@ -290,9 +291,10 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
     assert.match(
       md,
-      /^帮忙整理笔记。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*yam watch --help[^\n]*\n$/,
-      '没资源也有 yam 那节（图片和 watch 两条；watch 只指向 help）',
+      /^帮忙整理笔记。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
+      '没资源也有 yam 那节（图片 + watch 路由 + help 指针三条）',
     );
+    assert.match(md, /路由到 `yam watch`[^\n]*不要用 `sleep`/, 'prompt 要讲清什么时候该用 watch');
     assert.doesNotMatch(md, /--every|--once|--file/, 'watch 的详细选项放在 yam watch --help 里，不塞进系统提示');
     // 目录纪律跟 role 无关：没有资源的 role 也有同样一份 workspace 文件。
     assert.match(wsMd(bare.workspace), /临时脚本、草稿、一次性文件/);
