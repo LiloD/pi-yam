@@ -41,6 +41,22 @@ export function foldEntries(entries, leafId) {
       messages.push(markerOf(e));
       continue;
     }
+    if (e.type === 'custom_message') {
+      // pi 扩展通过 sendMessage 塞进来的消息（yam-watch 的触发通知就走这条）。
+      // 存盘时是 custom_message entry，live 事件里是 role=custom 的 message；
+      // 只把 yam-watch 放进时间流，其它 custom 消息保持原来的忽略行为（比如图片粘贴预览），
+      // 免得给消息下标/高亮锚点引入变化。
+      if (e.display === false || e.customType !== 'yam-watch') continue;
+      messages.push({
+        role: 'custom',
+        customType: e.customType,
+        content: e.content,
+        display: e.display,
+        details: e.details,
+        timestamp: Date.parse(e.timestamp) || 0,
+      });
+      continue;
+    }
     if (e.type !== 'message') continue;
     if (!inConversation(e.message)) continue;
     messages.push(e.message);

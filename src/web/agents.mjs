@@ -4,8 +4,11 @@
 // 各自守着自己的会话文件；点历史会话只读文件、不启动任何东西，只有用户显式连接
 // 或发出第一条消息时才 spawn。
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PiRpc } from './pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData } from './timeline.mjs';
+import { watchExtensionArgs } from '../watch.mjs';
 
 // 把流式增量叠进一条消息上（服务端和前端是同一套规则）。
 function applyDelta(agent, e) {
@@ -24,10 +27,12 @@ function applyDelta(agent, e) {
 }
 
 export class AgentHub {
-  constructor({ pi, onEvent, idleMs = 60 * 60_000 }) {
+  constructor({ pi, onEvent, idleMs = 60 * 60_000, home = null }) {
     this.pi = pi;
     this.onEvent = onEvent;
     this.idleMs = idleMs;
+    // yam-watch 扩展靠 YAM_HOME 找 inbox；web 起的 pi 会话继承这个 home。
+    this.home = home || process.env.YAM_HOME || path.join(os.homedir(), '.yam');
     this.agents = new Map(); // key -> agent
     this.starting = new Map();
     this.sweeping = false;
@@ -103,10 +108,17 @@ export class AgentHub {
     // role 那份文本进系统提示。和 `yam up` 拼的是同一个参数，两边不能各写一份。
     // 文件不在就不传：pi 会把不存在的路径当成 prompt 文本塞进去。
     if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
+    const ext = watchExtensionArgs();
+    if (ext.length) args.unshift(...ext);
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c'); // 不指定会话也不要求新开：接最近一次
 
-    const rpc = new PiRpc({ exe: this.pi, cwd: dir, args }).start();
+    const rpc = new PiRpc({
+      exe: this.pi,
+      cwd: dir,
+      args,
+      env: { YAM_HOME: path.resolve(this.home) },
+    }).start();
     const agent = {
       key,
       ws,

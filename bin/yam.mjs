@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { init, list, remove, up, defaultHome } from '../src/commands.mjs';
+import { watchCommand, watchdCommand } from '../src/watch-cli.mjs';
 
 const USAGE = `yam — Pi 之上的角色与资源层
 
@@ -14,6 +15,8 @@ const USAGE = `yam — Pi 之上的角色与资源层
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
                                         启动只打印 URL，自己不跳浏览器
                                         --no-open 已废弃，收下不做事（老脚本不报错）
+  yam watch <子命令>                    等外部状态变化（MR 评论、部署状态…），变了叫醒当前会话
+  yam watch help                        看 watch 的完整用法（add / test / ls / log / rm / status …）
 
 up 的选项:
   --new             不接上次的会话，开一个新的
@@ -30,6 +33,33 @@ yam 不会替你发第一条消息：要的话在对话里说，或者脚本里�
 main(process.argv.slice(2));
 
 async function main(argv) {
+  // 全局 --home 写在子命令前面也认：`yam --home <dir> watch …` -> `yam watch … --home <dir>`
+  if (argv[0] === '--home' || argv[0] === '-H' || argv[0]?.startsWith('--home=')) {
+    const homeVal = argv[0] === '--home' || argv[0] === '-H' ? argv[1] : argv[0].slice('--home='.length);
+    const rest = argv[0] === '--home' || argv[0] === '-H' ? argv.slice(2) : argv.slice(1);
+    if (homeVal && rest[0] === 'watchd') argv = ['watchd', '--home', homeVal, ...rest.slice(1)];
+    else if (homeVal && rest[0] === 'watch' && rest.length >= 2) argv = ['watch', rest[1], '--home', homeVal, ...rest.slice(2)];
+  }
+  // watch / watchd 有自己的开关（--every、--once、`-- <argv>`），不进通用 parseArgs。
+  if (argv[0] === 'watch') {
+    try {
+      await watchCommand(argv.slice(1));
+    } catch (e) {
+      console.error(`yam: ${e.message}`);
+      process.exit(1);
+    }
+    return;
+  }
+  if (argv[0] === 'watchd') {
+    try {
+      await watchdCommand(argv.slice(1));
+    } catch (e) {
+      console.error(`yam: ${e.message}`);
+      process.exit(1);
+    }
+    return;
+  }
+
   const { values, positionals } = parseCli(argv);
   if (values.help) return process.stdout.write(USAGE);
 

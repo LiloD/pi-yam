@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
+import { addWatch } from '../src/watch.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -423,14 +424,35 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     const tab = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
     const shown = (sel) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); return !!el && el.offsetParent !== null; })()`;
 
-    // 1. 默认停在对话：四个 tab、输入框在
+    // 1. 默认停在对话：高亮 0 条、Watch 0 条时这两条 tab 都收起来，只摆需要的
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
-      ['对话', '高亮', 'AGENTS.md', '文件'],
+      ['对话', 'AGENTS.md', '文件'],
     );
     assert.equal(await page.evaluate(tab), 'chat');
     assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
     assert.equal(await page.evaluate(shown('#timeline')), true);
+    assert.equal(await page.evaluate(`!!document.querySelector('#tab-marks')`), false, '没有高亮时不摆高亮 tab');
+    assert.equal(await page.evaluate(`!!document.querySelector('#tab-watch')`), false, '没有 watch 时不摆 Watch tab');
+
+    // 有 watch 之后 Watch tab 要出现，点进去能看到当前状态；它有自己的刷新按钮，也不摆输入框。
+    addWatch({
+      home,
+      id: 'browser-w1-watch',
+      check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once' },
+      note: '测试 watch',
+      cwd: created.workspace,
+      env: { PI_SESSION_ID: 'sess-browser', PI_SESSION_FILE: '/fake/session.jsonl' },
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '有 watch 时 Watch tab 要出现');
+    await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('pane-watch')?.innerText.includes('browser-w1-watch')`), 'Watch tab 要列出当前 watch');
+    assert.match(await page.evaluate(`document.getElementById('pane-watch').innerText`), /运行中/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-watch #watch-refresh')`), true, 'Watch tab 有自己的刷新按钮');
+    assert.equal(await page.evaluate(shown('.composer')), false, 'Watch tab 里不该有输入框');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.equal(await page.evaluate(tab), 'chat');
 
     // 2. 滚到顶 → 切 AGENTS.md → 切回来：位置还在顶上（别一回来就贴底）
     await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
@@ -745,7 +767,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     const compact = await page.evaluate(`(() => { const b = document.getElementById('btn-compact'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
     assert.deepEqual(compact, { disabled: true, title: '先连接 agent 才能压缩' });
 
-    // 8. tab 栏自己不该有滚动条：四个 tab 放得下就别给自己留一条
+    // 8. tab 栏自己不该有滚动条：五个 tab 放得下就别给自己留一条
     assert.deepEqual(
       await page.evaluate(`(() => { const n = document.getElementById('tabs-nav'); return { h: n.scrollHeight - n.clientHeight, w: n.scrollWidth - n.clientWidth }; })()`),
       { h: 0, w: 0 },
@@ -830,6 +852,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '刷新后高亮要重新画回原文',
     );
 
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-marks')`), '有高亮时高亮 tab 要出现');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 要列出这一条');
     assert.ok(
@@ -872,6 +895,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '最后一处删掉，那格存档也不该留着',
     );
     assert.equal(await page.evaluate(`CSS.highlights.get('yam-mark')?.size || 0`), 0, '删掉之后颜色也要没');
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`),
+      '删掉最后一个高亮后要回到对话',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#tab-marks')`), false, '高亮 0 条时 tab 要收起');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

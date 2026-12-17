@@ -15,6 +15,8 @@ Pi 之上的角色与资源层。
 ├── roles/<role>/
 │   ├── profile.yaml   # 你写的
 │   └── AGENTS.md      # 生成：身份 + 资源地图，用 --append-system-prompt 交给 pi
+├── watches/<id>/      # yam watch：一个 watch 一个目录（spec.json / state.json / check.* / log.jsonl）
+├── inbox/             # 每个会话的事件队列（<sessionId>.jsonl）和已读游标（*.cursor.json）
 ├── .token               # 控制台 token（首次 yam web 生成；删掉就换一个）
 └── workspaces/<id>/
     ├── AGENTS.md        # 生成：目录纪律，所有 workspace 逐字相同，每次 init/up 重写
@@ -85,6 +87,8 @@ yam ls                                 列出 workspace（id、role、路径）
 yam rm <id>                            删 workspace（整个目录，不看 git）
 yam web [--port 7777] [--idle 60]
                                         控制台：看/改 role、看 workspace、连 agent
+yam watch <子命令>                      等外部状态变化（MR 评论、部署状态…），变了叫醒当前会话
+                                        add / test / ls / log / pause / resume / rm / status / stop
 ```
 
 - `init` 只碰文件系统，不花 token；`up` 才起 `pi`。
@@ -244,11 +248,54 @@ yam web --idle 0     # 关掉空闲回收（默认 60 分钟）
 - **回到上次**：刷新页面、重启 `yam web` 之后直接回到你上次停的那条会话（没选会话就回那个 workspace 的会话清单），不用再从侧栏找一遍。记在浏览器本地（`localStorage` 的 `yam-last-view`），role 编辑页和新建页不记；那条会话文件没了就退到它的 workspace 清单，workspace 删了就回空白页
 - **agent**：点「连接 agent」或直接发消息才 spawn；同一个 workspace 可以同时连多个会话；空闲 60 分钟自动回收
 - **一轮没跑完会说为什么**：模型调用失败（断网、上游 5xx、限流）时，pi 会把这一轮收成一条空正文的消息——以前时间流里就只剩一个「已完成」，谁看都像回复丢了。现在会摆出它带回来的原因（比如 `522 status code (no body)`），并告诉你「消息都还在，原样再发一次就会重试」
-- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`高亮` 是这条会话里标过的段落（按标记时间倒序，点一条跳回原文）；`AGENTS.md` 是 agent 真正拿到的那两份文本：顶栏两个 chip（`role` / `workspace`）一份一份切着看（默认 `role`），版式和 `文件` 那边的预览一致——路径 + 体积 + 「用系统程序打开」，正文照原样贴出来（不渲染 markdown，这里要看的是逐字交给 agent 的那份文本；但按文件预览那套上 markdown 语法高亮）；路径下面一行写着它从哪条通道进 agent、谁跟着它变，`文件` 是只读浏览（限定在 workspace 和它的资源根内，默认停在第一个 chip——workspace 目录本身：agent 开的副本都在它下面），列目录时面包屑那一行从资源根往上一直写到用户目录（`~` 缩短、不可点），所以它本身就是一条完整路径；打开文件后那一行就让位给文件自己的完整路径（同一个东西不说两遍），后面跟着体积，可以「用系统程序打开」——文件预览条上和目录顶栏各有一个，macOS 上是 `open`、Windows 上是 `explorer`、Linux 上是 `xdg-open`；点完页面上会挂一条“已交给系统打开”的回执，5 秒后自己消失。新窗口是开在浏览器前面还是后面由系统决定（拉它的是后台进程，抢不到前台），回执先告诉你事情已经办了。预览分三种：图片（png / jpg / gif / webp / bmp / avif）直接显示，走的是消息里 `![](路径)` 那条 `/api/file`（不读成文本，上限 64MB）；其它二进制说清楚「不预览」；文本认得扩展名（yaml / json / sh / toml / diff / sql / md …）就用 markdown 代码块那套 highlight.js 顺手上一遍色，认不出的和超过 256KB 的一律纯文本，不多加载一个字节。svg 算文本，按 xml 高亮看源码（这几个阈值以 `app.js` 的 `MAX_HL` 和 `MAX_IMAGE_BYTES` 为准）。后两个 tab 的顶栏各有一个 ↻，只重读这一份 / 这个目录；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
+- **主区域的 tab**：`对话` 是消息时间线（或会话清单）加输入框，输入框只在这里出现；`高亮` 是这条会话里标过的段落（按标记时间倒序，点一条跳回原文）；`AGENTS.md` 是 agent 真正拿到的那两份文本：顶栏两个 chip（`role` / `workspace`）一份一份切着看（默认 `role`），版式和 `文件` 那边的预览一致——路径 + 体积 + 「用系统程序打开」，正文照原样贴出来（不渲染 markdown，这里要看的是逐字交给 agent 的那份文本；但按文件预览那套上 markdown 语法高亮）；路径下面一行写着它从哪条通道进 agent、谁跟着它变，`文件` 是只读浏览（限定在 workspace 和它的资源根内，默认停在第一个 chip——workspace 目录本身：agent 开的副本都在它下面），列目录时面包屑那一行从资源根往上一直写到用户目录（`~` 缩短、不可点），所以它本身就是一条完整路径；打开文件后那一行就让位给文件自己的完整路径（同一个东西不说两遍），后面跟着体积，可以「用系统程序打开」——文件预览条上和目录顶栏各有一个，macOS 上是 `open`、Windows 上是 `explorer`、Linux 上是 `xdg-open`；点完页面上会挂一条“已交给系统打开”的回执，5 秒后自己消失。新窗口是开在浏览器前面还是后面由系统决定（拉它的是后台进程，抢不到前台），回执先告诉你事情已经办了。预览分三种：图片（png / jpg / gif / webp / bmp / avif）直接显示，走的是消息里 `![](路径)` 那条 `/api/file`（不读成文本，上限 64MB）；其它二进制说清楚「不预览」；文本认得扩展名（yaml / json / sh / toml / diff / sql / md …）就用 markdown 代码块那套 highlight.js 顺手上一遍色，认不出的和超过 256KB 的一律纯文本，不多加载一个字节。svg 算文本，按 xml 高亮看源码（这几个阈值以 `app.js` 的 `MAX_HL` 和 `MAX_IMAGE_BYTES` 为准）。`Watch` 是这个 workspace 的 watch 实时面板（每 2 秒读一次磁盘状态）：daemon 是否在跑、每条 watch 的运行状态 / 备注 / 状态摘要 / 触发次数 / 上次检查 / 下次检查时间，运行中的排最前面。`AGENTS.md`、`文件`、`Watch` 的顶栏各有一个 ↻，只重读这一份 / 这个目录 / 这份 watch 状态；Reload 仍然是「重渲染 AGENTS.md + 重建会话连接」的重活。停在哪一个 tab、文件停在哪个目录，按 **workspace 和会话分别**记在浏览器本地（`localStorage` 的 `yam-pane`）：每条会话记得自己停在哪儿（第一次进来的会话落在「对话」），workspace 那一格跟着最近一次看到的走。切 workspace、切会话、刷新都按各自的存档复原——离开时停在文件，回来还是文件，目录也不退回第一个资源根。tab 也支持左右方向键
 
 `yam up` 和网页是同一份会话：终端里聊到一半，网页接上继续；反过来也行。**但别同时开两个**——pi 的会话文件没有锁。
 
 数据都在老地方：role 和 workspace 在 `~/.yam`，会话在 `~/.pi`。关掉 `yam web` 只会停掉它管着的 agent，不删任何文件；反过来，重启服务会把这些 agent 一起停掉。
+
+## watch（等外部状态变化）
+
+agent 干活时经常要「过一会儿再看」：MR 有没有新 review comment、部署/CI 跑完没有、跑到成功还是报错。
+不要让它用 `sleep` 占着这一轮——那是 yam 的事：**watch 是 yam 的持久对象，不是 agent 进程里的定时器**。
+
+给 agent 的系统提示只讲什么时候该把“等外部状态”路由到 watch、并要求使用前先读 `yam watch --help`；选项、脚本约定、什么时候该 `rm` 这些使用姿势都放在 help 和本节里，不再塞进 prompt。
+
+- **登记**：agent 用 bash 调 `yam watch add`，owner（会话 id、workspace）自动从 pi 给的 `PI_SESSION_ID` / `PI_SESSION_FILE` 和 cwd 往上的 `.yam.json` 取，然后正常结束本轮。
+- **轮询**：`yam watchd`（每个 yam home 一个，`watch add` 会自动拉起，锁在 `watches/daemon.lock`）定时跑检查命令。它不依赖 `yam web` 在跑，终端关了也照跑。空闲时不忙等：睡到最近的 `nextTickAt`，期间靠 `fs.watch` 监听 `watches/` 目录（新增/删除 watch、CLI 写的 `.wake`）和检查完成回调唤醒；已结束 watch 的状态按 mtime 缓存，不重复读 JSON。没有任何 active watch 持续 10 分钟（`--idle <时长>` / `YAM_WATCH_IDLE_MS` 可调，`0` 关掉）后 daemon 自己退出，下次 `watch add` / `resume` 再拉起。
+- **触发**：检查脚本 `exit 0` 时 stdout 整个内容就是「当前状态指纹」（不是只看 summary，打印了什么什么就会成为触发条件）。**第一次成功检查只记基线、不触发**；之后 stdout 有任何变化才发一个事件。检查失败/超时不算事件：指数退避重试，连续失败到上限（默认 8 次）标 `broken`，并发一条 `error` 事件。
+- **送达**：事件追加进 `<home>/inbox/<sessionId>.jsonl`。`yam up` 和 `yam web` 起 pi 时都会带上 `-e <yam-watch 扩展>` 和 `YAM_HOME`，扩展在 `session_start` 和收到文件变化时把未读事件合并成一条 `yam-watch` custom message，用 `pi.sendMessage(..., { deliverAs: 'followUp', triggerTurn: true })` 推进会话：agent 空闲就立刻叫醒它，正忙就排在当前轮之后，不打断。**会话没开着时事件就留在 inbox 里，下次连上再补送**（lazy，不丢）。
+- **备注**：登记时写的 `--note` 是给 agent 的指令（可信，原样贴给它）；检查输出是外部数据（不可信），消息里分开并加围栏，不当指令拼。
+- **停止**：`--once` 触发后自动停。持续 watch 触发并处理完后，如果任务已经完成、或接下来只剩等人审批/人工操作，直接 `yam watch rm <id>`，不要再重新登记；如果还要继续等、且你的操作改了被检查的外部状态（回复评论、push、resolve、改配置），处理完后可 `rm` 再重新 `add` 一次把基线更新到当前状态，避免自己刚做的改动立刻又触发。
+
+```bash
+# 一个检查脚本：stdout 只打印判定所需的稳定内容（别带时间戳；列表先排序）
+# ~/ws/tmp/check.mjs
+#   const mr = JSON.parse(execSync('glab mr view 123 --output json', { encoding: 'utf8' }));
+#   console.log(`state=${mr.state} comments=${mr.notes.map(n => n.id).sort().join(',')}`);
+
+yam watch add --id mr-123 --every 60s --note "有新评论就检查处理；MR 合并或通过后 rm watch" --file tmp/check.mjs
+# 部署这种等到出结果就结束的：
+yam watch add --id deploy-42 --every 30s --once --ttl 2h --note "报告成败，失败就看日志" --file tmp/deploy-check.mjs
+```
+
+| 子命令 | 说明 |
+|---|---|
+| `add [选项] -- <argv…>` / `add --file <脚本>` | 登记。检查命令的 cwd 默认是 workspace 根，`--cwd <dir>` 可换目录（相对路径按 workspace 根解析）；`--file` 把脚本拷进 watch 目录（`tmp/` 之后随便清；脚本副本的 `import.meta.url` / `__dirname` 指向 watch 目录，访问 workspace 文件请用相对路径、`process.cwd()` 或 `$YAM_WORKSPACE`）；`--` 之后是 argv（不经过 shell，cwd 按上面规则）。`--every` 默认 60s、最小 30s、按 30s 步进（30s / 60s / 90s …）；`--timeout` 默认 30s；`--ttl` 默认 24h；`--once` 触发一次就停，否则每次变化都触发；`--note` 写触发时给 agent 的备注（触发后做什么、什么时候停） |
+| `test <id>` | 立刻跑一次检查，打印 exit / stdout / fingerprint / 是否和上次指纹不同——不改状态、不发事件，用来验证脚本 |
+| `ls [--json]` | 列所有 watch：phase、间隔、触发次数、上次摘要、下次检查、备注 |
+| `log <id> [-n 20]` | 看每次检查的一行记录（exit / 耗时 / 是否触发） |
+| `pause <id>` / `resume <id>` | 暂停 / 恢复（只对 active / paused 有效） |
+| `rm <id> [<id>…]` | 取消 watch（删掉整个 watch 目录） |
+| `status [--json]` | daemon 是否在跑（pid）、各 phase 数量、inbox 未投递事件数 |
+| `stop` | 停掉这个 yam home 的 daemon |
+| `yam watchd [--idle <时长|0>]` | 前台跑 daemon（调试用；平时由 `watch add` 自动拉起，没 active watch 空闲 10 分钟自动退出） |
+
+想回看 / 排障时看这些文件：`watches/daemon.log`（启动、停止、空闲退出、tick 错误，每行带 ISO 时间）；`watches/<id>/log.jsonl`（每次检查一行：`at/exit/ms/error/fp/changed/fired/seq`，超 2MB 才裁到最近 5000 行，一天 30s 间隔不会丢早上记录）；`watches/<id>/state.json`（phase、基线/指纹、summary、fires、lastError、nextTickAt）；`inbox/<sessionId>.jsonl` + `*.cursor.json`（事件与投递进度）；pi 会话文件里的 `custom_message`（`customType=yam-watch`）就是叫醒的那条消息。
+
+磁盘上只有文件：`watches/<id>/{spec.json, state.json, check.*, log.jsonl}` 和 `inbox/<sessionId>.jsonl` + `*.cursor.json`。事件先写、state 后写，崩溃可能重发同一个确定性事件 id（`evt_<watchId>_<seq>`），扩展按 id 去重；daemon 结束时清锁，残留死锁下次自动接管。检查子进程在 POSIX 上自成进程组，超时 / daemon 退出时整组杀掉，不留下脚本 fork 出来的孤儿进程；每个检查进程的 stdout/stderr 管道在结束时销毁。`done` / `expired` / `broken` 的 watch 目录保留 7 天；30 天没动的 inbox 和游标自动清掉。
+
+注意：`yam up` 和 `yam web` 起的 pi 都挂了扩展（`buildPiArgs` 里统一加 `-e`；pi 的 `-ne` / `--no-extensions` 只关发现和内置扩展，显式 `-e` 仍会加载）。`--no-session` 的临时会话没有 `PI_SESSION_ID` / `PI_SESSION_FILE`，不能登记 watch。
 
 ## worktree
 
@@ -286,6 +333,8 @@ npm test        # 全量：逻辑 + HTTP + 真浏览器，约 16 秒
 
 `test/run.mjs` 覆盖 YAML 解析、init / 重复 init / 多 workspace、ls / rm（不看 git）、两份文本各归各位（只读资源不要求开副本、workspace 那份对所有 role 逐字相同）、role 改了之后重渲染、`up` 的参数拼装（`--append-system-prompt` 只在文件真存在时传）、Windows shim 解析、报错路径。
 
+`test/watch.mjs` / `test/watchd.mjs` / `test/extension.mjs` 管 watch：时长解析与指纹归一化、`decideTick` 的分支（第一次只建基线 / 指纹不变沉默 / 变化触发 / once done / 失败退避 / 连续失败到 broken 发一条 error / TTL expired）、`runCheck` 真跑脚本（cwd、`YAM_*` 环境、非 0 退出、超时）、`executeTick` 落盘、inbox 的完整行 / 坏行 / 重复 id / 批量截断 / 游标推进、`sessionId` 越界防护、消息体把备注与外部数据分隔；daemon 集成链路（CLI `watch add` 自动拉 daemon → 建基线 → 改状态文件触发 → inbox 出现事件 → once 变 done → ls / log / test / status / stop）；以及扩展在假 pi 上的投递（`followUp` + `triggerTurn`、多条合并成一条、重连不重复、shutdown 后停、同 id 去重）。
+
 `test/web.mjs` 用一个假 pi（`test/fake-pi.mjs`，只说 `--mode rpc` 的 JSONL 协议）覆盖：RPC 按 LF 切分（U+2028 不进分隔符）、单行几十 MB 的响应按线性时间切分（比的是随数据量的增长，不是绝对耗时）、agent 按 (workspace, session) 复用与 fresh 新建、HTTP 认证 / 跨站拒绝 / 建 workspace / 只读 transcript / 文件越界、图片 base64 不随快照与事件出进程（含老版本 pi 退回 `get_messages` 那条路）、按需取图的路由（正取 / 别的块 / 别的消息 / 越界）、「用系统程序打开」只在范围内交 realpath（注入假 opener，不真开窗口）、以及一条边界测试——**`src` 下除 `src/web` 以外的文件不许 import web**。
 
 `test/marks.mjs` 管高亮存档：一格一格按会话存进 localStorage，锚点（消息下标 / 块名 / 字符偏移 / 文字指纹 / 消息时间戳）和文字要原样存回来；坏条目、重复 id、超过单条和单格上限的数据都不能把别的会话带坏，删 workspace 时一起清干净。开页面时会按现存 workspace 清孤儿格、按全局预算从最老的整格开始删。
@@ -306,6 +355,8 @@ YAM_BROWSER_SHOT=/tmp/shots npm run test:browser   # 顺手留一张截图（不
 机器上没装 Edge / Chrome 时这几条自动 skip；`npm test` 里也带着它，所以 CI 上装了浏览器就会真跑。
 
 ## 还没做
+
+- watch 的 web 面板（列出 / 暂停 / 删除 watch、会话未读事件标记）和 `--wake auto`（会话没连着 agent 时服务端自动起一轮处理事件）——目前只做「会话再连上时补送」。
 
 - memory / briefing / artifacts：会话和记忆全交给 Pi。
 - `runtime` 配置不落地，用 Pi 自己的默认。

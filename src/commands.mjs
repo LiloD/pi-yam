@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from './render.mjs';
+import { watchExtensionArgs } from './watch.mjs';
 
 export const META = '.yam.json';
 
@@ -152,7 +153,12 @@ export function up({ home, instance, pi: piCmd, piArgs, fresh }) {
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
   const args = buildPiArgs({ roleAgents, piArgs, fresh });
-  return launch(exe, args, { cwd: wsDir, stdio: 'inherit' });
+  return launch(exe, args, {
+    cwd: wsDir,
+    stdio: 'inherit',
+    // yam-watch 扩展靠它认 home（不一定等于 ~/.yam：可能是 --home / YAM_HOME 指定的）。
+    env: { ...process.env, YAM_HOME: path.resolve(home) },
+  });
 }
 
 // Windows 上 .cmd 不能直接 spawn，而交给 cmd.exe 又会被它二次解析：
@@ -212,6 +218,9 @@ export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false } = 
   const picked = args.some((a) => SESSION_FLAGS.some((f) => a === f || a.startsWith(`${f}=`)));
   // 放最前面：透传参数里可能有 `--`，放后面会被当成 message。
   if (!fresh && !picked) args.unshift('-c');
+  // 把 watch 事件的投递扩展挂上：up 和 web 起的 pi 都必须有，否则事件只留在 inbox。
+  const ext = watchExtensionArgs();
+  if (ext.length) args.unshift(...ext);
   if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
   return args;
 }
