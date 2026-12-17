@@ -170,6 +170,23 @@ body.dragging {
 .side-section + .side-section {
   border-top: 1px solid var(--line);
 }
+/* workspace 列表吃掉中间所有空间，roles 贴在侧栏最下方当底部抽屉 */
+#ws-list {
+  flex: 1;
+  min-height: 0;
+}
+#role-list {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 0 10px 6px;
+}
+/* 抽屉内容往上长，标题条留在最底下；展开只占一定高度，里面自己滚 */
+.role-drawer {
+  overflow-y: auto;
+  max-height: min(45vh, 360px);
+  padding-bottom: 4px;
+}
 .side-title {
   color: var(--dim);
   font-size: 11px;
@@ -2322,7 +2339,7 @@ body.row-dragging {
 
 /* ---- 侧栏里的会话 ---- */
 
-.item .caret {
+.caret {
   /* 侧栏不再有 .sub 占位，箭头自己顶到右边 */
   margin-left: auto;
   flex: none;
@@ -2336,7 +2353,7 @@ body.row-dragging {
   border-radius: 5px;
 }
 /* 折叠箭头用两条边画出来：不依赖字体里的小三角，大小和粗细都说了算 */
-.item .caret::before {
+.caret::before {
   content: '';
   width: 7px;
   height: 7px;
@@ -2346,10 +2363,24 @@ body.row-dragging {
   transform: rotate(-45deg) translate(1px, -1px);
   transition: transform 0.15s ease;
 }
-.item .caret.open::before {
+.caret.open::before {
   transform: rotate(45deg) translate(-1px, -1px);
 }
-.item:hover .caret {
+/* 底部抽屉的收起态：箭头朝上（往上拉），展开时才是朝下的 .open */
+.caret.up::before {
+  transform: rotate(-135deg) translate(1px, 1px);
+}
+.item:hover .caret,
+.side-fold:hover .caret {
+  color: var(--text);
+}
+/* ROLES 标题整行可点：折起来时只留一行标题 */
+.side-fold {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.side-fold:hover {
   color: var(--text);
 }
 /* 居中排：点、标题、删除按钮共处一行，行高由 .x 的 20px 撑起来，
@@ -2398,6 +2429,13 @@ body.row-dragging {
 .sess.more {
   cursor: default;
   opacity: 0.7;
+}
+/* 活跃视图里没有 workspace 缩进，行贴着侧栏边；选中竖线也跟着挪过去 */
+.sess.flat {
+  padding-left: 8px;
+}
+.sess.flat.on::before {
+  left: 2px;
 }
 .sess .x {
   flex: none;
@@ -2509,6 +2547,30 @@ button.icon {
   font-size: 13px;
   line-height: 1;
   border-radius: 5px;
+}
+/* 侧栏顶部的活跃数 chip：绿点 + 数字，点它切换“只看活跃会话”视图。
+   和旁边的 icon 按钮同高，圆角做成小胶囊，不抢眼但一眼能读出状态。 */
+button.mini.chip-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+}
+button.mini.chip-active .dot {
+  width: 6px;
+  height: 6px;
+}
+/* 当前就在活跃视图：淡蓝底 + 蓝边，和选中态一个色系 */
+button.mini.chip-active.cur {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(122, 162, 247, 0.14);
 }
 .form {
   padding: 18px;

@@ -1126,3 +1126,20 @@ export function sessionRows(items = [], { onlyAttached = false, current = null, 
   const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
   return items.filter(keep).slice(0, limit);
 }
+
+// 侧栏「活跃会话」视图：把所有 workspace 里连着 agent 的会话摊成一列，不按 workspace 分组。
+// 正在跑的排最前，其余按最近活跃；每条带上所属 workspace（ws），点开时用来定位。
+// 服务端会把落在最近 N 条之外的已连接会话也补进 items，所以这里不用再看 count。
+export function activeSessions(workspaces = []) {
+  const out = [];
+  for (const w of workspaces || []) {
+    for (const s of w?.sessions?.items || []) {
+      if (s.attached || s.streaming) out.push({ ...s, ws: w.id });
+    }
+  }
+  out.sort(
+    (a, b) =>
+      Number(Boolean(b.streaming)) - Number(Boolean(a.streaming)) || (b.mtime || 0) - (a.mtime || 0),
+  );
+  return out;
+}
