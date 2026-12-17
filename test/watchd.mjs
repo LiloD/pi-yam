@@ -31,6 +31,11 @@ function yam(args, { cwd, env } = {}) {
   });
 }
 
+// Windows 上子进程刚退出时目录/文件句柄可能晚一点释放：清理临时目录带重试，别让测试收尾偶发 EBUSY。
+function rmTree(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 40, retryDelay: 50 });
+}
+
 function cliEnv(sid = 'sess-cli') {
   return { PI_SESSION_ID: sid, PI_SESSION_FILE: `/fake/sessions/${sid}.jsonl` };
 }
@@ -172,7 +177,7 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
   t.diagnostic('ok');
 });
@@ -216,7 +221,7 @@ test('CLI：缺会话信息 / --every 太小 / 没有命令都直接报错', asy
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -243,7 +248,7 @@ test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁�
     const leftovers = fs.readdirSync(path.join(home, 'watches')).filter((n) => n.endsWith('.tmp'));
     assert.deepEqual(leftovers, [], '临时文件要清掉');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -262,7 +267,7 @@ test('daemon：没有 active watch 时空闲自动退出并清锁', async () => 
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -315,7 +320,7 @@ test('daemon：停止时杀掉在跑的检查进程组、不算失败、清锁�
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -353,7 +358,7 @@ test('daemon：长睡期间能被 .wake 立刻唤醒去处理新 watch', async (
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -382,7 +387,7 @@ test('daemon：边跑边 rm 不会 ENOTEMPTY，也不会把目录复活', async 
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -401,7 +406,7 @@ test('daemon.log 每行带时间；空闲退出日志也能看出原因', () => 
     assert.ok(lines.some((l) => /idle 80ms/.test(l)));
     assert.ok(lines.some((l) => /stopped pid=/.test(l)));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
 
@@ -425,6 +430,6 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
     try {
       await stopDaemon(home);
     } catch {}
-    fs.rmSync(root, { recursive: true, force: true });
+    rmTree(root);
   }
 });
