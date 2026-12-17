@@ -27,6 +27,7 @@ import {
   quoteOf,
   composeMessage,
   sessionRows,
+  activeSessions,
   spinDelay,
   markdownImageUrl,
   attachmentUrl,
@@ -144,6 +145,11 @@ const S = {
   // 正在跑的会话不该被折起来藏掉；手动打开某个 workspace 会去掉这个标记。
   attachedOnly: new Set(),
   expandedReady: false, // 首次拿到 state 时展开全部；之后不再覆盖用户的选择
+  // 侧栏视图：'workspaces' = 按 workspace 分组；'active' = 只列连着 agent 的会话，
+  // 不分 workspace（用哪一页的 header 看所属）。选哪个存浏览器本地，见 readSideMode。
+  sideMode: 'workspaces',
+  // ROLES 默认折起来，别占着垂直空间；展开后保持到刷新。
+  rolesOpen: false,
   // 正在拖 workspace 排顺序：这期间侧栏不重建（重建会把拖着的节点换掉），
   // 攒到最后松手再画一遍。见 wireWsDrag。
   wsDragging: false,
@@ -510,6 +516,7 @@ function init() {
     const range = sel.getRangeAt(0);
     if (ed.contains(range.startContainer)) S.editorRange = range.cloneRange();
   });
+  S.sideMode = readSideMode();
   build();
   restoreSideWidth();
   wireResizer();
@@ -862,11 +869,53 @@ function setSideHtml(key, id, html) {
   document.getElementById(id).innerHTML = html;
 }
 
+const SIDE_MODE_KEY = 'yam-side-mode';
+
+// 侧栏两种视图：'workspaces' 按 workspace 分组；'active' 只列连着 agent 的会话。
+// 和 ws-order 一样是这台机器上的偏好，存浏览器本地，读取失败就退回默认。
+function readSideMode() {
+  try {
+    return localStorage.getItem(SIDE_MODE_KEY) === 'active' ? 'active' : 'workspaces';
+  } catch {
+    return 'workspaces';
+  }
+}
+
+function setSideMode(mode) {
+  S.sideMode = mode === 'active' ? 'active' : 'workspaces';
+  try {
+    localStorage.setItem(SIDE_MODE_KEY, S.sideMode);
+  } catch {}
+  renderSidebar();
+}
+
+// 侧栏里一条会话的一行。workspace 视图里缩进挂在 workspace 下，活跃视图摊平（flat）。
+function sessHtml(wsId, s, { current, busy, flat = false }) {
+  const state = busy ? 'running' : s.attached ? 'on' : '';
+  const here = current != null && current === s.file;
+  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}"
+    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"
+    title="${esc(time(s.mtime))} · 双击改名">
+    <span class="dot ${state}"${busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''}
+      title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
+    <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
+    <button class="x" data-del-sess-ws="${esc(wsId)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
+  </div>`;
+}
+
 function renderSidebar() {
   // 正在拖排序：整块都不重建（重建会把手里拖着的节点换掉），松手时统一画一遍。
   if (S.wsDragging) return;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
+  const activeMode = S.sideMode === 'active';
+  const activeList = activeSessions(ws);
+  const activeCount = activeList.length;
+  // 状态 chip：实时显示连着 agent 的会话数，点它切换“只看活跃”视图。
+  // 没活的时候也留着（灰点 0），不然空态就没入口了。
+  const modeBtn = `<button class="mini chip-active${activeMode ? ' cur' : ''}" id="btn-side-mode"
+    title="${activeMode ? '回到全部 workspace' : `只看连着 agent 的会话（${activeCount} 个）`}"
+    aria-pressed="${activeMode}"><span class="dot${activeCount ? ' on' : ''}"></span>${activeCount}</button>`;
 
   // 打开页面时先全部展开，进来就能看见每个 workspace 的会话；
   // 只做一次，之后用户折起来的保持折着。
@@ -877,75 +926,109 @@ function renderSidebar() {
   // 顶部按钮的状态只由它自己改：点单个 workspace 的箭头不该让它跟着变
   const allFolded = S.allFolded && ws.length > 0;
 
-  setSideHtml('ws', 'ws-list', `
-    <div class="side-title"><span>workspaces</span><span class="title-actions">${
-      ws.length > 0
-        ? `<button class="mini icon" id="btn-expand-all" title="${
-            allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
-          }">${allFolded ? '⇊' : '⇈'}</button>`
-        : ''
-    }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span></div>
-    ${ws
-      .map((w) => {
-        const onWs = S.view.kind === 'ws' && S.view.id === w.id;
-        // 只有点 workspace 本身（进会话清单）才高亮它；看某条会话时只高亮那条，
-        // 不然两行同时亮着，分不清现在选的是谁。
-        const active = onWs && !S.view.session;
-        const expanded = S.expanded.has(w.id);
-        const onlyAttached = S.attachedOnly.has(w.id);
-        const current = onWs ? S.view.session : null;
-        const all = withUnread(w.sessions?.items || []);
-        const items = sessionRows(all, { onlyAttached, current });
-        const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-        // 每个 workspace 连它下面展开的会话包成一个块：拖动时整块一起走。
-        return `<div class="ws-block" data-block="${esc(w.id)}">
-          <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-            <span class="id">${esc(w.id)}</span>
-            <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
-              title="${expanded ? '收起' : '展开'}"></span>
-          </div>
-          ${
-            expanded
-              ? items
-                  .map(
-                    (s) => {
-                      // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
-                      const busy = s.streaming || (current && current === s.file && S.streaming);
-                      const state = busy ? 'running' : s.attached ? 'on' : '';
-                      const here = current && current === s.file;
-                      return `<div class="sess ${here ? 'on' : ''}${s.unread ? ' unread' : ''}"
-                        data-sess-ws="${esc(w.id)}" data-sess-file="${esc(s.file)}"
-                        title="${esc(time(s.mtime))} · 双击改名">
-                        <span class="dot ${state}"${
-                          busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''
-                        }
-                          title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
-                        <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
-                        <button class="x" data-del-sess-ws="${esc(w.id)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
-                      </div>`;
-                    },
-                  )
-                  .join('') +
-                (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
-              : ''
-          }</div>`;
+  if (activeMode) {
+    // 只列连着 agent 的会话，不分 workspace（所属 workspace 在点开后的 header 里）。
+    const list = activeList;
+    const hereWs = S.view.kind === 'ws' ? S.view.id : null;
+    const rows = list
+      .map((s) => {
+        const here = hereWs === s.ws && S.view.session === s.file;
+        // 服务端会给 streaming，但本页正在跑的那条自己也知道，两个来源取并集
+        const busy = s.streaming || (here && S.streaming);
+        return sessHtml(s.ws, s, { current: here ? s.file : null, busy, flat: true });
       })
-      .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-  `);
+      .join('');
+    setSideHtml('ws', 'ws-list', `
+      <div class="side-title"><span>活跃会话</span><span class="title-actions">${modeBtn}</span></div>
+      ${
+        rows ||
+        `<div class="item"><span class="sub">当前没有连接 agent 的会话</span></div>
+        <div class="item" data-side-mode="workspaces"><span class="id">全部 workspace</span></div>`
+      }
+    `);
+  } else {
+    setSideHtml('ws', 'ws-list', `
+      <div class="side-title"><span>workspaces</span><span class="title-actions">${modeBtn}${
+        ws.length > 0
+          ? `<button class="mini icon" id="btn-expand-all" title="${
+              allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
+            }">${allFolded ? '⇊' : '⇈'}</button>`
+          : ''
+      }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span></div>
+      ${ws
+        .map((w) => {
+          const onWs = S.view.kind === 'ws' && S.view.id === w.id;
+          // 只有点 workspace 本身（进会话清单）才高亮它；看某条会话时只高亮那条，
+          // 不然两行同时亮着，分不清现在选的是谁。
+          const active = onWs && !S.view.session;
+          const expanded = S.expanded.has(w.id);
+          const onlyAttached = S.attachedOnly.has(w.id);
+          const current = onWs ? S.view.session : null;
+          const all = withUnread(w.sessions?.items || []);
+          const items = sessionRows(all, { onlyAttached, current });
+          const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
+          // 每个 workspace 连它下面展开的会话包成一个块：拖动时整块一起走。
+          return `<div class="ws-block" data-block="${esc(w.id)}">
+            <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
+              <span class="id">${esc(w.id)}</span>
+              <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
+                title="${expanded ? '收起' : '展开'}"></span>
+            </div>
+            ${
+              expanded
+                ? items
+                    .map((s) => {
+                      const here = current && current === s.file;
+                      const busy = s.streaming || (here && S.streaming);
+                      return sessHtml(w.id, s, { current, busy });
+                    })
+                    .join('') +
+                  (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
+                : ''
+            }</div>`;
+        })
+        .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
+    `);
+  }
 
   setSideHtml('roles', 'role-list', `
-    <div class="side-title"><span>roles</span></div>
-    ${roles
-      .map((r) => {
-        const active = S.view.kind === 'role' && S.view.name === r.name;
-        return `<div class="item ${active ? 'active' : ''}" data-role="${esc(r.name)}">
-          <span class="id">${esc(r.name)}</span>
-          <span class="sub">${r.error ? 'yaml 错误' : ''}</span>
-        </div>`;
-      })
-      .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
+    ${
+      S.rolesOpen
+        ? `<div class="role-drawer">${
+            roles
+              .map((r) => {
+                const active = S.view.kind === 'role' && S.view.name === r.name;
+                return `<div class="item ${active ? 'active' : ''}" data-role="${esc(r.name)}">
+              <span class="id">${esc(r.name)}</span>
+              <span class="sub">${r.error ? 'yaml 错误' : ''}</span>
+            </div>`;
+              })
+              .join('') || '<div class="item"><span class="sub">（空）</span></div>'
+          }</div>`
+        : ''
+    }
+    <div class="side-title side-fold" id="roles-title" title="${S.rolesOpen ? '收起 roles' : '展开 roles'}">
+      <span>roles</span>
+      <span class="caret ${S.rolesOpen ? 'open' : 'up'}"></span>
+    </div>
   `);
 
+  const rolesTitle = document.getElementById('roles-title');
+  if (rolesTitle)
+    rolesTitle.onclick = () => {
+      S.rolesOpen = !S.rolesOpen;
+      renderSidebar();
+    };
+
+  const modeBtnEl = document.getElementById('btn-side-mode');
+  if (modeBtnEl)
+    modeBtnEl.onclick = (e) => {
+      e.stopPropagation();
+      setSideMode(activeMode ? 'workspaces' : 'active');
+    };
+  for (const el of document.querySelectorAll('[data-side-mode]')) {
+    el.onclick = () => setSideMode(el.dataset.sideMode);
+  }
   const expandAll = document.getElementById('btn-expand-all');
   if (expandAll)
     expandAll.onclick = (e) => {
