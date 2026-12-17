@@ -158,6 +158,64 @@ function compactSepHtml(m, si, mi = -1) {
   }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
 }
 
+// watch 触发的分界：它不是普通 toolcall/动作组，而是外部事件把 agent 叫醒。
+// 和普通动作组比要有明确的视觉区别（主题色徽标 + 左线），并且把前后切成两轮——
+// 否则 watch 叫醒后干的那段活会跟上一段回复混成同一轮，看起来就像一个普通工具调用。
+function watchNoteOf(text) {
+  const lines = String(text ?? '').split('\n');
+  const i = lines.findIndex((l) => l.trim() === '你登记时写的备注：');
+  if (i < 0) return '';
+  const out = [];
+  for (let j = i + 1; j < lines.length; j++) {
+    const line = lines[j].trim();
+    if (!line || line.startsWith('下面这段') || line.startsWith('最后一次') || line.startsWith('---')) break;
+    out.push(line);
+  }
+  return out.join(' ').slice(0, 160);
+}
+
+function watchSummaryOf(m) {
+  const text = textOf(m.content);
+  const ids = Array.isArray(m.details?.watchIds) ? m.details.watchIds.filter((x) => typeof x === 'string' && x) : [];
+  const first = (text.split('\n').find((l) => l.trim()) || '').trim();
+  const multi = /^\[yam watch\] 收到 (\d+) 条事件$/.exec(first);
+  if (multi) {
+    const found = ids.length ? ids : [...text.matchAll(/^\[yam watch ([^\]\s]+) (?:触发|已停止)/gm)].map((x) => x[1]);
+    const n = Number(multi[1]);
+    return {
+      title: `收到 ${n} 条 watch 事件${found.length ? ` · ${found.join('、')}` : ''}`,
+      note: '',
+      stopped: false,
+    };
+  }
+  const h = /^\[yam watch (.+)\]$/.exec(first);
+  const inner = h ? h[1] : '';
+  if (!inner) return { title: ids[0] ? `watch ${ids[0]}` : 'watch 事件', note: watchNoteOf(text), stopped: false };
+  const stopped = /^(.+?) 已停止(?:：.*)?$/.exec(inner);
+  if (stopped) return { title: `${stopped[1]} 已停止`, note: watchNoteOf(text), stopped: true };
+  const fire = /^(.+?) 触发(?: · 第 (\d+) 次)?$/.exec(inner);
+  if (fire) {
+    return {
+      title: `${fire[1]} 触发${fire[2] ? ` · 第 ${fire[2]} 次` : ''}`,
+      note: watchNoteOf(text),
+      stopped: false,
+    };
+  }
+  return { title: inner, note: watchNoteOf(text), stopped: false };
+}
+
+function watchEventHtml(m, mi = -1) {
+  const text = textOf(m.content);
+  const { title, note, stopped } = watchSummaryOf(m);
+  const key = mi >= 0 ? `watch:${mi}` : `watch:${m.timestamp || 0}`;
+  return `<details class="watch-event${stopped ? ' err' : ''}" data-k="${esc(key)}">
+    <summary><span class="watch-badge">WATCH</span><span class="watch-title">${esc(title)}</span>${
+      note ? `<span class="watch-note">${esc(note)}</span>` : ''
+    }</summary>
+    <pre class="watch-body">${esc(text)}</pre>
+  </details>`;
+}
+
 // 一条消息里「最后那段正文」的文本：最后一个非空的 text 块。
 // 复制用这个，判“本轮有没有正文”也用它——一条消息里可能有好几个 text 块，
 // 直接 textOf 会把它们粘成一串。
@@ -223,7 +281,15 @@ export function buildTurns(messages, live, running, md, opts = {}) {
   for (const m of all) {
     // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
     // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
-    if (!m || m.role === 'system' || m.role === 'custom') continue;
+    // 但 yam-watch 的 custom 消息是「事件叫醒 agent」的分界，要单独成段并切断前后两轮。
+    if (!m || m.role === 'system') continue;
+    if (m.role === 'custom') {
+      if (m.customType !== 'yam-watch') continue;
+      userAt = m.timestamp || Date.now();
+      turn = null;
+      segs.push({ kind: 'watch', msg: m });
+      continue;
+    }
     // 压缩标记单独成段：混进 turn.msgs 会被当成工具结果渲染（一行空的"tool"），
     // 还会污染 TURN_CACHE 的 key 和这轮的"用时"。
     if (m.role === 'compactionSummary') {
@@ -259,6 +325,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
       return { html: userBubbleHtml(s.msg, mi, md, { fork: opts.fork !== false }) };
     }
     // 不给 children：它不是"一轮"，没有就地更新的需求，整块替换一次就够。
+    if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
     return turnHtml(s, ctx, live, md, msgIndex);
   });
@@ -351,10 +418,14 @@ function renderTurn(parts, turn = {}, ti = 0) {
   // running: 这一组是不是"还在跑的那组"；end: 这组结束的时间点
   const flush = (running, end) => {
     if (!actions.length) return;
+    // 用时从这一组自己的第一个动作算起，不能拿 turn.start：
+    // 一轮里可能隔了很久（比如 watch 触发叫醒的下一段），拿 turn.start 会把
+    // 中间干等的时间全算进这一组，显示成“用时 11 分钟”。
+    const start = actions[0].at || turn.start;
     // key 里带组序号：一轮里可能有好几组（正文前后各一组），
     // 只按"轮"编号会让它们撞在一起——展开一个就把同轮的全都展开了。
     out.push(
-      `<details class="actions" data-k="act:${ti}:${gi++}">${summaryHtml({ start: turn.start, end, running })}<div class="actions-body">${actions
+      `<details class="actions" data-k="act:${ti}:${gi++}">${summaryHtml({ start, end, running })}<div class="actions-body">${actions
         .map((a) => a.html)
         .join('')}</div></details>`,
     );
@@ -488,6 +559,122 @@ export function overviewHtml(items = [], now = Date.now()) {
     ${rows}
     <div class="ov-tip">点一条接着聊，或在下面直接输入开新会话。</div>
   </div>`;
+}
+
+// watch 面板：这个 workspace 下所有 watch 的实时状态。
+//
+// 数据由 /api/ws/:id/watches 从磁盘上的 spec/state 读出来，前端每 2 秒拉一次。
+// 活的排前面（运行中 > 已暂停 > 已结束），一眼看到当前在跑什么。
+const WATCH_PHASE = {
+  active: { label: '运行中', cls: 'active' },
+  paused: { label: '已暂停', cls: 'paused' },
+  done: { label: '已完成', cls: 'done' },
+  expired: { label: '已过期', cls: 'expired' },
+  broken: { label: '已停止', cls: 'broken' },
+  removing: { label: '删除中', cls: 'done' },
+};
+const WATCH_ORDER = { active: 0, paused: 1, broken: 2, done: 3, expired: 4, removing: 5 };
+
+function watchSpan(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (n >= 3_600_000 && n % 3_600_000 === 0) return `${n / 3_600_000}h`;
+  if (n >= 60_000 && n % 60_000 === 0) return `${n / 60_000}m`;
+  if (n >= 1000) return `${Number.isInteger(n / 1000) ? n / 1000 : (n / 1000).toFixed(1)}s`;
+  return `${Math.round(n)}ms`;
+}
+
+function watchAgo(ts, now) {
+  const t = Number(ts);
+  if (!Number.isFinite(t) || t <= 0) return '';
+  const diff = Math.max(0, now - t);
+  if (diff < 60_000) return `${Math.floor(diff / 1000)} 秒前`;
+  return ago(t, now);
+}
+
+function watchUntil(ms, now) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '';
+  const diff = n - now;
+  if (diff <= 0) return '即将检查';
+  if (diff < 60_000) return `${Math.ceil(diff / 1000)} 秒后`;
+  const min = Math.floor(diff / 60_000);
+  if (min < 60) {
+    const s = Math.ceil((diff % 60_000) / 1000);
+    return `${min} 分${s ? ` ${s} 秒` : ''}后`;
+  }
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return `${h} 小时${m ? ` ${m} 分` : ''}后`;
+}
+
+export function watchesHtml(data, now = Date.now()) {
+  const list = Array.isArray(data?.watches) ? [...data.watches] : [];
+  const daemon = data?.daemon || {};
+  const active = list.filter((w) => w?.state?.phase === 'active').length;
+  const overview = `<div class="watch-overview">
+    <span class="watch-daemon ${daemon.running ? 'on' : 'off'}"><span class="dot ${daemon.running ? 'on' : ''}"></span>watchd ${
+      daemon.running ? `运行中${daemon.pid ? ` · pid ${esc(daemon.pid)}` : ''}` : '未运行'
+    }</span>
+    <span class="watch-count">${active ? `${active} 条运行中` : '没有运行中的 watch'}${list.length ? ` · 共 ${list.length} 条` : ''}</span>
+  </div>`;
+  if (!list.length) {
+    return `${overview}<div class="watch-empty">
+      <div class="watch-empty-title">这个 workspace 还没有 watch</div>
+      <div class="watch-empty-tip">agent 用 <code>yam watch add …</code> 登记后，这里会实时显示检查状态、触发次数和下次检查时间。</div>
+    </div>`;
+  }
+  list.sort(
+    (a, b) =>
+      (WATCH_ORDER[a?.state?.phase] ?? 9) - (WATCH_ORDER[b?.state?.phase] ?? 9) ||
+      (Number(b?.createdAt) || 0) - (Number(a?.createdAt) || 0),
+  );
+  const cards = list
+    .map((w) => {
+      const st = w?.state || {};
+      const check = w?.check || {};
+      const phase = WATCH_PHASE[st.phase] || { label: st.phase || '未知', cls: 'done' };
+      const dot = st.phase === 'active' ? 'on' : st.phase === 'paused' ? 'paused' : st.phase === 'broken' ? 'err' : '';
+      const every = watchSpan(check.everyMs);
+      const mode = check.mode === 'once' ? '触发一次就停' : '每次变化触发';
+      const summary = st.summary == null || st.summary === '' ? '-' : String(st.summary);
+      const note = String(w?.note || '').trim();
+      const fires = Number(st.fires) || 0;
+      const seq = Number(st.seq) || 0;
+      const when = st.phase === 'active' ? `下次检查 ${watchUntil(st.nextTickAt, now) || '-'}` : phase.label;
+      const last = st.lastTickAt
+        ? `${watchAgo(st.lastTickAt, now)}${Number.isFinite(Number(st.lastMs)) && st.lastMs != null ? ` · ${st.lastMs}ms` : ''}${
+            st.lastExit != null ? ` · exit ${st.lastExit}` : ''
+          }`
+        : '还没检查';
+      const failures = Number(st.consecutiveFailures) || 0;
+      const err = failures || st.lastError
+        ? `<div class="watch-error">${failures ? `连续失败 ${failures} 次` : '上次检查失败'}${
+            st.lastError ? `：${esc(st.lastError)}` : ''
+          }</div>`
+        : '';
+      const owner = w?.owner?.sessionId ? String(w.owner.sessionId) : '';
+      return `<div class="watch-card ${phase.cls}">
+        <div class="watch-head">
+          <span class="dot ${dot}"></span>
+          <span class="watch-id">${esc(w?.id || '')}</span>
+          <span class="watch-phase">${esc(phase.label)}</span>
+          <span class="watch-tags"><span>每 ${esc(every)}</span><span>${esc(mode)}</span><span>ttl ${esc(watchSpan(check.ttlMs))}</span></span>
+          <span class="spacer"></span>
+          <span class="watch-next">${esc(when)}</span>
+        </div>
+        ${note ? `<div class="watch-note-line">${esc(note)}</div>` : ''}
+        <div class="watch-summary"><span class="k">状态摘要</span><code>${esc(summary)}</code></div>
+        <div class="watch-meta">
+          <span>触发 ${fires} 次${seq ? ` · seq ${seq}` : ''}</span>
+          <span>上次检查 ${esc(last)}</span>
+          ${owner ? `<span title="${esc(owner)}">session ${esc(owner.slice(0, 8))}…</span>` : ''}
+        </div>
+        ${err}
+      </div>`;
+    })
+    .join('');
+  return `${overview}<div class="watch-list">${cards}</div>`;
 }
 
 // ---------- 高亮 ----------

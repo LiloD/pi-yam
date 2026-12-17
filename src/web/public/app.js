@@ -22,6 +22,7 @@ import {
   toolBody,
   clearToolBodies,
   overviewHtml,
+  watchesHtml,
   marksHtml,
   quoteOf,
   composeMessage,
@@ -189,9 +190,25 @@ const S = {
   // 正在原地编辑某条自己发过的消息（准备从它分叉）：{ mi, ts, text, files, draftKey }。
   // 非空时时间线只画分叉点之前的内容 + 一个编辑器，且不再跟事件刷新。
   edit: null,
-  // 主区域停在哪个 tab（对话 / AGENTS.md / 文件），以及文件浏览的当前位置。
+  // 主区域停在哪个 tab（对话 / 高亮 / AGENTS.md / 文件 / Watch），以及文件浏览的当前位置。
   // 每个 workspace 记一份在 localStorage 里，切回来、刷新之后接着看。
-  pane: { tab: 'chat', path: null, crumbs: [], entries: [], file: null, error: null, notice: null, truncated: false, agentsMd: undefined, agentsWhich: 'role', loaded: false, loading: false },
+  pane: {
+    tab: 'chat',
+    path: null,
+    crumbs: [],
+    entries: [],
+    file: null,
+    error: null,
+    notice: null,
+    truncated: false,
+    agentsMd: undefined,
+    agentsWhich: 'role',
+    loaded: false,
+    loading: false,
+    watchData: null,
+    watchLoading: false,
+    watchError: null,
+  },
 };
 
 // ---------- 基础 ----------
@@ -532,12 +549,14 @@ function init() {
     // 回到前台：这段时间连接可能已经僵死了，先确认它还在不在。
     // 断得够久（休息、合盖）才顺手重铺一次，短时间切来切去换个连接就够了。
     if (ensureLive() >= RESYNC_MS) resyncFromServer();
+    if (S.view.kind === 'ws' && S.pane.tab === 'watch') loadWatches();
   });
   connect();
   refresh();
   setInterval(refreshSidebarOnly, 15_000);
   setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
+  setInterval(tickWatches, 2_000);
 }
 
 // 事件连接僵死时页面自己不会知道：TCP 还挂着、readyState 还是 OPEN，事件却不再来。
@@ -1974,6 +1993,7 @@ function adoptMarks(next) {
   S.marks = next;
   S.markSeq = Math.max(S.markSeq, nextMarkId(next));
   paintMarks();
+  syncTabs();
   if (S.pane.tab === 'marks') renderPane();
 }
 
@@ -1983,6 +2003,7 @@ function commitMarks(key, next) {
   S.markSeq = Math.max(S.markSeq, nextMarkId(next));
   writeMarksNow(key, next);
   paintMarks();
+  syncTabs();
   if (S.pane.tab === 'marks') renderPane();
 }
 
@@ -3119,6 +3140,13 @@ function renderWorkspaceShell(loading) {
 
   const title = sessionName();
   const updated = sessionTime();
+  let tabs = visibleTabs();
+  if (!tabs.includes(S.pane.tab)) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+    tabs = visibleTabs();
+  }
+  tabsKey = tabs.join(',');
   main.innerHTML = `
     <div class="head">
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
@@ -3137,7 +3165,7 @@ function renderWorkspaceShell(loading) {
     </div>
     <div class="tabs">
       <div class="tabs-nav" id="tabs-nav" role="tablist">
-        ${tabBtn('chat', '对话')}${tabBtn('marks', '高亮')}${tabBtn('agents', 'AGENTS.md')}${tabBtn('files', '文件')}
+        ${tabs.map((id) => tabBtn(id, TAB_LABELS[id])).join('')}
       </div>
       <span class="spacer"></span>
       <span class="actions">
@@ -3179,6 +3207,7 @@ function renderWorkspaceShell(loading) {
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
     <section class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
+    <section class="pane" data-pane="watch" id="pane-watch" role="tabpanel" aria-labelledby="tab-watch" hidden></section>
   `;
 
   document.getElementById('btn-send').onclick = send;
@@ -3198,12 +3227,13 @@ function renderWorkspaceShell(loading) {
   const nav = document.getElementById('tabs-nav');
   if (nav)
     nav.onkeydown = (e) => {
-      const keys = { ArrowLeft: -1, ArrowRight: 1, Home: -PANE_TABS.length, End: PANE_TABS.length };
+      const visible = visibleTabs();
+      const keys = { ArrowLeft: -1, ArrowRight: 1, Home: -visible.length, End: visible.length };
       if (!(e.key in keys)) return;
       e.preventDefault();
-      const i = Math.max(0, PANE_TABS.indexOf(S.pane.tab));
-      const next = PANE_TABS[Math.min(PANE_TABS.length - 1, Math.max(0, i + keys[e.key]))];
-      if (next === S.pane.tab) return;
+      const i = Math.max(0, visible.indexOf(S.pane.tab));
+      const next = visible[Math.min(visible.length - 1, Math.max(0, i + keys[e.key]))];
+      if (!next || next === S.pane.tab) return;
       setPaneTab(next);
       document.getElementById(`tab-${next}`)?.focus();
     };
@@ -3381,12 +3411,15 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-// ---------- 主区域的 tab：对话 / 高亮 / AGENTS.md / 文件 ----------
+// ---------- 主区域的 tab：对话 / 高亮 / AGENTS.md / 文件 / Watch ----------
 // AGENTS.md 是 yam 的产物：它到底给 agent 看了什么，得能直接看见。
-// 文件浏览限定在 workspace 和它的资源根里，只读。
+// 文件浏览限定在 workspace 和它的资源根里，只读；Watch 显示这个 workspace 的 watch 状态。
 
-const PANE_TABS = ['chat', 'marks', 'agents', 'files'];
+const PANE_TABS = ['chat', 'marks', 'agents', 'files', 'watch'];
+const TAB_LABELS = { chat: '对话', marks: '高亮', agents: 'AGENTS.md', files: '文件', watch: 'Watch' };
 const PANE_MEMO_KEY = 'yam-pane';
+// 当前实际画在 tab 栏里的那组 tab（高亮 / Watch 没有内容时会收起）
+let tabsKey = '';
 
 // 每个 workspace 记一份“上次停在哪个 tab / 哪个目录”，切回来、刷新之后接着看。
 // 只记目录不记当前打开的文件：那个文件可能已经被 agent 改了或删了，重新点一下更诚实。
@@ -3439,6 +3472,8 @@ function forgetPaneMemo(id, session = null) {
 let paneGen = 0;
 // 目录/文件请求的代次：连点两个目录时只认最后发出的那个，旧回包晚到也不会覆盖新的。
 let treeSeq = 0;
+// 上一次拉 watch 列表的时间：不在 Watch tab 时降到 5 秒一次，省点无谓请求
+let lastWatchPollAt = 0;
 
 // 换 workspace / 换会话时把 pane 重置回"这一格"上次停的地方，数据缓存一律不跨过去。
 function resetPane(id, session = S.view.session) {
@@ -3461,7 +3496,12 @@ function resetPane(id, session = S.view.session) {
     // 目录列表到底拉过没有：记着 path 不等于拉过——刷新回来 path 在、内容还没到
     loaded: false,
     loading: false,
+    // Watch tab 的数据：每次切进来 / 轮询时重读，缓存只在本 workspace/会话这一格内有效
+    watchData: null,
+    watchLoading: false,
+    watchError: null,
   };
+  lastWatchPollAt = 0;
   // 高亮跟着会话走：换会话时从 localStorage 把这条会话标过的读回来。
   S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
@@ -3476,8 +3516,50 @@ function tabBtn(id, label) {
     aria-controls="pane-${id}" aria-selected="${on}">${label}</button>`;
 }
 
+// 高亮和 Watch 是两条“有内容才值得占一个位置”的 tab：0 条时收起，
+// 有内容时再出现。Watch 数据还没回来时，如果上次就停在 Watch 上先保留，
+// 等结果回来要是 0 条会连同当前 tab 一起退回对话。
+function visibleTabs() {
+  const tabs = ['chat'];
+  if ((S.marks || []).length > 0) tabs.push('marks');
+  tabs.push('agents', 'files');
+  const watches = S.pane.watchData?.watches;
+  if ((Array.isArray(watches) && watches.length > 0) || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
+    tabs.push('watch');
+  }
+  return tabs;
+}
+
+// tab 栏的内容变了（高亮新增/删完、watch 出现/消失）只重画 tab 这一行，
+// 不整块重画 shell——时间线/文件面板不跟着抖。
+function syncTabs() {
+  const nav = document.getElementById('tabs-nav');
+  if (!nav) return;
+  const tabs = visibleTabs();
+  const key = tabs.join(',');
+  let activeChanged = false;
+  if (!tabs.includes(S.pane.tab)) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+    activeChanged = true;
+  }
+  if (key !== tabsKey) {
+    const prev = tabsKey ? tabsKey.split(',') : [];
+    tabsKey = key;
+    nav.innerHTML = tabs.map((id) => tabBtn(id, TAB_LABELS[id])).join('');
+    for (const b of nav.querySelectorAll('[data-pane]')) b.onclick = () => setPaneTab(b.dataset.pane);
+    // 收起的 tab 把上一次的内容也清掉，别让旧内容留在隐藏面板里（比如删完最后一处高亮）
+    for (const id of prev) {
+      if (tabs.includes(id)) continue;
+      const el = document.getElementById(`pane-${id}`);
+      if (el) el.innerHTML = '';
+    }
+  }
+  if (activeChanged) renderPane();
+}
+
 function setPaneTab(tab) {
-  if (!PANE_TABS.includes(tab) || S.pane.tab === tab) return;
+  if (!visibleTabs().includes(tab) || S.pane.tab === tab) return;
   // 对话面板要藏起来了：先把滚动位置记下来，回来时好接着看
   if (S.pane.tab === 'chat') rememberScroll(document.getElementById('timeline'));
   S.pane.tab = tab;
@@ -3491,7 +3573,12 @@ function setPaneTab(tab) {
 
 // 真打开这个 tab 才去读：没看过就不读，切会话时也不需要。
 function ensurePaneLoaded() {
+  // watch 列表决定 Watch tab 要不要出现，所以每次进 workspace/会话都先读一次，
+  // 不只在点开 Watch tab 时才读。
+  if (S.pane.watchData === null && !S.pane.watchLoading) loadWatches();
   if (S.pane.tab === 'agents' && S.pane.agentsMd === undefined) return loadAgentsMd();
+  // Watch 每次打开都取一次最新的；已经在拉就不重复发。
+  if (S.pane.tab === 'watch' && !S.pane.watchLoading) return loadWatches();
   // 放宽到“还没拉过列表”，不只是“没路径”：刷新/切回来时 path 记着，内容得重新读。
   if (S.pane.tab === 'files' && !S.pane.loaded && !S.pane.loading) {
     const p = S.pane.path || defaultRoot();
@@ -3505,7 +3592,7 @@ function defaultRoot() {
   return (S.detail?.roots || [])[0]?.path || null;
 }
 
-// 四个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
+// 五个面板都在 DOM 里，只切 hidden：时间线一重建就得重画整条消息，消息多的时候太贵，
 // 而且滚动位置也留不住。代价是隐藏时 scrollTop 会归零，回来得按 S.follow 重新贴底/复位。
 
 // 面板自己的滚动位置（"tab\0目录\0文件" -> scrollTop）：shell 整块重绘时不要跳回顶部
@@ -3516,6 +3603,7 @@ function paneKey() {
   if (S.pane.tab === 'marks') return 'marks';
   if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}`;
   if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
+  if (S.pane.tab === 'watch') return 'watch';
   return 'chat';
 }
 
@@ -3530,6 +3618,7 @@ function renderPane() {
     agents: document.getElementById('pane-agents'),
     files: document.getElementById('pane-files'),
     marks: document.getElementById('pane-marks'),
+    watch: document.getElementById('pane-watch'),
   };
   for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) {
     const on = b.dataset.pane === S.pane.tab;
@@ -3548,8 +3637,14 @@ function renderPane() {
       if (paneScroll.size > 200) paneScroll.clear();
     }
     el.innerHTML =
-      S.pane.tab === 'agents' ? renderAgentsView() : S.pane.tab === 'files' ? renderFiles() : renderMarksView();
-    // 高亮列表没有文件那种异步加载，点了就能跳；其它两个面板的点击各自接在 wirePane 里。
+      S.pane.tab === 'agents'
+        ? renderAgentsView()
+        : S.pane.tab === 'files'
+          ? renderFiles()
+          : S.pane.tab === 'watch'
+            ? renderWatchView()
+            : renderMarksView();
+    // 高亮列表没有文件那种异步加载，点了就能跳；其它面板的点击各自接在 wirePane 里。
     if (S.pane.tab === 'marks') wireMarks(el);
     else wirePane(el);
     paintedPaneKey = paneKey();
@@ -3583,6 +3678,7 @@ function wirePane(el) {
   el.querySelector('#agents-open')?.addEventListener('click', () => openInOs({ which: agentsWhich() }));
   // 还没拉到目录时（path 为空）从默认根开始，别真去请求一个 null
   el.querySelector('#files-refresh')?.addEventListener('click', () => loadTree(S.pane.path || defaultRoot()));
+  el.querySelector('#watch-refresh')?.addEventListener('click', () => loadWatches());
   el.querySelector('#file-back')?.addEventListener('click', () => {
     S.pane.file = null;
     renderPane();
@@ -3862,6 +3958,52 @@ function renderFiles() {
       <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
       ${S.pane.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
     </div>`;
+}
+
+// Watch tab：看看这个 workspace 里当前有哪些 watch 在跑、上次检查结果和下次检查时间。
+// 状态都在磁盘上，daemon 每跑一次 tick 就更新 state.json；这里每 2 秒重读一次。
+function renderWatchView() {
+  const bar = paneBar(
+    '<span class="watch-tip">这个 workspace 的 watch · 每 2 秒自动刷新</span>',
+    `<button class="icon" id="watch-refresh" title="立刻刷新 watch 状态"${S.pane.watchLoading ? ' disabled' : ''}>↻</button>`,
+  );
+  const notice = S.pane.watchError ? `<div class="banner">${esc(S.pane.watchError)}</div>` : '';
+  if (!S.pane.watchData) {
+    return `${bar}${notice}${S.pane.watchError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
+  }
+  return `${bar}${notice}<div class="pane-body">${watchesHtml(S.pane.watchData, Date.now())}</div>`;
+}
+
+async function loadWatches() {
+  if (S.view.kind !== 'ws' || S.pane.watchLoading) return;
+  const gen = paneGen;
+  const ws = S.view.id;
+  S.pane.watchLoading = true;
+  lastWatchPollAt = Date.now();
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/watches`);
+    if (gen !== paneGen || S.view.id !== ws) return;
+    S.pane.watchData = r;
+    S.pane.watchError = null;
+  } catch (err) {
+    if (gen !== paneGen || S.view.id !== ws) return;
+    S.pane.watchError = err.message;
+  } finally {
+    if (gen === paneGen && S.view.id === ws) S.pane.watchLoading = false;
+  }
+  if (gen === paneGen && S.view.id === ws) {
+    syncTabs();
+    if (S.pane.tab === 'watch') renderPane();
+  }
+}
+
+function tickWatches() {
+  if (S.view.kind !== 'ws' || S.pane.watchLoading) return;
+  if (document.visibilityState === 'hidden') return;
+  // 停在 Watch tab 时 2 秒一刷；在别的 tab 时降到 5 秒，够只为了及时知道
+  // Watch tab 该不该出现 / 消失。
+  if (S.pane.tab !== 'watch' && Date.now() - lastWatchPollAt < 5000) return;
+  loadWatches();
 }
 
 // ---------- 消息渲染 ----------

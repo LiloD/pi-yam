@@ -21,6 +21,8 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 // entry 链 -> 时间流消息：和连着 agent 时（get_entries）共用同一份折叠。
 import { foldEntries, withoutImageData } from './timeline.mjs';
+import { listWatches } from '../watch.mjs';
+import { daemonStatus } from '../watchd.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -153,6 +155,7 @@ export async function serve({
   const clients = new Set();
   const hub = new AgentHub({
     pi: exe,
+    home: root,
     idleMs,
     onEvent: (ev) => {
       // 用户说一句话，只有这里能立刻知道：会话顺序靠它，不靠文件 mtime。
@@ -481,6 +484,49 @@ export async function serve({
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
+  }
+
+  // ---- watch 面板 ----
+  // watch 的状态都在磁盘上（daemon 独立进程写），每次请求现读即可；
+  // 这里只按 owner.workspaceId 过滤，不把别的 workspace 的 watch 混进来。
+  function watchesOf(id) {
+    const watches = listWatches(root)
+      .filter(({ spec }) => spec.owner?.workspaceId === id)
+      .map(({ spec, state }) => ({
+        id: spec.id,
+        instanceId: spec.instanceId || null,
+        createdAt: spec.createdAt || null,
+        note: spec.note || '',
+        owner: {
+          sessionId: spec.owner?.sessionId || null,
+          sessionFile: spec.owner?.sessionFile || null,
+          workspaceId: spec.owner?.workspaceId || null,
+        },
+        check: {
+          argv: spec.check?.argv || [],
+          cwd: spec.check?.cwd || spec.owner?.workspaceDir || null,
+          everyMs: spec.check?.everyMs ?? null,
+          timeoutMs: spec.check?.timeoutMs ?? null,
+          mode: spec.check?.mode || 'each',
+          ttlMs: spec.check?.ttlMs ?? null,
+          maxFailures: spec.check?.maxFailures ?? null,
+        },
+        state: {
+          phase: state.phase,
+          summary: state.summary ?? null,
+          seq: state.seq ?? 0,
+          fires: state.fires ?? 0,
+          lastTickAt: state.lastTickAt ?? null,
+          nextTickAt: state.nextTickAt ?? null,
+          lastExit: state.lastExit ?? null,
+          lastMs: state.lastMs ?? null,
+          lastFireAt: state.lastFireAt ?? null,
+          consecutiveFailures: state.consecutiveFailures ?? 0,
+          lastError: state.lastError ?? null,
+          finishedAt: state.finishedAt ?? null,
+        },
+      }));
+    return { ws: id, daemon: daemonStatus(root), watches };
   }
 
   // ---- 只读文件浏览 ----
@@ -919,6 +965,7 @@ export async function serve({
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
         // agent 到底被交了什么：两份文本一次拿全（role 那份进系统提示，workspace 那份按 cwd）。
         // 前端“AGENTS.md”那个 tab 靠这条，不必再自己拼两份路径去读。
+        if (req.method === 'GET' && action === 'watches') return json(200, watchesOf(id));
         if (req.method === 'GET' && action === 'agents') {
           const files = agentsFilesOf(wsDir(id));
           const read = (file) => {

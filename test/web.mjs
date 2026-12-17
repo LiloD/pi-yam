@@ -12,6 +12,7 @@ import { serve, encodeSessionDir, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData } from '../src/web/timeline.mjs';
+import { addWatch, readState, writeState } from '../src/watch.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -487,6 +488,89 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   assert.equal(both.role, null, '坏 role 不能变成读到 home 外面那份');
 });
 
+
+test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 state 变化', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(dir, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
+  const ownerEnv = (sid) => ({ PI_SESSION_ID: sid, PI_SESSION_FILE: `/fake/sessions/${sid}.jsonl` });
+  fs.mkdirSync(path.join(w1, 'sub'), { recursive: true });
+  const a = addWatch({
+    home,
+    id: 'w1-watch',
+    check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once', cwd: 'sub' },
+    note: '看部署',
+    cwd: w1,
+    env: ownerEnv('sess-w1'),
+  });
+  addWatch({
+    home,
+    id: 'w2-watch',
+    check: { argv: ['node', '-e', '0'], everyMs: 60_000 },
+    note: '别的 workspace',
+    cwd: w2,
+    env: ownerEnv('sess-w2'),
+  });
+
+  let r = await (await get('/api/ws/w1/watches')).json();
+  assert.equal(r.ws, 'w1');
+  assert.equal(r.daemon.running, false, '没起 daemon 时如实说没运行');
+  assert.deepEqual(r.watches.map((w) => w.id), ['w1-watch'], '不混进别的 workspace 的 watch');
+  const first = r.watches[0];
+  assert.equal(first.note, '看部署');
+  assert.equal(first.owner.workspaceId, 'w1');
+  assert.equal(first.owner.sessionId, 'sess-w1');
+  assert.equal(first.check.mode, 'once');
+  assert.equal(first.check.cwd, path.join(w1, 'sub'), '相对 cwd 解析到 workspace 下');
+  assert.equal(first.state.phase, 'active');
+  assert.equal(first.state.fires, 0);
+  assert.equal(first.state.summary, null);
+
+  // daemon 跑过一轮后 state.json 变了：接口立刻反映最新状态（前端轮询靠它）
+  writeState(home, a.id, {
+    ...readState(home, a.id),
+    summary: 'deploy=ready',
+    fires: 1,
+    seq: 1,
+    lastTickAt: 1111,
+    nextTickAt: 2222,
+    lastMs: 88,
+    lastExit: 0,
+  });
+  r = await (await get('/api/ws/w1/watches')).json();
+  assert.equal(r.watches[0].state.summary, 'deploy=ready');
+  assert.equal(r.watches[0].state.fires, 1);
+  assert.equal(r.watches[0].state.nextTickAt, 2222);
+  assert.equal(r.watches[0].state.lastMs, 88);
+
+  const r2 = await (await get('/api/ws/w2/watches')).json();
+  assert.deepEqual(r2.watches.map((w) => w.id), ['w2-watch'], 'w2 只看自己的 watch');
+
+  // 没有 watch 的 workspace 返回空数组（不是报错）
+  await post('/api/workspaces', { role: 'dev', id: 'w3' });
+  const none = await (await get('/api/ws/w3/watches')).json();
+  assert.deepEqual(none.watches, []);
+  assert.equal(none.daemon.running, false);
+});
 
 test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {
   const { base: dir, home, repo } = makeHome();
@@ -1408,6 +1492,52 @@ test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () 
   // 空会话、空 leafId 都不能炸
   assert.deepEqual(foldEntries([], null), []);
   assert.deepEqual(foldEntries(undefined), []);
+});
+
+test('timeline：yam watch 的 custom_message 进时间流（display=false 的不进）', () => {
+  const entries = [
+    { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: '查一下' }], timestamp: 1 } },
+    {
+      type: 'custom_message',
+      id: 'w1',
+      parentId: 'u1',
+      customType: 'yam-watch',
+      content: '[yam watch pre-redis-cache 触发 · 第 2 次]\n\n你登记时写的备注：\n镜像更新后检查 pod\n',
+      display: true,
+      details: { watchIds: ['pre-redis-cache'] },
+      timestamp: '2026-01-01T00:00:02.000Z',
+    },
+    {
+      type: 'custom_message',
+      id: 'w2',
+      parentId: 'w1',
+      customType: 'hidden-extension',
+      content: '不显示的内部消息',
+      display: false,
+      timestamp: '2026-01-01T00:00:03.000Z',
+    },
+    {
+      type: 'custom_message',
+      id: 'w3',
+      parentId: 'w2',
+      customType: 'image-paste-preview',
+      content: '其它扩展的可见 custom 消息也不进时间流',
+      display: true,
+      timestamp: '2026-01-01T00:00:04.000Z',
+    },
+    { type: 'message', id: 'a1', parentId: 'w3', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }], timestamp: 5 } },
+  ];
+  const msgs = foldEntries(entries, 'a1');
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'custom', 'assistant']);
+  assert.ok(!JSON.stringify(msgs).includes('不显示的内部消息'), 'display=false 的 custom_message 不进时间流');
+  assert.ok(!JSON.stringify(msgs).includes('image-paste-preview'), '非 yam-watch 的 custom_message 保持忽略');
+  const w = msgs[1];
+  assert.equal(w.customType, 'yam-watch');
+  assert.equal(w.details.watchIds[0], 'pre-redis-cache');
+  assert.match(w.content, /第 2 次/);
+  assert.equal(w.timestamp, Date.parse('2026-01-01T00:00:02.000Z'));
+  // 只读历史（不传 leafId）也走同一套折叠
+  assert.deepEqual(foldEntries(entries).map((m) => m.role), ['user', 'custom', 'assistant']);
 });
 
 test('timeline：父链被写坏（成环）时不能挂死', () => {
