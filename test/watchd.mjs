@@ -130,7 +130,9 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     const cur = readState(home, 't1');
     writeState(home, 't1', { ...cur, nextTickAt: Date.now() - 1 });
     notifyDaemon(home);
-    await waitFor(() => readUnread(home, sid).events.length === 1);
+    // 事件先写、状态后写（executeTick 的崩溃重放顺序），只等事件会在 Windows 上
+    // 撞进两步之间：读到的 phase 还是 active，后面的断言就偶发挂。两个都到位再读。
+    await waitFor(() => readUnread(home, sid).events.length === 1 && readState(home, 't1')?.phase === 'done');
     const ev = readUnread(home, sid).events[0];
     assert.equal(ev.watchId, 't1');
     assert.equal(ev.kind, 'change');
