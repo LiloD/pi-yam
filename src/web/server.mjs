@@ -20,7 +20,7 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeJsonAtomic } from '../fsutil.mjs';
-import { LOWER_ID_RE, isSafePathName } from '../ids.mjs';
+import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -245,6 +245,18 @@ export async function serve({
     const names = new Set(next.get(id) || []);
     names.add(path.basename(file));
     next.set(id, names);
+    saveArchived(next);
+  }
+
+  function unarchiveSession(id, file) {
+    const base = path.basename(file);
+    const names = archived.get(id);
+    if (!names?.has(base)) return;
+    const next = new Map(archived);
+    const rest = new Set(names);
+    rest.delete(base);
+    if (rest.size) next.set(id, rest);
+    else next.delete(id);
     saveArchived(next);
   }
 
@@ -1437,6 +1449,23 @@ export async function serve({
           const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           return json(200, { archived: true });
+        }
+        if (req.method === 'DELETE' && action === 'session') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file);
+
+          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
+          if (agent) await hub.stop(agent.key);
+          unarchiveSession(id, real);
+          fs.unlinkSync(real);
+          forgetSession(real);
+
+          const key = path.basename(real, '.jsonl');
+          if (SAFE_ID_RE.test(key)) {
+            fs.rmSync(path.join(root, 'attachments', id, key), { recursive: true, force: true });
+          }
+          return json(200, { deleted: true });
         }
       }
 

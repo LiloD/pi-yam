@@ -917,7 +917,7 @@ function sessHtml(wsId, s, { current, busy, flat = false }) {
     <span class="dot ${state}"${busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''}
       title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
-    <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">归档</button>
+    <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
 }
 
@@ -1517,7 +1517,7 @@ function newSession() {
   document.getElementById('input')?.focus();
 }
 
-function openModal({ title, body = '', value = null, placeholder = '', okText = '确定', cancelText = '取消' }) {
+function openModal({ title, body = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'modal';
@@ -1536,6 +1536,7 @@ function openModal({ title, body = '', value = null, placeholder = '', okText = 
         }
         <div class="modal-actions">
           ${cancelText === null ? '' : `<button type="button" class="cancel">${esc(cancelText)}</button>`}
+          ${dangerText === null ? '' : `<button type="button" class="danger">${esc(dangerText)}</button>`}
           <button type="submit" class="primary">${esc(okText)}</button>
         </div>
       </form>`;
@@ -1543,13 +1544,14 @@ function openModal({ title, body = '', value = null, placeholder = '', okText = 
 
     const input = el.querySelector('.modal-input');
 
-    const done = (ok) => {
+    const done = (ok, danger = false) => {
       const got = input ? input.value : null;
       el.remove();
-      resolve({ ok, value: got });
+      resolve({ ok, value: got, danger });
     };
     el.querySelector('.modal-x')?.addEventListener('click', () => done(false));
     el.querySelector('.cancel')?.addEventListener('click', () => done(false));
+    el.querySelector('.danger')?.addEventListener('click', () => done(false, true));
 
     el.onmousedown = (e) => {
       if (e.target === el) done(false);
@@ -1609,14 +1611,24 @@ async function saveSessionName(wsId, file, name) {
 }
 
 async function archiveSession(wsId, file) {
-  if (!(await confirmModal('归档这条会话？', '归档后不再显示在这个 workspace 的会话列表里，pi 的会话文件不会被删。', '归档'))) return;
+  const { ok, danger } = await openModal({
+    title: '归档这条会话？',
+    body: '默认归档：不再显示在这个 workspace 的会话列表里，pi 的会话文件不会被删。\n点「删除」会真的删掉 pi 的会话文件，不能恢复。',
+    okText: '归档',
+    dangerText: '删除',
+  });
+  if (!ok && !danger) return;
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/archive`, {
-      method: 'POST',
-      body: JSON.stringify({ session: file }),
-    });
+    if (danger) {
+      await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
+    } else {
+      await api(`/api/ws/${encodeURIComponent(wsId)}/archive`, {
+        method: 'POST',
+        body: JSON.stringify({ session: file }),
+      });
+    }
   } catch (err) {
-    await alertModal(err.message, '归档失败');
+    await alertModal(err.message, danger ? '删除失败' : '归档失败');
     return;
   }
 
