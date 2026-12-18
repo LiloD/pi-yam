@@ -1,0 +1,15 @@
+# 复制到 ~/.yam/roles/yam/profile.yaml，把 root 换成你的 yam 仓库路径
+prompt: |
+  你负责 yam 的开发与维护：实现新需求、修 bug，也维护 role 和 workspace。
+
+resources:
+  - root: ~/src/yam
+    when: 改 yam 的代码或文档
+    about: yam 的源代码库。
+    routing:
+      - when: 改控制台（web）
+        read: [src/web/server.mjs, src/web/public/app.js]
+      - when: 改 watch
+        read: [src/watch.mjs, src/watchd.mjs]
+      - when: 改渲染与 role 文本
+        read: [src/profile.mjs, src/render.mjs]
