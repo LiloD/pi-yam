@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
 
 import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
@@ -129,8 +130,12 @@ export async function serve({
   eventsDelayMs = 0,
 
   open = openExternal,
+
+  onMetric = null,
 } = {}) {
   const root = path.resolve(home);
+  const metric = onMetric ? (name, data) => onMetric({ name, ...data }) : null;
+  const metricElapsed = onMetric ? (started) => performance.now() - started : null;
   setAttachmentRoot(paths(root).attachments);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
@@ -306,6 +311,7 @@ export async function serve({
   }
 
   function scanSession(file) {
+    const started = onMetric ? performance.now() : 0;
     let st;
     try {
       st = fs.statSync(file);
@@ -314,7 +320,10 @@ export async function serve({
       return null;
     }
     const hit = sessionCache.get(file);
-    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) return hit;
+    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
+      metric?.('session-scan', { mode: 'cache', bytes: 0, ms: metricElapsed?.(started) });
+      return hit;
+    }
 
     if (hit && typeof hit.offset === 'number' && hit.ino === st.ino && st.size >= hit.offset) {
       const out = { ...hit, ino: st.ino, size: st.size, mtime: st.mtimeMs };
@@ -333,6 +342,7 @@ export async function serve({
         out.offset = hit.offset;
       }
       sessionCache.set(file, out);
+      metric?.('session-scan', { mode: 'incremental', bytes: buf.length, ms: metricElapsed?.(started) });
       return out;
     }
 
@@ -358,6 +368,7 @@ export async function serve({
     scanLinesInto(buf.toString('utf8'), out);
     out.offset = consumedLineBytes(buf);
     sessionCache.set(file, out);
+    metric?.('session-scan', { mode: 'full', bytes: buf.length, ms: metricElapsed?.(started) });
     return out;
   }
 
@@ -788,10 +799,12 @@ export async function serve({
 
 
   function messageIndexAt(file, st) {
+    const started = onMetric ? performance.now() : 0;
     const hit = messageIndexCache.get(file);
     if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
       messageIndexCache.delete(file);
       messageIndexCache.set(file, hit);
+      metric?.('message-index', { mode: 'cache', bytes: 0, ms: metricElapsed?.(started) });
       return hit;
     }
     if (hit && hit.ino === st.ino && st.size >= hit.offset) {
@@ -801,6 +814,7 @@ export async function serve({
       hit.size = st.size;
       hit.mtime = st.mtimeMs;
       putMessageIndex(file, hit);
+      metric?.('message-index', { mode: 'incremental', bytes: delta.length, ms: metricElapsed?.(started) });
       return hit;
     }
     let buf;
@@ -813,10 +827,12 @@ export async function serve({
     indexBufferLines(buf, 0, map);
     const rec = { ino: st.ino, size: st.size, mtime: st.mtimeMs, offset: consumedLineBytes(buf), map };
     putMessageIndex(file, rec);
+    metric?.('message-index', { mode: 'full', bytes: buf.length, ms: metricElapsed?.(started) });
     return rec;
   }
 
   function transcriptOf(dir, file, { v = '' } = {}) {
+    const started = onMetric ? performance.now() : 0;
     const real = sessionPathOf(dir, file);
     let st;
     try {
@@ -828,10 +844,34 @@ export async function serve({
     const hit = transcriptCache.get(real);
     if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
 
-      if (v && v === hit.version) return { file: real, version, unchanged: true };
+      if (v && v === hit.version) {
+        metric?.('transcript', {
+          cacheHit: true,
+          unchanged: true,
+          readBytes: 0,
+          parseMs: 0,
+          totalMs: metricElapsed?.(started),
+          jsonBytes: 0,
+          cacheBytes: hit.json.length,
+          entries: null,
+          messages: null,
+        });
+        return { file: real, version, unchanged: true };
+      }
 
       transcriptCache.delete(real);
       transcriptCache.set(real, hit);
+      metric?.('transcript', {
+        cacheHit: true,
+        unchanged: false,
+        readBytes: 0,
+        parseMs: 0,
+        totalMs: metricElapsed?.(started),
+        jsonBytes: hit.json.length,
+        cacheBytes: hit.json.length,
+        entries: null,
+        messages: null,
+      });
       return hit.json;
     }
 
@@ -842,6 +882,7 @@ export async function serve({
     } catch (err) {
       throw new Error(`读不了会话文件: ${err.message}`);
     }
+    const parseStarted = onMetric ? performance.now() : 0;
     const indexMap = new Map();
     forEachJsonLine(buf, 0, (entry, start, end) => {
       entries.push(entry);
@@ -857,12 +898,24 @@ export async function serve({
     transcriptCache.set(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, version, json, bytes: json.length });
     transcriptCacheBytes += json.length;
     pruneTranscriptCache();
+    metric?.('transcript', {
+      cacheHit: false,
+      unchanged: Boolean(v && v === version),
+      readBytes: buf.length,
+      parseMs: metricElapsed?.(parseStarted),
+      totalMs: metricElapsed?.(started),
+      jsonBytes: json.length,
+      cacheBytes: json.length,
+      entries: entries.length,
+      messages: messages.length,
+    });
     if (v && v === version) return { file: real, version, unchanged: true };
     return json;
   }
 
   function messageBlockOf(file, { role, ts, block, call, kind }) {
     if (!role || !Number.isInteger(block) || block < 0) return null;
+    const started = onMetric ? performance.now() : 0;
     let st;
     try {
       st = fs.statSync(file);
@@ -872,12 +925,14 @@ export async function serve({
     const idx = messageIndexAt(file, st);
     const slot = idx.map.get(messageIndexKey({ role, ts, call: call || '', block, kind }));
     if (!slot) return null;
-    let line;
+    let raw;
     try {
-      line = readFileRange(file, slot.offset, Math.max(0, slot.end - slot.offset)).toString('utf8');
+      raw = readFileRange(file, slot.offset, Math.max(0, slot.end - slot.offset));
     } catch (err) {
       throw new Error(`读不了会话文件: ${err.message}`);
     }
+    metric?.('session-block', { readBytes: raw.length, ms: metricElapsed?.(started) });
+    let line = raw.toString('utf8');
     let e;
     try {
       e = JSON.parse(line);
@@ -914,11 +969,22 @@ export async function serve({
     return messageBlockOf(file, { ...loc, kind: 'text' });
   }
 
+  function metricRoute(url) {
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts[0] !== 'api') return '/static';
+    if (parts[1] === 'state') return url.searchParams.get('ws') ? '/api/state?ws' : '/api/state';
+    if (parts[1] === 'ws' && parts[2]) return `/api/ws/:id${parts[3] ? `/${parts[3]}` : ''}`;
+    if (parts[1] === 'workspaces') return parts[2] ? '/api/workspaces/:id' : '/api/workspaces';
+    return `/api/${parts[1] || ''}`;
+  }
+
   async function handle(req, res) {
+    const started = onMetric ? performance.now() : 0;
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
     const parts = url.pathname.split('/').filter(Boolean);
     const json = (code, obj) => {
       const body = typeof obj === 'string' ? obj : JSON.stringify(obj);
+      metric?.('http', { method: req.method, path: metricRoute(url), status: code, bytes: Buffer.byteLength(body), ms: metricElapsed?.(started) });
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(body);
     };

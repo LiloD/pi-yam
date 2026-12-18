@@ -518,6 +518,22 @@ test('render：动作组登记表能按 key / 消息下标查，清空后释放'
   assert.equal(actionCoversMessage(1), false);
 });
 
+test('render：清空懒正文后重建，动作组登记表要跟着恢复', () => {
+  clearToolBodies();
+  const msgs = [
+    userMsg('跑一下'),
+    assistantMsg([{ type: 'thinking', thinking: '想一下' }, { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }]),
+    toolResult('c1', 'ok'),
+  ];
+  const first = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const key = actionKeyOf(first.children.find((c) => c.includes('class="actions"')));
+  assert.ok(actionBody(key)?.includes('class="tool'));
+  clearToolBodies();
+  const second = buildTurns(msgs, null, false, md).find((t) => t.children);
+  assert.match(second.html, /class="actions"/);
+  assert.ok(actionBody(key)?.includes('class="tool'), '清空后复用同一批消息重建，也要重新登记动作正文');
+});
+
 test('render：同一批消息重复渲染结果一致（缓存不串）', () => {
   const msgs = [userMsg('问题'), assistantMsg([{ type: 'text', text: '答案' }])];
   const a = buildTurns(msgs, null, false, md).map((t) => t.html);

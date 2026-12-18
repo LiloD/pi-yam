@@ -12,7 +12,7 @@ export function textOf(content) {
 
 const MD_CACHE = new WeakMap();
 const USER_CACHE = new WeakMap();
-const TURN_CACHE = new WeakMap();
+let TURN_CACHE = new WeakMap();
 const TOOL_BODIES = new Map();
 
 const ACTION_BODIES = new Map();
@@ -38,6 +38,7 @@ export function actionCoversMessage(mi) {
 export function clearToolBodies() {
   TOOL_BODIES.clear();
   ACTION_BODIES.clear();
+  TURN_CACHE = new WeakMap();
 }
 
 const CACHE_MAX = 256 * 1024;

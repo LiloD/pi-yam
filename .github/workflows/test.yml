@@ -18,3 +18,19 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+
+  verify-perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run verify:perf -- --runs 3 --report perf-report.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf-report.json
+          if-no-files-found: ignore
