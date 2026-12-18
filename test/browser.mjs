@@ -1469,6 +1469,156 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
 });
 
 // 工具输出的高亮：整段是一个很高的 <pre>，跳转必须精确到标记那一行，
+// 首屏不把收起的工具输出 / 思考全文塞进响应和 DOM：展开那一下才按块去服务端取。
+test('web：被截断的工具输出和思考展开时才取全文（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const longThink = '想'.repeat(600) + 'THINK-TAIL';
+    const longOut = '行输出\n'.repeat(120) + 'OUT-TAIL';
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看日志' }] },
+      {
+        role: 'assistant',
+        timestamp: 1700000000000,
+        content: [
+          { type: 'thinking', thinking: longThink },
+          { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big.log' } },
+        ],
+      },
+      { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', timestamp: 1700000000100, content: [{ type: 'text', text: longOut }] },
+    ]);
+
+    page = await openBrowser({ tag: 'lazy-text', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions')`), '动作组先以摘要壳出现');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline details.tool').length`), 0, '没展开动作组前不建里面的工具/思考节点');
+
+    const asked = () => page.evaluate(`performance.getEntriesByType('resource').filter((e) => e.name.includes('session-text')).length`);
+    assert.equal(await asked(), 0, '没展开之前不该去要正文');
+    // 首屏的 DOM 里也不该出现被截断的全文
+    assert.equal(await page.evaluate(`document.getElementById('timeline').textContent.includes('THINK-TAIL')`), false);
+    assert.equal(await page.evaluate(`document.getElementById('timeline').textContent.includes('OUT-TAIL')`), false);
+
+    await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.think') && !!document.querySelector('#timeline details.tool:not(.think)')`), '展开动作组才把内层节点建出来');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').textContent.includes('THINK-TAIL')`), false);
+    assert.equal(await page.evaluate(`document.getElementById('timeline').textContent.includes('OUT-TAIL')`), false);
+    assert.equal(await asked(), 0, '只展开外层动作组还不该去取正文');
+    await page.evaluate(`document.querySelector('#timeline details.think > summary').click(), true`);
+    assert.ok(
+      await page.waitFor(`(() => { const p = document.querySelector('#timeline details.think pre'); return p && p.textContent.endsWith('THINK-TAIL'); })()`),
+      '展开思考后要取回完整正文',
+    );
+    assert.ok(await page.waitFor(`performance.getEntriesByType('resource').some((e) => e.name.includes('session-text') && e.name.includes('role=assistant'))`));
+    const askedThink = await asked();
+
+    await page.evaluate(`document.querySelector('#timeline details.tool:not(.think) > summary').click(), true`);
+    assert.ok(
+      await page.waitFor(`(() => { const p = document.querySelector('#timeline details.tool:not(.think) pre'); return p && p.textContent.endsWith('OUT-TAIL'); })()`),
+      '展开工具输出后要取回完整正文',
+    );
+    assert.ok(await page.waitFor(`performance.getEntriesByType('resource').some((e) => e.name.includes('session-text') && e.name.includes('role=toolResult'))`));
+    assert.ok((await asked()) > askedThink);
+
+    // 收起再展开：全文已经补进消息里了，不再重复请求
+    const before = await asked();
+    await page.evaluate(`document.querySelector('#timeline details.tool:not(.think) > summary').click(), true`);
+    await page.evaluate(`document.querySelector('#timeline details.tool:not(.think) > summary').click(), true`);
+    assert.equal(await asked(), before, '同一块收起再展开不该再打服务端');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// 长会话首屏只铺最近 30 块，避免几千个节点一次进 DOM（光贴底布局就大几十毫秒）。
+// 往上看时点「加载更早」补历史，并且原来眼前的几行不能被顶跑。
+test('web：长会话首屏只画尾部，加载更早后视野不跳（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const msgs = [];
+    for (let i = 0; i < 40; i++) {
+      msgs.push({ role: 'user', content: [{ type: 'text', text: `问题 ${i}` }], timestamp: 1700000000000 + i * 100 });
+      msgs.push({ role: 'assistant', content: [{ type: 'text', text: `回答 ${i}` }], timestamp: 1700000000050 + i * 100 });
+    }
+    writeSession(sessionsRoot, created.workspace, msgs);
+
+    page = await openBrowser({ tag: 'tail-window', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    // 80 块只铺最后 30 块：第一块是第 50 条消息（问题 25）
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline [data-hl="50:u"]')`), '尾部第一块要渲染出来');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-hl="0:u"]')`), false, '更早的块首屏不该进 DOM');
+    assert.match(await page.evaluate(`document.querySelector('#timeline .load-earlier button')?.textContent || ''`), /50 段/);
+
+    // 把视口停在当前最上面那块，加载更早后它应该还在原来的位置
+    const before = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      tl.scrollTop = 0;
+      const el = document.querySelector('#timeline [data-hl="50:u"]');
+      return el.getBoundingClientRect().top - tl.getBoundingClientRect().top;
+    })()`);
+    await page.evaluate(`document.querySelector('#timeline .load-earlier button').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline [data-hl="20:u"]')`), '点一次要补出更早的 30 块');
+    const after = await page.evaluate(`(() => {
+      const tl = document.getElementById('timeline');
+      const el = document.querySelector('#timeline [data-hl="50:u"]');
+      return el.getBoundingClientRect().top - tl.getBoundingClientRect().top;
+    })()`);
+    assert.ok(Math.abs(after - before) <= 4, `加载更早不该把眼前内容顶走（${before} -> ${after}）`);
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-hl="0:u"]')`), false);
+    assert.match(await page.evaluate(`document.querySelector('#timeline .load-earlier button')?.textContent || ''`), /20 段/);
+
+    await page.evaluate(`document.querySelector('#timeline .load-earlier button').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline [data-hl="0:u"]')`), '再点一次全部加载出来');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .load-earlier')`), false, '全加载完按钮要收起来');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 // 不能把整个 <details>/<pre> 居中（那样标记经常在屏幕外）。顺便验收起的组会自动展开。
 test('web：工具输出的高亮能精确跳回，并自动展开收起的组（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
@@ -1501,10 +1651,12 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details[data-hl]')`), '工具结果要渲染成可标记的折叠组');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions')`), '动作组先以摘要壳出现');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline details[data-hl]')`), false, '没展开动作组前不建内层工具节点');
 
-    // 动作组和外层工具组都先展开，才能选到正文。
+    // 动作组展开后才实例化工具结果，再展开外层工具组，才能选到正文。
     await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details[data-hl]')`), '工具结果要渲染成可标记的折叠组');
     await page.evaluate(`document.querySelector('#timeline details[data-hl] summary').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details[data-hl] pre')`), '展开后要有正文');
     const picked = await page.evaluate(`(() => {
@@ -1533,12 +1685,21 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     await page.evaluate(`document.getElementById('q-mark').click(), true`);
     assert.ok(await page.waitFor(`(CSS.highlights.get('yam-mark')?.size || 0) >= 1`), '工具输出也要能上色');
 
-    // 两层都收起，滚到顶，再从高亮列表跳回来
+    // 两层都收起，刷新页面让动作组回到未实例化的懒壳，再从高亮列表跳回来：
+    // 跳转那一下必须自己把目标动作组建出来，不然 DOM 里根本没有锚点。
     await page.evaluate(`document.querySelector('#timeline details[data-hl] summary').click(), true`);
     await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
-    await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[data-lazy="1"]')`), '刷新后动作组重新回到懒壳');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline details[data-hl]')`), false, '高亮目标所在的工具组也还没实例化');
+    assert.ok(await page.waitFor(`!!document.querySelector('#tabs-nav [data-pane="marks"]')`), '高亮 tab 要跟存档一起回来');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-marks .mark-row').length === 1`), '高亮 tab 要有这一条');
+    assert.equal(
+      await page.evaluate(`/\\b(gone|stale)\\b/.test(document.querySelector('#pane-marks .mark-row').className)`),
+      false,
+      '只是被懒动作组挡着的高亮不能判成失效/丢失',
+    );
     await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details[data-hl][open]')`), '跳转要自动展开收起的工具组');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[open]')`), '外层的动作组也要展开');
@@ -1766,17 +1927,19 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.tool')`), '工具结果要渲染成折叠组');
-
-    // 摘要上先说一声"有图"，不然没人知道要点开（在收起的组里 innerText 是空的，得看 textContent）
-    assert.match(await page.evaluate(`document.querySelector('#timeline details.tool summary').textContent`), /1 张图/);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions')`), '动作组先以摘要壳出现');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline details.tool').length`), 0, '没展开动作组前不建工具节点');
 
     const asked = () => page.evaluate(`performance.getEntriesByType('resource').filter((e) => e.name.includes('session-image')).length`);
     assert.equal(await asked(), 0, '没展开之前不该去要图片');
 
-    // 工具组套在"动作"组里，先把外层展开，否则内容一开始就是 display:none
-    await page.evaluate(`(() => { const a = document.querySelector('#timeline details.actions > summary'); if (a) a.click(); return true; })()`);
+    // 工具组套在"动作"组里，先把外层展开，内层工具节点这时才建出来
+    await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.tool')`), '展开动作组后工具结果才渲染成折叠组');
     assert.equal(await asked(), 0, '只展开外层还不该要图');
+
+    // 摘要上先说一声"有图"，不然没人知道要点开（在收起的组里 innerText 是空的，得看 textContent）
+    assert.match(await page.evaluate(`document.querySelector('#timeline details.tool summary').textContent`), /1 张图/);
 
     await page.evaluate(`document.querySelector('#timeline details.tool summary').click(), true`);
     assert.ok(

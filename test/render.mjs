@@ -9,10 +9,15 @@ import assert from 'node:assert/strict';
 
 import {
   buildTurns,
+  tailWindow,
   formatDuration,
   esc,
   textOf,
   toolBody,
+  actionBody,
+  actionHasMessage,
+  actionCoversMessage,
+  clearToolBodies,
   ago,
   overviewHtml,
   watchesHtml,
@@ -36,6 +41,7 @@ import {
   attachmentUrl,
   imageBlockIndexes,
   sessionImageUrl,
+  sessionTextPath,
   attachmentCard,
   stripAttachmentPaths,
   fmtTokens,
@@ -72,6 +78,8 @@ function topLevelCount(html) {
 
 // 假的 markdown：一段文字渲染成多个 <p>，专门用来暴露"一个 child 展开成多个节点"
 const md = (text) => String(text).split('\n\n').map((p) => `<p>${p}</p>`).join('');
+const actionKeyOf = (html) => /data-k="(act:[^"]+)"/.exec(html || '')?.[1] || '';
+const actionsBodyOf = (turn) => (turn.children || []).map(actionKeyOf).filter(Boolean).map(actionBody).join('');
 
 const userMsg = (text, timestamp = 1) => ({ role: 'user', content: [{ type: 'text', text }], timestamp });
 const assistantMsg = (content, extra = {}) => ({ role: 'assistant', content, timestamp: 2, durationMs: 10, ...extra });
@@ -82,6 +90,40 @@ const toolResult = (toolCallId, text, timestamp = 3) => ({
   content: [{ type: 'text', text }],
   timestamp,
   durationMs: 5,
+});
+
+test('render：首屏只用尾部窗口时，锚点仍用全局消息下标，起点和隐藏块数对得上', () => {
+  const msgs = [];
+  for (let i = 0; i < 8; i++) {
+    msgs.push(userMsg(`问 ${i}`, i * 10 + 1));
+    msgs.push(assistantMsg([{ type: 'text', text: `答 ${i}` }], { timestamp: i * 10 + 2 }));
+  }
+  const all = buildTurns(msgs, null, false, md);
+  assert.equal(all.length, 16, '8 问 + 8 答 = 16 个顶层块');
+  assert.equal(all.hidden, 0);
+  assert.equal(all.firstIndex, 0);
+
+  const win = buildTurns(msgs, null, false, md, { tail: 5 });
+  assert.equal(win.length, 5);
+  assert.equal(win.hidden, 11);
+  assert.equal(win.firstIndex, 11, '尾部 5 块从第 11 条消息所在的块开始');
+  const html = win.map((t) => t.html).join('');
+  assert.ok(html.includes('data-hl="11:t0"'), '窗口里的锚点下标必须是整条时间流的下标');
+  assert.ok(!html.includes('问 0'), '窗口外的历史不该进 HTML');
+
+  const tw = tailWindow(msgs, null, 7);
+  assert.deepEqual(tw, { hidden: 9, firstIndex: 9, total: 16 });
+
+  const fromUser = buildTurns(msgs, null, false, md, { from: 10 });
+  assert.equal(fromUser.hidden, 10);
+  assert.equal(fromUser.firstIndex, 10);
+  assert.equal(fromUser.length, 6);
+  // 从某一轮中间的消息下标进来：要包含那一轮所在的整个块，别把开头截掉
+  const fromInside = buildTurns(msgs, null, false, md, { from: 11 });
+  assert.equal(fromInside.hidden, 11);
+  assert.equal(fromInside.firstIndex, 11);
+  assert.equal(fromInside.length, 5);
+  assert.deepEqual(tailWindow([], null, 5), { hidden: 0, firstIndex: 0, total: 0 });
 });
 
 test('render：每个 child 都是单个顶层元素（就地更新按块比对的前提）', () => {
@@ -401,7 +443,11 @@ test('render：一轮里的工具调用收进折叠组，出结果后不重复�
   const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
   const actions = turn.children.find((c) => c.includes('class="actions"'));
   assert.ok(actions, '应该有折叠组');
-  assert.equal((actions.match(/class="tool/g) || []).length, 1, '同一个调用只出现一次');
+  assert.ok(actions.includes('data-lazy="1"'), '动作组先只摆摘要壳');
+  const inner = actionBody(actionKeyOf(actions));
+  assert.ok(inner, '内层 HTML 登记在 key 上，展开时再插');
+  assert.equal((inner.match(/class="tool/g) || []).length, 1, '同一个调用只出现一次');
+  assert.match(inner, /bash/);
 });
 
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
@@ -452,8 +498,48 @@ test('render：工具正文懒渲染，HTML 里没有它、但能按 key 取回'
   const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
   assert.ok(!turn.html.includes('第二行输出'), '收起的折叠组不该带正文');
   assert.ok(turn.html.includes('data-lazy="1"'));
+  assert.ok(!turn.html.includes('class="tool'), '首屏壳里连内层工具节点都没有');
+  const inner = actionsBodyOf(turn);
+  assert.ok(inner.includes('data-lazy="1"'), '内层工具组也是懒的');
+  assert.ok(!inner.includes('第二行输出'), '内层也只有摘要，不带正文');
   const body = toolBody('tc:c9');
   assert.equal(body?.content?.[0]?.text, '第一行输出\n第二行输出', '展开时要能拿回原文');
+});
+
+test('render：截断的思考只留懒加载壳，展开时按 key 取回消息', () => {
+  const msgs = [
+    userMsg('想一下'),
+    assistantMsg([
+      { type: 'thinking', thinking: '预览', truncated: true, chars: 9999 },
+      { type: 'text', text: '结论' },
+    ], { timestamp: 7 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const inner = actionsBodyOf(turn);
+  assert.ok(inner.includes('data-block="0"'));
+  assert.ok(inner.includes('data-lazy="1"'), '截断的思考要标成懒加载');
+  assert.ok(!inner.includes('<pre>'), '展开前不该把预览也能省的正文塞进 DOM');
+  assert.equal(toolBody('th:0:7:0')?.content?.[0]?.truncated, true);
+});
+
+test('render：动作组登记表能按 key / 消息下标查，清空后释放', () => {
+  clearToolBodies();
+  const msgs = [
+    userMsg('跑一下'),
+    assistantMsg([{ type: 'thinking', thinking: '想一下' }, { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }]),
+    toolResult('c1', 'ok'),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const key = actionKeyOf(turn.children.find((c) => c.includes('class="actions"')));
+  assert.ok(actionBody(key).includes('class="tool think"'));
+  assert.ok(actionBody(key).includes('class="tool '));
+  assert.equal(actionHasMessage(key, 1), true, '思考/调用都挂在下标 1 的 assistant 消息上');
+  assert.equal(actionHasMessage(key, 0), false, 'user 消息不在动作组里');
+  assert.equal(actionCoversMessage(1), true);
+  assert.equal(actionCoversMessage(99), false);
+  clearToolBodies();
+  assert.equal(actionBody(key), undefined);
+  assert.equal(actionCoversMessage(1), false);
 });
 
 test('render：同一批消息重复渲染结果一致（缓存不串）', () => {
@@ -1037,9 +1123,8 @@ test('render：每条消息、每个块都带稳定的高亮锚点', () => {
     ]),
     toolResult('c9', '命令输出'),
   ];
-  const html = buildTurns(msgs, null, false, md)
-    .map((t) => t.html)
-    .join('');
+  const turns = buildTurns(msgs, null, false, md);
+  const html = turns.map((t) => t.html).join('') + turns.map(actionsBodyOf).join('');
 
   assert.match(html, /<div class="msg user" data-hl="0:u">/, '用户消息要能当锚点');
   assert.match(html, /<div class="md" data-hl="1:t1">/, '正文块按内容块序号编号');
@@ -1047,11 +1132,11 @@ test('render：每条消息、每个块都带稳定的高亮锚点', () => {
   assert.match(html, /data-hl="1:h0"/, '思考也能标');
   assert.match(html, /data-hl="2:r"/, '工具结果也能标');
   // 锚点跟着消息下标走，不跟 DOM 顺序走
-  const shifted = buildTurns([userMsg('前面还有一句', 0), ...msgs], null, false, md)
-    .map((t) => t.html)
-    .join('');
+  const shiftedTurns = buildTurns([userMsg('前面还有一句', 0), ...msgs], null, false, md);
+  const shifted = shiftedTurns.map((t) => t.html).join('') + shiftedTurns.map(actionsBodyOf).join('');
   assert.match(shifted, /data-hl="1:u"/);
   assert.match(shifted, /data-hl="2:t1"/);
+  assert.match(shifted, /data-hl="2:h0"/, '动作组里的锚点下标也要跟着整体位移');
 });
 
 test('render：live 消息也带锚点，和它将来落定的下标一致', () => {
@@ -1131,4 +1216,14 @@ test('render：图片块能定位成按需取的 URL（带 token，缺 session �
   // 还没落到某条会话上（刚点开 workspace）：宁可不给地址，也别拼一个必然 404 的
   assert.equal(sessionImageUrl({ ws: 'w1', session: null, message: msg, block: 1 }), null);
   assert.equal(sessionImageUrl({ ws: '', session: 'a.jsonl', message: msg, block: 1 }), null);
+
+  const p = new URL(sessionTextPath({ ws: 'w1', session: 'C:\\s\\a.jsonl', message: msg, block: 0 }), 'http://127.0.0.1:1');
+  assert.equal(p.pathname, '/api/ws/w1/session-text');
+  assert.equal(p.searchParams.get('session'), 'C:\\s\\a.jsonl');
+  assert.equal(p.searchParams.get('role'), 'toolResult');
+  assert.equal(p.searchParams.get('ts'), '1700000000000');
+  assert.equal(p.searchParams.get('block'), '0');
+  assert.equal(p.searchParams.get('call'), 'call1');
+  assert.equal(p.searchParams.get('t'), null, 'fetch 走请求头，不用把 token 拼进 URL');
+  assert.equal(sessionTextPath({ ws: 'w1', session: null, message: msg, block: 0 }), null);
 });

@@ -12,6 +12,7 @@ import {
   textOf,
   formatDuration,
   buildTurns,
+  tailWindow,
   userBubbleHtml,
   editSlotHtml,
   forkable,
@@ -20,6 +21,9 @@ import {
   ICON_DONE,
   queuedHtml,
   toolBody,
+  actionBody,
+  actionHasMessage,
+  actionCoversMessage,
   clearToolBodies,
   overviewHtml,
   watchesHtml,
@@ -33,6 +37,7 @@ import {
   attachmentUrl,
   imageBlockIndexes,
   sessionImageUrl,
+  sessionTextPath,
   codeLinkHref,
   wrapSpacedImagePaths,
   setAttachmentRoot,
@@ -123,6 +128,16 @@ const S = {
   view: { kind: 'empty' },
   detail: null,
   messages: [],
+  // 当前只读历史对应服务端哪个版本的会话文件；定时刷新拿它做条件请求，没变就不重画。
+  transcriptVersion: null,
+  // 按会话缓存精简后的历史/快照：切回来先带 version 条件询问，没变就不重传 1.5MB、不从零建对象。
+  // 都是小 LRU，别为了切会话把内存无限攒着。
+  transcriptCache: new Map(),
+  snapshotCache: new Map(),
+  statsTimer: 0,
+  // 时间流首屏只渲染尾部窗口：null = 还没决定；0 = 全部；>0 = 从这条消息下标的块开始。
+  windowFrom: null,
+  pendingPrepend: null, // 「加载更早」后要按这个 scroll 高度差把视野锚回原位
   live: null,
   liveBlock: null,
   rendered: { count: 0, last: '', lastChildren: null },
@@ -233,6 +248,52 @@ async function api(path, opts = {}) {
     throw err;
   }
   return data;
+}
+
+// 会话级小缓存（transcript / snapshot）：按 LRU 留最近几条，切回来能直接复用消息数组。
+const SESSION_CACHE_MAX = 5;
+function cachePut(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > SESSION_CACHE_MAX) map.delete(map.keys().next().value);
+}
+function cacheTouch(map, key) {
+  const v = map.get(key);
+  if (v !== undefined) {
+    map.delete(key);
+    map.set(key, v);
+  }
+  return v;
+}
+// 事件 / 服务端回来的路径大小写可能和缓存 key 略有出入（Windows）
+function cacheKeyFor(map, file) {
+  if (!file) return file;
+  if (map.has(file)) return file;
+  const low = String(file).toLowerCase();
+  for (const k of map.keys()) if (String(k).toLowerCase() === low) return k;
+  return file;
+}
+
+// 其他会话的 message_end 也可以顺手补进它的快照缓存（服务端版本匹配时切回来就不用重下）。
+function syncCachedSessionEvent(ev) {
+  const file = ev?.sessionFile;
+  if (!file) return;
+  const key = cacheKeyFor(S.snapshotCache, file);
+  const entry = S.snapshotCache.get(key);
+  if (!entry) return;
+  if (ev.type === 'compaction_end') {
+    S.snapshotCache.delete(key);
+    return;
+  }
+  if (ev.type !== 'message_end') return;
+  if (ev.key && entry.key && ev.key !== entry.key) return;
+  const msg = ev.message;
+  if (!msg || msg.role === 'system') return;
+  if (msg.role === 'custom' && (msg.display === false || msg.customType !== 'yam-watch')) return;
+  const current = S.view.kind === 'ws' && sameLoose(S.view.session, file) && entry.messages === S.messages;
+  if (!current && Array.isArray(entry.messages)) entry.messages.push(msg);
+  if (ev.version && entry.key === ev.key) entry.version = ev.version;
+  cacheTouch(S.snapshotCache, key);
 }
 
 const time = (ms) => {
@@ -476,8 +537,9 @@ function init() {
       if (!(d instanceof HTMLDetailsElement) || !d.dataset.k) return;
       if (d.open) {
         S.openDetails.add(d.dataset.k);
-        fillToolBody(d); // 展开的这一刻才把正文转义进来
-        paintMarks(); // 收起时跳过的锚点，展开后要补上颜色
+        // 展开的这一刻才把正文转义进来；动作组先把内层工具/思考节点建出来，
+        // 被截断的正文还要等服务端把全文送回来
+        openLazyDetails(d).then(() => paintMarks()); // 收起时跳过的锚点，展开后要补上颜色
       } else {
         S.openDetails.delete(d.dataset.k);
       }
@@ -560,7 +622,10 @@ function init() {
   });
   connect();
   refresh();
-  setInterval(refreshSidebarOnly, 15_000);
+  setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    refreshSidebarOnly(S.view.kind === 'ws' ? S.view.id : undefined);
+  }, 15_000);
   setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
   setInterval(tickWatches, 2_000);
@@ -737,9 +802,14 @@ function applyState(next) {
   trackSeen();
 }
 
+let sidebarRefreshSeq = 0;
+
 async function refresh() {
+  const seq = ++sidebarRefreshSeq; // 让在路上的旧侧栏刷新回来后别盖掉这次完整刷新
   try {
-    applyState(await api('/api/state'));
+    const next = await api('/api/state');
+    if (seq !== sidebarRefreshSeq) return;
+    applyState(next);
     // 开页面/删完 workspace 之后清一遍高亮存档：workspace 已经不在的格子是孤儿，
     // 总量超预算的从最老的整格开始丢。只有至少看到一个 workspace 时才清，
     // 免得 /api/state 一时抽风把所有标记都当成孤儿。
@@ -771,9 +841,23 @@ function rememberView() {
   writeLastView({ ws: S.view.id, session: S.view.session || null });
 }
 
-async function refreshSidebarOnly() {
+async function refreshSidebarOnly(onlyWs) {
+  const seq = ++sidebarRefreshSeq;
   try {
-    applyState(await api('/api/state'));
+    const next = await api(`/api/state${onlyWs ? `?ws=${encodeURIComponent(onlyWs)}` : ''}`);
+    if (seq !== sidebarRefreshSeq) return; // 后发起的刷新已经回来了，丢弃旧响应
+    if (onlyWs && S.state) {
+      // 只刷一个 workspace 时，把这一格并回已有 state，别把别的 workspace 从侧栏抹掉
+      const ws = (S.state.workspaces || []).slice();
+      for (const row of next.workspaces || []) {
+        const i = ws.findIndex((w) => w.id === row.id);
+        if (i >= 0) ws[i] = row;
+        else ws.push(row);
+      }
+      applyState({ ...S.state, ...next, roles: next.roles || S.state.roles, workspaces: ws });
+    } else {
+      applyState(next);
+    }
     renderSidebar();
     await catchUpAttach();
     await refreshTranscriptIfIdle();
@@ -786,8 +870,9 @@ async function refreshSidebarOnly() {
 async function refreshTranscriptIfIdle() {
   if (S.view.kind !== 'ws' || S.agentKey || S.live || !S.view.session) return;
   try {
-    await loadTranscript(S.view.session);
-    S.cost = sumCost(S.messages);
+    // 带上上次拿到的 version：文件没变服务端只回一句 unchanged，不重传也不重画。
+    const res = await loadTranscript(S.view.session, { ifChanged: true });
+    if (!res.changed) return;
     paintTimeline();
     paintStatus();
   } catch {}
@@ -862,11 +947,65 @@ function wireResizer() {
 // 接着页面时间轴走），拿它去比较就永远不相等。比较前抹掉值，只比「结构」。
 const stripDelay = (html) => html.replace(/animation-delay:[^;"]*/g, 'animation-delay:');
 
+// 侧栏按节点做 keyed 更新：workspace 块里只换真正变了的那几行会话，
+// 不把整个列表的 DOM 和事件都推倒重来（悬停/焦点/动画也能留住）。
+function sideNodeKey(el) {
+  if (!el || el.nodeType !== 1) return '';
+  if (el.dataset.block) return `block:${el.dataset.block}`;
+  if (el.dataset.sessFile) return `sess:${el.dataset.sessFile}`;
+  if (el.dataset.ws) return `ws:${el.dataset.ws}`;
+  if (el.dataset.role) return `role:${el.dataset.role}`;
+  if (el.id) return `id:${el.id}`;
+  if (el.classList.contains('side-title')) return 'side-title';
+  if (el.classList.contains('role-drawer')) return 'role-drawer';
+  if (el.classList.contains('side-fold')) return `fold:${el.id || el.textContent}`;
+  if (el.classList.contains('item')) return `item:${el.dataset.ws || el.dataset.sideMode || el.textContent}`;
+  if (el.classList.contains('more')) return `more:${el.textContent}`;
+  return '';
+}
+
+function morphSideChildren(parent, nextParent) {
+  const oldNodes = [...parent.children];
+  const nextNodes = [...nextParent.children];
+  const byKey = new Map();
+  for (const el of oldNodes) {
+    const k = sideNodeKey(el);
+    if (k) byKey.set(k, el);
+  }
+  const used = new Set();
+  for (let i = 0; i < nextNodes.length; i++) {
+    const next = nextNodes[i];
+    const key = sideNodeKey(next);
+    let old = key ? byKey.get(key) : oldNodes[i];
+    if (old && used.has(old)) old = null;
+    let chosen = null;
+    if (old && old.tagName === next.tagName) {
+      if (old.dataset.block && next.dataset.block && old.dataset.block === next.dataset.block) {
+        // workspace 块是容器：继续往里面按行对齐
+        morphSideChildren(old, next);
+        chosen = old;
+      } else if (stripDelay(old.outerHTML) === stripDelay(next.outerHTML)) {
+        chosen = old;
+      }
+    }
+    if (!chosen) chosen = next;
+    used.add(chosen);
+    const cur = parent.children[i];
+    if (cur !== chosen) parent.insertBefore(chosen, cur || null);
+  }
+  for (const el of [...parent.children].slice(nextNodes.length)) el.remove();
+}
+
 function setSideHtml(key, id, html) {
   const sig = stripDelay(html);
-  if (S.sideHtml[key] === sig) return;
+  if (S.sideHtml[key] === sig) return false;
   S.sideHtml[key] = sig;
-  document.getElementById(id).innerHTML = html;
+  const root = document.getElementById(id);
+  if (!root) return false;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  morphSideChildren(root, tpl.content);
+  return true;
 }
 
 const SIDE_MODE_KEY = 'yam-side-mode';
@@ -906,6 +1045,7 @@ function sessHtml(wsId, s, { current, busy, flat = false }) {
 function renderSidebar() {
   // 正在拖排序：整块都不重建（重建会把手里拖着的节点换掉），松手时统一画一遍。
   if (S.wsDragging) return;
+  let wsChanged = false;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
   const activeMode = S.sideMode === 'active';
@@ -938,7 +1078,7 @@ function renderSidebar() {
         return sessHtml(s.ws, s, { current: here ? s.file : null, busy, flat: true });
       })
       .join('');
-    setSideHtml('ws', 'ws-list', `
+    wsChanged = setSideHtml('ws', 'ws-list', `
       <div class="side-title"><span>活跃会话</span><span class="title-actions">${modeBtn}</span></div>
       ${
         rows ||
@@ -947,7 +1087,7 @@ function renderSidebar() {
       }
     `);
   } else {
-    setSideHtml('ws', 'ws-list', `
+    wsChanged = setSideHtml('ws', 'ws-list', `
       <div class="side-title"><span>workspaces</span><span class="title-actions">${modeBtn}${
         ws.length > 0
           ? `<button class="mini icon" id="btn-expand-all" title="${
@@ -991,7 +1131,7 @@ function renderSidebar() {
     `);
   }
 
-  setSideHtml('roles', 'role-list', `
+  const rolesChanged = setSideHtml('roles', 'role-list', `
     ${
       S.rolesOpen
         ? `<div class="role-drawer">${
@@ -1014,23 +1154,24 @@ function renderSidebar() {
   `);
 
   const rolesTitle = document.getElementById('roles-title');
-  if (rolesTitle)
+  if (rolesTitle && rolesChanged)
     rolesTitle.onclick = () => {
       S.rolesOpen = !S.rolesOpen;
       renderSidebar();
     };
 
   const modeBtnEl = document.getElementById('btn-side-mode');
-  if (modeBtnEl)
+  if (modeBtnEl && wsChanged)
     modeBtnEl.onclick = (e) => {
       e.stopPropagation();
       setSideMode(activeMode ? 'workspaces' : 'active');
     };
-  for (const el of document.querySelectorAll('[data-side-mode]')) {
-    el.onclick = () => setSideMode(el.dataset.sideMode);
-  }
+  if (wsChanged)
+    for (const el of document.querySelectorAll('[data-side-mode]')) {
+      el.onclick = () => setSideMode(el.dataset.sideMode);
+    }
   const expandAll = document.getElementById('btn-expand-all');
-  if (expandAll)
+  if (expandAll && wsChanged)
     expandAll.onclick = (e) => {
       e.stopPropagation();
       if (S.allFolded) {
@@ -1056,46 +1197,49 @@ function renderSidebar() {
       renderSidebar();
     };
   const newBtn = document.getElementById('btn-new-ws');
-  if (newBtn)
+  if (newBtn && wsChanged)
     newBtn.onclick = (e) => {
       e.stopPropagation();
       openNewWorkspace();
     };
-  for (const el of document.querySelectorAll('[data-ws]')) {
-    el.onclick = () => {
-      // 刚拖完的那一下不算是“点进来”
-      if (Date.now() < S.wsDragEndAt) return;
-      S.expanded.add(el.dataset.ws);
-      S.attachedOnly.delete(el.dataset.ws); // 手动打开就正常列全部会话
-      selectWorkspace(el.dataset.ws);
-    };
+  if (wsChanged) {
+    for (const el of document.querySelectorAll('[data-ws]')) {
+      el.onclick = () => {
+        // 刚拖完的那一下不算是“点进来”
+        if (Date.now() < S.wsDragEndAt) return;
+        S.expanded.add(el.dataset.ws);
+        S.attachedOnly.delete(el.dataset.ws); // 手动打开就正常列全部会话
+        selectWorkspace(el.dataset.ws);
+      };
+    }
+    for (const el of document.querySelectorAll('[data-toggle]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        const id = el.dataset.toggle;
+        if (S.expanded.has(id)) S.expanded.delete(id);
+        else S.expanded.add(id);
+        S.attachedOnly.delete(id);
+        renderSidebar();
+      };
+    }
+    for (const el of document.querySelectorAll('[data-sess-file]')) {
+      el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
+    }
+    for (const el of document.querySelectorAll('[data-sess-file]')) {
+      el.ondblclick = (e) => {
+        e.stopPropagation();
+        startRename(el.dataset.sessWs, el.dataset.sessFile);
+      };
+    }
+    for (const el of document.querySelectorAll('[data-del-sess-file]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        deleteSession(el.dataset.delSessWs, el.dataset.delSessFile);
+      };
+    }
   }
-  for (const el of document.querySelectorAll('[data-toggle]')) {
-    el.onclick = (e) => {
-      e.stopPropagation();
-      const id = el.dataset.toggle;
-      if (S.expanded.has(id)) S.expanded.delete(id);
-      else S.expanded.add(id);
-      S.attachedOnly.delete(id);
-      renderSidebar();
-    };
-  }
-  for (const el of document.querySelectorAll('[data-sess-file]')) {
-    el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
-  }
-  for (const el of document.querySelectorAll('[data-sess-file]')) {
-    el.ondblclick = (e) => {
-      e.stopPropagation();
-      startRename(el.dataset.sessWs, el.dataset.sessFile);
-    };
-  }
-  for (const el of document.querySelectorAll('[data-del-sess-file]')) {
-    el.onclick = (e) => {
-      e.stopPropagation();
-      deleteSession(el.dataset.delSessWs, el.dataset.delSessFile);
-    };
-  }
-  for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+  if (rolesChanged)
+    for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
 }
 
 // ---------- 侧栏 workspace 拖拽排序 ----------
@@ -1262,12 +1406,16 @@ async function selectWorkspace(id, session) {
   rememberView();
   S.detail = null;
   S.messages = [];
+  S.transcriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
   S.cost = 0;
   S.banner = null;
   S.agentKey = null;
   S.stats = null;
+  cancelStatsSoon();
   clearQueued();
   restoreDraft();
   S.openDetails.clear();
@@ -1319,11 +1467,21 @@ function pickLive(mine, theirs) {
 }
 
 async function attachSnapshot(file) {
+  const cacheKey = cacheKeyFor(S.snapshotCache, file);
+  const cached = S.snapshotCache.get(cacheKey);
+  const body = { session: file };
+  // 上次拿到的版本：服务端消息没变就只回小响应，不再把完整 messages 重新传一遍
+  if (cached?.version) body.v = cached.version;
   const snap = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
     method: 'POST',
-    body: JSON.stringify({ session: file }),
+    body: JSON.stringify(body),
   });
-  S.messages = snap.messages || [];
+  const unchanged = Boolean(snap.unchanged && cached?.messages);
+  S.messages = unchanged ? cached.messages : snap.messages || [];
+  if (snap.version && snap.key) {
+    cachePut(S.snapshotCache, file, { version: snap.version, key: snap.key, messages: S.messages });
+  }
+  S.transcriptVersion = null;
   // 整块换成了服务端的版本：乐观气泡的“认领”跟着作废，不然真正的那条到了会多摆一个
   S.echoed = null;
   S.live = pickLive(S.live, snap.live || null);
@@ -1345,13 +1503,24 @@ async function openSession(wsId, file) {
 async function selectSession(file) {
   endEditQuietly(); // 换了会话，编辑中的那条就作废
   saveDraftNow(); // 换会话前先存好这一条的草稿
+  // 已经在看这条已连接的会话：再点一下多半只是确认/看进度，
+  // 不重复 detail/start/snapshot，也不重建 shell 和时间线。
+  if (S.view.kind === 'ws' && S.view.session === file && S.agentKey) {
+    S.view.fresh = false;
+    rememberView();
+    return;
+  }
   S.view.session = file;
   S.view.fresh = false; // 明确在看某条会话，发消息要接着它，不是另起一条
   rememberView();
+  S.transcriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
   S.banner = null;
   S.stats = null;
+  cancelStatsSoon();
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
@@ -1372,7 +1541,7 @@ async function selectSession(file) {
   S.cost = sumCost(S.messages);
   markSessionSeen(file);
   // 这条会话也各记各的 tab：新会话没档就落在对话，回来过的会话还是它上次那个 tab
-  resetPane(S.view.id, file);
+  resetPane(S.view.id, file, { keepWatches: true });
   renderSidebar();
   renderWorkspaceShell(false);
   ensurePaneLoaded();
@@ -1386,20 +1555,43 @@ async function viewHistory(file) {
     await loadTranscript(file);
   } catch (err) {
     S.messages = [];
+    S.transcriptVersion = null;
     if (!S.banner) showError(err);
   }
 }
 
-async function loadTranscript(file) {
+async function loadTranscript(file, { ifChanged = false } = {}) {
   if (!file) {
     S.messages = [];
-    return;
+    S.transcriptVersion = null;
+    return { changed: false };
   }
-  const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/transcript?session=${encodeURIComponent(file)}`);
+  const cacheKey = cacheKeyFor(S.transcriptCache, file);
+  const cached = S.transcriptCache.get(cacheKey);
+  const prev = S.messages;
+  // 切回看过的会话也带 version 条件询问：文件没变服务端只回一句 unchanged，
+  // 前端直接复用缓存里的消息数组，不传 1.5MB、也不从零建 WeakMap 缓存。
+  const v = cached?.version || (ifChanged && S.view.session === file ? S.transcriptVersion : '');
+  const q = `session=${encodeURIComponent(file)}${v ? `&v=${encodeURIComponent(v)}` : ''}`;
+  const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/transcript?${q}`);
+  if (r?.unchanged) {
+    if (cached?.messages) {
+      S.messages = cached.messages;
+      S.transcriptVersion = cached.version || v;
+      S.echoed = null;
+      S.cost = sumCost(S.messages);
+      cacheTouch(S.transcriptCache, cacheKey);
+      return { changed: prev !== cached.messages };
+    }
+    return { changed: false };
+  }
   S.messages = r.messages || [];
+  S.transcriptVersion = r.version || null;
   // 文件里这份是权威的；刚才乐观摆上的那条（如果已经被写进去了）不再单独认领
   S.echoed = null;
   S.cost = sumCost(S.messages);
+  if (S.transcriptVersion) cachePut(S.transcriptCache, file, { version: S.transcriptVersion, messages: S.messages });
+  return { changed: true };
 }
 
 async function connectAgent() {
@@ -1417,6 +1609,9 @@ async function connectAgent() {
       rememberView(); // 刚起的新会话也算“我停在这儿”，刷新后回来的是它
     }
     S.messages = a.messages || S.messages;
+    if (a.version && S.view.session && a.key) {
+      cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
+    }
     S.echoed = null;
     S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
@@ -1428,7 +1623,7 @@ async function connectAgent() {
   } finally {
     S.pendingConnect = false;
   }
-  refreshSidebarOnly();
+  refreshSidebarOnly(S.view.id);
   renderWorkspaceShell(false);
 }
 
@@ -1446,7 +1641,7 @@ async function disconnectAgent() {
   } catch (err) {
     S.banner = err.message;
   }
-  refreshSidebarOnly();
+  refreshSidebarOnly(S.view.id);
   renderWorkspaceShell(false);
 }
 
@@ -1462,6 +1657,9 @@ function newSession() {
   S.openDetails.clear();
   clearToolBodies();
   S.messages = [];
+  S.transcriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
   S.agentKey = null;
@@ -1469,6 +1667,7 @@ function newSession() {
   clearQueued();
   S.banner = null;
   S.cost = 0;
+  cancelStatsSoon();
   // 回到清单就是要看清单：这一格也记成对话
   S.pane.tab = 'chat';
   savePaneMemo();
@@ -1565,7 +1764,7 @@ async function saveSessionName(wsId, file, name) {
     await alertModal(err.message, '改名失败');
     return;
   }
-  await refreshSidebarOnly();
+  await refreshSidebarOnly(wsId);
   if (S.view.kind === 'ws' && S.view.id === wsId) {
     S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
     paintHead();
@@ -1594,7 +1793,9 @@ async function deleteSession(wsId, file) {
     S.marks = [];
   }
   // 先把 state 刷一遍：清单和侧栏都是照着它画的，不刷的话刚删掉的那条还挂在那儿
-  await refreshSidebarOnly();
+  S.transcriptCache.delete(file);
+  S.snapshotCache.delete(file);
+  await refreshSidebarOnly(wsId);
   if (S.view.kind === 'ws' && S.view.id === wsId) {
     S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
     // 删掉的正好是正在看的那条（或者本来就停在清单上）：回清单，别顺手跳去别的会话
@@ -1633,6 +1834,9 @@ async function deleteWorkspace() {
   S.marks = [];
   S.detail = null;
   S.messages = [];
+  S.transcriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
   S.live = null;
   S.agentKey = null;
   S.streaming = false;
@@ -2148,8 +2352,14 @@ function resolveFrag(f, state, mark = null) {
   const mi = fragMessageIndex(f, state);
   if (mi < 0) return null;
   const el = anchorElFor(mi, f.b);
-  if (!el) return null;
-  if (el.closest('details:not([open])') || el.closest('[data-lazy="1"]')) return { el, hidden: true };
+  if (!el) {
+    // 首屏只铺尾部窗口时，更早的消息不在 DOM 里：它是被窗口挡着，不是丢了
+    if (S.rendered.hidden > 0 && mi < (S.rendered.firstIndex ?? 0)) return { el: null, hidden: true };
+    // 动作组还没展开：里面的思考/工具节点还没实例化，同样只是现在量不了
+    if (actionCoversMessage(mi)) return { el: null, hidden: true };
+    return null;
+  }
+  if (el.closest('details:not([open])') || el.closest('[data-lazy]')) return { el, hidden: true };
   const slot = anchorCacheFor(el);
   const key = `${f.start}:${f.end}:${f.h || ''}`;
   const hit = slot.frags.get(key);
@@ -2354,13 +2564,32 @@ function jumpToMark(id) {
   if (!mark) return;
   S.follow = false; // 别让切回对话那一下又贴到最新
   setPaneTab('chat');
-  requestAnimationFrame(() => {
+  requestAnimationFrame(async () => {
     const state = { dirty: false };
     let opened = false;
     let target = null;
+    const frags = mark.frags || [];
+    const mis = frags.map((f) => fragMessageIndex(f, state));
+    // 要跳的高亮可能在首屏窗口之外：先把窗口扩到包含它，否则 DOM 里根本没有这个锚点。
+    let needMi = -1;
+    for (const mi of mis) {
+      if (mi < 0) continue;
+      if (S.rendered.hidden > 0 && mi < (S.rendered.firstIndex ?? 0)) needMi = needMi < 0 ? mi : Math.min(needMi, mi);
+    }
+    if (needMi >= 0) {
+      S.windowFrom = needMi;
+      paintTimeline();
+    }
+    // 目标动作组要是还没展开过，里面连节点都没有：只实例化和目标消息有关的那几组。
+    const tl = document.getElementById('timeline');
+    if (tl) {
+      for (const d of [...tl.querySelectorAll('details.actions[data-lazy="1"]')]) {
+        if (mis.some((mi) => mi >= 0 && actionHasMessage(d.dataset.k, mi))) materializeActions(d);
+      }
+    }
     // 第一个片段所在消息可能已经被删/改写；找第一个“根还在、而且指纹对得上”的片段。
     // 收起的组要一边找一边展开：不展开就量不出里面的 Range。
-    for (const f of mark.frags || []) {
+    for (const f of frags) {
       const mi = fragMessageIndex(f, state);
       if (mi < 0) continue;
       const el = anchorElFor(mi, f.b);
@@ -2371,7 +2600,7 @@ function jumpToMark(id) {
           box.open = true;
           opened = true;
         }
-        fillToolBody(box); // lazy 的正文要这一刻才进 DOM
+        await openLazyDetails(box); // 懒动作组先建节点，懒正文再等这一刻才进 DOM
       }
       const r = resolveFrag(f, state, mark);
       if (r?.range) {
@@ -2883,6 +3112,7 @@ function stashAttachment(key, att, draftKey) {
 function updatePlaceholder() {
   const el = editorEl();
   if (!el) return;
+  el.dataset.placeholder = placeholder();
   const blank = !(el.textContent || '').trim();
   // 类名别用 .empty：那是消息区空状态的样式（居中、灰字），会把占位提示也带歪
   el.classList.toggle('is-blank', blank);
@@ -3209,29 +3439,11 @@ function wireGrip(ta) {
   });
 }
 
-function renderWorkspaceShell(loading) {
+function shellHeadHtml() {
   const d = S.detail;
-  const main = document.getElementById('main');
-  if (!d && loading) {
-    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">读取 workspace…</div>`;
-    return;
-  }
-  if (!d) {
-    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div>${banner()}${loading ? '' : '<div class="empty">加载失败</div>'}`;
-    return;
-  }
-
   const title = sessionName();
   const updated = sessionTime();
-  let tabs = visibleTabs();
-  if (!tabs.includes(S.pane.tab)) {
-    S.pane.tab = 'chat';
-    savePaneMemo();
-    tabs = visibleTabs();
-  }
-  tabsKey = tabs.join(',');
-  main.innerHTML = `
-    <div class="head">
+  return `<div class="head">
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
@@ -3245,8 +3457,11 @@ function renderWorkspaceShell(loading) {
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
       <span class="spacer"></span>
       <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
-    </div>
-    <div class="tabs">
+    </div>`;
+}
+
+function shellTabsHtml(tabs) {
+  return `<div class="tabs">
       <div class="tabs-nav" id="tabs-nav" role="tablist">
         ${tabs.map((id) => tabBtn(id, TAB_LABELS[id])).join('')}
       </div>
@@ -3267,7 +3482,113 @@ function renderWorkspaceShell(loading) {
             : ''
         }
       </span>
-    </div>
+    </div>`;
+}
+
+function wireTabsNav() {
+  const nav = document.getElementById('tabs-nav');
+  if (!nav) return;
+  for (const b of nav.querySelectorAll('[data-pane]')) b.onclick = () => setPaneTab(b.dataset.pane);
+  // tab 的键盘操作：左右方向键、Home / End。焦点走、选中也跟着走（自动激活）
+  nav.onkeydown = (e) => {
+    const visible = visibleTabs();
+    const keys = { ArrowLeft: -1, ArrowRight: 1, Home: -visible.length, End: visible.length };
+    if (!(e.key in keys)) return;
+    e.preventDefault();
+    const i = Math.max(0, visible.indexOf(S.pane.tab));
+    const next = visible[Math.min(visible.length - 1, Math.max(0, i + keys[e.key]))];
+    if (!next || next === S.pane.tab) return;
+    setPaneTab(next);
+    document.getElementById(`tab-${next}`)?.focus();
+  };
+}
+
+function wireWorkspaceChrome() {
+  const btnConnect = document.getElementById('btn-connect');
+  if (btnConnect) btnConnect.onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
+  const btnRestart = document.getElementById('btn-restart');
+  if (btnRestart) btnRestart.onclick = restartAgent;
+  const btnCompact = document.getElementById('btn-compact');
+  if (btnCompact) btnCompact.onclick = compactContext;
+  const btnDel = document.getElementById('btn-del-ws');
+  if (btnDel) btnDel.onclick = deleteWorkspace;
+  wireTabsNav();
+  paintCompactBtn();
+}
+
+// 同一个 workspace 内切会话：只换头部/按钮和对话区，保留 composer、隐藏 pane 和事件监听，
+// 不再把整个 #main 的 innerHTML 推倒重来。
+function updateWorkspaceShellInPlace() {
+  const d = S.detail;
+  const main = document.getElementById('main');
+  if (!d || !main) return false;
+  let tabs = visibleTabs();
+  if (!tabs.includes(S.pane.tab)) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+    tabs = visibleTabs();
+  }
+  const head = main.querySelector(':scope > .head');
+  const tabsEl = main.querySelector(':scope > .tabs');
+  if (!head || !tabsEl) return false;
+  head.outerHTML = shellHeadHtml();
+  tabsEl.outerHTML = shellTabsHtml(tabs);
+  tabsKey = tabs.join(',');
+  wireWorkspaceChrome();
+
+  const box = document.getElementById('timeline');
+  if (box) {
+    box.innerHTML = '';
+    box.dataset.editKey = '';
+    timelineKeys.set(box, viewKey());
+    pinnedTop = null;
+  }
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  S.overview = false;
+  restoreFollow();
+  renderEditor();
+  renderAtts();
+  renderQuotes();
+  applyInputH(document.querySelector('.composer'));
+  updatePlaceholder();
+  paintTimeline();
+  paintStatus();
+  paintHead();
+  syncTabs();
+  renderPane();
+  return true;
+}
+
+function renderWorkspaceShell(loading) {
+  const d = S.detail;
+  const main = document.getElementById('main');
+  if (!d && loading) {
+    if (main) main.dataset.wsId = '';
+    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">读取 workspace…</div>`;
+    return;
+  }
+  if (!d) {
+    main.dataset.wsId = '';
+    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div>${banner()}${loading ? '' : '<div class="empty">加载失败</div>'}`;
+    return;
+  }
+
+  // 同一个 workspace 内换会话 / 连接状态变化：原地更新，保住 composer 和各 pane 的 DOM
+  if (!loading && main.dataset.wsId === d.id && document.getElementById('pane-chat') && updateWorkspaceShellInPlace()) {
+    return;
+  }
+
+  let tabs = visibleTabs();
+  if (!tabs.includes(S.pane.tab)) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+    tabs = visibleTabs();
+  }
+  tabsKey = tabs.join(',');
+  main.dataset.wsId = d.id;
+  main.innerHTML = `
+    ${shellHeadHtml()}
+    ${shellTabsHtml(tabs)}
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <section class="pane" data-pane="chat" id="pane-chat" role="tabpanel" aria-labelledby="tab-chat" ${S.pane.tab === 'chat' ? '' : 'hidden'}>
       <div class="timeline" id="timeline"></div>
@@ -3559,10 +3880,12 @@ let treeSeq = 0;
 let lastWatchPollAt = 0;
 
 // 换 workspace / 换会话时把 pane 重置回"这一格"上次停的地方，数据缓存一律不跨过去。
-function resetPane(id, session = S.view.session) {
+function resetPane(id, session = S.view.session, { keepWatches = false } = {}) {
   paneGen++;
   const memo = readPaneMemo()[paneKeyOf(id, session)];
   const tab = PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
+  const prev = S.pane;
+  const sameWsWatch = keepWatches && prev?.watchData?.ws === id;
   S.pane = {
     tab,
     // 目录位置不管当前停在哪个 tab 都留着：先看 AGENTS.md 再回文件 tab，不用重新找
@@ -3579,12 +3902,13 @@ function resetPane(id, session = S.view.session) {
     // 目录列表到底拉过没有：记着 path 不等于拉过——刷新回来 path 在、内容还没到
     loaded: false,
     loading: false,
-    // Watch tab 的数据：每次切进来 / 轮询时重读，缓存只在本 workspace/会话这一格内有效
-    watchData: null,
+    // Watch tab 的数据是 workspace 级的：同一 workspace 里换会话沿用，
+    // 不再每点一条会话就回服务端全扫一遍 watch 目录。
+    watchData: sameWsWatch ? prev.watchData : null,
     watchLoading: false,
-    watchError: null,
+    watchError: sameWsWatch ? prev.watchError : null,
   };
-  lastWatchPollAt = 0;
+  if (!sameWsWatch) lastWatchPollAt = 0;
   // 高亮跟着会话走：换会话时从 localStorage 把这条会话标过的读回来。
   S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
@@ -4153,6 +4477,80 @@ function paintLiveMarks() {
   if ((S.marks || []).some((m) => m.frags?.some((f) => f.m === at))) paintMarks();
 }
 
+// 时间流首屏只铺最后这么多块（用户气泡 / 一轮回复 / 压缩 / watch 各算一块）。
+// 几百轮的老会话全量铺 DOM 要 1600+ 个 <details>，光一次贴底布局就 80ms；
+// 先看最近这些，往上翻再点「加载更早」补。
+const TAIL_BLOCKS = 30;
+const MORE_BLOCKS = 30;
+
+function loadEarlierHtml(hidden) {
+  return `<div class="load-earlier"><button type="button" data-load-earlier>加载更早的消息（还有 <span class="load-earlier-n">${esc(
+    String(hidden),
+  )}</span> 段）</button></div>`;
+}
+
+function loadEarlier() {
+  const box = document.getElementById('timeline');
+  if (!box) return;
+  const keep = { top: box.scrollTop, height: box.scrollHeight };
+  const shown = S.rendered.count || 0;
+  const meta = tailWindow(S.messages, S.live, shown + MORE_BLOCKS);
+  const nextFrom = meta.hidden ? meta.firstIndex : 0;
+  if (nextFrom === S.windowFrom) return;
+  S.follow = false; // 都翻到上面加载历史了，别又给拽回底部
+
+  // 真正 prepend：只把新增的更早块插到现有 DOM 前面，已有块不动、不重建。
+  const running = S.streaming || S.pendingConnect || Boolean(S.live);
+  const oldCount = S.rendered.count || 0;
+  const oldFirst = S.rendered.firstIndex ?? S.windowFrom;
+  const turns = buildTurns(S.messages, S.live, running, md, { from: nextFrom });
+  const cut = oldCount > 0 ? turns.startIndexes.findIndex((mi) => mi >= oldFirst) : 0;
+  const newCount = cut >= 0 ? cut : 0;
+  if (!oldCount || newCount <= 0 || turns.length < oldCount || cut < 0) {
+    S.pendingPrepend = keep;
+    S.windowFrom = nextFrom;
+    paintTimeline();
+    return;
+  }
+
+  const older = turns.slice(0, newCount);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = older.map((t) => t.html).join('');
+  const nodes = [...tpl.content.children];
+  const firstTurn = box.querySelector(':scope > .load-earlier')?.nextElementSibling || box.firstElementChild;
+  for (const node of nodes) {
+    box.insertBefore(node, firstTurn || null);
+    highlightAll(node);
+    addCopyButtons(node);
+    restoreOpen(node);
+  }
+
+  const hidden = turns.hidden || 0;
+  let loadEl = box.querySelector(':scope > .load-earlier');
+  if (!hidden) {
+    if (loadEl) loadEl.remove();
+  } else if (!loadEl) {
+    box.insertAdjacentHTML('afterbegin', loadEarlierHtml(hidden));
+    loadEl = box.firstElementChild;
+    loadEl.querySelector('button').onclick = loadEarlier;
+  } else {
+    const n = loadEl.querySelector('.load-earlier-n');
+    if (n) n.textContent = String(hidden);
+  }
+
+  S.windowFrom = turns.firstIndex ?? nextFrom;
+  S.rendered = {
+    ...S.rendered,
+    count: oldCount + newCount,
+    from: S.windowFrom,
+    hidden,
+    firstIndex: turns.firstIndex ?? 0,
+  };
+  box.scrollTop = box.scrollHeight - keep.height + keep.top;
+  rememberScroll(box);
+  paintMarks();
+}
+
 function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
@@ -4178,7 +4576,22 @@ function paintTimeline() {
   }
   // 重绘后要不要跟到最新：看意图，不看当前离底多远（后者会被图片加载、输入框高度这些拉动）
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
-  const turns = buildTurns(S.messages, S.live, running, md);
+  let turns;
+  if (S.windowFrom == null) {
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS });
+    S.windowFrom = turns.hidden ? turns.firstIndex : 0;
+  } else {
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom });
+    if (!turns.length && S.messages.length) {
+      // 窗口起点落在历史之外（会话被改写过）：退回默认尾部
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS });
+      S.windowFrom = turns.hidden ? turns.firstIndex : 0;
+    } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
+      // 归一成实际块的起点（比如从块中间的消息下标找过来）
+      S.windowFrom = turns.hidden ? turns.firstIndex : 0;
+    }
+  }
+  const hidden = turns.hidden || 0;
 
   if (!turns.length) {
     box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
@@ -4198,11 +4611,27 @@ function paintTimeline() {
   }
 
   // 历史轮次不会变（消息只追加），所以只补新的。最后一轮还在变，单独处理。
+  // 窗口起点变了（点了「加载更早」/ 跳高亮到更老的块）就整窗重铺，按 prepend 记录锚回滚位。
   const fresh = [];
-  if (turns.length < S.rendered.count) {
+  const windowChanged = S.rendered.count > 0 && S.rendered.from !== S.windowFrom;
+  if (windowChanged || turns.length < S.rendered.count) {
     box.innerHTML = '';
     S.rendered = { count: 0, last: '', lastChildren: null };
   }
+
+  // 顶部「加载更早」按钮：窗口前面还有 hidden 块才摆。没变就留原来的节点，别每次重画都抖一下。
+  let loadEl = box.querySelector(':scope > .load-earlier');
+  if (!hidden) {
+    if (loadEl) loadEl.remove();
+  } else if (!loadEl) {
+    box.insertAdjacentHTML('afterbegin', loadEarlierHtml(hidden));
+    loadEl = box.firstElementChild;
+    loadEl.querySelector('button').onclick = loadEarlier;
+  } else {
+    const n = loadEl.querySelector('.load-earlier-n');
+    if (n) n.textContent = String(hidden);
+  }
+
   for (let i = S.rendered.count; i < turns.length - 1; i++) {
     box.insertAdjacentHTML('beforeend', turns[i].html);
     fresh.push(box.lastElementChild);
@@ -4223,7 +4652,14 @@ function paintTimeline() {
       fresh.push(box.lastElementChild);
     }
   }
-  S.rendered = { count: turns.length, last: last.html, lastChildren: last.children || null };
+  S.rendered = {
+    count: turns.length,
+    last: last.html,
+    lastChildren: last.children || null,
+    from: S.windowFrom,
+    hidden,
+    firstIndex: turns.firstIndex ?? 0,
+  };
 
   // 只处理这次新加/替换的节点：高亮要重新做，折叠状态也要按 data-k 还原（这一轮还在跑时
   // 整块会被重建）。历史块不会自己变——用户点开一个组走的是 toggle 事件，不靠重绘。
@@ -4236,7 +4672,13 @@ function paintTimeline() {
   // 节点刚重建过（流式那一轮整块换掉、切会话整块重铺），旧的 Range 都指向扔掉的节点了：
   // 按锚点把颜色重新画回原处。
   paintMarks();
-  if (S.follow) pinToBottom(box);
+  const prepend = S.pendingPrepend;
+  S.pendingPrepend = null;
+  if (prepend) {
+    // 加载更早：内容高度长出来的那一截补到 scrollTop 上，眼前原本看的那几行不跳。
+    box.scrollTop = box.scrollHeight - prepend.height + prepend.top;
+    rememberScroll(box);
+  } else if (S.follow) pinToBottom(box);
   else restoreScroll(box);
 }
 
@@ -4291,18 +4733,91 @@ function restoreOpen(root) {
   for (const d of groups) {
     const want = d.dataset.k ? S.openDetails.has(d.dataset.k) : false;
     if (d.open !== want) d.open = want;
-    if (d.open) fillToolBody(d);
+    if (d.open) openLazyDetails(d).then(() => paintMarks());
   }
+}
+
+// 动作组壳展开时才把内层（每轮的工具/思考折叠块）插进 DOM。只实例化这一组，
+// 其它闭着的组继续什么都不建；内层工具正文仍然等各自展开再去取。
+function materializeActions(d) {
+  if (!d || !d.classList.contains('actions') || d.dataset.lazy !== '1') return false;
+  const html = actionBody(d.dataset.k);
+  if (html === undefined) {
+    delete d.dataset.lazy;
+    return false;
+  }
+  d.dataset.lazy = 'loading';
+  d.insertAdjacentHTML('beforeend', `<div class="actions-body">${html}</div>`);
+  delete d.dataset.lazy;
+  const body = d.querySelector(':scope > .actions-body');
+  if (body) {
+    highlightAll(body);
+    addCopyButtons(body);
+    restoreOpen(body); // 上次展开过的内层工具/思考组也要还原，并补正文
+  }
+  return true;
+}
+
+async function openLazyDetails(d) {
+  if (d?.classList?.contains('actions')) materializeActions(d);
+  await fillToolBody(d);
+}
+
+// 截断的正文按 (角色, 时间戳, 块序号) 回服务端取全文；同一个块取过一次就把消息里的预览
+// 原地补成全文，收起再展开不再请求。
+async function fullBlockText(m, block, index) {
+  const path = sessionTextPath({ ws: S.view.id, session: S.view.session, message: m, block: index });
+  if (!path) throw new Error('缺少会话');
+  const r = await api(path);
+  const text = typeof r?.text === 'string' ? r.text : '';
+  if (block && typeof block === 'object') {
+    if ('thinking' in block) block.thinking = text;
+    else block.text = text;
+    delete block.truncated;
+  }
+  return text;
 }
 
 // 渲染结果按消息对象缓存。消息一旦落定就不再变，没理由每来一条新消息就把历史重算一遍。
 // key 用消息对象本身（WeakMap）：换会话时旧对象自然被回收，不会串味。
 // 第一次展开时才把正文转义进去。折叠着的东西默认是收起的，谁也没义务提前准备好。
-function fillToolBody(d) {
+async function fillToolBody(d) {
   if (!d || d.dataset.lazy !== '1') return;
-  delete d.dataset.lazy;
   const m = toolBody(d.dataset.k);
-  if (!m) return;
+  if (!m) {
+    delete d.dataset.lazy;
+    return;
+  }
+  // 还在等全文时也保持 data-lazy（值是 loading），高亮那边知道先跳过、
+  // 别拿着预览去量偏移；等正文进了 DOM 再摘掉。
+  d.dataset.lazy = 'loading';
+  // 思考块：截断过的先取全文，取不到就退回服务端给的预览，至少不留空白。
+  if (d.classList.contains('think')) {
+    const bi = Number(d.dataset.block);
+    const b = Array.isArray(m.content) ? m.content[bi] : null;
+    if (!b) {
+      delete d.dataset.lazy;
+      return;
+    }
+    let text = b.thinking ?? b.text ?? '';
+    if (b.truncated) {
+      try {
+        text = await fullBlockText(m, b, bi);
+      } catch {}
+    }
+    d.insertAdjacentHTML('beforeend', `<pre>${esc(text)}</pre>`);
+    delete d.dataset.lazy;
+    dropAnchorCache(d); // 懒加载的正文刚进 DOM，之前量出来的索引作废
+    return;
+  }
+  const content = Array.isArray(m.content) ? m.content : [];
+  for (let i = 0; i < content.length; i++) {
+    const b = content[i];
+    if (b?.type !== 'text' || !b.truncated) continue;
+    try {
+      await fullBlockText(m, b, i);
+    } catch {} // 取不到就先用预览，总比空白强
+  }
   const html = [];
   const text = textOf(m.content).trim();
   if (text) html.push(`<pre>${esc(text)}</pre>`);
@@ -4316,6 +4831,7 @@ function fillToolBody(d) {
     }
   }
   d.insertAdjacentHTML('beforeend', html.length ? html.join('') : '<pre></pre>');
+  delete d.dataset.lazy;
   dropAnchorCache(d); // 懒加载的正文刚进 DOM，之前量出来的索引作废
 }
 
@@ -4396,18 +4912,37 @@ function paintStatus() {
 
 // 用量统计是 pi 算的（含 compaction 之后的上下文估计），单独拉一次。
 async function refreshStats() {
-  if (!S.agentKey || S.view.kind !== 'ws') {
+  const key = S.agentKey;
+  const ws = S.view.id;
+  if (!key || S.view.kind !== 'ws') {
     S.stats = null;
     paintStatus();
     return;
   }
   try {
-    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/stats?key=${encodeURIComponent(S.agentKey)}`);
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/stats?key=${encodeURIComponent(key)}`);
+    if (S.agentKey !== key || S.view.id !== ws || S.view.kind !== 'ws') return;
     S.stats = r.connected ? r : null;
   } catch {
+    if (S.agentKey !== key || S.view.id !== ws) return;
     S.stats = null;
   }
   paintStatus();
+}
+
+// 工具调用密集的一轮里 assistant message_end 来得很勤：合并成一次稍后拉，
+// 别每来一条 tool call 就往返一次 pi 的 get_session_stats。
+function refreshStatsSoon() {
+  if (!S.agentKey || S.view.kind !== 'ws') return;
+  clearTimeout(S.statsTimer);
+  S.statsTimer = setTimeout(() => {
+    S.statsTimer = 0;
+    refreshStats();
+  }, 400);
+}
+function cancelStatsSoon() {
+  if (S.statsTimer) clearTimeout(S.statsTimer);
+  S.statsTimer = 0;
 }
 
 // ---------- agent 事件 ----------
@@ -4447,11 +4982,13 @@ function notifySettled(ev) {
 }
 
 function onEvent(ev) {
+  // 先让按会话缓存的快照跟上（别的会话正在跑时也能增量对齐，切回去不必重下全量）
+  syncCachedSessionEvent(ev);
   const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   // 通知要在"是不是当前 workspace"这道分流之前发：hidden 的时候谁跑完都得提醒。
   if (ev.type === 'agent_settled') notifySettled(ev);
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
-    if (statusEvent) refreshSidebarOnly();
+    if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
   }
   // 没连上，但事件属于我正在看的会话（比如另一个标签页起的 agent）：直接接上。
@@ -4484,13 +5021,13 @@ function onEvent(ev) {
   if (S.agentKey && ev.key && ev.key !== S.agentKey) {
     const mine = ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session);
     if (!mine || terminal) {
-      if (statusEvent) refreshSidebarOnly();
+      if (statusEvent) refreshSidebarOnly(ev.ws || S.view.id);
       return;
     }
     S.agentKey = ev.key;
   } else if (!S.agentKey && !S.pendingConnect) {
     // 当前会话没连 agent，别把别的会话的消息混进来
-    if (statusEvent) refreshSidebarOnly();
+    if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
   }
 
@@ -4498,7 +5035,7 @@ function onEvent(ev) {
     case 'agent_start':
       S.streaming = true;
       paintCompactBtn();
-      refreshSidebarOnly();
+      refreshSidebarOnly(S.view.id);
       if (S.banner) {
         S.banner = null;
         paintHead();
@@ -4509,7 +5046,7 @@ function onEvent(ev) {
       S.streaming = false;
       paintCompactBtn();
       paintStatus();
-      refreshSidebarOnly();
+      refreshSidebarOnly(S.view.id);
       refreshStats();
       // 收尾要重绘一次：最后一轮要从未完成切成"已完成"，顺带把这一刻的代码高亮补上。
       schedulePaint();
@@ -4545,7 +5082,7 @@ function onEvent(ev) {
       if (msg.role === 'assistant') S.cost += msg.usage?.cost?.total || 0;
       schedulePaint();
       paintStatus();
-      if (msg.role === 'assistant') refreshStats();
+      if (msg.role === 'assistant') refreshStatsSoon();
       break;
     }
     case 'queue_update':
@@ -4572,7 +5109,7 @@ function onEvent(ev) {
         });
         schedulePaint();
       }
-      refreshStats();
+      refreshStatsSoon();
       break;
     }
     case 'agent_exit':
@@ -4600,7 +5137,7 @@ function onEvent(ev) {
       paintHead();
       paintStatus();
       schedulePaint();
-      refreshSidebarOnly();
+      refreshSidebarOnly(S.view.id);
       break;
     }
     case 'agent_idle_stop':
@@ -4616,7 +5153,7 @@ function onEvent(ev) {
       paintHead();
       paintStatus();
       schedulePaint();
-      refreshSidebarOnly();
+      refreshSidebarOnly(S.view.id);
       break;
   }
 }
@@ -4736,7 +5273,7 @@ async function send() {
       paintHead();
       paintTimeline();
     }
-    refreshSidebarOnly();
+    refreshSidebarOnly(S.view.id);
   } catch (err) {
     showError(err);
     if (echoed) dropEcho(echoed);
@@ -4891,6 +5428,8 @@ function cancelEdit() {
   if (box && slot && msg) {
     slot.closest('.msg-row').outerHTML = userBubbleHtml(msg, e.mi, md);
     box.dataset.editKey = '';
+    // 编辑态里没摆「加载更早」入口；窗口外还有历史时补一次重绘把它接回来
+    if (S.rendered.hidden > 0) paintTimeline();
   } else {
     paintTimeline();
   }
@@ -4912,9 +5451,22 @@ function paintEditMode(box) {
 
   box.innerHTML = '';
   box.dataset.editKey = key;
-  for (const seg of buildTurns(S.messages, null, false, md, { fork: false, edit: e.mi })) {
-    box.insertAdjacentHTML('beforeend', seg.html);
-  }
+  // 沿用当前尾部窗口；万一这条消息在窗口之外，就从它所在的块开始铺，别让编辑器找不着。
+  let from = S.windowFrom || 0;
+  if (from && e.mi < (S.rendered.firstIndex ?? 0)) from = e.mi;
+  const turns = buildTurns(S.messages, null, false, md, { fork: false, edit: e.mi, from });
+  const effFrom = turns.hidden ? turns.firstIndex : 0;
+  if (from) S.windowFrom = effFrom;
+  const last = turns[turns.length - 1];
+  S.rendered = {
+    count: turns.length,
+    last: last?.html || '',
+    lastChildren: last?.children || null,
+    from: effFrom,
+    hidden: turns.hidden || 0,
+    firstIndex: turns.firstIndex ?? 0,
+  };
+  for (const seg of turns) box.insertAdjacentHTML('beforeend', seg.html);
   for (const node of box.children) {
     highlightAll(node);
     addCopyButtons(node);
@@ -5057,7 +5609,7 @@ async function sendEdit() {
     S.rendered = { count: 0, last: '', lastChildren: null };
     if (r?.sessionFile) await selectSession(r.sessionFile);
     else paintTimeline();
-    await refreshSidebarOnly(); // 新会话文件刚出现，侧栏那份列表是缓存的
+    await refreshSidebarOnly(S.view.id); // 新会话文件刚出现，侧栏那份列表是缓存的
     S.banner = null;
     paintHead();
   } catch (err) {
@@ -5070,7 +5622,7 @@ async function sendEdit() {
       if (box) box.dataset.editKey = '';
       try {
         await selectSession(err.sessionFile);
-        await refreshSidebarOnly(); // 新会话文件刚出现，侧栏那份列表是缓存的
+        await refreshSidebarOnly(S.view.id); // 新会话文件刚出现，侧栏那份列表是缓存的
         S.draft = [{ kind: 'text', text }];
         renderEditor();
         saveDraftNow();
@@ -5098,13 +5650,15 @@ async function restartAgent() {
     });
     S.agentKey = a.key;
     S.messages = a.messages || [];
+    if (a.version && S.view.session) cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
     S.echoed = null;
+    S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     // AGENTS.md 变了：正在看的那个 tab 跟着重读；顺带刷新 agents 列表
     S.pane.agentsMd = undefined;
     S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
-    refreshSidebarOnly();
+    refreshSidebarOnly(S.view.id);
     renderWorkspaceShell(false);
     ensurePaneLoaded();
   } catch (err) {
