@@ -148,6 +148,16 @@ yam watch pause <id> / resume <id> / rm <id> / stop
 
 检查脚本 `exit 0` 时 stdout 是状态指纹：第一次成功只记基线，之后有变化才触发；失败按指数退避重试，连续失败标为 broken。完整选项和约定看 `yam watch --help`。
 
+## 联网搜索
+
+yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网搜索，返回标题、URL、日期与摘要）和 `web_fetch`（抓取单个网页的 Markdown 正文），直接调用 DeepSeek 官方的 [Search 与 Fetch API](https://api-docs.deepseek.com/zh-cn/guides/search/)。
+
+- 凭证：优先读环境变量 `DEEPSEEK_API_KEY`，没有时读 Pi 的 `auth.json` 里的 DeepSeek key（`PI_CODING_AGENT_DIR` 可改目录）。两者都没有时工具会报错提示。
+- 计费：按成功请求计费（Search / Fetch 各 5 元 / 1000 次），失败、搜索无结果不计费。`count` 只影响返回条数，不影响价格。
+- `query` 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
+
+实现是 yam 注入的 Pi 扩展 `src/extension/yam-web.mjs`（逻辑在 `src/web-search.mjs`），和 `yam-watch` 一样通过 `-e` 传给 `pi`，终端和网页起 agent 都会带上。
+
 ## 数据
 
 ```

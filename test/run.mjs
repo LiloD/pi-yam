@@ -9,7 +9,7 @@ import { loadProfile } from '../src/profile.mjs';
 import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf, roleMemoryOf } from '../src/commands.mjs';
 import { resolveShimEntry } from '../src/spawn.mjs';
 import { defaultHome } from '../src/home.mjs';
-import { watchExtensionArgs } from '../src/watch.mjs';
+import { yamExtensionArgs } from '../src/extensions.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -389,9 +389,10 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
     const roleAgents = path.join(root, 'role-AGENTS.md');
     fs.writeFileSync(roleAgents, '身份\n', 'utf8');
     const role = ['--append-system-prompt', roleAgents];
-    const ext = watchExtensionArgs();
-    assert.equal(ext.length, 2, 'yam-watch 扩展要挂在 pi 参数里');
+    const ext = yamExtensionArgs();
+    assert.equal(ext.length, 4, 'yam-watch 和 yam-web 扩展都要挂在 pi 参数里');
     assert.equal(ext[0], '-e');
+    assert.equal(ext[2], '-e');
 
     assert.deepEqual(buildPiArgs(), [...ext, '-c'], '没 role 文件也默认接上次会话');
     assert.deepEqual(buildPiArgs({ roleAgents: path.join(root, 'nope.md') }), [...ext, '-c'], '文件不在就不传：pi 会拿路径当文本');
@@ -593,7 +594,7 @@ test('role 文件没了：workspace 那份照写，role 那份给 null 加警告
 
     assert.match(wsMd(workspace), /这里是你的 workspace/);
 
-    assert.deepEqual(buildPiArgs({ roleAgents: out.roleAgents, fresh: true }), watchExtensionArgs());
+    assert.deepEqual(buildPiArgs({ roleAgents: out.roleAgents, fresh: true }), yamExtensionArgs());
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

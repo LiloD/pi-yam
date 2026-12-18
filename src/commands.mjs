@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from './render.mjs';
-import { watchExtensionArgs } from './watch.mjs';
+import { yamExtensionArgs } from './extensions.mjs';
 import { readJson, realpathOr } from './fsutil.mjs';
 import { isSafePathName, randomSuffix } from './ids.mjs';
 import { spawnSpec } from './spawn.mjs';
@@ -174,7 +174,7 @@ export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false } = 
 
   if (!fresh && !picked) args.unshift('-c');
 
-  const ext = watchExtensionArgs();
+  const ext = yamExtensionArgs();
   if (ext.length) args.unshift(...ext);
   if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
   return args;

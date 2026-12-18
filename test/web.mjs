@@ -710,6 +710,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const at = spawnArgv.indexOf('--append-system-prompt');
   assert.ok(at >= 0, `web 起 pi 时要带 --append-system-prompt，实际：${spawnArgv.join(' ')}`);
   assert.equal(spawnArgv[at + 1], path.join(home, 'roles', 'dev', 'AGENTS.md'));
+  assert.ok(
+    spawnArgv.some((arg) => arg.endsWith(path.join('extension', 'yam-web.mjs'))),
+    `web 起 pi 时要带 yam-web 扩展，实际：${spawnArgv.join(' ')}`,
+  );
   delete process.env.FAKE_PI_ARGV_FILE;
 
   const prompted = await (await post('/api/ws/w1/prompt', { message: 'hi', key: started.key })).json();
