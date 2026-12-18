@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PiRpc } from './pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData, slimTranscript, slimMessage } from './timeline.mjs';
-import { watchExtensionArgs } from '../watch.mjs';
+import { yamExtensionArgs } from '../extensions.mjs';
 import { homeFrom } from '../home.mjs';
 import { applyDeltaToMessage, inTimelineMessage } from './public/messages.mjs';
 
@@ -180,7 +180,7 @@ export class AgentHub {
     const args = ['--mode', 'rpc'];
 
     if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
-    const ext = watchExtensionArgs();
+    const ext = yamExtensionArgs();
     if (ext.length) args.unshift(...ext);
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c');
