@@ -44,7 +44,14 @@ messages = loadHistory(sessionFile);
 
 const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
+const countFile = process.env.FAKE_PI_COUNT_FILE;
 function handle(cmd) {
+  // 测试用：把收到的 RPC 命令类型记一行，方便断言有没有重复拉 get_entries
+  if (countFile) {
+    try {
+      fs.appendFileSync(countFile, `${cmd.type}\n`);
+    } catch {}
+  }
   switch (cmd.type) {
     case 'get_state':
       return out({

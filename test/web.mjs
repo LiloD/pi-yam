@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { serve, encodeSessionDir, openCommandFor } from '../src/web/server.mjs';
 import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
-import { foldEntries, stripImageData, withoutImageData } from '../src/web/timeline.mjs';
+import { foldEntries, stripImageData, withoutImageData, slimTranscript, PREVIEW_CHARS } from '../src/web/timeline.mjs';
 import { addWatch, readState, writeState } from '../src/watch.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -300,6 +300,115 @@ test('agents：get_entries 不支持时走 get_messages，图片同样不随快�
     hub.dispose();
     delete process.env.FAKE_PI_NO_ENTRIES;
   }
+});
+
+test('agents：快照按 agent 缓存，新消息增量补入，不重复拉 get_entries', async () => {
+  const dir = tmp('yam-snap-cache-');
+  const countFile = path.join(dir, 'rpc.log');
+  process.env.FAKE_PI_COUNT_FILE = countFile;
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  const count = () => (fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8').split('\n').filter((x) => x === 'get_entries').length : 0);
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    assert.equal(count(), 1, '首次快照拉一次 get_entries');
+    const first = await hub.snapshotOf(a.key);
+    assert.equal(count(), 1, '没新消息时再要快照不再拉 get_entries');
+    assert.equal(first.messages.length, 0);
+
+    await hub.prompt(a.key, '你好');
+    const after = await hub.snapshotOf(a.key);
+    assert.equal(count(), 2, '发新话后重建一次缓存');
+    assert.deepEqual(after.messages.map((m) => m.role), ['user', 'assistant']);
+    assert.match(after.messages[1].content[0].text, /你好/);
+
+    // 流式中的 delta / live 不碰 entries 缓存：进度照看，不重拉整棵树
+    await hub.prompt(a.key, 'slow');
+    const live = await hub.snapshotOf(a.key);
+    assert.equal(count(), 3, '发 slow 后重建一次缓存');
+    assert.ok(live.live, '流式中的 live 照常带回来');
+    const during = await hub.snapshotOf(a.key);
+    assert.equal(count(), 3, '流式 delta 期间反复看快照不该重拉');
+    assert.ok(during.live);
+    await hub.abort(a.key);
+    const afterAbort = await hub.snapshotOf(a.key);
+    assert.equal(count(), 3, 'abort 的 message_end 走增量追加');
+    assert.equal(afterAbort.messages.at(-1).stopReason, 'aborted');
+
+    // 压缩会改写 entry 链：缓存作废，下次快照重新取一次
+    await hub.compact(a.key);
+    await hub.snapshotOf(a.key);
+    assert.equal(count(), 4, '压缩之后要重新拉一次');
+    await hub.snapshotOf(a.key);
+    assert.equal(count(), 4, '之后继续命中缓存');
+  } finally {
+    delete process.env.FAKE_PI_COUNT_FILE;
+    await hub.stopAll();
+    hub.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agents：prompt 起步拿快照时不拉 get_entries', async () => {
+  const dir = tmp('yam-no-snap-');
+  const countFile = path.join(dir, 'rpc.log');
+  process.env.FAKE_PI_COUNT_FILE = countFile;
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, snapshot: false });
+    assert.ok(a.key, '要拿到 key 才能接着 prompt');
+    assert.ok(a.sessionFile, '要拿到 sessionFile');
+    assert.equal(a.messages, undefined);
+    const count = () => (fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8').split('\n').filter((x) => x === 'get_entries').length : 0);
+    assert.equal(count(), 0, 'snapshot:false 的启动不该先拉一整份 get_entries');
+  } finally {
+    delete process.env.FAKE_PI_COUNT_FILE;
+    await hub.stopAll();
+    hub.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('web：/start 快照没变时带版本只回状态，不重传 messages', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+  const created = await (await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+  assert.ok(created.workspace);
+
+  const firstRes = await post('/api/ws/w1/start', {});
+  const first = await firstRes.json();
+  assert.ok(first.version, '快照要带版本号');
+  assert.equal(first.unchanged, undefined);
+  assert.ok(Array.isArray(first.messages));
+
+  const sameRaw = await (await post('/api/ws/w1/start', { v: first.version })).text();
+  const same = JSON.parse(sameRaw);
+  assert.equal(same.unchanged, true);
+  assert.equal(same.version, first.version);
+  assert.equal(same.messages, undefined, '没变时不再传完整 messages');
+  assert.equal(same.key, first.key);
+  assert.ok(sameRaw.length < 600, `未变化响应要小，实际 ${sameRaw.length}`);
+
+  // 发一句：快照缓存作废，下一次带旧版本仍要整份返回（新版本）
+  await post('/api/ws/w1/prompt', { message: '你好' });
+  const changed = await (await post('/api/ws/w1/start', { v: first.version })).json();
+  assert.notEqual(changed.version, first.version);
+  assert.equal(changed.unchanged, undefined);
+  assert.ok(Array.isArray(changed.messages));
+  assert.ok(changed.messages.length >= 1);
 });
 
 // ---- token ----
@@ -857,6 +966,94 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   assert.ok(hit, '接上的那条老会话不该被 12 条的窗口切掉');
   assert.equal(hit.attached, true);
   await post('/api/ws/w1/stop', { key: started.key });
+});
+
+test('web：会话元数据增量扫描——追加只读新行，半行不吞，整文件替换重扫', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+  const wsDir = created.workspace;
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '第一句' }], timestamp: 1 } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '回答' }], timestamp: 2 } },
+  ]);
+  const item = async () => {
+    const state = await (await get('/api/state')).json();
+    return state.workspaces.find((w) => w.id === 'w1').sessions.items.find((x) => x.file === file);
+  };
+
+  let it = await item();
+  assert.equal(it.messages, 2);
+  assert.equal(it.preview, '第一句');
+
+  // 追加：改名 session_info + 一条新 user 消息，只应增量读到新增行
+  fs.appendFileSync(
+    file,
+    JSON.stringify({ type: 'session_info', id: 'n1', parentId: 'm2', timestamp: '2026-01-01T00:00:03.000Z', name: '改了名' }) +
+      '\n' +
+      JSON.stringify({
+        type: 'message',
+        id: 'm3',
+        parentId: 'm2',
+        timestamp: '2026-01-01T00:00:04.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: '第二句' }], timestamp: 4 },
+      }) +
+      '\n',
+    'utf8',
+  );
+  it = await item();
+  assert.equal(it.name, '改了名');
+  assert.equal(it.messages, 3);
+  assert.equal(it.preview, '第一句', '预览仍取第一条 user 消息');
+
+  // 半行（模拟正在写）：不能吞掉、也不能算进消息数
+  fs.appendFileSync(
+    file,
+    '{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"user","content":[{"type":"text","text":"第三',
+    'utf8',
+  );
+  it = await item();
+  assert.equal(it.messages, 3, '写到一半的行先不算');
+
+  // 把半行补完：下一次扫描从上次的完整行偏移接着读，能完整看到 m4
+  fs.appendFileSync(file, '句"}],"timestamp":5}}\n', 'utf8');
+  it = await item();
+  assert.equal(it.messages, 4, '半行补完后要计数');
+
+  // 整个文件被换掉（不同 inode）：不能拿旧偏移乱读，得全量重扫
+  const next = path.join(path.dirname(file), 'replacement.tmp');
+  fs.writeFileSync(
+    next,
+    [
+      { type: 'session', version: 3, id: 's2', timestamp: '2026-01-02T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', id: 'x1', parentId: null, timestamp: '2026-01-02T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '全新会话' }], timestamp: 100 } },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  fs.renameSync(next, file);
+  it = await item();
+  assert.equal(it.messages, 1, '文件被整体替换后要全量重扫');
+  assert.equal(it.preview, '全新会话');
+  assert.equal(it.name, null, '旧文件的名字不能留在新内容上');
 });
 
 test('web：会话按「最后一次用户提问的时间」排序，改名和 agent 输出都不动顺序', async (t) => {
@@ -1437,6 +1634,106 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   assert.notEqual(outside.status, 200, '别的目录里的文件不能读');
 });
 
+test('web：transcript 有缓存和版本，长正文懒取，没变就不重传', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+  const wsDir = created.workspace;
+  const longText = 'T'.repeat(PREVIEW_CHARS + 100);
+  const longThink = 'K'.repeat(PREVIEW_CHARS + 50);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '跑一下' }], timestamp: 1 } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: longThink },
+          { type: 'toolCall', id: 'call1', name: 'bash', arguments: { command: 'cat big.log' } },
+        ],
+        timestamp: 2,
+      },
+    },
+    {
+      type: 'message',
+      id: 'm3',
+      parentId: 'm2',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: { role: 'toolResult', toolCallId: 'call1', toolName: 'bash', content: [{ type: 'text', text: longText }], timestamp: 3 },
+    },
+  ]);
+
+  const urlPath = `/api/ws/w1/transcript?session=${encodeURIComponent(file)}`;
+  const raw1 = await (await get(urlPath)).text();
+  const tr1 = JSON.parse(raw1);
+  assert.ok(tr1.version, '版本号要带回来，前端定时刷新拿它做条件请求');
+  assert.ok(!raw1.includes(longText), '完整工具输出不该进首屏响应');
+  assert.ok(!raw1.includes(longThink), '完整思考也不该进首屏响应');
+  assert.equal(tr1.messages[1].content[0].thinking.length, PREVIEW_CHARS);
+  assert.equal(tr1.messages[1].content[0].truncated, true);
+  assert.equal(tr1.messages[1].content[1].arguments, undefined);
+  assert.equal(tr1.messages[1].content[1].brief, 'cat big.log');
+  assert.equal(tr1.messages[2].content[0].text.length, PREVIEW_CHARS);
+  assert.equal(tr1.messages[2].content[0].truncated, true);
+
+  // 带着同一个 version 再来：文件没变，只回一句 unchanged，不重传正文
+  const sameRaw = await (await get(`${urlPath}&v=${encodeURIComponent(tr1.version)}`)).text();
+  assert.ok(sameRaw.length < 500, `未变化时响应要小，实际 ${sameRaw.length}`);
+  const same = JSON.parse(sameRaw);
+  assert.equal(same.unchanged, true);
+  assert.equal(same.version, tr1.version);
+  assert.equal(same.messages, undefined);
+
+  // 展开时才按 (角色, 时间戳, 块序号) 回来取完整那块
+  const textQuery = (role, ts, block, extra = '') =>
+    `/api/ws/w1/session-text?session=${encodeURIComponent(file)}&role=${role}&ts=${ts}&block=${block}${extra}`;
+  const toolBody = await (await get(textQuery('toolResult', 3, 0, '&call=call1'))).json();
+  assert.equal(toolBody.text, longText, '取回来的必须是一字不差的全文');
+  const thinkBody = await (await get(textQuery('assistant', 2, 0))).json();
+  assert.equal(thinkBody.text, longThink);
+  assert.equal((await get(textQuery('assistant', 2, 9))).status, 404, '没有这块就没有');
+  assert.equal((await get(textQuery('toolResult', 99, 0, '&call=call1'))).status, 404, '时间戳对不上也没有');
+  assert.equal((await get(textQuery('toolResult', 3, 0, '&call=nope'))).status, 404, 'toolCallId 对不上也没有');
+
+  // 文件追加了新内容：旧 version 失效，重新读并换新版本号；之后同一新 version 又能命中
+  fs.appendFileSync(
+    file,
+    JSON.stringify({
+      type: 'message',
+      id: 'm4',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '追加的回复' }], timestamp: 4 },
+    }) + '\n',
+    'utf8',
+  );
+  const after = await (await get(`${urlPath}&v=${encodeURIComponent(tr1.version)}`)).json();
+  assert.notEqual(after.version, tr1.version);
+  assert.equal(after.messages.at(-1).content[0].text, '追加的回复');
+  const sameAfter = await (await get(`${urlPath}&v=${encodeURIComponent(after.version)}`)).json();
+  assert.equal(sameAfter.unchanged, true);
+});
+
 test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {
   const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) }; // 4000 base64 字符 = 3000 字节
   const text = { type: 'text', text: 'Read image file [image/png]' };
@@ -1457,6 +1754,47 @@ test('timeline：图片 base64 往外送之前换成体积（不改原对象，�
   assert.equal(stripImageData({ role: 'user' }).content, undefined);
   assert.equal(withoutImageData(undefined), undefined);
   assert.equal(withoutImageData(null), null);
+});
+
+test('timeline：长正文只留预览，展开再取；已配结果的 toolCall 只留 brief', () => {
+  const longText = '输出'.repeat(PREVIEW_CHARS + 10);
+  const longThink = '想法'.repeat(PREVIEW_CHARS + 5);
+  const short = { type: 'text', text: '短输出' };
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: '跑一下' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: longThink },
+        { type: 'thinking', thinking: '短的思考' },
+        { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big.log' } },
+        { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: '还在跑' } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: longText }] },
+    { role: 'toolResult', toolCallId: 'c9', toolName: 'bash', content: [short] },
+  ];
+
+  const out = slimTranscript(messages);
+  const assistant = out[1].content;
+  assert.equal(assistant[0].thinking.length, PREVIEW_CHARS, '思考只留 240 字预览');
+  assert.equal(assistant[0].truncated, true);
+  assert.equal(assistant[0].chars, longThink.length, '原长度留着，前端要知道被截了');
+  assert.equal(assistant[1].thinking, '短的思考', '短的思考不动');
+  assert.equal(assistant[1].truncated, undefined);
+  assert.equal(assistant[2].arguments, undefined, '已配到结果的 toolCall 不再带完整参数');
+  assert.equal(assistant[2].brief, 'cat big.log', '标题用的 brief 留着');
+  assert.deepEqual(assistant[3].arguments, { command: '还在跑' }, '还没结果的 toolCall 参数不能丢');
+
+  const result = out[2].content[0];
+  assert.equal(result.text.length, PREVIEW_CHARS);
+  assert.equal(result.truncated, true);
+  assert.equal(result.chars, longText.length);
+  assert.equal(out[3].content[0], short, '短文本原样传递，不复制');
+  assert.equal(messages[1].content[0].thinking.length, longThink.length, '不改原消息对象');
+  assert.equal(messages[1].content[2].arguments.command, 'cat big.log');
+  assert.equal(slimTranscript(undefined), undefined);
+  assert.equal(slimTranscript(null), null);
 });
 
 test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () => {

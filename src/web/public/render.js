@@ -17,15 +17,35 @@ const MD_CACHE = new WeakMap(); // 消息 -> { text?: string, blocks: string[] }
 const USER_CACHE = new WeakMap(); // 用户消息 -> 渲染好的 HTML（附件卡片也在里面）
 const TURN_CACHE = new WeakMap(); // 一轮的最后一条消息 -> { html, children }
 const TOOL_BODIES = new Map(); // 工具折叠组的 data-k -> 消息（展开时才把正文转义进去）
+// 动作组（每轮的工具/思考折叠组）的内层 HTML：首屏只铺摘要壳，展开时才插进 DOM。
+// key 是动作组的 data-k，value 里连消息下标一起记一份：高亮定位和状态判断要知道
+// 某条消息是不是只是被懒动作组挡着（还没建节点），而不是真的没了。
+const ACTION_BODIES = new Map(); // data-k -> { html, mis: number[] }
 
 // 懒渲染的正文：app.js 展开折叠组时按 key 取回消息
 export function toolBody(key) {
   return TOOL_BODIES.get(key);
 }
 
+// 懒渲染的动作组内层 HTML
+export function actionBody(key) {
+  return ACTION_BODIES.get(key)?.html;
+}
+
+export function actionHasMessage(key, mi) {
+  const entry = ACTION_BODIES.get(key);
+  return Boolean(entry && entry.mis.includes(mi));
+}
+
+export function actionCoversMessage(mi) {
+  for (const entry of ACTION_BODIES.values()) if (entry.mis.includes(mi)) return true;
+  return false;
+}
+
 // 换会话时把登记表一起清掉，别让旧消息一直挂着
 export function clearToolBodies() {
   TOOL_BODIES.clear();
+  ACTION_BODIES.clear();
 }
 
 // 超过这个尺寸就不进缓存：一次 1MB 的工具输出，转义结果 + 整轮 HTML 会占好几倍内存，
@@ -259,66 +279,160 @@ export function editSlotHtml(mi) {
   </div>`;
 }
 
-// opts.edit = 消息下标：正在原地改这一条，它就换成编辑器（前后的内容都还在原位）。
-// opts.fork = false：不要再摆分叉入口。
-export function buildTurns(messages, live, running, md, opts = {}) {
-  const all = live ? [...messages, live] : messages;
-  const ctx = toolContext(all);
-  // 消息对象 -> 它在时间流里的下标。高亮锚点用这个下标认消息：
-  // 会话只往后追加，同一条消息的下标不会变，重绘多少次都找得到。
-  const msgIndex = new Map();
-  all.forEach((m, i) => {
-    if (m && !msgIndex.has(m)) msgIndex.set(m, i);
-  });
+// 把消息切成时间流顶层块（用户气泡 / 一轮回复 / 压缩标记 / watch 触发）。
+// 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 buildTurns 里那一步。
+//
+// 消息只往后追加，所以按 messages 数组做一份增量缓存：每来一条 message_end，
+// 只处理新追加的那一条（连同 toolCall/answered 表），不再把几百轮整条会话重扫一遍。
+const SEG_CACHE = new WeakMap();
 
-  // 一轮 = 一条用户消息之后的 assistant / toolResult 序列。
-  // 这里只做"切分"（纯数组操作，便宜）；真正花钱的渲染留给 turnHtml，那一步有缓存。
-  const segs = [];
-  let userAt = 0;
-  let turn = null;
-  let seq = 0;
-  let sep = 0;
-  for (const m of all) {
-    // system 是整段系统提示；custom 是 pi 扩展塞进来的一次性说明（ADHD、watch-only 之类）。
-    // 两种都不属于这轮对话，混进来会被当成工具结果——只读历史里早就过滤掉了，这里也要一致。
-    // 但 yam-watch 的 custom 消息是「事件叫醒 agent」的分界，要单独成段并切断前后两轮。
+function newSegCache() {
+  return {
+    len: 0,
+    lastMsg: null,
+    msgIndex: new Map(),
+    segs: [],
+    ctx: { calls: new Map(), answered: new Set() },
+    userAt: 0,
+    seq: 0,
+    sep: 0,
+    turn: null,
+  };
+}
+
+function extendSegCache(c, messages) {
+  for (let i = c.len; i < messages.length; i++) {
+    const m = messages[i];
+    if (m && !c.msgIndex.has(m)) c.msgIndex.set(m, i);
+    // toolContext 同款增量维护
+    if (m?.role === 'assistant' && Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b?.type === 'toolCall' && b.id) {
+          c.ctx.calls.set(b.id, { name: b.name || 'tool', brief: briefOfToolCall(b) });
+        }
+      }
+    }
+    if (m?.role === 'toolResult' && m.toolCallId) c.ctx.answered.add(m.toolCallId);
+
     if (!m || m.role === 'system') continue;
     if (m.role === 'custom') {
       if (m.customType !== 'yam-watch') continue;
-      userAt = m.timestamp || Date.now();
-      turn = null;
-      segs.push({ kind: 'watch', msg: m });
+      c.userAt = m.timestamp || Date.now();
+      c.turn = null;
+      c.segs.push({ kind: 'watch', msg: m });
       continue;
     }
-    // 压缩标记单独成段：混进 turn.msgs 会被当成工具结果渲染（一行空的"tool"），
-    // 还会污染 TURN_CACHE 的 key 和这轮的"用时"。
     if (m.role === 'compactionSummary') {
-      userAt = m.timestamp || Date.now();
-      turn = null;
-      segs.push({ kind: 'compact', msg: m, si: sep++ });
+      c.userAt = m.timestamp || Date.now();
+      c.turn = null;
+      c.segs.push({ kind: 'compact', msg: m, si: c.sep++ });
       continue;
     }
     if (m.role === 'user') {
-      userAt = m.timestamp || Date.now();
-      turn = null;
-      segs.push({ kind: 'user', msg: m });
+      c.userAt = m.timestamp || Date.now();
+      c.turn = null;
+      c.segs.push({ kind: 'user', msg: m });
       continue;
     }
-    if (!turn) {
-      turn = { kind: 'turn', ti: seq++, start: userAt || m.timestamp || Date.now(), msgs: [], running: false };
-      segs.push(turn);
+    if (!c.turn) {
+      c.turn = { kind: 'turn', ti: c.seq++, start: c.userAt || m.timestamp || Date.now(), msgs: [], running: false };
+      c.segs.push(c.turn);
     }
-    turn.msgs.push(m);
+    c.turn.msgs.push(m);
+  }
+  c.len = messages.length;
+  c.lastMsg = messages[messages.length - 1] || null;
+}
+
+function baseSplit(messages) {
+  let c = SEG_CACHE.get(messages);
+  if (!c || messages.length < c.len || (c.len > 0 && messages[c.len - 1] !== c.lastMsg)) {
+    c = newSegCache();
+    SEG_CACHE.set(messages, c);
+  }
+  if (c.len !== messages.length) extendSegCache(c, messages);
+  return c;
+}
+
+function splitTurnSegments(messages, live, running) {
+  const base = baseSplit(messages);
+  let all = messages;
+  let ctx = base.ctx;
+  let msgIndex = base.msgIndex;
+  let segs = base.segs;
+  let nextSeq = base.seq;
+  if (live) {
+    const baseLen = messages.length;
+    all = [...messages, live];
+    // 只给 live 一条做索引包装，不复制整张 msgIndex（几千条）
+    msgIndex = { get: (m) => (m === live ? baseLen : base.msgIndex.get(m)) };
+    // live 通常是一条正在写的 assistant；按同一套切分规则接到 base 末尾
+    if (live.role === 'system') {
+      // skip
+    } else if (live.role === 'custom') {
+      if (live.customType === 'yam-watch') segs = segs.concat([{ kind: 'watch', msg: live }]);
+    } else if (live.role === 'compactionSummary') {
+      segs = segs.concat([{ kind: 'compact', msg: live, si: base.sep }]);
+    } else if (live.role === 'user') {
+      segs = segs.concat([{ kind: 'user', msg: live }]);
+    } else {
+      const last = segs[segs.length - 1];
+      if (last && last.kind === 'turn') {
+        segs = segs.slice();
+        segs[segs.length - 1] = { ...last, msgs: [...last.msgs, live], running: false };
+      } else {
+        segs = segs.concat([
+          { kind: 'turn', ti: nextSeq, start: base.userAt || live.timestamp || Date.now(), msgs: [live], running: false },
+        ]);
+      }
+    }
   }
 
   // 只有最后一轮可能还在跑：判据是整个 agent 的状态，不是"有没有 live 消息"。
+  // 缓存里不能改 running，否则下一帧会带错状态；只在需要时复制最后那一轮。
   for (let i = segs.length - 1; i >= 0; i--) {
     if (segs[i].kind !== 'turn') continue;
-    segs[i].running = running;
+    if (segs[i].running !== running) {
+      if (segs === base.segs) segs = segs.slice();
+      segs[i] = { ...segs[i], running };
+    }
     break;
   }
+  return { all, ctx, msgIndex, segs };
+}
 
-  return segs.map((s) => {
+const segStart = (s, msgIndex) => msgIndex.get(s.kind === 'turn' ? s.msgs[0] : s.msg) ?? -1;
+const segEnd = (s, msgIndex) => msgIndex.get(s.kind === 'turn' ? s.msgs[s.msgs.length - 1] : s.msg) ?? -1;
+
+// 首屏只画尾部 window 个块时，算一下起点落在哪条消息上（不渲染 HTML，只为拼窗口）。
+export function tailWindow(messages, live, tail) {
+  const { msgIndex, segs } = splitTurnSegments(messages, live, false);
+  const n = Math.max(0, Math.floor(Number(tail) || 0));
+  const startBlock = n > 0 && segs.length > n ? segs.length - n : 0;
+  return {
+    hidden: startBlock,
+    firstIndex: segs.length ? segStart(segs[startBlock], msgIndex) : 0,
+    total: segs.length,
+  };
+}
+
+// opts.edit = 消息下标：正在原地改这一条，它就换成编辑器（前后的内容都还在原位）。
+// opts.fork = false：不要再摆分叉入口。
+// opts.tail = 只渲染最后 N 个顶层块（首屏别为几百轮历史铺满 DOM）。
+// opts.from = 从包含这条消息下标的块开始渲染（窗口起点；新消息追加上来时不漂）。
+// 返回的数组带 hidden / firstIndex / total（不可枚举）：窗口前面还有几块、第一块从哪条消息开始。
+export function buildTurns(messages, live, running, md, opts = {}) {
+  const { all, ctx, msgIndex, segs } = splitTurnSegments(messages, live, running);
+  let startBlock = 0;
+  if (Number.isFinite(opts.from) && opts.from > 0) {
+    const at = segs.findIndex((s) => segEnd(s, msgIndex) >= opts.from);
+    startBlock = at < 0 ? segs.length : at;
+  } else if (opts.tail > 0 && segs.length > opts.tail) {
+    startBlock = segs.length - opts.tail;
+  }
+  const visible = segs.slice(startBlock);
+
+  const out = visible.map((s) => {
     if (s.kind === 'user') {
       const mi = msgIndex.get(s.msg) ?? -1;
       if (opts.edit !== undefined && opts.edit === mi) return { html: editSlotHtml(mi) };
@@ -329,6 +443,12 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
     return turnHtml(s, ctx, live, md, msgIndex);
   });
+  Object.defineProperty(out, 'hidden', { value: startBlock });
+  Object.defineProperty(out, 'firstIndex', { value: visible.length ? segStart(visible[0], msgIndex) : 0 });
+  Object.defineProperty(out, 'total', { value: segs.length });
+  // 每块对应的起始消息下标：加载更早时用它精确切出新增的前缀，不靠块数相减。
+  Object.defineProperty(out, 'startIndexes', { value: visible.map((s) => segStart(s, msgIndex)) });
+  return out;
 }
 
 // 高亮锚点：消息下标 + 块名。块名在一条消息里必须稳定（重绘前后同一个块同名），
@@ -400,6 +520,7 @@ function toolPart(m, ctx, ti, mi = -1) {
   return {
     kind: 'action',
     sub: 'tool',
+    mi,
     name,
     brief,
     label: brief ? `${name} ${brief}` : name,
@@ -424,11 +545,14 @@ function renderTurn(parts, turn = {}, ti = 0) {
     const start = actions[0].at || turn.start;
     // key 里带组序号：一轮里可能有好几组（正文前后各一组），
     // 只按"轮"编号会让它们撞在一起——展开一个就把同轮的全都展开了。
-    out.push(
-      `<details class="actions" data-k="act:${ti}:${gi++}">${summaryHtml({ start, end, running })}<div class="actions-body">${actions
-        .map((a) => a.html)
-        .join('')}</div></details>`,
-    );
+    const key = `act:${ti}:${gi++}`;
+    // 正文先放登记表，不进首屏 DOM：动作组默认是收起的，几十个工具块/思考块
+    // 在用户点开之前没必要建节点（展开时 app.js 按 key 实例化 onCreate）。
+    ACTION_BODIES.set(key, {
+      html: actions.map((a) => a.html).join(''),
+      mis: [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))],
+    });
+    out.push(`<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running })}</details>`);
     actions = [];
   };
   for (const p of parts) {
@@ -874,6 +998,20 @@ export function sessionImageUrl({ ws, session, message, block }) {
   return withToken(`/api/ws/${encodeURIComponent(ws)}/session-image?${q}`);
 }
 
+// 懒加载被截断的工具输出 / 思考正文：同样的定位方式，回服务端取这一块的全文。
+// 不走 <img>，是 fetch 带 x-yam-token 头，所以不用拼 t=。
+export function sessionTextPath({ ws, session, message, block }) {
+  if (!ws || !session) return null;
+  const q = new URLSearchParams({
+    session,
+    role: String(message?.role || ''),
+    ts: String(message?.timestamp ?? ''),
+    block: String(block ?? 0),
+  });
+  if (message?.toolCallId) q.set('call', message.toolCallId);
+  return `/api/ws/${encodeURIComponent(ws)}/session-text?${q}`;
+}
+
 // 行内代码里"整段就是一个网址"的，换成能点的链接；返回 null 表示不动它。
 //
 // 只认自带协议的（http/https）和 www. 开头的：`localhost:3000` 这种要补协议属于猜，
@@ -1036,6 +1174,15 @@ export function queuedHtml(texts = [], md) {
 
 // toolCall 和 toolResult 在协议里是两条消息，但界面上应该是一件事：
 // 汇总一张 id -> 调用 的表，toolResult 就能拿命令当标题，而不是把输出的第一行当标题。
+// 工具标题用的短描述。服务端瘦身后 toolCall 只带 brief、不带完整 arguments，
+// 这里优先读它；老数据 / 实时流里没有 brief 就自己算。
+function briefOfToolCall(block) {
+  if (typeof block?.brief === 'string') return block.brief;
+  const arg = block?.arguments ?? block?.input ?? {};
+  const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
+  return String(brief).slice(0, 160);
+}
+
 function toolContext(messages) {
   const calls = new Map();
   const answered = new Set();
@@ -1043,9 +1190,7 @@ function toolContext(messages) {
     if (m.role === 'assistant' && Array.isArray(m.content)) {
       for (const b of m.content) {
         if (b.type !== 'toolCall' || !b.id) continue;
-        const arg = b.arguments ?? b.input ?? {};
-        const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
-        calls.set(b.id, { name: b.name || 'tool', brief: String(brief).slice(0, 160) });
+        calls.set(b.id, { name: b.name || 'tool', brief: briefOfToolCall(b) });
       }
     }
     if (m.role === 'toolResult' && m.toolCallId) answered.add(m.toolCallId);
@@ -1090,13 +1235,18 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
     if (b.type === 'thinking') {
       const t = b.thinking ?? b.text ?? '';
       if (!t.trim()) return;
+      // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
+      const key = `th:${ti}:${m.timestamp || 0}:${i}`;
+      TOOL_BODIES.set(key, m);
+      const lazy = b.truncated ? ' data-lazy="1"' : '';
+      const body = b.truncated ? '' : `<pre>${esc(t)}</pre>`;
       out.push({
         kind: 'action',
         sub: 'think',
+        mi,
         label: '思考',
         at: m.timestamp || Date.now(),
-        // 一轮里可能有好几条 assistant 消息，各自从 0 开始编号，所以要带上消息自己的时间戳。
-        html: `<details class="tool think" data-k="th:${ti}:${m.timestamp || 0}:${i}"${anchor(`h${i}`)}${id}><summary>思考</summary><pre>${esc(t)}</pre></details>`,
+        html: `<details class="tool think" data-k="${key}" data-block="${i}"${lazy}${anchor(`h${i}`)}${id}><summary>思考</summary>${body}</details>`,
       });
       return;
     }
@@ -1104,11 +1254,12 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
       // 有结果的那种已经在结果行里显示了，别重复一行。
       if (b.id && ctx.answered.has(b.id)) return;
       const arg = b.arguments ?? b.input ?? {};
-      const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? JSON.stringify(arg);
+      const brief = briefOfToolCall(b);
       const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
       out.push({
         kind: 'action',
         sub: 'tool',
+        mi,
         name: b.name || 'tool',
         brief: String(brief).slice(0, 120),
         label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,

@@ -92,3 +92,59 @@ export function withoutImageData(messages) {
   if (!Array.isArray(messages)) return messages;
   return messages.map(stripImageData);
 }
+
+// 工具输出 / 思考的正文默认都折在 <details> 里，首屏不显示；而这一份会话里它们占了
+// 95% 的体积。和图片一样，出进程前只留预览：长文本截到 PREVIEW_CHARS 并标 truncated，
+// 真展开时再按 (角色, 消息时间戳, 块序号) 走 /session-text 回来取完整那段。
+// 已经拿到 toolResult 的 toolCall 也只留标题用的 brief：原始参数不再展示，没必要过网。
+export const PREVIEW_CHARS = 240;
+
+export function briefOfToolCall(block) {
+  if (typeof block?.brief === 'string') return block.brief;
+  const arg = block?.arguments ?? block?.input ?? {};
+  const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
+  return String(brief).slice(0, 160);
+}
+
+const truncateBlock = (b, field, text) => {
+  if (text.length <= PREVIEW_CHARS) return b;
+  return { ...b, [field]: text.slice(0, PREVIEW_CHARS), truncated: true, chars: text.length };
+};
+
+export function slimMessage(message, answered) {
+  const content = message?.content;
+  if (!Array.isArray(content)) return message;
+  let hit = false;
+  const slim = content.map((b) => {
+    if (!b || typeof b !== 'object') return b;
+    if (message.role === 'toolResult' && b.type === 'text' && typeof b.text === 'string') {
+      const next = truncateBlock(b, 'text', b.text);
+      if (next !== b) hit = true;
+      return next;
+    }
+    if (message.role === 'assistant' && b.type === 'thinking') {
+      const field = typeof b.thinking === 'string' ? 'thinking' : typeof b.text === 'string' ? 'text' : null;
+      if (!field) return b;
+      const next = truncateBlock(b, field, b[field]);
+      if (next !== b) hit = true;
+      return next;
+    }
+    if (message.role === 'assistant' && b.type === 'toolCall' && b.id && answered.has(b.id)) {
+      if (b.arguments === undefined && b.input === undefined && typeof b.brief === 'string') return b;
+      const { arguments: _arguments, input: _input, ...rest } = b;
+      hit = true;
+      return { ...rest, brief: briefOfToolCall(b) };
+    }
+    return b;
+  });
+  return hit ? { ...message, content: slim } : message;
+}
+
+export function slimTranscript(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const answered = new Set();
+  for (const m of messages) {
+    if (m?.role === 'toolResult' && m.toolCallId) answered.add(m.toolCallId);
+  }
+  return messages.map((m) => slimMessage(m, answered));
+}

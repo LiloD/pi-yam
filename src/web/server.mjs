@@ -20,9 +20,9 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 // render.js 是纯计算（不碰 DOM），预览/会话名这边也用它，别各写一套正则。
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 // entry 链 -> 时间流消息：和连着 agent 时（get_entries）共用同一份折叠。
-import { foldEntries, withoutImageData } from './timeline.mjs';
+import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { listWatches } from '../watch.mjs';
-import { daemonStatus } from '../watchd.mjs';
+import { daemonStatus, listWatchesCached } from '../watchd.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -233,6 +233,27 @@ export async function serve({
   // 不做增量读：一次请求里通常只有 0~1 个文件变了，整读一遍最省心，也避开了
   // 「半行 / UTF-8 被切成两半 / 文件被 pi 的 atomic publish 整个换掉」这些麻烦。
   const sessionCache = new Map(); // 会话文件绝对路径 -> 扫描结果
+  const profileCache = new Map(); // profile.yaml -> 解析结果（按 inode/mtime/size 失效）
+  const watchCache = new Map(); // watchd 的 listWatchesCached 用
+  const messageIndexCache = new Map(); // 会话文件绝对路径 -> 按行/块定位索引（懒取正文/图片用）
+  // 只读历史的派生结果缓存：key 是会话文件真实路径，用 ino/size/mtime 判断失效。
+  // 大文件的 8 MB JSONL 每次点开都重新读 + 逐行 parse 太贵（而且还是同步阻塞），
+  // 内容没变就直接回上次拼好的 JSON 串，不需要再 fold / slim 一遍。
+  const transcriptCache = new Map(); // 会话文件绝对路径 -> { ino, size, mtime, version, json, bytes }
+  const TRANSCRIPT_CACHE_MAX = 32 * 1024 * 1024; // 缓存上限：别为几十条大历史把内存撑爆
+  let transcriptCacheBytes = 0;
+  function dropTranscript(key) {
+    const old = transcriptCache.get(key);
+    if (!old) return;
+    transcriptCacheBytes -= old.bytes || 0;
+    transcriptCache.delete(key);
+  }
+  function pruneTranscriptCache() {
+    while (transcriptCacheBytes > TRANSCRIPT_CACHE_MAX && transcriptCache.size > 1) {
+      const [oldest] = transcriptCache.keys();
+      dropTranscript(oldest);
+    }
+  }
 
   const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0 };
 
@@ -245,6 +266,8 @@ export async function serve({
   function forgetSession(file) {
     const want = fold(file);
     for (const key of sessionCache.keys()) if (fold(key) === want) sessionCache.delete(key);
+    for (const key of [...messageIndexCache.keys()]) if (fold(key) === want) messageIndexCache.delete(key);
+    for (const key of [...transcriptCache.keys()]) if (fold(key) === want) dropTranscript(key);
   }
 
   // 侧栏里那条会话显示的名字：起过的名 → 第一条用户消息（和前端显示的规矩一致）。
@@ -273,6 +296,44 @@ export async function serve({
 
   function forgetDir(sdir) {
     for (const key of sessionCache.keys()) if (path.dirname(key) === sdir) sessionCache.delete(key);
+    for (const key of [...messageIndexCache.keys()]) if (path.dirname(key) === sdir) messageIndexCache.delete(key);
+    for (const key of [...transcriptCache.keys()]) if (path.dirname(key) === sdir) dropTranscript(key);
+  }
+
+  // 把一条 session entry 的统计结果叠进 scanSession 的 out（全量 / 增量共用同一套规则）。
+  function applyScanEntry(e, out) {
+    if (e.type === 'session') {
+      out.id = e.id ?? out.id;
+      const at = Date.parse(e.timestamp);
+      if (Number.isFinite(at)) out.headerAt = at;
+      return;
+    }
+    // 改名也是往末尾追加一条 session_info，整读自然就看到了。
+    // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
+    if (e.type === 'session_info') {
+      out.name = (e.name || '').trim() || null;
+      return;
+    }
+    if (e.type !== 'message') return;
+    out.messages += 1;
+    if (e.message?.role !== 'user') return;
+    if (!out.preview) out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
+    // user 消息自己带毫秒时间戳；顶层那个是 ISO 字符串，兜底用。
+    const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
+    if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
+  }
+
+  function scanLinesInto(text, out) {
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let e;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue; // 正在写入的半行（或坏行）
+      }
+      applyScanEntry(e, out);
+    }
   }
 
   function scanSession(file) {
@@ -286,42 +347,64 @@ export async function serve({
     const hit = sessionCache.get(file);
     if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) return hit;
 
-    const out = { ino: st.ino, size: st.size, mtime: st.mtimeMs, id: null, headerAt: 0, lastPromptAt: 0, name: null, preview: '', messages: 0 };
-    let text;
+    // 追加写是常态（agent 干活时一直往后追加）：同一个 inode、文件只变长时，
+    // 从上次读完的完整行字节偏移接着读新增那几 KB，别为了几个新字段把整份 9MB 重读重解析。
+    if (hit && typeof hit.offset === 'number' && hit.ino === st.ino && st.size >= hit.offset) {
+      const out = { ...hit, ino: st.ino, size: st.size, mtime: st.mtimeMs };
+      let fd;
+      let buf = Buffer.alloc(Math.max(0, st.size - hit.offset));
+      try {
+        fd = fs.openSync(file, 'r');
+        let read = 0;
+        while (read < buf.length) {
+          const n = fs.readSync(fd, buf, read, buf.length - read, hit.offset + read);
+          if (!n) break;
+          read += n;
+        }
+        if (read !== buf.length) buf = buf.subarray(0, read);
+      } catch {
+        forgetSession(file);
+        return null;
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+      }
+      const lastNl = buf.lastIndexOf(10); // 只消费写到换行结束的完整行，尾部半行留着下次再读
+      if (lastNl >= 0) {
+        scanLinesInto(buf.subarray(0, lastNl + 1).toString('utf8'), out);
+        out.offset = hit.offset + lastNl + 1;
+      } else {
+        out.offset = hit.offset;
+      }
+      sessionCache.set(file, out);
+      return out;
+    }
+
+    const out = {
+      ino: st.ino,
+      size: st.size,
+      mtime: st.mtimeMs,
+      offset: 0,
+      id: null,
+      headerAt: 0,
+      lastPromptAt: 0,
+      name: null,
+      preview: '',
+      messages: 0,
+    };
+    let buf;
     try {
-      text = fs.readFileSync(file, 'utf8');
+      buf = fs.readFileSync(file);
     } catch {
       forgetSession(file);
       return null;
     }
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      let e;
-      try {
-        e = JSON.parse(line);
-      } catch {
-        continue; // 正在写入的半行（或坏行）：下一轮 stat 变了会整读重来
-      }
-      if (e.type === 'session') {
-        out.id = e.id ?? out.id;
-        const at = Date.parse(e.timestamp);
-        if (Number.isFinite(at)) out.headerAt = at;
-        continue;
-      }
-      // 改名也是往末尾追加一条 session_info，整读自然就看到了。
-      // 和 pi 一样：最后一条 session_info 生效，空名字表示清掉标题。
-      if (e.type === 'session_info') {
-        out.name = (e.name || '').trim() || null;
-        continue;
-      }
-      if (e.type !== 'message') continue;
-      out.messages += 1;
-      if (e.message?.role !== 'user') continue;
-      if (!out.preview) out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
-      // user 消息自己带毫秒时间戳；顶层那个是 ISO 字符串，兜底用。
-      const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
-      if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
-    }
+    scanLinesInto(buf.toString('utf8'), out);
+    const lastNl = buf.lastIndexOf(10);
+    out.offset = lastNl >= 0 ? lastNl + 1 : 0;
     sessionCache.set(file, out);
     return out;
   }
@@ -352,6 +435,9 @@ export async function serve({
     for (const key of sessionCache.keys()) {
       if (path.dirname(key) === sdir && !live.has(fold(key))) sessionCache.delete(key);
     }
+    for (const key of [...transcriptCache.keys()]) {
+      if (path.dirname(key) === sdir && !live.has(fold(key))) dropTranscript(key);
+    }
 
     // 排序要覆盖全部会话（只读前 N 个排不出正确顺序），所以这里是全量 stat、按需读内容。
     const items = [];
@@ -365,6 +451,28 @@ export async function serve({
     return { total: items.length, items: items.slice(0, limit).map((it) => listItem(it.file, it.scan)) };
   }
 
+  // profile 只在文件变化时重新读+解析：/api/state 每 15 秒会把所有 role / workspace 都走一遍。
+  function profileInfo(file) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch (err) {
+      return { error: err.message || String(err) };
+    }
+    const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    const hit = profileCache.get(file);
+    if (hit && hit.key === key) return hit;
+    let rec;
+    try {
+      rec = { key, profile: loadProfile(file) };
+    } catch (err) {
+      rec = { key, error: err.message || String(err) };
+    }
+    profileCache.set(file, rec);
+    if (profileCache.size > 128) profileCache.delete(profileCache.keys().next().value);
+    return rec;
+  }
+
   function roleList() {
     const dirs = paths(root).roles;
     let names = [];
@@ -375,28 +483,24 @@ export async function serve({
     }
     return names.map((name) => {
       const file = path.join(dirs, name, 'profile.yaml');
-      try {
-        const profile = loadProfile(file);
-        return {
-          name,
-          file,
-          id: profile.id,
-          resources: profile.resources.map((r) => ({ id: r.id, root: r.root, exists: fs.existsSync(r.root) })),
-        };
-      } catch (err) {
-        return { name, file, error: err.message };
-      }
+      const info = profileInfo(file);
+      if (info.error) return { name, file, error: info.error };
+      const profile = info.profile;
+      return {
+        name,
+        file,
+        id: profile.id,
+        resources: profile.resources.map((r) => ({ id: r.id, root: r.root, exists: fs.existsSync(r.root) })),
+      };
     });
   }
 
   // 资源现在的配置在 role 里，不在 workspace 里：meta 只存 role，读一次 profile 就知道了。
   function resourcesOf(meta) {
     if (!meta) return [];
-    try {
-      return loadProfile(roleFileOf(root, meta.role)).resources.map((r) => ({ id: r.id, path: r.root }));
-    } catch {
-      return [];
-    }
+    const info = profileInfo(roleFileOf(root, meta.role));
+    if (info.error) return [];
+    return info.profile.resources.map((r) => ({ id: r.id, path: r.root }));
   }
 
   // agent 拿到的两份 AGENTS.md：role 那份进系统提示，workspace 那份由 pi 按 cwd 自动加载。
@@ -448,11 +552,12 @@ export async function serve({
     };
   }
 
-  function state() {
+  function state(onlyWs = null) {
     let rows = [];
     try {
       rows = list({ home: root });
     } catch {}
+    if (onlyWs) rows = rows.filter((r) => r.instance === onlyWs);
     return {
       home: root,
       pi: exe,
@@ -490,7 +595,7 @@ export async function serve({
   // watch 的状态都在磁盘上（daemon 独立进程写），每次请求现读即可；
   // 这里只按 owner.workspaceId 过滤，不把别的 workspace 的 watch 混进来。
   function watchesOf(id) {
-    const watches = listWatches(root)
+    const watches = listWatchesCached(root, watchCache)
       .filter(({ spec }) => spec.owner?.workspaceId === id)
       .map(({ spec, state }) => ({
         id: spec.id,
@@ -676,15 +781,18 @@ export async function serve({
 
   // ---- 动作 ----
 
-  async function startAgent(id, { session, fresh = false } = {}) {
+  async function startAgent(id, { session, fresh = false, snapshot = true } = {}) {
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
+    // 已经连着的会话直接复用，不重新渲染 AGENTS.md（那是在写盘），也不重新走启动准备。
+    const existing = fresh ? null : hub.findFor(id, session || null);
+    if (existing) return snapshot ? hub.snapshotOf(existing.key) : hub.status(existing);
     // 和 up 走同一条准备逻辑：把两份 AGENTS.md 重新渲染一遍再起 pi。
     const { roleAgents } = prepareWorkspace(root, real);
     // 不指定会话时明确接最近一条（除非要求新开）：否则两个进程都用 -c 会落到同一个
     // 会话文件上，而 pi 的会话文件没有锁，谁后写谁的分支就丢了。
     const target = session || (fresh ? null : listSessions(dir, 1).items[0]?.file) || null;
-    return hub.start({ ws: id, dir: real, session: target, fresh, roleAgents });
+    return hub.start({ ws: id, dir: real, session: target, fresh, roleAgents, snapshot });
   }
 
   function agentKey(id, session) {
@@ -707,65 +815,227 @@ export async function serve({
     return real;
   }
 
-  // 读 pi 的会话文件渲染只读历史：不启动进程也能看。
-  function transcriptOf(dir, file) {
-    const real = sessionPathOf(dir, file);
+  // 会话文件按行定位索引：展开工具输出/思考、懒加载图片时，不必每次把 9MB 文件
+  // 整读 + split 一遍，只按 (role, ts, call, block, kind) 找行，再只读那一行。
+  // 索引本身随文件追加增量维护；文件被替换 / 截断时重扫。
+  const MESSAGE_INDEX_MAX = 16;
 
-    const entries = [];
+  function indexTsKey(ts) {
+    if (ts === null || ts === undefined || ts === '') return '';
+    const n = Number(ts);
+    return Number.isFinite(n) ? String(n) : '';
+  }
+
+  function messageIndexKey({ role, ts, call, block, kind }) {
+    return `${role}\u0000${indexTsKey(ts)}\u0000${call || ''}\u0000${block}\u0000${kind}`;
+  }
+
+  function indexEntryInto(map, e, offset, end) {
+    if (e?.type !== 'message') return;
+    const m = e.message;
+    if (!m || !Array.isArray(m.content) || !m.role) return;
+    const role = m.role;
+    const ts = m.timestamp;
+    const call = m.toolCallId ? String(m.toolCallId) : '';
+    for (let bi = 0; bi < m.content.length; bi++) {
+      const b = m.content[bi];
+      if (!b) continue;
+      let kind = null;
+      if (b.type === 'image') kind = 'image';
+      else if (b.type === 'text' || b.type === 'thinking') kind = 'text';
+      if (!kind) continue;
+      const slot = { offset, end };
+      map.set(messageIndexKey({ role, ts, call, block: bi, kind }), slot);
+      if (call) map.set(messageIndexKey({ role, ts, call: '', block: bi, kind }), slot);
+    }
+  }
+
+  function indexBufferLines(buf, baseOffset, map) {
+    let start = 0;
+    while (start < buf.length) {
+      const nl = buf.indexOf(10, start);
+      const end = nl >= 0 ? nl : buf.length;
+      if (end > start) {
+        const line = buf.toString('utf8', start, end);
+        if (line.trim()) {
+          try {
+            indexEntryInto(map, JSON.parse(line), baseOffset + start, baseOffset + (nl >= 0 ? nl + 1 : end));
+          } catch {}
+        }
+      }
+      if (nl < 0) break;
+      start = nl + 1;
+    }
+  }
+
+  function consumedLineBytes(buf) {
+    const nl = buf.lastIndexOf(10);
+    return nl >= 0 ? nl + 1 : 0;
+  }
+
+  function putMessageIndex(file, rec) {
+    messageIndexCache.delete(file);
+    messageIndexCache.set(file, rec);
+    while (messageIndexCache.size > MESSAGE_INDEX_MAX) messageIndexCache.delete(messageIndexCache.keys().next().value);
+  }
+
+  function readFileRange(file, offset, length) {
+    const buf = Buffer.alloc(length);
+    let fd;
     try {
-      for (const line of fs.readFileSync(real, 'utf8').split('\n')) {
-        if (!line.trim()) continue;
+      fd = fs.openSync(file, 'r');
+      let read = 0;
+      while (read < length) {
+        const n = fs.readSync(fd, buf, read, length - read, offset + read);
+        if (!n) break;
+        read += n;
+      }
+      return read === length ? buf : buf.subarray(0, read);
+    } finally {
+      if (fd !== undefined) {
         try {
-          entries.push(JSON.parse(line));
+          fs.closeSync(fd);
         } catch {}
       }
+    }
+  }
+
+  function messageIndexAt(file, st) {
+    const hit = messageIndexCache.get(file);
+    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
+      messageIndexCache.delete(file);
+      messageIndexCache.set(file, hit);
+      return hit;
+    }
+    if (hit && hit.ino === st.ino && st.size >= hit.offset) {
+      const delta = readFileRange(file, hit.offset, Math.max(0, st.size - hit.offset));
+      if (delta.length) indexBufferLines(delta, hit.offset, hit.map);
+      hit.offset += consumedLineBytes(delta);
+      hit.size = st.size;
+      hit.mtime = st.mtimeMs;
+      putMessageIndex(file, hit);
+      return hit;
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(file);
     } catch (err) {
       throw new Error(`读不了会话文件: ${err.message}`);
     }
+    const map = new Map();
+    indexBufferLines(buf, 0, map);
+    const rec = { ino: st.ino, size: st.size, mtime: st.mtimeMs, offset: consumedLineBytes(buf), map };
+    putMessageIndex(file, rec);
+    return rec;
+  }
+
+  // 读 pi 的会话文件渲染只读历史：不启动进程也能看。
+  // 返回 JSON 串（命中缓存时直接原样回）或 unchanged 的小对象；调用方交给 json() 即可。
+  function transcriptOf(dir, file, { v = '' } = {}) {
+    const real = sessionPathOf(dir, file);
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      throw new Error('读不了会话文件');
+    }
+    const version = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    const hit = transcriptCache.get(real);
+    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
+      // 前端轮询带着上次的 version 来：没变就回一句 unchanged，连正文都不用传。
+      if (v && v === hit.version) return { file: real, version, unchanged: true };
+      // 把命中项挪到末尾：Map 的插入顺序就是 LRU 的新旧顺序。
+      transcriptCache.delete(real);
+      transcriptCache.set(real, hit);
+      return hit.json;
+    }
+
+    const entries = [];
+    let buf;
+    try {
+      buf = fs.readFileSync(real);
+    } catch (err) {
+      throw new Error(`读不了会话文件: ${err.message}`);
+    }
+    const indexMap = new Map();
+    let start = 0;
+    while (start < buf.length) {
+      const nl = buf.indexOf(10, start);
+      const end = nl >= 0 ? nl : buf.length;
+      if (end > start) {
+        const line = buf.toString('utf8', start, end);
+        if (line.trim()) {
+          try {
+            const e = JSON.parse(line);
+            entries.push(e);
+            indexEntryInto(indexMap, e, start, nl >= 0 ? nl + 1 : end);
+          } catch {}
+        }
+      }
+      if (nl < 0) break;
+      start = nl + 1;
+    }
+    // 顺手把这次整读得到的行索引留下：后面懒展开正文/图片就不用再读一遍整文件。
+    putMessageIndex(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, offset: consumedLineBytes(buf), map: indexMap });
 
     // 注意父链：往后翻是"活动分支"，别把已经分叉出去的旧分支也铺出来。
     // 折叠逻辑和连着 agent 时（get_entries）共用一份，两边才不会漂。
-    // 图片的 base64 不出进程：界面不显示工具结果里的图，没必要为它传几十 MB。
-    const messages = withoutImageData(foldEntries(entries));
-
-    return { file: real, messages, total: entries.length };
+    // 图片的 base64、折叠着的工具输出/思考正文都不出进程（见 timeline.mjs）。
+    const messages = slimTranscript(withoutImageData(foldEntries(entries)));
+    const payload = { file: real, messages, total: entries.length, version };
+    const json = JSON.stringify(payload);
+    dropTranscript(real);
+    transcriptCache.set(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, version, json, bytes: json.length });
+    transcriptCacheBytes += json.length;
+    pruneTranscriptCache();
+    if (v && v === version) return { file: real, version, unchanged: true };
+    return json;
   }
 
-  // 会话里的图片块按需取（展开折叠组时才来要）。
+  // 会话里的图片块 / 文本块按需取（展开折叠组、懒加载正文时才来要）。
   // 定位靠 (角色, 消息时间戳, 第几块)：这三样都在 foldEntries 交出去的 message 上，
   // 前端不用知道 entry id；toolCallId 有就顺带比对一下，同毫秒的并发消息也能分开。
-  function imageBlockOf(file, { role, ts, block, call }) {
+  function messageBlockOf(file, { role, ts, block, call, kind }) {
     if (!role || !Number.isInteger(block) || block < 0) return null;
-    let text;
+    let st;
     try {
-      text = fs.readFileSync(file, 'utf8');
+      st = fs.statSync(file);
     } catch (err) {
       throw new Error(`读不了会话文件: ${err.message}`);
     }
-    // 几百条消息里只有一条是我们想要的，而 JSON.parse 一条几 MB 的 base64 行很贵。
-    // 先用 toolCallId 的字面量过一遍：它必然以转义后的原样出现在那一行里（key 顺序、
-    // 冒号后有没有空格都不影响），命中的才交给 JSON.parse。30MB 的会话上 99ms -> 51ms。
-    // 这只是加速：判定仍然靠下面那些字段比对，所以漏不掉、也不会误认。
-    const probe = call ? JSON.stringify(call) : '';
-    let hit = null;
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      if (probe && !line.includes(probe)) continue;
-      let e;
-      try {
-        e = JSON.parse(line);
-      } catch {
-        continue; // 正在写入的半行 / 坏行
-      }
-      if (e.type !== 'message') continue;
-      const m = e.message;
-      if (!m || m.role !== role) continue;
-      if (Number.isFinite(ts) && m.timestamp !== ts) continue;
-      if (call && m.toolCallId !== call) continue;
-      const b = Array.isArray(m.content) ? m.content[block] : null;
-      if (b?.type === 'image' && typeof b.data === 'string') hit = b; // 同一条被重写过就以最后那份为准
+    const idx = messageIndexAt(file, st);
+    const slot = idx.map.get(messageIndexKey({ role, ts, call: call || '', block, kind }));
+    if (!slot) return null;
+    let line;
+    try {
+      line = readFileRange(file, slot.offset, Math.max(0, slot.end - slot.offset)).toString('utf8');
+    } catch (err) {
+      throw new Error(`读不了会话文件: ${err.message}`);
     }
-    return hit;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (e?.type !== 'message') return null;
+    const m = e.message;
+    if (!m || m.role !== role) return null;
+    if (Number.isFinite(ts) && m.timestamp !== ts) return null;
+    if (call && m.toolCallId !== call) return null;
+    const b = Array.isArray(m.content) ? m.content[block] : null;
+    if (!b) return null;
+    if (kind === 'image') return b.type === 'image' && typeof b.data === 'string' ? b : null;
+    if (kind === 'text') return b.type === 'text' || b.type === 'thinking' ? b : null;
+    return null;
+  }
+
+  function imageBlockOf(file, loc) {
+    return messageBlockOf(file, { ...loc, kind: 'image' });
+  }
+
+  function textBlockOf(file, loc) {
+    return messageBlockOf(file, { ...loc, kind: 'text' });
   }
 
   // ---- HTTP ----
@@ -774,7 +1044,7 @@ export async function serve({
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
     const parts = url.pathname.split('/').filter(Boolean);
     const json = (code, obj) => {
-      const body = JSON.stringify(obj);
+      const body = typeof obj === 'string' ? obj : JSON.stringify(obj);
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(body);
     };
@@ -801,7 +1071,7 @@ export async function serve({
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
-      if (req.method === 'GET' && parts[1] === 'state') return json(200, state());
+      if (req.method === 'GET' && parts[1] === 'state') return json(200, state(url.searchParams.get('ws') || null));
 
       if (req.method === 'GET' && parts[1] === 'events') {
         req.on('close', () => clients.delete(res));
@@ -846,6 +1116,7 @@ export async function serve({
           const file = path.join(paths(root).roles, parts[2], 'profile.yaml');
           normalizeProfile(parseYaml(body.yaml || ''), file); // 先校验，别把坏配置落盘
           fs.writeFileSync(file, body.yaml, 'utf8');
+          profileCache.delete(file);
           // 该 role 下的 workspace 立刻用新配置重渲染。
           const affected = [];
           for (const row of list({ home: root })) {
@@ -982,7 +1253,23 @@ export async function serve({
         if (req.method === 'GET' && action === 'transcript') {
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
-          return json(200, transcriptOf(wsDir(id), file));
+          return json(200, transcriptOf(wsDir(id), file, { v: url.searchParams.get('v') || '' }));
+        }
+        // 展开折叠组时来取被截断的完整文本（工具输出 / 思考）。
+        if (req.method === 'GET' && action === 'session-text') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file);
+          const rawTs = url.searchParams.get('ts');
+          const b = textBlockOf(real, {
+            role: url.searchParams.get('role') || '',
+            ts: rawTs == null || rawTs === '' ? NaN : Number(rawTs),
+            block: Number(url.searchParams.get('block')),
+            call: url.searchParams.get('call') || '',
+          });
+          if (!b) return json(404, { error: '这段内容找不到了（会话被压缩或改写过？）' });
+          const text = b.type === 'thinking' ? b.thinking ?? b.text ?? '' : b.text ?? '';
+          return json(200, { text });
         }
         // 展开折叠组时来取一张图：快照 / 历史里带的只有 mimeType 和体积。
         if (req.method === 'GET' && action === 'session-image') {
@@ -1030,7 +1317,14 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readJson(req).catch(() => ({}));
-          return json(200, await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) }));
+          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) });
+          // 前端手里已经有同一版本的完整消息（比如刚从别的会话切回来，期间事件也跟上了）：
+          // 只回当前状态/live，不再把 1.5MB messages 重新序列化 + 传一遍。
+          if (body.v && snap?.version && snap.version === body.v) {
+            const { messages: _messages, ...rest } = snap;
+            return json(200, { ...rest, unchanged: true });
+          }
+          return json(200, snap);
         }
         // reload：重新渲染 AGENTS.md，把这个会话的连接重建一次（其他会话不受影响）。
         if (req.method === 'POST' && action === 'reload') {
@@ -1093,7 +1387,8 @@ export async function serve({
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
           // 已经连上就直接发；没连就先连——发消息本身就是"要一个 agent"的信号。
           const existing = body.key ? hub.agents.get(body.key) : null;
-          const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) }));
+          // prompt 只用到 key/sessionFile；这里不要先拉一整份快照（紧接着 prompt 还会把它作废）。
+          const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), snapshot: false }));
           // 从某条自己发过的消息分叉：先让 pi 把这条会话分出去（新会话文件 + 进程搬过去），
           // 再把这句话发出去。合成一个请求，免得"fork 成功、prompt 失败"留下一条空分支。
           let key = agent.key;
