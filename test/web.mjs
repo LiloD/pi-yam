@@ -39,10 +39,10 @@ function makeHome() {
 
 const encodeCwd = (dir) => encodeSessionDir(fs.realpathSync.native(dir));
 
-function writeSession(sessionsRoot, wsDir, lines) {
+function writeSession(sessionsRoot, wsDir, lines, name = 'test') {
   const dir = path.join(sessionsRoot, encodeCwd(wsDir));
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, '2026-01-01T00-00-00-000Z_test.jsonl');
+  const file = path.join(dir, `2026-01-01T00-00-00-000Z_${name}.jsonl`);
   fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
   return file;
 }
@@ -748,10 +748,11 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
 
   assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
 
-  const delSession = await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sessionFile)}`, { method: 'DELETE', headers: H });
-  assert.equal(delSession.status, 200);
-  assert.equal(fs.existsSync(sessionFile), false);
+  const archived = await post('/api/ws/w1/archive', { session: sessionFile });
+  assert.equal(archived.status, 200);
+  assert.equal(fs.existsSync(sessionFile), true, '归档不能删 pi 的会话文件');
   assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
+  assert.equal((await (await get('/api/state')).json()).workspaces[0].sessions.items.some((s) => s.file === sessionFile), false);
 
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
   assert.equal(stopped.stopped, true);
@@ -888,6 +889,80 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   assert.ok(hit, '接上的那条老会话不该被 12 条的窗口切掉');
   assert.equal(hit.attached, true);
   await post('/api/ws/w1/stop', { key: started.key });
+});
+
+test('web：会话归档只是隐藏，停掉连接，重启后仍然不显示', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const start = () =>
+    serve({
+      home,
+      port: 0,
+      pi: FAKE,
+      idleMs: 0,
+      sessionRoot: sessionsRoot,
+      handleSignals: false,
+      quiet: true,
+    });
+  let srv = await start();
+  let base = `http://127.0.0.1:${srv.port}`;
+  let H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  const stop = async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  };
+  t.after(async () => {
+    await stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const archivedFile = writeSession(
+    sessionsRoot,
+    wsDir,
+    [
+      { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '要归档' }] } },
+    ],
+    'archived',
+  );
+  const keptFile = writeSession(
+    sessionsRoot,
+    wsDir,
+    [
+      { type: 'session', version: 3, id: 's2', timestamp: '2026-01-02T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', id: 'm2', parentId: null, timestamp: '2026-01-02T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '还留着' }] } },
+    ],
+    'kept',
+  );
+
+  const attached = await (await post('/api/ws/w1/start', { session: archivedFile })).json();
+  assert.ok(attached.key);
+  assert.equal(srv.hub.wsAgents('w1').length, 1);
+  assert.equal((await (await get('/api/state')).json()).workspaces[0].sessions.count, 2);
+
+  const done = await post('/api/ws/w1/archive', { session: archivedFile });
+  assert.equal(done.status, 200);
+  assert.equal(fs.existsSync(archivedFile), true, '归档后 pi 的会话文件还在');
+  assert.equal(srv.hub.wsAgents('w1').length, 0, '归档时停掉连着这条会话的 agent');
+  assert.deepEqual((await (await get('/api/ws/w1')).json()).sessionsList.map((s) => s.file), [keptFile]);
+  const revive = await post('/api/ws/w1/start', { session: archivedFile });
+  assert.equal(revive.status, 409, '归档的会话不能再从网页起 agent');
+  assert.equal(srv.hub.wsAgents('w1').length, 0);
+  let row = (await (await get('/api/state')).json()).workspaces[0];
+  assert.equal(row.sessions.count, 1);
+  assert.deepEqual(row.sessions.items.map((s) => s.file), [keptFile]);
+
+  await stop();
+  srv = await start();
+  base = `http://127.0.0.1:${srv.port}`;
+  H = { 'x-yam-token': srv.token };
+  row = (await (await get('/api/state')).json()).workspaces[0];
+  assert.deepEqual(row.sessions.items.map((s) => s.file), [keptFile], '重启后归档的会话仍隐藏');
+  assert.equal(fs.existsSync(archivedFile), true);
 });
 
 test('web：会话元数据增量扫描——追加只读新行，半行不吞，整文件替换重扫', async (t) => {
@@ -1117,6 +1192,11 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
       400,
     );
     assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret', '外面那份不能被动');
+    try {
+      fs.unlinkSync(link);
+    } catch {
+      fs.rmSync(link, { recursive: true, force: true });
+    }
   }
 
   const draftUp = async (name) =>
@@ -1152,9 +1232,12 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
     assert.equal((await fetch(`${base}/api/attachment?path=${encodeURIComponent(p)}`, { headers: H })).status, 404, p);
   }
 
-  const sfile = writeSession(path.join(dir, 'sessions'), created.workspace, [
-    { type: 'session', version: 3, id: 's9', timestamp: new Date().toISOString(), cwd: created.workspace },
-  ]);
+  const sfile = writeSession(
+    path.join(dir, 'sessions'),
+    created.workspace,
+    [{ type: 'session', version: 3, id: 's9', timestamp: new Date().toISOString(), cwd: created.workspace }],
+    'gone',
+  );
   const sstem = path.basename(sfile, '.jsonl');
   const attached = await (
     await fetch(`${base}/api/ws/w1/attachment?name=gone.png&session=${encodeURIComponent(sfile)}`, {
@@ -1164,11 +1247,9 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
     })
   ).json();
   assert.ok(attached.path.includes(`${path.sep}${sstem}${path.sep}`));
-  assert.equal(
-    (await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sfile)}`, { method: 'DELETE', headers: H })).status,
-    200,
-  );
-  assert.equal(fs.existsSync(path.dirname(attached.path)), false, '会话没了，附件目录也该没了');
+  assert.equal((await (await fetch(`${base}/api/ws/w1/archive`, { method: 'POST', headers: H, body: JSON.stringify({ session: sfile }) })).json()).archived, true);
+  assert.equal(fs.existsSync(sfile), true, '归档不能删会话文件');
+  assert.equal(fs.existsSync(path.dirname(attached.path)), true, '归档不能删会话附件');
 
   const del = await fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
   assert.equal(del.status, 200);

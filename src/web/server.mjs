@@ -19,8 +19,8 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
-import { readFileRange, readJson as readJsonFile, realpathOr } from '../fsutil.mjs';
-import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
+import { readFileRange, readJson as readJsonFile, realpathOr, writeJsonAtomic } from '../fsutil.mjs';
+import { LOWER_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -192,6 +192,11 @@ export async function serve({
 
   const realish = realpathOr;
 
+  function sameFile(a, b) {
+    if (!a || !b) return false;
+    return fold(realish(a)) === fold(realish(b));
+  }
+
   function tilde(p) {
     const home = os.homedir();
     if (fold(p) === fold(home)) return '~';
@@ -207,6 +212,48 @@ export async function serve({
   const profileCache = new Map();
   const watchCache = new Map();
   const messageIndexCache = new Map();
+
+  const archiveFile = path.join(root, '.archived-sessions.json');
+
+  function readArchived() {
+    const raw = readJsonFile(archiveFile);
+    const out = new Map();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, names] of Object.entries(raw)) {
+      if (!Array.isArray(names)) continue;
+      const set = new Set(names.filter((name) => typeof name === 'string' && name));
+      if (set.size) out.set(id, set);
+    }
+    return out;
+  }
+
+  let archived = readArchived();
+
+  function saveArchived(next) {
+    const data = {};
+    for (const [id, names] of next) if (names.size) data[id] = [...names].sort();
+    writeJsonAtomic(archiveFile, data);
+    archived = next;
+  }
+
+  function isArchived(id, file) {
+    return Boolean(archived.get(id)?.has(path.basename(file)));
+  }
+
+  function archiveSession(id, file) {
+    const next = new Map(archived);
+    const names = new Set(next.get(id) || []);
+    names.add(path.basename(file));
+    next.set(id, names);
+    saveArchived(next);
+  }
+
+  function forgetArchivedWorkspace(id) {
+    if (!archived.has(id)) return;
+    const next = new Map(archived);
+    next.delete(id);
+    saveArchived(next);
+  }
 
   const transcriptCache = new Map();
   const TRANSCRIPT_CACHE_MAX = 32 * 1024 * 1024;
@@ -380,15 +427,15 @@ export async function serve({
 
   const sortAtOf = (s) => Math.max(s.headerAt || 0, s.lastPromptAt || 0);
 
-  function listSessions(dir, limit = 30) {
-    const sdir = sessionDir(dir);
+  function listSessions(id, limit = 30) {
+    const sdir = sessionDir(wsDir(id));
     let names;
     try {
       names = fs.readdirSync(sdir);
     } catch {
       return { total: 0, items: [] };
     }
-    const files = names.filter((n) => n.endsWith('.jsonl'));
+    const files = names.filter((n) => n.endsWith('.jsonl') && !isArchived(id, n));
 
     const live = new Set(files.map((n) => fold(path.join(sdir, n))));
     forgetMissingInDir(sdir, live);
@@ -465,11 +512,15 @@ export async function serve({
     return { role, workspace: path.join(dir, 'AGENTS.md') };
   }
 
+  function visibleAgents(id) {
+    return hub.wsAgents(id).filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
+  }
+
   function workspaceRow(row, sessionLimit = 12) {
     const meta = readMeta(row.workspace);
     const resources = resourcesOf(meta);
-    const sessions = listSessions(row.workspace, sessionLimit);
-    const agents = hub.wsAgents(row.instance);
+    const sessions = listSessions(row.instance, sessionLimit);
+    const agents = visibleAgents(row.instance);
 
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     const items = sessions.items.map((s) => {
@@ -520,7 +571,7 @@ export async function serve({
     if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
     const meta = readMeta(dir);
     const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
-    const agents = hub.wsAgents(id);
+    const agents = visibleAgents(id);
     const memory = roleMemoryRoot(meta);
     return {
       ...row,
@@ -716,6 +767,11 @@ export async function serve({
   }
 
   async function startAgent(id, { session, fresh = false, snapshot = true } = {}) {
+    if (session && isArchived(id, session)) {
+      const err = new Error('这个会话已归档');
+      err.status = 409;
+      throw err;
+    }
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
 
@@ -724,8 +780,9 @@ export async function serve({
 
     const { roleAgents } = prepareWorkspace(root, real);
 
-    const target = session || (fresh ? null : listSessions(dir, 1).items[0]?.file) || null;
-    return hub.start({ ws: id, dir: real, session: target, fresh, roleAgents, snapshot });
+    const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
+    const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
+    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, snapshot });
   }
 
   function agentKey(id, session) {
@@ -1162,6 +1219,7 @@ export async function serve({
           await hub.stopWs(id);
 
           forgetDir(sessionDir(wsDir(id)));
+          forgetArchivedWorkspace(id);
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
         }
@@ -1173,7 +1231,7 @@ export async function serve({
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
-        if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(wsDir(id)));
+        if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
 
@@ -1359,16 +1417,8 @@ export async function serve({
           if (!body.session) return json(400, { error: '缺少 session 参数' });
           const real = sessionPathOf(wsDir(id), body.session);
 
-          const sameFile = (a) => {
-            if (!a) return false;
-            try {
-              return fold(fs.realpathSync.native(a)) === fold(real);
-            } catch {
-              return fold(a) === fold(real);
-            }
-          };
           const name = normalizeSessionName(body.name);
-          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile));
+          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
           if (agent?.rpc) {
             const result = await setSessionNameViaRpc(agent, name);
             if (!result.ok) return json(500, { error: result.error });
@@ -1378,27 +1428,21 @@ export async function serve({
           setCachedName(real, name);
           return json(200, { ok: true, name });
         }
-        if (req.method === 'DELETE' && action === 'session') {
-          const file = url.searchParams.get('session');
-          if (!file) return json(400, { error: '缺少 session 参数' });
-          const real = sessionPathOf(wsDir(id), file);
+        if (req.method === 'POST' && action === 'archive') {
+          const body = await readRequestBody(req);
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), body.session);
 
-          const agent = hub.listByWs(id).find((a) => a.sessionFile && fold(a.sessionFile) === fold(real));
+          archiveSession(id, real);
+          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
-          fs.unlinkSync(real);
-          forgetSession(real);
-
-          const key = path.basename(real, '.jsonl');
-          if (SAFE_ID_RE.test(key)) {
-            fs.rmSync(path.join(root, 'attachments', id, key), { recursive: true, force: true });
-          }
-          return json(200, { deleted: true });
+          return json(200, { archived: true });
         }
       }
 
       return json(404, { error: 'not found' });
     } catch (err) {
-      return json(500, { error: err.message || String(err), code: err.code || null });
+      return json(err.status || 500, { error: err.message || String(err), code: err.code || null });
     }
   }
 

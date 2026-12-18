@@ -112,7 +112,7 @@ yam web --idle 0     # 关闭空闲回收（默认 60 分钟回收 agent）
 token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
-- **workspace 与会话**：侧栏新建、删除、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
+- **workspace 与会话**：侧栏新建、归档、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；草稿、高亮标记、上次停留位置都会保留。
 - **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。
@@ -158,6 +158,7 @@ yam watch pause <id> / resume <id> / rm <id> / stop
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志
 ├── inbox/                      # 每个会话的事件队列与已读游标
 ├── attachments/                # 网页粘贴/拖入的附件
+├── .archived-sessions.json     # 网页上归档的会话（只影响显示，不删 Pi 会话）
 └── .token                      # 控制台 token
 ```
 
