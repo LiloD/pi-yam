@@ -1,11 +1,11 @@
 :root {
-  /* 声明深色：不然浏览器按浅色画原生控件，深色页面上会冒出一条浅灰滚动条 */
+
   color-scheme: dark;
   --bg: #181818;
   --bg-2: #202020;
   --bg-3: #333333;
   --line: #474747;
-  /* 侧栏比内容区亮一档：导航得能站出来，又不至于抢内容区 */
+
   --side: #242424;
   --text: #e8e8e8;
   --dim: #9b9b9b;
@@ -13,7 +13,7 @@
   --ok: #6cc38a;
   --warn: #e0af68;
   --err: #f07178;
-  /* 有未读产出的那颗点：暖橙，和"连着但空闲"的绿拉开距离，又不像红那么像出错 */
+
   --unread: #ff9e64;
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
 }
@@ -22,11 +22,6 @@
   box-sizing: border-box;
 }
 
-/* ---- 滚动条 ---- */
-/* 细胶囊：轨道透明，滑块半透明，hover 亮一档。
-   宽度 6px + 透明 border 2px + background-clip，真正看得见的滑块只有 2px ——
-   一条发丝细线，又不像 scrollbar-width:none 那样完全看不见滚动位置。
-   Firefox 走另一套属性，两套并存不冲突。 */
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(150, 150, 150, 0.35) transparent;
@@ -88,8 +83,7 @@ button.primary {
 button.danger {
   border-color: #5c2a2e;
 }
-/* 中止只在“正在跑”的时候能点。不可用时得看着就是死的（灰字、没红边），
-   能点时得一眼看到（实心暗红 + 红字），否则和旁边的“发送”分不出谁此刻可用。 */
+
 button.danger:disabled {
   opacity: 0.3;
   color: var(--dim);
@@ -111,8 +105,6 @@ button.danger:not(:disabled):hover {
   height: 100%;
 }
 
-/* ---- 侧栏 ---- */
-
 .side {
   width: var(--side-w, 260px);
   flex: none;
@@ -123,7 +115,6 @@ button.danger:not(:disabled):hover {
   overflow: hidden;
 }
 
-/* 骑在侧栏右边上的一条拖拽条 */
 .resizer {
   flex: none;
   width: 5px;
@@ -170,7 +161,7 @@ body.dragging {
 .side-section + .side-section {
   border-top: 1px solid var(--line);
 }
-/* workspace 列表吃掉中间所有空间，roles 贴在侧栏最下方当底部抽屉 */
+
 #ws-list {
   flex: 1;
   min-height: 0;
@@ -181,7 +172,7 @@ body.dragging {
   flex-direction: column;
   padding: 0 10px 6px;
 }
-/* 抽屉内容往上长，标题条留在最底下；展开只占一定高度，里面自己滚 */
+
 .role-drawer {
   overflow-y: auto;
   max-height: min(45vh, 360px);
@@ -210,7 +201,7 @@ body.dragging {
   background: var(--bg-3);
 }
 .item.active {
-  /* 比 hover 多一层蓝 + 左边一条竖线：不刺眼，但一眼能看出"选的是这行" */
+
   background: linear-gradient(90deg, rgba(122, 162, 247, 0.22), rgba(122, 162, 247, 0.08));
   box-shadow: inset 2px 0 0 var(--accent);
 }
@@ -227,30 +218,26 @@ body.dragging {
   margin-left: auto;
   white-space: nowrap;
 }
-/* 空列表的"（空）"没有 id，别被 auto 推到右边 */
+
 .item .sub:only-child {
   margin-left: 0;
 }
 
-/* ---- 侧栏 workspace 拖动排序 ---- */
-/* 每个 workspace 连它展开的会话是一个 .ws-block，拖动时整块走。
-   拖动期间只改 transform：不重排 DOM、不重算布局，所以跟手不卡。 */
 .item[data-ws] {
   cursor: grab;
-  /* 拖动排序别顺手把名字拉选了 */
+
   user-select: none;
   -webkit-user-select: none;
 }
 .ws-block:not(.dragging) {
-  /* 让位的块滑过去，而不是硬跳一格 */
+
   transition: transform 0.14s ease;
 }
 .ws-block.dragging {
   position: relative;
   z-index: 2;
 }
-/* 拎起来的那一刻先把自己收起来：块矮成一个标题行，落点才看得清。
-   只改显示，不动 S.expanded，所以松手后（重建时）照旧展开。 */
+
 .ws-block.dragging .sess {
   display: none;
 }
@@ -263,12 +250,11 @@ body.ws-dragging .ws-block.dragging .item {
   cursor: grabbing;
 }
 body.ws-dragging {
-  /* 拖行的时候别顺手把文字拉选了 */
+
   user-select: none;
   -webkit-user-select: none;
 }
 
-/* 焦点与运行状态的那颗空心点：灰一点，别在中性灰背景上发蓝 */
 .dot {
   width: 7px;
   height: 7px;
@@ -276,7 +262,7 @@ body.ws-dragging {
   flex: none;
   background: #4a4a4a;
 }
-/* 连着 agent 但此刻空闲：实心绿点，静静亮着就行，不呼吸 */
+
 .dot.on {
   background: var(--ok);
   box-shadow: 0 0 6px var(--ok);
@@ -289,16 +275,14 @@ body.ws-dragging {
   background: var(--err);
   box-shadow: 0 0 6px rgba(240, 113, 120, 0.5);
 }
-/* 连着 agent 并且正在干活：换成一个真的在转的小环。
-   环分两截颜色（暗的一整圈 + 亮的一段），转起来才看得出在转。
-   .running 就一个类：侧栏的会话、会话清单、动作组标题前那颗点都用它。 */
+
 .dot.running {
-  /* 环比实心点看着小一圈，得比字再大一点才看得出在转：11px ≈ 12px 等宽字的一个字高 */
+
   width: 11px;
   height: 11px;
   background: none;
   box-shadow: none;
-  /* 底圈用同一个绿的 25% 透明：太暗了和背景分不开，太重了会盖住那段亮弧 */
+
   border: 2px solid rgba(108, 195, 138, 0.25);
   border-top-color: var(--ok);
   border-right-color: var(--ok);
@@ -309,9 +293,7 @@ body.ws-dragging {
     transform: rotate(1turn);
   }
 }
-/* 在跑的那颗环比实心点再大一号，否则转了个看不出来。
-   占位保持和实心点一样宽（两侧各收 2px），环往外长，文字列一个像素都不动。
-   （别再写 margin-top 去顶：这几个容器都是居中排的，margin-top 会把环压偏。） */
+
 .sess .dot.running,
 .ov-row .dot.running {
   width: 12px;
@@ -324,22 +306,18 @@ body.ws-dragging {
   margin: 0;
 }
 @media (prefers-reduced-motion: reduce) {
-  /* 系统里关了动效。转圈是“在干活”的唯一信号 —— 停掉就只剩一个和空闲分不开的
-     空心环，所以留着，只把它放慢、放柔。
-     （Windows 的“动画效果”关着时，这一支就是默认状态。） */
+
   .dot.running {
     animation-duration: 2.4s;
   }
 }
-
-/* ---- 主区 ---- */
 
 .main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  /* 比侧栏暗一档：内容区是长时间待着的地方，亮度降下来眼睛轻一点 */
+
   background: var(--bg-2);
 }
 
@@ -348,10 +326,10 @@ body.ws-dragging {
   display: flex;
   align-items: center;
   gap: 12px;
-  /* 不换行：标题长、窗口窄的时候，“更新于”和“删除”各自换一行会把这个头撑成三行 */
+
   flex-wrap: nowrap;
   flex: none;
-  /* 主区窄了先让“更新于”下来。用容器查询而不是媒体查询：主区宽度还取决于侧栏拖多宽 */
+
   container-type: inline-size;
 }
 .head h1 {
@@ -359,14 +337,14 @@ body.ws-dragging {
   margin: 0;
   font-family: var(--mono);
 }
-/* workspace / 会话名：会话名可能是一整句用户输入，只留一行、尾部省略 */
+
 .head h1.title {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   flex: 0 1 auto;
-  /* 挤不下时裁在自己这一块里，别让名字压到旁边的点和按钮上 */
+
   overflow: hidden;
   max-width: min(58vw, 780px);
 }
@@ -377,7 +355,7 @@ body.ws-dragging {
   white-space: nowrap;
 }
 .head h1.title .ws {
-  /* workspace 名是定位用的：先截会话名，实在挤到 8ch 以下才轮到它 */
+
   flex: 0 1 auto;
   min-width: 8ch;
   max-width: 40vw;
@@ -388,9 +366,9 @@ body.ws-dragging {
   color: var(--dim);
 }
 .head h1.title .sname {
-  /* 会话名是那一整句话，优先让它让位：basis 0 + 可长可缩，剩下的宽度都归它 */
+
   flex: 1 1 0;
-  /* 会话名常是中文句子，用界面字体比等宽字体好读 */
+
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   font-size: 15px;
 }
@@ -401,12 +379,11 @@ body.ws-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  /* 不参与压缩：让它被压成“更…”反而更占地方还读不出信息，
-     宽度不够就让标题自己去省略 */
+
   flex: none;
   max-width: 28vw;
 }
-/* 页头的按钮跟标题同行的字差不多大即可，不必跟正文一个号 */
+
 .head > button {
   flex: none;
   font-size: 12.5px;
@@ -415,7 +392,7 @@ body.ws-dragging {
 .head .spacer {
   flex: 1;
 }
-/* 窄到这个程度就让“更新于”消失：标题、连接状态、操作按钮都更要紧 */
+
 @container (max-width: 560px) {
   .head .meta {
     display: none;
@@ -433,7 +410,6 @@ body.ws-dragging {
   white-space: pre-wrap;
 }
 
-/* “已交给系统打开”的回执：中性色，一会儿自己消失，不是错误 */
 .notice {
   margin: 10px 18px 0;
   padding: 6px 12px;
@@ -447,16 +423,10 @@ body.ws-dragging {
   text-overflow: ellipsis;
 }
 
-/* ---- 会话区 ---- */
-
 .timeline {
   flex: 1;
   overflow-y: auto;
-  /* 纵向滚，横向永远不滚。写 auto 的话会真的冒出一条横向滚动条：
-     正文里一个超长串（URL、路径、连续字母）撑出的溢出，加上“一个轴 visible、
-     另一个轴 auto”这条规则，overflow-x 会被算成 auto。
-     clip 而不是 hidden：hidden 仍然是横向可编程滚动容器，focus 一下就能把内容
-     推出左边、还被裁掉一截；clip 直接没有横向滚动这件事。 */
+
   overflow-x: clip;
   padding: 18px;
   display: flex;
@@ -464,7 +434,6 @@ body.ws-dragging {
   gap: 8px;
 }
 
-/* 时间流只铺尾部窗口时，顶部的「加载更早」入口 */
 .load-earlier {
   display: flex;
   justify-content: center;
@@ -480,8 +449,6 @@ body.ws-dragging {
   color: var(--text);
 }
 
-/* 会话清单：点 workspace 进来、还没挑会话时，消息区摆的就是这张单子。
-   点一条进去接着聊；直接在下面输入，就是新开一条。 */
 .ov {
   display: flex;
   flex-direction: column;
@@ -501,7 +468,7 @@ body.ws-dragging {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  /* 比主区亮一档：清单里的每一行是能点的卡片，不能和底色糊成一片 */
+
   background: var(--bg-3);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -555,7 +522,6 @@ body.ws-dragging {
   padding: 2px 0 0;
 }
 
-/* 一轮：assistant 的思考 / 工具调用 / 正文，块内 2px */
 .turn {
   display: flex;
   flex-direction: column;
@@ -565,11 +531,6 @@ body.ws-dragging {
   margin: 0;
 }
 
-/* 一轮里的思考 + 工具调用，整体折叠。
-   这一组是「过程的记录」，正文才是「结果」，级别靠缩进和左边一条细竖线拉开。
-   不另外铺底色：在主区上铺一层暗色就成了一个凸起来的色块，反而比正文抢眼。
-   展开了里面的代码块自己会形成一个凹槽，那时候才需要底色。
-   左边那条竖线用 --bg-3 而不是 --line：它比内容区亮一档就够看出来了。 */
 details.actions {
   border-left: 2px solid var(--bg-3);
   background: transparent;
@@ -601,18 +562,14 @@ details.actions > summary::-webkit-details-marker {
 details.actions[open] .sum-row .mark::before {
   content: '▾';
 }
-/* 动作组的标题行：这一组是过程，比正文退一档，和工具名用同一个灰。 */
+
 .sum-act {
   color: var(--dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 正在跑的那组：标题前面一个字都不到的转圈点，和侧栏点同一个 .running。
-   只动 transform（合成器线程的事，主线程每帧没有 JS、没有重排重绘），
-   就一个小圆环，几十个组一起转也感觉不到。
-   相位由 render.js 里的负 animation-delay 决定，整块重建也不会跳回 0 度。
-   这里只管布局：基线对齐会把点压到字底下去，所以居中；两侧各收 3px，别离字太远。 */
+
 .sum-row > .dot {
   align-self: center;
   margin: 0 -3px;
@@ -628,8 +585,6 @@ details.actions[open] .sum-row .mark::before {
   padding-left: 0;
 }
 
-/* watch 触发：外部事件叫醒 agent 的分界，和普通工具调用/动作组明显区分。
-   动作组是灰色、只在左边一条暗线；watch 用主题色徽标 + 左侧亮线 + 淡底色。 */
 details.watch-event {
   border: 1px solid rgba(122, 162, 247, 0.32);
   border-left: 3px solid var(--accent);
@@ -715,17 +670,12 @@ details.watch-event.err .watch-badge {
   color: var(--err);
 }
 
-/* 正文铺满时间线。以前卡在 900px，宽屏上右边会空掉一大块；
-   这个页面里最常见的是表格、日志、diff，窄了反而没法看。
-   用户气泡继续限宽（下面那条），一句话拉满一整行更难看。 */
 .msg {
   width: 100%;
-  /* 正文里没有“不该折行”的东西：长 URL、长路径、一长串字母都得硬折，
-     否则它会把时间线撑宽（行内代码尤其容易，code 自己不折）。
-     代码块例外 —— pre 是 white-space: pre，压根不参与折行，自己在块内横滚。 */
+
   overflow-wrap: anywhere;
 }
-/* 正文外层的 .md 只是为了"一块 = 一个节点"，渲染上不参与布局 */
+
 .msg .md {
   display: contents;
 }
@@ -740,8 +690,7 @@ details.watch-event.err .watch-badge {
 .msg.user .who {
   display: none;
 }
-/* 用户消息 = 气泡 + 气泡下面那行（时间 / 复制 / 从这里重新开始）。
-   动作挂在气泡**外面**：塞进气泡里的话，一句话的气泡会被撑成两行。 */
+
 .msg-row {
   align-self: flex-end;
   max-width: 70%;
@@ -750,7 +699,7 @@ details.watch-event.err .watch-badge {
   align-items: flex-end;
 }
 .msg-row .msg.user {
-  align-self: auto; /* 由上面那行的 align-items 管 */
+  align-self: auto;
   max-width: 100%;
 }
 .msg-actions {
@@ -787,14 +736,13 @@ details.watch-event.err .watch-badge {
   color: var(--err);
   border-color: var(--err);
 }
-/* 原地编辑一条自己发过的消息：它就长在那个气泡的位置上（靠右、同样限宽），
-   前后的对话一字不动。 */
+
 .msg-row.editing {
   max-width: 100%;
   width: 100%;
 }
 .msg-row.editing .msg.user.editing {
-  /* 气泡里要放下多行正文、提示和两个按钮，比一句话的气泡宽一点 */
+
   max-width: min(760px, 100%);
 }
 .msg.user.editing .edit-tip {
@@ -821,7 +769,7 @@ details.watch-event.err .watch-badge {
   outline: none;
   border-color: var(--accent);
 }
-/* 正在把文件拖到编辑框上 */
+
 .msg.user.editing .edit-input.dropping {
   border-color: var(--accent);
   border-style: dashed;
@@ -837,8 +785,7 @@ details.watch-event.err .watch-badge {
   font-size: 12px;
   color: var(--dim);
 }
-/* 插进去但还没轮到发送的消息：气泡长得和普通用户消息一样，只是淡一点，
-   上面一行说明它其实还在 pi 的队列里排着。 */
+
 .msg.user.queued {
   opacity: 0.75;
   border-style: dashed;
@@ -853,8 +800,7 @@ details.watch-event.err .watch-badge {
   flex-direction: column;
   gap: 8px;
 }
-/* 时间流里的提示行：中止这类"不是消息、但必须看得见"的事。
-   一轮里它是 .turn 的最后一个子块，所以自己不适弹到右边。 */
+
 .notice {
   font-size: 12px;
   color: var(--dim);
@@ -864,8 +810,7 @@ details.watch-event.err .watch-badge {
   align-self: flex-start;
   margin: 2px 0;
 }
-/* 一轮因为上游出错没跑成：光一条"已完成"会让人以为回复丢了，所以摆出原因。
-   跟中止提示同一套骨相，只是换成告警色、允许换行（错误正文可能是一整段 HTML）。 */
+
 .notice.error {
   color: var(--err);
   border-color: var(--err);
@@ -884,9 +829,7 @@ details.watch-event.err .watch-badge {
 .notice.error .notice-hint {
   color: var(--dim);
 }
-/* 上下文被压缩过：时间流里的一刀。用虚线全宽横条，别跟消息气泡混在一起。
-   摘要默认收起——它通常很长，多数时候用户只想确认“这件事发生过”。
-   注意 .timeline 本身是 flex column + gap，所以这里不再加纵向 margin。 */
+
 .compact-sep {
   font-size: 12px;
   color: var(--dim);
@@ -919,8 +862,7 @@ details.watch-event.err .watch-badge {
   border: 1px solid var(--line);
   border-radius: 6px;
 }
-/* 消息里的附件：图片给缩略图，别的文件给一行"文件名 + 打开"。
-   路径本身不显示——它只是给 pi 看的。 */
+
 .msg .att-thumb {
   margin: 4px 0;
 }
@@ -963,7 +905,7 @@ details.watch-event.err .watch-badge {
   margin-bottom: 2px;
 }
 .msg pre {
-  /* 比主区深一档：代码块是嵌在正文里的凹槽 */
+
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -984,7 +926,7 @@ details.watch-event.err .watch-badge {
   background: none;
   padding: 0;
 }
-/* 行内代码里整段就是一个网址的：长得仍是代码，但颜色走链接色，否则看不出来能点 */
+
 .msg a.code-link {
   font-family: var(--mono);
   font-size: 12.5px;
@@ -992,8 +934,7 @@ details.watch-event.err .watch-badge {
   padding: 1px 5px;
   border-radius: 4px;
 }
-/* 代码块的复制按钮。外面包一层 .code-wrap 才定位得稳：
-   pre 自己是横向滚动容器，按钮塞进去会跟着正文一起滚走。 */
+
 .msg .code-wrap {
   position: relative;
   margin: 8px 0;
@@ -1005,7 +946,7 @@ details.watch-event.err .watch-badge {
   position: absolute;
   top: 6px;
   right: 6px;
-  /* 方形图标按钮：内容居中，尺寸固定，不跟着字号跑 */
+
   display: grid;
   place-items: center;
   width: 24px;
@@ -1016,7 +957,7 @@ details.watch-event.err .watch-badge {
   border: 1px solid var(--line);
   border-radius: 4px;
   cursor: pointer;
-  /* 平时隐身，鼠标进到这一块才露出来；键盘 Tab 过来也要看得见 */
+
   opacity: 0;
   transition: opacity 0.12s;
 }
@@ -1031,12 +972,12 @@ details.watch-event.err .watch-badge {
   color: var(--accent);
   border-color: var(--accent);
 }
-/* 写剪贴板失败（浏览器不给权限）：只有边框变色能说清，所以连图标一起染红 */
+
 .copy-code.err {
   color: var(--err);
   border-color: var(--err);
 }
-/* 触屏没有 hover：一直露着，不然永远点不到 */
+
 @media (hover: none) {
   .copy-code {
     opacity: 0.55;
@@ -1045,8 +986,7 @@ details.watch-event.err .watch-badge {
 .msg p {
   margin: 6px 0;
 }
-/* 空一行 = 段落间距。两个 p 自带的 6+6px 只有半个行高，看着像"没换段"；
-   补到 ≈ 一个行高（1.55em ≈ 22px），和输入框里看到的一致。 */
+
 .msg p + p {
   margin-top: 16px;
 }
@@ -1054,8 +994,7 @@ details.watch-event.err .watch-badge {
   margin: 6px 0;
   padding-left: 20px;
 }
-/* markdown 里的图：走 /api/file 拿字节，所以路径可以不在附件库里。
-   限宽限高——真正的大图会撑破时间线；点开原图浏览器自己会给。 */
+
 .msg img {
   display: block;
   max-width: min(100%, 720px);
@@ -1064,10 +1003,10 @@ details.watch-event.err .watch-badge {
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--bg-3);
-  /* 点一下是就地预览，不是新开一页 */
+
   cursor: zoom-out;
 }
-/* 认不出来的 src / 加载失败的图：留一行字，别留空坑 */
+
 .img-alt {
   color: var(--dim);
   font-size: 12px;
@@ -1079,9 +1018,7 @@ details.watch-event.err .watch-badge {
   border-left: 2px solid var(--line);
   padding: 2px 0 2px 10px;
   margin: 6px 0;
-  /* 这里千万别写 white-space: pre-wrap：<details> 的正文是拼出来的 HTML，
-     summary 和 pre 之间那几个换行/缩进的空白文字节点会变成真的空行
-     （展开后就多出几十像素的空白）。正文自己的换行由 pre 负责。 */
+
   word-break: break-word;
 }
 .tool .name {
@@ -1093,7 +1030,7 @@ details.watch-event.err .watch-badge {
 .tool.err .name {
   color: var(--err);
 }
-/* 折叠组里的图：展开时才从会话文件里取回来（一张一个请求），宽度跟着折叠组走 */
+
 .tool-img {
   max-width: 100%;
 }
@@ -1110,10 +1047,6 @@ details.watch-event.err .watch-badge {
   line-height: 2;
 }
 
-/* ---- 高亮 tab ---- */
-/* 一条会话里标过的段落。一行一条：文字、来源/时间、删除。
-   点一行回原文，删除按钮吃掉冒泡，不会顺手跳走。 */
-/* 浏览器不支持 CSS Highlight API 时的说明：功能降级了，但别让人以为标记坏了 */
 .pane-note {
   margin: 0 2px 10px;
   padding: 6px 10px;
@@ -1170,7 +1103,7 @@ details.watch-event.err .watch-badge {
   border: 1px solid var(--line);
   border-radius: 8px;
   cursor: pointer;
-  /* 长路径、连续字母不许把一行撑宽 */
+
   overflow-wrap: anywhere;
 }
 .mark-row:hover {
@@ -1190,8 +1123,7 @@ details.watch-event.err .watch-badge {
 .mark-text {
   font-size: 13px;
   line-height: 1.5;
-  /* 最多三行：回溯时扫的是一行行开头，不是整段原文。
-     -webkit-* 是 Chromium/Safari，line-clamp/max-height 兜 Firefox。 */
+
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
@@ -1204,8 +1136,7 @@ details.watch-event.err .watch-badge {
   color: var(--dim);
   font-family: var(--mono);
 }
-/* 锚点对不上原文：文字还看得见（知道当初标的是什么），但整行降一档，
-   并在 meta 里写明原因。虚线框和正常的实线分开，扫一眼就知道哪些不能用了。 */
+
 .mark-row.stale {
   border-style: dashed;
 }
@@ -1233,14 +1164,12 @@ details.watch-event.err .watch-badge {
   border-color: #8d3a42;
 }
 
-/* ---- 输入 ---- */
-
 .composer {
   border-top: 1px solid var(--line);
   padding: 10px 18px 14px;
   background: var(--bg-2);
 }
-/* 输入框上沿的拖拽条：上下拖改高度，双击复位成"跟着内容走" */
+
 .composer .grip {
   height: 10px;
   margin: -8px 0 2px;
@@ -1268,7 +1197,6 @@ body.row-dragging {
   user-select: none;
 }
 
-/* 文字区和引用块装在同一个框里：看起来是"一个输入框，引用块就摆在文字中间" */
 .composer .field {
   background: var(--bg);
   border: 1px solid var(--line);
@@ -1277,12 +1205,7 @@ body.row-dragging {
 .composer .field:focus-within {
   border-color: var(--accent);
 }
-/* 编辑器：contenteditable 的 div。用 pre-wrap 让换行原样保留，
-   读回来（readEditor）和摆回去（renderEditor）才是同一个东西。
-   高度全交给 CSS：div 天然跟着内容长高，min-height 是下限（拖出来的高度），
-   max-height 是上限，到上限就在框里滚。
-   不要再用 JS 量 scrollHeight —— 量之前必须先塌回 auto，那一瞬间的中间态
-   会让 Firefox 当真，贴底时敲第一个字，时间线就跳一截。 */
+
 .composer .editor {
   position: relative;
   min-height: var(--input-h, 64px);
@@ -1296,9 +1219,7 @@ body.row-dragging {
   outline: none;
   overflow-y: auto;
 }
-/* 占位提示：只有空着时才出现。
-   必须绝对定位盖在上面——留在文字流里的话，光标就被顶到提示文字后面去了，
-   看着像"输入横线跑到提示语末尾"。 */
+
 .composer .editor.is-blank::before {
   content: attr(data-placeholder);
   position: absolute;
@@ -1309,9 +1230,6 @@ body.row-dragging {
   pointer-events: none;
 }
 
-/* 输入框里的引用 / 附件是普通文字（<图片2: shot.png>），样式只上颜色。
-   用 CSS Highlight API 给文本范围上色：DOM 一个节点都不动，所以光标、撤销、输入法
-   全都和普通文字一样。::highlight() 只认颜色类属性 —— 没有圆角、没有内边距。 */
 ::highlight(yam-att) {
   background-color: rgba(122, 162, 247, 0.22);
   color: #cfdcff;
@@ -1320,14 +1238,12 @@ body.row-dragging {
   background-color: rgba(224, 175, 104, 0.22);
   color: #f2d29c;
 }
-/* 对话里标下的高亮：比输入框里的引用占位符亮一档，一眼能在成段正文里认出来。
-   只看颜色，没有边框/圆角（::highlight 本来也不支持），长段落不会变成一块块补丁。 */
+
 ::highlight(yam-mark) {
   background-color: rgba(240, 200, 96, 0.3);
   color: #ffedb8;
 }
 
-/* 卡片序号：和文本里的 <图片N> / <文件N> 一一对应 */
 .composer .acard .n {
   flex: none;
   min-width: 16px;
@@ -1351,8 +1267,6 @@ body.row-dragging {
   color: var(--err);
 }
 
-/* 输入框上方那一条：按粘贴顺序排，图片直接给缩略图。
-   它的作用是"看清楚贴了什么"，输入框里的块才决定"插在哪句话旁边"。 */
 .composer .atts {
   display: flex;
   flex-wrap: wrap;
@@ -1366,8 +1280,7 @@ body.row-dragging {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  /* 卡片只是个索引，不是文件清单：名字短一点、一排能多放几张。
-     全文反正点一下就展开（附件开文件 / 引用开面板），挤在这里反而占掉输入框。 */
+
   max-width: 200px;
   padding: 3px 4px 3px 5px;
   background: var(--bg-3);
@@ -1412,9 +1325,7 @@ body.row-dragging {
   color: var(--dim);
   font-family: var(--mono);
 }
-/* 引用卡片：和附件卡片同一套形状，用琥珀色把“这段是引用”标出来
-    （和输入框里的占位符同一色）。引用是文本的一部分，占位符删了卡片也跟着走，
-    所以它比附件卡片更“轻”：不带缩略图，就一行摘要 + 行数。 */
+
 .composer .qcard {
   max-width: 190px;
   padding: 0;
@@ -1425,7 +1336,7 @@ body.row-dragging {
 .composer .qcard:hover {
   border-color: var(--warn);
 }
-/* 卡片内容本身就是个按钮：Tab 能到、Enter / Space 能开；× 是它旁边的兄弟按钮。 */
+
 .composer .qcard .a-open {
   display: inline-flex;
   align-items: center;
@@ -1451,7 +1362,7 @@ body.row-dragging {
   line-height: 1;
   color: var(--warn);
 }
-/* 拖着文件停在输入框上：给个落点提示 */
+
 .composer .field.dropping {
   border-color: var(--ok);
   background: #16211c;
@@ -1469,7 +1380,7 @@ body.row-dragging {
   flex: 1;
   min-width: 8px;
 }
-/* 状态那句很长（"发消息或点连接 agent 才会启动 pi"），别把右边的按钮挤开 */
+
 .composer .row #status {
   min-width: 0;
   overflow: hidden;
@@ -1480,8 +1391,6 @@ body.row-dragging {
   font-family: var(--mono);
 }
 
-/* 点引用块跳回原文时，目标块闪一下。只动 outline 的颜色，一闪就完；
-   时间留够——平滑滚动过去的路上（几百毫秒）也还看得见。 */
 .timeline .hit {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1497,8 +1406,6 @@ body.row-dragging {
   }
 }
 
-/* 压在深色正文上的小菜单：托盘压暗一档把按钮衬出来，外面一圈淡蓝光晕，
-   按钮本身就是页面的蓝（和"发送"同一族）。表格、代码块上也能一眼看见。 */
 .qmenu {
   position: fixed;
   z-index: 60;
@@ -1522,7 +1429,7 @@ body.row-dragging {
     transform: translateY(2px);
   }
 }
-/* 按钮按已有的 .primary 蓝来，字再淡一点提亮，和"发送"是同一族颜色 */
+
 .qmenu button {
   display: flex;
   align-items: center;
@@ -1536,19 +1443,17 @@ body.row-dragging {
   border-radius: 6px;
 }
 .qmenu button::before {
-  /* 引号只是个记号，别让读屏念出来 */
+
   content: '❝' / '';
   font-size: 11px;
   opacity: 0.85;
 }
-/* 高亮用一支竖笔尖，和“引用”的引号分开 */
+
 #q-mark::before {
   content: '▍' / '';
   font-size: 12px;
 }
 
-/* 图片预览：整页压暗，图居中，点哪儿都关。
-   z-index 比 qmenu 高一档，压在它上面。 */
 .lightbox {
   position: fixed;
   inset: 0;
@@ -1558,7 +1463,7 @@ body.row-dragging {
   justify-content: center;
   background: rgba(8, 8, 8, 0.92);
   cursor: zoom-out;
-  /* 滚轮到底：别让背后那条时间线跟着动 */
+
   overscroll-behavior: contain;
   animation: lightbox-in 0.12s ease-out;
 }
@@ -1577,7 +1482,7 @@ body.row-dragging {
   border-radius: 8px;
   background: var(--bg-2);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
-  /* 拖一下别把图片拖出个半透明的影子 */
+
   -webkit-user-drag: none;
 }
 .lightbox-close {
@@ -1598,7 +1503,7 @@ body.row-dragging {
 .lightbox-close:hover {
   border-color: var(--accent);
 }
-/* 文件名：压在底部，不知道名字时不占位置 */
+
 .lightbox-name {
   position: absolute;
   left: 0;
@@ -1617,9 +1522,6 @@ body.row-dragging {
   display: none;
 }
 
-/* 引用原文：占位符只有一行，点开在这里看全文。
-   居中面板而不是小气泡 —— 选中的经常是一整段日志或代码，得有地方滚。
-   z-index 压在图片预览之下（65 < 70）：图片该在前面。 */
 .qview {
   position: fixed;
   inset: 0;
@@ -1685,7 +1587,7 @@ body.row-dragging {
   color: var(--text);
   border-color: var(--line);
 }
-/* 原文一律 pre-wrap：换行、缩进都是选中时那个样子，长行自己折，不横着跑 */
+
 .qview-body {
   margin: 0;
   padding: 14px 16px;
@@ -1694,7 +1596,7 @@ body.row-dragging {
   overflow-wrap: anywhere;
   font: 13px/1.7 system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   color: var(--text);
-  /* 别被全局的 user-select 影响：这里是给人复制用的 */
+
   user-select: text;
 }
 #qview-copy.ok {
@@ -1721,8 +1623,6 @@ body.row-dragging {
   border-color: #7aa2f7;
 }
 
-/* ---- role 编辑 ---- */
-
 .role-edit {
   flex: 1;
   display: flex;
@@ -1746,7 +1646,7 @@ body.row-dragging {
   letter-spacing: 0.08em;
   border-bottom: 1px solid var(--line);
 }
-/* 分段标题：不能 uppercase —— 里面要写路径和 --append-system-prompt 这种不该被改写的字。 */
+
 .part-title {
   padding: 12px 14px 2px;
   font-size: 12px;
@@ -1772,8 +1672,7 @@ body.row-dragging {
   font-size: 12.5px;
   line-height: 1.6;
 }
-/* role 页左边的 YAML 编辑器：CodeMirror 撑满左边那栏。
-   它的滚动区是绝对定位的，外层 .CodeMirror 的高度得由 flex 给死，不能是 CodeMirror 默认的 300px。 */
+
 .role-edit .CodeMirror {
   flex: 1;
   min-height: 0;
@@ -1790,7 +1689,6 @@ body.row-dragging {
   min-height: 0;
 }
 
-/* 主题：和会话里代码块用的 github-dark 一套颜色，切过来不跳。 */
 .cm-s-yam .CodeMirror-gutters {
   background: var(--bg);
   border-right: 1px solid var(--line);
@@ -1816,7 +1714,7 @@ body.row-dragging {
 .cm-s-yam .CodeMirror-nonmatchingbracket {
   color: var(--err) !important;
 }
-/* YAML 的 token：键名（atom）、值（string / number / keyword）、标点（meta）分开上色 */
+
 .cm-s-yam .cm-atom,
 .cm-s-yam .cm-number {
   color: #79c0ff;
@@ -1895,8 +1793,6 @@ body.row-dragging {
   color: #c6c6c6;
 }
 
-/* ---- 右侧抽屉 ---- */
-
 .preview h1,
 .preview h2,
 .preview h3,
@@ -1914,8 +1810,6 @@ body.row-dragging {
   padding-left: 4px;
 }
 
-/* 连接状态只留一颗点：头部那一行窄下来时，“已连接”三个字会被挤成竖排的三行。
-   文字放进 title，断没断开旁边的按钮也说得清楚。 */
 .chip {
   display: inline-flex;
   align-items: center;
@@ -1925,7 +1819,7 @@ body.row-dragging {
   padding: 4px;
   flex: none;
 }
-/* 和侧栏、动作组用同一颗呼吸绿点 */
+
 .chip .dot {
   width: 6px;
   height: 6px;
@@ -1933,8 +1827,7 @@ body.row-dragging {
 .chip.on {
   border-color: #2f5b45;
 }
-/* ---- 主区域的 tab ---- */
-/* 左边是 tab，右边是会话级操作。窗口窄了只滚 tab，按钮原地不动。 */
+
 .tabs {
   padding: 0 18px;
   border-bottom: 1px solid var(--line);
@@ -1952,15 +1845,14 @@ body.row-dragging {
   gap: 4px;
   min-width: 0;
   overflow-x: auto;
-  /* 一个轴 auto、另一个轴 visible 会被算成 auto：明确写死，别在竖方向也开滚动条 */
+
   overflow-y: hidden;
-  /* 溢出时保留那条细滚动条：tab 不多，真滚起来得让人看得出来 */
+
   scrollbar-width: thin;
 }
 .tabs-nav button {
   flex: none;
-  /* 五个 tab（对话/高亮/AGENTS.md/文件/Watch）里高亮和 Watch 只在有内容时出现；
-     留够左右间距，不要挨在一起 */
+
   padding: 7px 12px;
   background: none;
   border: none;
@@ -1968,7 +1860,7 @@ body.row-dragging {
   color: var(--dim);
   font-size: 13px;
   white-space: nowrap;
-  /* 指示线用内阴影画：不占布局，不会把内容顶出盒子去换一条滚动条 */
+
   box-shadow: inset 0 -2px 0 transparent;
 }
 .tabs-nav button:hover {
@@ -1988,14 +1880,12 @@ body.row-dragging {
   gap: 6px;
   padding: 5px 0;
 }
-/* tab 旁边的会话按钮：比正文小一号，别把 tab 那行撑得发胖 */
+
 .tabs .actions button {
   font-size: 12.5px;
   padding: 3px 9px;
 }
 
-/* 主区窄的时候（比如侧栏拖宽、窗口缩窄）把 tab 和右侧会话按钮收紧一点，
-   保证几个 tab 不会因为挤不下而出现横向滚动条；宽屏保持上面的松间距。 */
 @container (max-width: 620px) {
   .tabs {
     gap: 8px;
@@ -2014,8 +1904,6 @@ body.row-dragging {
   }
 }
 
-/* ---- 主区域面板 ---- */
-/* 四个面板都常驻，只切 hidden：对话那块一重建就要重画整条时间线。 */
 .pane {
   flex: 1;
   min-height: 0;
@@ -2025,7 +1913,7 @@ body.row-dragging {
 .pane[hidden] {
   display: none;
 }
-/* 面板顶栏：文件是资源根 + 重读，AGENTS.md 是两份文本 + 重读 */
+
 .panebar {
   flex: none;
   display: flex;
@@ -2045,7 +1933,6 @@ body.row-dragging {
   color: var(--dim);
 }
 
-/* ---- Watch tab ---- */
 .watch-overview {
   display: flex;
   flex-wrap: wrap;
@@ -2226,10 +2113,7 @@ body.row-dragging {
   padding: 2px 8px;
   font-family: var(--mono);
 }
-/* 目录 path 这一行和预览条上的文件 path（`.filemeta .p`）是同一个东西的两种状态：
-   同一套等宽字体、同一个字号、左边从同一个 x 起、纵向也在同一行。差一点点，眼睛就看得出来。
-   段与段之间靠分隔符分开；按钮不留横向 padding，否则第一个字就会比下一行的路径右移几 px。
-   行高显式写成 22px：行里的文字盒子都按这个高度摆，path 的位置就只由它自己决定。 */
+
 .crumbs {
   display: flex;
   flex-wrap: wrap;
@@ -2250,14 +2134,14 @@ body.row-dragging {
   border: none;
   color: var(--accent);
 }
-/* 能点的段要看得出来能点：没有边框的按钮，悬停只能靠下划线 */
+
 .crumbs button:hover {
   text-decoration: underline;
 }
 .crumbs .sep {
   color: var(--dim);
 }
-/* 资源根上面那段（不可点）：和后面那些按钮合起来是一条完整路径 */
+
 .crumbs .pre {
   color: var(--dim);
   overflow-wrap: anywhere;
@@ -2265,14 +2149,13 @@ body.row-dragging {
 .entries {
   display: flex;
   flex-direction: column;
-  /* 列表按条目宽度读：主区域宽到 1400px 时，大小那一列和名字中间会空出一大片 */
+
   max-width: 760px;
 }
 .entry {
   display: flex;
   gap: 8px;
-  /* 左边那 5px 用负 margin 抵掉：条目开头那个 ▸/· 和上面那行路径从同一个 x 起，
-     悬停底色照旧铺满。字号跟预览正文一样是 12px（列表和预览不该各用一档）。 */
+
   padding: 3px 5px;
   margin-left: -5px;
   border-radius: 4px;
@@ -2296,10 +2179,7 @@ body.row-dragging {
   margin-left: auto;
   color: var(--dim);
 }
-/* 和目录那行 path（.crumbs）是同一个位置的另一个状态：同一个行高、同样从行顶开始排，
-   路径的纵向位置就只由这一行的排版决定，不会因为旁边按钮高一点就往下挪。
-   行里所有盒子都做成 22px 高：文字（line-height: 22px）和按钮（20px 内容 + 上下各 1px 边框）
-   的文字基线落在同一条线上。 */
+
 .filemeta {
   display: flex;
   gap: 10px;
@@ -2323,7 +2203,7 @@ body.row-dragging {
   white-space: nowrap;
   max-width: 60%;
 }
-/* 这一份文本从哪条路进 agent、谁跟着它变：跟在路径后面当一行注释 */
+
 .filemeta .fm-note {
   flex-basis: 100%;
   font-family: var(--mono);
@@ -2335,12 +2215,11 @@ body.row-dragging {
   word-break: break-word;
   color: #c6c6c6;
 }
-/* 文档（markdown）在宽屏上别把一行拉到一千多 px 长；代码、配置照旧用满宽度。
-   这个类由 previewHtml 按扩展名给，文件 tab 和 AGENTS.md tab 走的是同一段逻辑。 */
+
 .fileview.doc {
   max-width: 920px;
 }
-/* 图片预览：不超宽，也不让一张长图把整个面板顶出滚动条 */
+
 .fileimg {
   display: block;
   max-width: 100%;
@@ -2353,10 +2232,8 @@ body.row-dragging {
   padding: 6px 4px;
 }
 
-/* ---- 侧栏里的会话 ---- */
-
 .caret {
-  /* 侧栏不再有 .sub 占位，箭头自己顶到右边 */
+
   margin-left: auto;
   flex: none;
   width: 20px;
@@ -2368,7 +2245,7 @@ body.row-dragging {
   color: var(--dim);
   border-radius: 5px;
 }
-/* 折叠箭头用两条边画出来：不依赖字体里的小三角，大小和粗细都说了算 */
+
 .caret::before {
   content: '';
   width: 7px;
@@ -2382,7 +2259,7 @@ body.row-dragging {
 .caret.open::before {
   transform: rotate(45deg) translate(-1px, -1px);
 }
-/* 底部抽屉的收起态：箭头朝上（往上拉），展开时才是朝下的 .open */
+
 .caret.up::before {
   transform: rotate(-135deg) translate(1px, 1px);
 }
@@ -2390,7 +2267,7 @@ body.row-dragging {
 .side-fold:hover .caret {
   color: var(--text);
 }
-/* ROLES 标题整行可点：折起来时只留一行标题 */
+
 .side-fold {
   cursor: pointer;
   user-select: none;
@@ -2399,8 +2276,7 @@ body.row-dragging {
 .side-fold:hover {
   color: var(--text);
 }
-/* 居中排：点、标题、删除按钮共处一行，行高由 .x 的 20px 撑起来，
-   所以别再用 margin-top 去估点的位置。 */
+
 .sess {
   display: flex;
   align-items: center;
@@ -2419,7 +2295,7 @@ body.row-dragging {
   color: var(--text);
   background: rgba(122, 162, 247, 0.12);
 }
-/* 缩进槽里的一条短竖线：比整行描边安静，但一眼能找到当前这条 */
+
 .sess.on::before {
   content: '';
   position: absolute;
@@ -2446,7 +2322,7 @@ body.row-dragging {
   cursor: default;
   opacity: 0.7;
 }
-/* 活跃视图里没有 workspace 缩进，行贴着侧栏边；选中竖线也跟着挪过去 */
+
 .sess.flat {
   padding-left: 8px;
 }
@@ -2476,10 +2352,7 @@ body.row-dragging {
 .sess .x:hover {
   color: var(--err);
 }
-/* 有未读产出：把前面的圆点染成橙色（该呼吸的还在呼吸），标题也提亮。
-   不用行尾的标记——侧栏一行很短，贴在右边的那颗小方块太容易被略过。
-   正在跑的那条不会同时是未读（跑着的时候不算最终产出），所以这里放心
-   只认 :not(.running)，转圈环不会被染成实心块。 */
+
 .sess.unread .dot:not(.running),
 .ov-row.unread .dot:not(.running) {
   background: var(--unread);
@@ -2490,8 +2363,6 @@ body.row-dragging {
   color: var(--text);
   font-weight: 600;
 }
-
-/* ---- 折叠起来的思考 / 工具调用 ---- */
 
 details.tool {
   border-left: 2px solid var(--bg-3);
@@ -2537,8 +2408,6 @@ details.tool.err {
   border-left-color: var(--err);
 }
 
-/* ---- 新建 workspace ---- */
-
 .title-actions {
   display: flex;
   align-items: center;
@@ -2550,8 +2419,7 @@ button.mini {
   font-size: 13px;
   border-radius: 4px;
 }
-/* 纯图标按钮统一尺寸：20×20 的点击区、13px 的符号。
-   工具栏按钮（有边框）和行内按钮（只有 hover 反馈）共用这一套。 */
+
 button.mini.icon,
 button.icon {
   width: 20px;
@@ -2564,8 +2432,7 @@ button.icon {
   line-height: 1;
   border-radius: 5px;
 }
-/* 侧栏顶部的活跃数 chip：绿点 + 数字，点它切换“只看活跃会话”视图。
-   和旁边的 icon 按钮同高，圆角做成小胶囊，不抢眼但一眼能读出状态。 */
+
 button.mini.chip-active {
   display: inline-flex;
   align-items: center;
@@ -2582,7 +2449,7 @@ button.mini.chip-active .dot {
   width: 6px;
   height: 6px;
 }
-/* 当前就在活跃视图：淡蓝底 + 蓝边，和选中态一个色系 */
+
 button.mini.chip-active.cur {
   color: var(--text);
   border-color: var(--accent);
@@ -2679,8 +2546,6 @@ button.mini.chip-active.cur {
   color: var(--dim);
 }
 
-/* ---- markdown ---- */
-
 .msg h1,
 .msg h2,
 .msg h3,
@@ -2747,8 +2612,7 @@ button.mini.chip-active.cur {
   padding: 0;
 }
 .hljs {
-  /* 插件自带的是 GitHub Dark：底色比我们的代码块还黑一档，字色也偏蓝。
-     底色交给我们自己那层，未着色的文本跟着主题走；token 颜色不动。 */
+
   background: transparent !important;
   color: #dcdcdc;
 }
@@ -2784,8 +2648,6 @@ button.mini.chip-active.cur {
   padding: 3px 8px;
 }
 
-/* ---- 布局稳定：滚动条出现/消失不该让内容左右跳 ---- */
-
 html,
 body,
 #app {
@@ -2798,12 +2660,10 @@ body,
   overflow: hidden;
 }
 .timeline {
-  /* 始终给滚动条留位置：否则流式输出时内容一变高，滚动条出现，正文宽度和换行都会跳一下 */
+
   scrollbar-gutter: stable;
 }
 
-/* 改名弹窗。z-index 要比 qmenu(70) 高，不然会被引用菜单和图片预览压住。
-   遮罩用半透明黑而不是 var(--bg)：底下的内容还得看得见轮廓，才不会失去上下文。 */
 .modal {
   position: fixed;
   inset: 0;

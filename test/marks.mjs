@@ -1,7 +1,4 @@
-// 高亮存档的单元测试。纯逻辑 + 一个假 storage，不碰浏览器。
-//
-// 这里守的关键约定：锚点（消息下标 + 块名 + 块内偏移）和文字都要原样存回来；
-// 坏数据、超量、坏掉的一格都不能把别的会话的高亮带坏。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -111,7 +108,6 @@ test('marks：写空等于删格；超大的一格不写，旧的那份留着', 
   writeMarks(marksKeyOf('w', '/s/a.jsonl'), [], storage);
   assert.equal(storage._map.has(PREFIX + marksKeyOf('w', '/s/a.jsonl')), false, '最后一处删掉后不留空数组');
 
-  // 一条“文字刚好在单条上限内、但条数很多”的存档
   const huge = Array.from({ length: MARKS_MAX }, (_, i) =>
     mark({ id: i + 1, text: 'x'.repeat(MARK_TEXT_MAX), frags: [{ m: i, b: 't0', start: 0, end: 10 }] }),
   );
@@ -159,15 +155,12 @@ test('marks：文字指纹稳定，改一个字就变，锚点里能存住', () 
   const withH = normMark(mark({ frags: [{ m: 3, b: 't1', start: 2, end: 8, h: 'DEADBEEF' }] }));
   assert.equal(withH.frags[0].h, 'deadbeef', '指纹统一成小写');
 
-  // 老存档没有指纹：留着，等下次画的时候用当下的文字补
   const legacy = normMark(mark());
   assert.equal(legacy.frags[0].h, undefined);
 
-  // 坏指纹当没有，而不是把整条高亮扔掉
   const broken = normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, h: 'xyz' }] }));
   assert.equal(broken.frags[0].h, undefined);
 
-  // 消息时间戳：有就存住，坏的就当没有（退回用消息下标）
   assert.equal(normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, t: 12345 }] })).frags[0].t, 12345);
   assert.equal(normMark(mark({ frags: [{ m: 0, b: 't0', start: 0, end: 2, t: 'bad' }] })).frags[0].t, undefined);
 });

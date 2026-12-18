@@ -1,25 +1,17 @@
 #!/usr/bin/env node
-// 假 pi：只实现 `--mode rpc` 的 JSONL 协议，不叫模型、不碰网络。
-// 用来在测试里把 yam web 的整条链路跑通。
-//
-// 支持的参数：--session <file>（只影响上报的 sessionFile），其余忽略。
-// --session 指向的文件确实存在时，里面的 message 条目会被当成“会话历史”读进来：
-// 真实 pi 接上一条会话就是这个样子，“看历史 -> 从这里分叉”才测得出来。
-
 import fs from 'node:fs';
 
 let buf = '';
 let messages = [];
-let streaming = false; // 正在跑（'slow' 那条不自己收尾，等 abort）
-let steering = []; // 等在这轮后面发的“插入”消息（只有文本）
+let streaming = false;
+let steering = [];
 
 const argv = process.argv.slice(2);
-// 测试用：把自己的 argv 落成一行，好在断言里看 yam 到底传了什么。
+
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
 const sessionArg = argv.indexOf('--session');
 let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
 
-// 会话文件里的历史（只看 message 条目；头、session_info 这些不影响对话）
 function loadHistory(file) {
   try {
     return fs
@@ -46,7 +38,7 @@ const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 const countFile = process.env.FAKE_PI_COUNT_FILE;
 function handle(cmd) {
-  // 测试用：把收到的 RPC 命令类型记一行，方便断言有没有重复拉 get_entries
+
   if (countFile) {
     try {
       fs.appendFileSync(countFile, `${cmd.type}\n`);
@@ -77,10 +69,8 @@ function handle(cmd) {
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
 
-    // yam 的快照走这条（真 pi 的 get_entries 返回整棵 entry 树 + leafId）。
-    // 这里按 messages 的顺序造一条直线，够把“折叠 -> 时间流”的链路跑通。
     case 'get_entries': {
-      // 老版本 pi 还没有这条（yam 会退回 get_messages）。FAKE_PI_NO_ENTRIES 复现那个降级。
+
       if (process.env.FAKE_PI_NO_ENTRIES) {
         return out({ id: cmd.id, type: 'response', command: 'get_entries', success: false, error: '未知命令 get_entries' });
       }
@@ -100,8 +90,6 @@ function handle(cmd) {
       });
     }
 
-    // fork：真 pi 会把历史截到这条 user 消息之前，写成**新**会话文件，再把进程搬到新文件上。
-    // 只认 user 消息（和真 pi 一样），其余一律拒。
     case 'fork': {
       const idx = messages.findIndex((m, i) => `e${i + 1}` === cmd.entryId);
       if (idx < 0 || messages[idx].role !== 'user') {
@@ -128,8 +116,6 @@ function handle(cmd) {
       return out({ id: cmd.id, type: 'response', command: 'fork', success: true, data: { text, cancelled: false } });
     }
 
-    // 手动压缩：真 pi 会摘要 -> 写一条 compaction entry -> 回 result，事件先发。
-    // 这里不真改 messages：测试只关心"按钮 -> 路由 -> RPC -> 事件"这条链路通不通。
     case 'compact': {
       const result = {
         summary: '## Goal\n把前面的对话摘要一下',
@@ -143,10 +129,7 @@ function handle(cmd) {
     }
 
     case 'set_session_name': {
-      // 真 pi 会往会话文件末尾追加一条 session_info，这里照做：测试要能看出
-      // 名字到底是 pi 写的还是 yam 自己写的。
-      // parentId 要接在当前叶子上（真 pi 也是这么写）：接成 null 等于开了第二个根，
-      // 读文件铺历史时从叶子往回走就只剩这条 session_info 了。
+
       try {
         if (fs.existsSync(sessionFile)) {
           fs.appendFileSync(
@@ -186,7 +169,7 @@ function handle(cmd) {
       });
 
     case 'prompt': {
-      // pi 的规矩：正在跑的时候必须说清楚这条是插入还是等结束，否则直接拒。
+
       if (streaming && !cmd.streamingBehavior) {
         return out({
           id: cmd.id,
@@ -197,7 +180,7 @@ function handle(cmd) {
         });
       }
       if (streaming) {
-        // 先改队列再回应（pi 也是先排队、后回 preflight 的结果）
+
         steering.push(cmd.message);
         out({ type: 'queue_update', steering: [...steering], followUp: [] });
         out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'queued' } });
@@ -212,8 +195,6 @@ function handle(cmd) {
       out({ type: 'message_end', message: user });
       messages = messages.concat(user);
 
-      // 'image' 走一条“工具读了张图”的回合：pi 的 read 就是这么把整张图塞进 toolResult 的。
-      // 要验的是这种消息从 yam 出去时，data 已经换成了体积。
       if (cmd.message === 'image') {
         const call = {
           role: 'assistant',
@@ -241,7 +222,6 @@ function handle(cmd) {
         return;
       }
 
-      // 'slow' 不自己结束：留着“正在跑”的状态给 abort 用
       if (cmd.message === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
@@ -276,8 +256,7 @@ function handle(cmd) {
 
     case 'abort': {
       if (!streaming) return out({ id: cmd.id, type: 'response', command: 'abort', success: true });
-      // 真的中止：这一轮收成一条 stopReason=aborted 的消息，和 pi 一样。
-      // 事件先发、响应后发（pi 也是等会话真的空下来才回应）。
+
       const assistant = {
         role: 'assistant',
         content: [{ type: 'text', text: '' }],
@@ -309,7 +288,7 @@ process.stdin.on('data', (chunk) => {
     try {
       handle(JSON.parse(line));
     } catch {
-      // 假 pi 不处理坏行
+
     }
   }
 });

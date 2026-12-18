@@ -1,14 +1,6 @@
-// 极简 YAML 子集解析器。只覆盖 yam profile 用得到的结构，遇到不认识的写法直接报错。
-//
-// 支持：映射、序列、块字面量 `|`、行内数组 `[a, b]`、单/双引号字符串、整行注释。
-// 不支持：行内注释、锚点、多文档、折叠块 `>`、复杂流式嵌套。
-//
-// 之所以手写：目标机器上不一定能装依赖（npm registry 可能不可用），
-// 而 yam 的 profile 结构是固定的，解析器可以很小。
 
 export function parseYaml(src) {
-  // Windows 的记事本、PowerShell 的 Set-Content 都会给 UTF-8 加 BOM。
-  // 不去掉的话第一行的缩进会多半格，报错还指在第二行。
+
   const tokens = tokenize(String(src).replace(/^\uFEFF/, ''));
   let i = skipBlank(tokens, 0);
   if (i >= tokens.length) return {};
@@ -115,7 +107,6 @@ function parseSeq(tokens, i, indent) {
       continue;
     }
 
-    // `- key: value` 开头的映射项：把它改写成缩进 +2 的映射首行，交给 parseMap。
     if (/^[A-Za-z0-9_.-]+:(?:[ \t]|$)/.test(rest)) {
       tokens[i] = { indent: indent + 2, text: rest, raw: t.raw, n: t.n };
       const r = parseMap(tokens, i, indent + 2);

@@ -1,5 +1,3 @@
-// 侧栏 workspace 的顺序：排好的顺序怎么摆、拖动时块怎么让位。
-// 拖动本身是 DOM 的事，这里只测那几处"算错就看着别扭"的数学。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -69,7 +67,6 @@ test('顺序：空列表、没排过都原样返回', () => {
   assert.deepEqual(idsOf(applyOrder(rows, [])), ['a', 'b']);
 });
 
-// 中线：三块等高 100，各自的中线是 50 / 150 / 250（内容坐标）。
 const centers = [50, 150, 250];
 
 test('落点：不动的时候插回原位', () => {
@@ -77,7 +74,7 @@ test('落点：不动的时候插回原位', () => {
 });
 
 test('落点：往上拖过上一块的中线，就插到上一块前面', () => {
-  // 第 2 块（中线 250）被拖到中线 140：过了第 1 块（150）以下？不过所以停在 1
+
   assert.equal(dropIndex(centers, 2, 149), 1);
   assert.equal(dropIndex(centers, 2, 151), 2, '停在 150 之后还是原位');
 });
@@ -89,9 +86,9 @@ test('落点：往下拖过下一块的中线，就插到下一块后面', () =>
 });
 
 test('让位：往下拖时，中间那些块往上让一格', () => {
-  // 第 0 块拖到第 1 后面：只有第 1 块往上让
+
   assert.deepEqual([0, 1, 2].map((i) => shiftOf(i, 0, 1, 100)), [0, -100, 0]);
-  // 拖到最后：中间两块都让
+
   assert.deepEqual([0, 1, 2].map((i) => shiftOf(i, 0, 2, 100)), [0, -100, -100]);
 });
 
@@ -112,13 +109,13 @@ test('落子：把拖的那块抽出来插到落点上', () => {
 });
 
 test('落子：dropIndex 给的落点直接喂给 reorder，一路对上', () => {
-  // 三块等高 200：中线 100 / 300 / 500
+
   const tall = [100, 300, 500];
-  // 第一块往下拖到 320（过了第二块的中线）：落到第二块后面
+
   const down = dropIndex(tall, 0, 320);
   assert.equal(down, 1);
   assert.deepEqual(reorder(['a', 'b', 'c'], 0, down), ['b', 'a', 'c']);
-  // 最后一块往上拖到 120（过了第一块的中线，没过第二块）：落到第一块后面
+
   const up = dropIndex(tall, 2, 120);
   assert.equal(up, 1);
   assert.deepEqual(reorder(['a', 'b', 'c'], 2, up), ['a', 'c', 'b']);

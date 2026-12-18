@@ -1,17 +1,10 @@
 #!/usr/bin/env node
-// 探针：把 `pi --mode rpc` 拉起来，量一下协议的真实形状。
-//
-//   node scripts/probe-rpc.mjs                 # 只跑只读命令（get_state / get_commands …）
-//   node scripts/probe-rpc.mjs --prompt "..."  # 再跑一轮真实对话，看流式事件和工具事件
-//   node scripts/probe-rpc.mjs --raw           # 完整 JSON，不打折
-//
-// 不依赖 yam 的任何模块：这段代码迟早会变成 src/web/pi-rpc.mjs，
-// 现在先用最少的假设把它验通。
-
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { findExe } from '../src/commands.mjs';
+import { spawnSpec } from '../src/spawn.mjs';
 
 const argv = process.argv.slice(2);
 const sep = argv.indexOf('--');
@@ -30,33 +23,7 @@ const CWD = take('--cwd') || path.join(os.tmpdir(), 'yam-rpc-probe');
 
 fs.mkdirSync(CWD, { recursive: true });
 
-// ---- 找 pi：和 commands.mjs 同一套，Windows 上跳过 .cmd shim ----
 
-function findExe(name) {
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const p = path.join(dir, name + ext);
-      try {
-        if (fs.statSync(p).isFile()) return p;
-      } catch {}
-    }
-  }
-  return null;
-}
-
-function shimEntry(cmdFile) {
-  try {
-    const text = fs.readFileSync(cmdFile, 'utf8');
-    const m = /"%_?dp0%\\?([^"]+\.(?:js|cjs|mjs))"/i.exec(text);
-    if (!m) return null;
-    const entry = path.resolve(path.dirname(cmdFile), m[1].replace(/^[/\\]+/, ''));
-    return fs.existsSync(entry) ? entry : null;
-  } catch {
-    return null;
-  }
-}
 
 const exe = PI || findExe('pi');
 if (!exe) {
@@ -73,17 +40,11 @@ const spawnOpts = {
   env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
 };
 
-let child;
-if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)) {
-  const entry = shimEntry(exe);
-  child = entry
-    ? spawn(process.execPath, [entry, ...args], spawnOpts)
-    : spawn(process.env.ComSpec || 'cmd.exe', ['/c', exe, ...args], spawnOpts);
-} else {
-  child = spawn(exe, args, spawnOpts);
-}
-
-// ---- 记录 ----
+const spec = spawnSpec(exe, args);
+const child = spawn(spec.cmd, spec.args, {
+  ...spawnOpts,
+  ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+});
 
 const t0 = Date.now();
 const stamp = () => `+${String(Date.now() - t0).padStart(5)}ms`;
@@ -141,13 +102,11 @@ function logRecord(rec, line) {
     console.log(`${stamp()} ${short(JSON.stringify(rec), 500)}`);
     return;
   }
-  // 流式增量太密：只打第一条，靠最后的统计确认总量
+
   if (label === 'message_update' && (counts.get(label) || 0) > 1) return;
   const detail = describe(rec);
   console.log(`${stamp()} ${label}${detail ? ` · ${detail}` : ''}`);
 }
-
-// ---- JSONL：只按 \n 切。不用 readline，它会在 U+2028/U+2029 上切 ----
 
 const pending = new Map();
 const waiters = [];
@@ -214,8 +173,6 @@ function waitFor(type, ms) {
     waiters.push({ type, resolve, timer });
   });
 }
-
-// ---- 流程 ----
 
 let finished = false;
 const deadline = setTimeout(() => {

@@ -1,14 +1,8 @@
-// 每个会话一个 inbox：daemon 追加事件行，pi 里的 yam-watch 扩展按 cursor 读走。
-//
-// 边界要清楚：
-//   - inbox 只由 daemon 追加（单写者，appendFileSync 一行完整 JSON），扩展只读。
-//   - cursor 只由扩展写，记 offset + 最近见过的 id。语义是 at-least-once：
-//     事件先写、state 后写，崩溃可能重发同一个 id，扩展按 seen 去重。
-//   - 只消费以 \n 结尾的完整行：daemon 正在写的那半行留到下一次。
+
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { readJson, writeJsonAtomic } from './fsutil.mjs';
+import { readFileRange, readJson, writeJsonAtomic } from './fsutil.mjs';
 
 export const SEEN_MAX = 32;
 export const BATCH_MAX_EVENTS = 20;
@@ -18,8 +12,6 @@ export function inboxRoot(home) {
   return path.join(path.resolve(home), 'inbox');
 }
 
-// sessionId 来自 pi（UUID 之类），但 watch add 也能从环境变量拿到任意字符串；
-// 文件名必须限定在 inbox/ 里面，别让 `../` 把读写带出去。
 export function sessionKey(sessionId) {
   const raw = String(sessionId ?? '');
   const safe = raw.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
@@ -50,8 +42,6 @@ export function readCursor(home, sessionId) {
   return { offset, seen };
 }
 
-// 从 offset 起只读文件尾部这一截：inbox 是只追加的，游标通常已经在文件末尾附近，
-// 没必要每 2 秒把历史整份读进内存。文件被截断/换掉（offset 超过当前大小）就从头读。
 function readFrom(file, offset) {
   let size;
   try {
@@ -61,32 +51,13 @@ function readFrom(file, offset) {
   }
   const start = offset > size ? 0 : offset;
   if (start === size) return { base: start, buf: Buffer.alloc(0) };
-  const len = size - start;
-  const buf = Buffer.allocUnsafe(len);
-  let fd;
   try {
-    fd = fs.openSync(file, 'r');
-    let got = 0;
-    while (got < len) {
-      const n = fs.readSync(fd, buf, got, len - got, start + got);
-      if (!n) break;
-      got += n;
-    }
-    return { base: start, buf: got === len ? buf : buf.subarray(0, got) };
+    return { base: start, buf: readFileRange(file, start, size - start) };
   } catch {
     return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
   }
 }
 
-// 从 offset 起读完整行，最多一批（BATCH_MAX_EVENTS / BATCH_MAX_BYTES）。
-// 返回的 offset 是「这批消费到哪」：跳过坏行、空行、seen 过的行也会推进。
-// 没凑够的尾巴（半行）不推进。hasMore 表示后面还有完整行没读（被批量上限挡住）。
 export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxBytes = BATCH_MAX_BYTES } = {}) {
   const file = inboxFile(home, sessionId);
   const cursor = readCursor(home, sessionId);
@@ -101,7 +72,7 @@ export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxB
 
   while (pos < buf.length) {
     const nl = buf.indexOf(0x0a, pos);
-    if (nl < 0) break; // 最后一行还没写完
+    if (nl < 0) break;
     const nextPos = nl + 1;
     const lineBuf = buf.subarray(pos, nl);
     if (lineBuf.length === 0) {
@@ -112,7 +83,7 @@ export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxB
     try {
       ev = JSON.parse(lineBuf.toString('utf8'));
     } catch {
-      pos = nextPos; // 坏行：跳过并推进，别把整条队列卡死
+      pos = nextPos;
       continue;
     }
     if (!ev || typeof ev.id !== 'string' || !ev.id) {
@@ -133,7 +104,7 @@ export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxB
       break;
     }
     events.push(ev);
-    seen.add(ev.id); // 同一批里出现两次同一个 id（daemon 崩溃重放）只算一次
+    seen.add(ev.id);
     bytes += size;
     pos = nextPos;
   }
@@ -158,7 +129,6 @@ export function ackEvents(home, sessionId, { offset, ids = [] }) {
   return { offset: nextOffset, seen };
 }
 
-// inbox 里还没被扩展消费的完整事件数（给 `yam watch status` 看）。
 export function pendingCount(home, sessionId) {
   const file = inboxFile(home, sessionId);
   const cursor = readCursor(home, sessionId);
@@ -176,9 +146,6 @@ export function pendingCount(home, sessionId) {
   return count;
 }
 
-// 一条（或几条合并的）事件 -> 推进会话的 custom message 正文。
-// note 是 agent 自己登记时写的（可信，作为它的指令）；payload 来自外部命令输出（不可信），
-// 两者在文字上明确分开、围栏包住，别让 MR 评论/部署日志里的一行字变成「指令」。
 export function formatEventsMessage(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
   const parts = [];

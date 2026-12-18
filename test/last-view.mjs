@@ -1,4 +1,3 @@
-// 上次打开的视图：存进去能不能原样读回来，存档失效时退到哪儿。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

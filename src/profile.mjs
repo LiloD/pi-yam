@@ -2,9 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseYaml } from './yaml.mjs';
-
-const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
-const RESOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+import { LOWER_ID_RE, SAFE_ID_RE } from './ids.mjs';
 
 export function expandHome(p) {
   if (p === '~') return os.homedir();
@@ -21,13 +19,11 @@ export function normalizeProfile(raw, file) {
   if (!isPlain(raw)) throw bad('顶层必须是键值映射');
 
   const id = str(raw.id) || path.basename(path.dirname(file));
-  if (!INSTANCE_ID_RE.test(id)) throw bad(`id 不合法（小写字母数字 . _ -）: ${id}`);
+  if (!LOWER_ID_RE.test(id)) throw bad(`id 不合法（小写字母数字 . _ -）: ${id}`);
 
-  // resources 可省：只写一段 prompt 的 role 也能用。
   const rawResources = raw.resources ?? [];
   if (!Array.isArray(rawResources)) throw bad('resources 必须是数组');
 
-  // init: 已经移除。留着不管的话，写过的 role 会静默少一条开场白，谁都不知道。
   if (raw.init !== undefined) {
     throw bad('init 已移除：yam 不再替你发第一条消息。要开场白就用 `yam up <id> -- -p "..."`');
   }
@@ -47,12 +43,11 @@ function normalizeResource(r, i, file, seen) {
   const abs = path.resolve(expandHome(rootRaw));
   if (!path.isAbsolute(abs)) throw bad(`root 必须是绝对路径: ${rootRaw}`);
 
-  // id 可省：默认取路径最后一截。
   const id = str(r.id) || path.basename(abs);
-  if (!RESOURCE_ID_RE.test(id)) {
+  if (!SAFE_ID_RE.test(id)) {
     throw bad(`从路径推导出的 id 不合法（字母数字 . _ -）: ${id}；请显式写 id`);
   }
-  // 大小写不敏感的文件系统上，"repoA" 和 "Repoa" 会撞进同一个目录。
+
   const key = id.toLowerCase();
   if (seen.has(key)) throw bad(`id 重复（忽略大小写）: ${id}`);
   seen.add(key);
@@ -85,7 +80,7 @@ function normalizeRouting(raw, bad) {
     if (typeof read === 'string') read = [read];
     if (!Array.isArray(read) || read.length === 0) throw at('read 必须是字符串数组');
     for (const p of read) if (typeof p !== 'string' || !p) throw at('read 里只能放非空字符串');
-    // Windows 上写成 packages\cli 也认，但 \c 在 bash 里是转义，会变成 packagescli。
+
     return { when, read: read.map((p) => p.replace(/\\/g, '/')) };
   });
 }

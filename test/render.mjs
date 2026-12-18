@@ -1,9 +1,4 @@
-// 消息渲染的单元测试。纯字符串计算，不碰 DOM，不用浏览器。
-//
-// 这里守的关键约定：buildTurns 返回的每个 child 必须是**一个**顶层元素。
-// 最后一轮就地更新是按 child 下标去换 DOM 的，一旦某个 child 的 HTML 展开成
-// 多个节点（比如正文没包 .md），"删掉多余节点"那一步就会吃掉后半截——
-// 之前回复只剩第一段就是这个原因。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -48,7 +43,6 @@ import {
   msgTime,
 } from '../src/web/public/render.js';
 
-// 顶层的块级元素（含 void 元素），用来数一段 HTML 里有几个顶层节点
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
 
 function topLevelCount(html) {
@@ -76,7 +70,6 @@ function topLevelCount(html) {
   return count;
 }
 
-// 假的 markdown：一段文字渲染成多个 <p>，专门用来暴露"一个 child 展开成多个节点"
 const md = (text) => String(text).split('\n\n').map((p) => `<p>${p}</p>`).join('');
 const actionKeyOf = (html) => /data-k="(act:[^"]+)"/.exec(html || '')?.[1] || '';
 const actionsBodyOf = (turn) => (turn.children || []).map(actionKeyOf).filter(Boolean).map(actionBody).join('');
@@ -118,7 +111,7 @@ test('render：首屏只用尾部窗口时，锚点仍用全局消息下标，�
   assert.equal(fromUser.hidden, 10);
   assert.equal(fromUser.firstIndex, 10);
   assert.equal(fromUser.length, 6);
-  // 从某一轮中间的消息下标进来：要包含那一轮所在的整个块，别把开头截掉
+
   const fromInside = buildTurns(msgs, null, false, md, { from: 11 });
   assert.equal(fromInside.hidden, 11);
   assert.equal(fromInside.firstIndex, 11);
@@ -147,11 +140,10 @@ test('render：每个 child 都是单个顶层元素（就地更新按块比对�
   for (const child of children) {
     assert.equal(topLevelCount(child), 1, `一个 child 只能有一个顶层元素：${child.slice(0, 100)}`);
   }
-  // 正文必须包 .md：裸 markdown 会展开成 <p><h2><ol>… 多个节点
+
   assert.ok(children.some((c) => c.startsWith('<div class="md"')), '正文应该包在 .md 里');
 });
 
-// 一轮回复下面那行：时间（结束时刻）+ 复制，只挂在最后一段正文下面
 test('render：回复的动作行挂在最后一段正文下面，跑着和没正文的轮不摆', () => {
   const one = buildTurns(
     [userMsg('问', 1), assistantMsg([{ type: 'text', text: '答' }], { timestamp: 1000, durationMs: 5000 })],
@@ -166,7 +158,6 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   assert.match(last, /data-act="copy"/);
   assert.equal(last.includes('data-act="fork"'), false, '回复上没有分叉入口');
 
-  // 两段正文（中间夹工具）：只挂一个，而且排在最后一段正文之后
   const two = buildTurns(
     [
       userMsg('问', 1),
@@ -184,11 +175,9 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   assert.match(t.children[t.children.length - 1], /msg-actions/, '排在最后一段正文之后');
   assert.ok(t.children[t.children.length - 1].includes(msgTime(450)), '时间用最后那段正文的结束时刻');
 
-  // 跑着的这一轮不摆（内容还在长）
   const running = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '在写' }])], null, true, md);
   assert.equal(running.find((s) => s.children).html.includes('msg-actions'), false, '跑着的时候不摆');
 
-  // 只有工具调用、没有正文的轮不摆
   const toolsOnly = buildTurns(
     [
       userMsg('问'),
@@ -201,7 +190,6 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   );
   assert.equal(toolsOnly.find((s) => s.children).html.includes('msg-actions'), false, '没正文就不摆');
 
-  // 被中止的一轮：动作行紧跟在最后一段正文后面，不排到「本轮已终止」的提示下面
   const aborted = buildTurns(
     [
       userMsg('问', 1),
@@ -217,12 +205,10 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   assert.equal(at, textAt + 1, '动作行贴着正文，在提示之前');
   assert.ok(ab.children[at + 1]?.includes('abort'), '中止提示排在动作行后面');
 
-  // 没有 durationMs（老消息）：时间退回 timestamp，不是空白
   const noDur = buildTurns([userMsg('问', 1), assistantMsg([{ type: 'text', text: '答' }], { timestamp: 1000, durationMs: undefined })], null, false, md);
   const nd = noDur.find((x) => x.children).children.find((c) => c.includes('msg-actions'));
   assert.ok(nd.includes(msgTime(1000)), '没有 durationMs 就用 timestamp');
 
-  // 多轮：data-mi 是全局消息下标，不是轮内序号
   const turns = buildTurns(
     [userMsg('问1', 1), assistantMsg([{ type: 'text', text: '答1' }], { timestamp: 10 }), userMsg('问2', 20), assistantMsg([{ type: 'text', text: '答2' }], { timestamp: 30 })],
     null,
@@ -233,7 +219,6 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   assert.deepEqual(mis, ['0', '1', '2', '3'], '两轮对话下标依次是 0/1/2/3');
 });
 
-// fork 入口：按钮上只带消息下标，真正的时间戳点的时候才去 S.messages 拿
 test('render：user 消息的 fork 按钮带消息下标', () => {
   const one = buildTurns([userMsg('第一句', 1733234401000)], null, false, md)[0].html;
   assert.match(one, /data-act="fork" data-mi="0"/, '下标不是时间戳：气泡会被原地换掉');
@@ -243,11 +228,10 @@ test('render：user 消息的 fork 按钮带消息下标', () => {
   const two = buildTurns([userMsg('一'), assistantMsg([{ type: 'text', text: '答' }]), userMsg('二')], null, false, md);
   assert.match(two[0].html, /data-mi="0"/);
   assert.match(two[2].html, /data-mi="2"/, '下标跟着消息位置走');
-  // 助手消息从来不是分叉点
+
   assert.equal(two.find((t) => t.children).children.join('').includes('data-act="fork"'), false);
 });
 
-// 动作那行在气泡**外面**：塞进气泡里的话，一句话的气泡会被撑成两行
 test('render：动作那行（时间 / 复制 / 分叉）在气泡下面，不在气泡里', () => {
   const html = buildTurns([userMsg('一句话的消息', 1733234401000)], null, false, md)[0].html;
   const bubble = /<div class="msg user"[^>]*>(.*?)<\/div>/.exec(html)?.[1] || '';
@@ -256,9 +240,9 @@ test('render：动作那行（时间 / 复制 / 分叉）在气泡下面，不�
   assert.match(html, /class="msg-time">\d+ 月 \d+ 日 \d{2}:\d{2}</, '时间照 dsh 那个写法');
   assert.match(html, /data-act="copy"/);
   assert.match(html, /data-act="fork"/);
-  // 动作行在气泡后面（DOM 顺序）
+
   assert.ok(html.indexOf('msg-actions') > html.indexOf('msg user'));
-  // 带图片块的消息（终端 @图片 发的）：纯文本编辑器装不下，不给分叉入口，但复制还在
+
   const withImg = buildTurns(
     [{ role: 'user', content: [{ type: 'text', text: '看这张图' }, { type: 'image', data: 'xx', mimeType: 'image/png' }], timestamp: 1733234401000 }],
     null,
@@ -268,15 +252,12 @@ test('render：动作那行（时间 / 复制 / 分叉）在气泡下面，不�
   assert.equal(withImg.includes('data-act="fork"'), false, '带图片块的不给分叉入口');
   assert.match(withImg, /data-act="copy"/, '复制不受影响');
 
-  // 没时间戳（条目写坏了）的：服务端是靠时间戳定位的，点了也分不掉，
-  // 所以不摆时间、也不给分叉入口，复制不受影响
   const noTime = buildTurns([{ role: 'user', content: [{ type: 'text', text: 'x' }] }], null, false, md)[0].html;
   assert.equal(noTime.includes('msg-time'), false);
   assert.equal(noTime.includes('data-act="fork"'), false, '没时间戳就不给分叉入口');
   assert.match(noTime, /data-act="copy"/);
 });
 
-// 原地编辑：那条消息自己在原位换成编辑器，前后的内容一字不动
 test('render：正在原地改的那条消息换成编辑器', () => {
   const msgs = [
     userMsg('一'),
@@ -291,7 +272,7 @@ test('render：正在原地改的那条消息换成编辑器', () => {
   assert.match(turns[2].html, /class="msg user editing"/);
   assert.match(turns[2].html, /class="edit-input"/);
   assert.match(turns[3].html, /msg assistant/, '后面的对话还在');
-  // 编辑器里的正文由 app.js 填（走 HTML 要重做转义和光标），这里只给壳
+
   assert.equal(turns[2].html.includes('分叉点'), false);
   assert.equal(turns.some((t) => t.html.includes('data-act="fork"')), false, '编辑期间不再摆分叉入口');
 });
@@ -367,7 +348,6 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
   assert.match(html, /class="watch-card done"/);
   assert.match(html, /触发 1 次 · seq 1/);
 
-  // 空列表和 daemon 停止也要有说明，别一片空白
   const empty = watchesHtml({ daemon: { running: false, pid: null }, watches: [] }, now);
   assert.match(empty, /watchd 未运行/);
   assert.match(empty, /这个 workspace 还没有 watch/);
@@ -408,7 +388,6 @@ test('render：watch 触发单独成段，不和普通工具调用混在一起',
   assert.match(segs[3].html, /pre 已就绪/);
   assert.ok(segs[3].children.every((c) => topLevelCount(c) === 1));
 
-  // 合并的一批事件：标题说明条数和 watch id
   const batch = {
     role: 'custom',
     customType: 'yam-watch',
@@ -419,7 +398,6 @@ test('render：watch 触发单独成段，不和普通工具调用混在一起',
   const batchHtml = buildTurns([userMsg('x', t0), batch], null, false, md).at(-1).html;
   assert.match(batchHtml, /收到 2 条 watch 事件 · a、b/);
 
-  // 连续失败停止：用错误色区分
   const err = {
     role: 'custom',
     customType: 'yam-watch',
@@ -451,7 +429,7 @@ test('render：一轮里的工具调用收进折叠组，出结果后不重复�
 });
 
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
-  // 用时是按消息时间戳算的，用真实时间轴，别拿 1970 年当起点
+
   const t0 = Date.now();
   const msgs = [
     userMsg('跑一下', t0),
@@ -476,11 +454,9 @@ test('render：跑着的组才有转圈点，相位从时钟来（整块重建�
   const m = /<span class="dot running" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
   assert.ok(m, '跑着的组标题前面应该有个在转的小环');
 
-  // 相位必须在 0 ~ 0.9s 之间（.dot.running 转一圈 0.9s），否则负延迟会把动画拖到别的周期上
   const phase = Number(m[1]);
   assert.ok(phase >= 0 && phase < 0.9, `相位越界：${phase}`);
 
-  // 同一毫秒内重建两次，相位一模一样 —— 这就是"重建不跳"的前提
   const again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
   const m2 = /animation-delay:-([\d.]+)s/.exec(again);
   assert.ok(Math.abs(Number(m2[1]) - phase) < 0.05, '相位应该只跟时钟有关');
@@ -558,22 +534,21 @@ test('render：流式中的 live 消息也算进当前轮，且带 live-b-N 锚�
 });
 
 test('render：被中止的那一轮在时间流里标“已被主动终止”', () => {
-  // pi 中止时会把这一轮收成一条 stopReason=aborted 的 assistant 消息，正文通常是空的
+
   const aborted = assistantMsg([{ type: 'text', text: '' }], { stopReason: 'aborted' });
   const turn = buildTurns([userMsg('跑个长任务'), aborted], null, false, md).find((t) => t.children);
   assert.match(turn.html, /已被主动终止/);
-  // 提示也是一个独立块（就地更新按块比对，不能被当成别的东西换掉）
+
   const notice = turn.children.find((c) => c.includes('notice abort'));
   assert.ok(notice, '中止提示应该是一个块');
   assert.equal(topLevelCount(notice), 1);
 
-  // 正常收尾的一轮不该有这条提示
   const done = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '答' }], { stopReason: 'stop' })], null, false, md);
   assert.ok(!done.map((t) => t.html).join('').includes('已被主动终止'));
 });
 
 test('render：模型调用失败的那一轮要把原因摆出来（否则看着像回复丢了）', () => {
-  // pi 失败时收成一条 content 为空、stopReason=error 的消息，原因在 errorMessage
+
   const failed = assistantMsg([], { stopReason: 'error', errorMessage: '522 status code (no body)' });
   const turn = buildTurns([userMsg('看下这个'), failed], null, false, md).find((t) => t.children);
   assert.match(turn.html, /模型调用失败/);
@@ -582,7 +557,6 @@ test('render：模型调用失败的那一轮要把原因摆出来（否则看�
   assert.ok(notice, '错误提示应该是一个块');
   assert.equal(topLevelCount(notice), 1);
 
-  // 错误正文要转义：上游回的可能是一整段 HTML
   const xss = assistantMsg([], { stopReason: 'error', errorMessage: '<img src=x onerror=alert(1)>' });
   const escaped = buildTurns([userMsg('问'), xss], null, false, md)
     .map((t) => t.html)
@@ -590,14 +564,12 @@ test('render：模型调用失败的那一轮要把原因摆出来（否则看�
   assert.ok(!escaped.includes('<img src=x'), '错误正文必须转义');
   assert.match(escaped, /&lt;img src=x/);
 
-  // 正常收尾、被主动中止都不该挂这条
   const done = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '答' }])], null, false, md);
   assert.ok(!done.map((t) => t.html).join('').includes('模型调用失败'));
 });
 
 test('render：中途失败、pi 自动重试成功的那种轮次不算“没跑完”', () => {
-  // pi 的自动重试会把失败的尝试留在原始历史里（_prepareRetry），成功的那条跟在后面。
-  // 这一轮是跑完了的，再挂“模型调用失败”就是把话说反了。
+
   const failed = assistantMsg([], { stopReason: 'error', errorMessage: '503 Service Unavailable' });
   const ok = assistantMsg([{ type: 'text', text: '重试之后的回答' }], { stopReason: 'stop', timestamp: 3 });
   const turn = buildTurns([userMsg('问'), failed, ok], null, false, md).find((t) => t.children);
@@ -606,7 +578,7 @@ test('render：中途失败、pi 自动重试成功的那种轮次不算“没�
 });
 
 test('render：错误正文太长只摆前一段', () => {
-  // 上游可能回一整张 HTML 错误页：整段塞进时间流会把页面撑开、缓存也跟着胀
+
   const huge = assistantMsg([], { stopReason: 'error', errorMessage: `开头\n${'x'.repeat(5000)}` });
   const turn = buildTurns([userMsg('问'), huge], null, false, md).find((t) => t.children);
   const notice = turn.children.find((c) => c.includes('notice error'));
@@ -637,9 +609,9 @@ test('render：一轮里有多组动作时，key 不撞、且只有最后一组�
   const t0 = Date.now();
   const msgs = [
     userMsg('跑一下', t0),
-    // 先思考、再给一句结论
+
     assistantMsg([{ type: 'thinking', thinking: '先想一下' }, { type: 'text', text: '中间结论' }], { timestamp: t0 + 100 }),
-    // 然后又开始调工具
+
     assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 200 }),
   ];
 
@@ -647,16 +619,13 @@ test('render：一轮里有多组动作时，key 不撞、且只有最后一组�
   const groups = running.children.filter((c) => c.includes('class="actions"'));
   assert.equal(groups.length, 2, '正文前后各一组动作');
 
-  // 两组必须各有各的 key，否则展开一个会连带展开另一个
   const keys = groups.map((g) => /data-k="([^"]+)"/.exec(g)[1]);
   assert.equal(new Set(keys).size, 2, `两组的 key 撞了：${keys.join(', ')}`);
 
-  // 第一组后面已经有正文，说明它结束了；只有最后一组还在跑
   assert.match(groups[0], /已完成，用时 [^<]+/);
   assert.ok(!groups[0].includes('正在运行中'));
   assert.match(groups[1], /正在运行中，用时 [^<]+/);
 
-  // 整轮结束后，两组都该是“已完成”
   const done = buildTurns(msgs, null, false, md).find((t) => t.children);
   const doneGroups = done.children.filter((c) => c.includes('class="actions"'));
   assert.equal(doneGroups.length, 2);
@@ -666,14 +635,13 @@ test('render：一轮里有多组动作时，key 不撞、且只有最后一组�
   }
 });
 
-
 test('render：动作组用时从本组第一个动作算起，不含中间等待（watch 叫醒的长间隔）', () => {
   const t0 = 1_700_000_000_000;
   const msgs = [
     userMsg('开始', t0),
     assistantMsg([{ type: 'text', text: '先登记 watch' }], { timestamp: t0 + 1000, durationMs: 1000 }),
-    // 10 分钟后 watch 触发，工具开始；再跑 30 秒后给出正文
-    toolResult('c1', 'done', t0 + 600_005), // toolPart.at = timestamp - durationMs(5) = t0 + 600_000
+
+    toolResult('c1', 'done', t0 + 600_005),
     assistantMsg([{ type: 'text', text: '处理完了' }], { timestamp: t0 + 630_000, durationMs: 1000 }),
   ];
   const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
@@ -692,31 +660,25 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   ];
   const html = overviewHtml(items, now);
 
-  // 一条一行，都能点进去
   assert.equal((html.match(/class="ov-row"/g) || []).length, 3);
   assert.equal((html.match(/data-ov-file="([^"]+)"/g) || []).length, 3);
 
-  // 有名字用名字，没名字用第一句话
   assert.ok(html.includes('修个 bug'));
   assert.ok(html.includes('看看这个接口'));
 
-  // 状态：在跑的是转圈环（带相位 delay），连着的是实心绿点、没 agent 的灰点（都静止）
   const DOT = 'style="animation-delay:-[\\d.]+s"';
   assert.match(html, new RegExp(`<span class="dot running" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
   assert.match(html, /<span class="dot on"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/);
   assert.match(html, /<span class="dot "><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
 
-  // 每条都带点信息量：消息条数 + 多久以前
   assert.ok(html.includes('12 条消息 · 5 分钟前'));
   assert.ok(html.includes('3 条消息 · 3 小时前'));
   assert.ok(html.includes('刚刚'));
 
-  // 标题只报数；workspace 名字上面已经有了，不要再写一遍句子
   assert.ok(!html.includes('这个 workspace 里的会话'));
   assert.match(html, /<div class="ov-head"><span class="ov-n">3<\/span> 个会话<\/div>/);
   assert.ok(html.includes('点一条接着聊'));
 
-  // 只有一条时连数都不摆，就一个孤零零的“1 个会话”没意思
   const one = overviewHtml([items[0]], now);
   assert.ok(!one.includes('ov-head'));
   assert.equal((one.match(/class="ov-row"/g) || []).length, 1);
@@ -731,12 +693,10 @@ test('overview：有未读的会话挂一个 unread 类，颜色交给 CSS 换',
   ];
   const html = overviewHtml(items, now);
 
-  // 只有未读那条多一个类；标记落在行首那颗点上，由 CSS 拦颜色
   assert.match(html, /class="ov-row unread" data-ov-file="\/s\/a\.jsonl"/);
   assert.match(html, /class="ov-row" data-ov-file="\/s\/b\.jsonl"/);
   assert.ok(!html.includes('unread-mark'), '不要行尾的小方块');
 
-  // 没传 unread 的老数据不能凭空长出标记来
   const plain = overviewHtml([{ file: '/s/c.jsonl', mtime: now }], now);
   assert.ok(!plain.includes('unread'));
 });
@@ -761,33 +721,31 @@ test('overview：ago 的口径', () => {
   assert.equal(ago(now - 3 * 3600 * 1000, now), '3 小时前');
   assert.equal(ago(now - 2 * 24 * 3600 * 1000, now), '2 天前');
   assert.equal(ago(0, now), '', '没有时间就不显示');
-  // 一个月以上直接给日期，别数天了
+
   assert.ok(!/天前/.test(ago(now - 60 * 24 * 3600 * 1000, now)));
 });
 
 test('quote：一条引用 = 发出去用的 blockquote + 块上那一行字', () => {
   const q = quoteOf('\n\n第一段：这个函数做两件事。\n\n- 先读文件\n- 再算 hash\n');
-  // 发出去的是完整引用：每行加 "> "，空行写成 ">"（不写就断成两段引用）
+
   assert.equal(q.full, '> 第一段：这个函数做两件事。\n>\n> - 先读文件\n> - 再算 hash');
-  // 点开看全文 / 复制用的是没前缀的原文，不是加过 markdown 那仈
+
   assert.equal(q.text, '第一段：这个函数做两件事。\n\n- 先读文件\n- 再算 hash');
-  // 块上只摆第一行，空白压成一个空格；多行的情况标出行数
+
   assert.equal(q.line, '第一段：这个函数做两件事。');
   assert.equal(q.rows, 4);
 
-  // 单行：也是一行，没有行数标记
   const one = quoteOf('看一眼这里   ');
   assert.equal(one.full, '> 看一眼这里   ');
   assert.equal(one.text, '看一眼这里   ', '原文的尾巴不修：复制出去要和选中的一模一样');
   assert.equal(one.line, '看一眼这里');
   assert.equal(one.rows, 1);
 
-  // 选中时顺手带上的行内多余空白不该把块撑坏
   assert.equal(quoteOf('a    b').line, 'a b');
-  // Windows 换行也认
+
   assert.equal(quoteOf('a\r\nb').full, '> a\n> b');
   assert.equal(quoteOf('a\r\nb').text, 'a\nb');
-  // 缩进保留：贴进来的多是代码和日志
+
   assert.equal(quoteOf('  if (x) {\n    y();\n  }').full, '>   if (x) {\n>     y();\n>   }');
 });
 
@@ -796,7 +754,7 @@ test('quote：quotePrefix 和 unquoteQuote 互逆（落盘存的 full 能原样�
     '一句话',
     'a\n\nb',
     '  if (x) {\n    y();\n  }',
-    // 原文自己就是 markdown 引用：加一层之后还得去一层
+
     '> 已经引用过的\n>\n> 空行',
     '尾巴带空格   ',
   ];
@@ -817,26 +775,25 @@ test('quote：按输入的顺序拼——字、引用、字，谁先谁后都照
   const text = (t) => ({ kind: 'text', text: t });
   const quote = (id) => ({ kind: 'quote', id });
 
-  // 只有字
   assert.equal(composeMessage([text('看看这个')], store), '看看这个');
-  // 只有引用：直接从引用开始，前面不留空行
+
   assert.equal(composeMessage([text('   '), quote(1)], store), '> 第一段');
   assert.equal(composeMessage([quote(1), quote(2)], store), '> 第一段\n\n> 第二段');
-  // 字在前、引用在后：一个空行隔开，字两头的空白收掉
+
   assert.equal(composeMessage([text('  看看这个  \n\n'), quote(1)], store), '看看这个\n\n> 第一段');
-  // 引用在前、字在后：同样一个空行，这是"引用完接着问"的写法
+
   assert.equal(composeMessage([quote(1), text('这儿为什么这么写')], store), '> 第一段\n\n这儿为什么这么写');
-  // 字、引用、字混着来：顺序就是数组顺序，不会被重排
+
   assert.equal(
     composeMessage([text('先问一句'), quote(1), text('中间再说一句'), quote(2), text('最后收尾')], store),
     '先问一句\n\n> 第一段\n\n中间再说一句\n\n> 第二段\n\n最后收尾',
   );
-  // 文字段自己的空行不动
+
   assert.equal(composeMessage([text('第一段\n\n第二段')], store), '第一段\n\n第二段');
-  // 什么都没写：没有可发的
+
   assert.equal(composeMessage([text('   \n\n ')], store), '');
   assert.equal(composeMessage([], store), '');
-  // 引用的内容不在库里（比如被删了）就跳过，别往消息里塞 undefined
+
   assert.equal(composeMessage([text('字'), quote(99)], store), '字');
 });
 
@@ -849,7 +806,7 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   ];
   assert.deepEqual(sessionRows(items).map((s) => s.file), ['a', 'b', 'c', 'd']);
   assert.deepEqual(sessionRows(items, { onlyAttached: true }).map((s) => s.file), ['a', 'c']);
-  // 正在看的那条即使没连也要留着，否则收起时它会消失
+
   assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'd' }).map((s) => s.file), ['a', 'c', 'd']);
   assert.deepEqual(sessionRows(items, { onlyAttached: true, current: 'b' }).map((s) => s.file), ['a', 'b', 'c']);
   assert.equal(sessionRows(items, { limit: 2 }).length, 2);
@@ -877,7 +834,7 @@ test('activeSessions：只留连着 agent 的，跨 workspace 摊平，正在跑
     list.map((s) => `${s.ws}:${s.file}`),
     ['w1:c', 'w2:d', 'w1:a'],
   );
-  // 不分组：workspace 标在每条上，点开时才找得到它在哪
+
   assert.deepEqual(activeSessions(undefined), []);
   assert.equal(workspaces[0].sessions.items[0].ws, undefined, '不该改原对象');
 });
@@ -885,29 +842,26 @@ test('activeSessions：只留连着 agent 的，跨 workspace 摊平，正在跑
 test('spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
   assert.match(spinDelay(), /^-\d+\.\d{2}s$/);
   assert.notEqual(spinDelay('a'), spinDelay('b'));
-  // 相位必须落在转一圈的 0.9s 里，否则动画会整段跳过
+
   const turn = Number(spinDelay('x').slice(0, -1));
   assert.ok(turn <= 0 && turn > -0.9, `转圈相位越界：${turn}`);
 });
 
 test('附件：消息里存路径，显示时换成缩略图/文件卡片', () => {
-  // 落盘名前面的时间戳和随机串不给人看
+
   assert.equal(displayNameOf('/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png'), 'shot.png');
   assert.equal(displayNameOf('/x/.yam/attachments/w/s/20261207-120301-ab12__设计稿 2.webp'), '设计稿 2.webp');
   assert.equal(displayNameOf('plain.txt'), 'plain.txt');
 
-  // 只认 attachments 目录里的整行路径
   assert.equal(attachmentPathOf('/Users/x/.yam/attachments/w/s/a.png'), '/Users/x/.yam/attachments/w/s/a.png');
   assert.equal(attachmentPathOf('  /Users/x/.yam/attachments/w/s/a.png  '), '/Users/x/.yam/attachments/w/s/a.png');
   assert.equal(attachmentPathOf('/Users/x/Downloads/a.png'), null);
   assert.equal(attachmentPathOf('看看 /Users/x/.yam/attachments/w/s/a.png 这个'), null, '句子里的路径不换卡片');
 
-  // --home 改过也能认
   setAttachmentRoot('/tmp/yam-home/attachments');
   assert.equal(attachmentPathOf('/tmp/yam-home/attachments/w/s/a.png'), '/tmp/yam-home/attachments/w/s/a.png');
   setAttachmentRoot('/Users/x/.yam/attachments');
 
-  // 图片和文件的卡片长得不一样；路径本身不出现在 HTML 里
   const md = (t) => `<p>${t}</p>`;
   const img = userMessageHtml('看看这个\n\n/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png', md);
   assert.ok(img.includes('<p>看看这个'));
@@ -920,32 +874,28 @@ test('附件：消息里存路径，显示时换成缩略图/文件卡片', () =
   assert.ok(file.includes('app.log'));
 });
 
-test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt', () => {  // 网络图片原样给浏览器
+test('markdown 图片：本机路径走 /api/file，解不出来就退化成 alt', () => {
   assert.equal(markdownImageUrl('https://x.test/a.png'), 'https://x.test/a.png');
   assert.equal(markdownImageUrl('blob:http://x/a'), 'blob:http://x/a');
   assert.equal(markdownImageUrl('data:image/png;base64,AAA'), null, 'data: 由 sanitize 统一拿掉');
 
-  // 绝对路径：盘符、/ 起头的都行；空格和中文得转义
   assert.equal(markdownImageUrl('C:\\Users\\x\\shot.png'), '/api/file?path=C%3A%2FUsers%2Fx%2Fshot.png');
   const decoded = (u) => decodeURIComponent(u.split('?path=')[1]);
   assert.equal(decoded(markdownImageUrl('/tmp/a b/设计稿.png')), '/tmp/a b/设计稿.png');
 
-  // 相对路径按 workspace 根拼
   assert.equal(markdownImageUrl('./shot.png', '/work/w1'), '/api/file?path=%2Fwork%2Fw1%2F.%2Fshot.png');
   assert.equal(markdownImageUrl('shot.png', 'C:\\work\\w1\\'), '/api/file?path=C%3A%2Fwork%2Fw1%2Fshot.png');
   assert.equal(markdownImageUrl('shot.png'), null, '没有 cwd 就解不出相对路径');
 
-  // 查询串、片段不是文件名的一部分
   assert.equal(markdownImageUrl('/tmp/a.png?x=1#y'), '/api/file?path=%2Ftmp%2Fa.png');
   assert.equal(markdownImageUrl('/tmp/a%20b.png'), '/api/file?path=%2Ftmp%2Fa%20b.png');
 
-  // 这些一律不认：坏转义、陌生 scheme、UNC、空串
   assert.equal(markdownImageUrl('/tmp/%zz.png'), null);
   assert.equal(markdownImageUrl('javascript:alert(1)'), null);
   assert.equal(markdownImageUrl('file:///C:/a.png'), null);
   assert.equal(markdownImageUrl('\\\\server\\share\\a.png'), null);
   assert.equal(markdownImageUrl(''), null);
-  // 卡片自己的 /api/attachment 别再改写（否则会变成 /api/file?path=/api/attachment）
+
   assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png'), '/api/attachment?path=%2Ftmp%2Fa.png');
   assert.equal(markdownImageUrl(null), null);
 });
@@ -955,34 +905,32 @@ test('图片 URL 带上 token：<img> 发不了请求头，只能靠 URL', () =>
     setImageToken('tok-123');
     assert.equal(markdownImageUrl('C:\\a.png'), '/api/file?path=C%3A%2Fa.png&t=tok-123');
     assert.equal(attachmentUrl('/x/y.png'), '/api/attachment?path=%2Fx%2Fy.png&t=tok-123');
-    // 已经带了 token 的不再叠一层（消息 HTML 里就是带过的）
+
     assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123'), '/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123');
-    // 已经是 yam 自己的路由、但没带 token：这条也得补上（否则照样是碎图）
+
     assert.equal(markdownImageUrl('/api/attachment?path=%2Ftmp%2Fa.png'), '/api/attachment?path=%2Ftmp%2Fa.png&t=tok-123');
-    // 附件卡片里的 <img> 走同一个拼法
-    // HTML 属性里 & 会被转义成 &amp;，这是 esc 该干的事
+
     assert.ok(attachmentCard('/x/foo.png').includes('src="/api/attachment?path=%2Fx%2Ffoo.png&amp;t=tok-123"'));
-    // 网络图不往里掺东西
+
     assert.equal(markdownImageUrl('https://x.test/a.png'), 'https://x.test/a.png');
   } finally {
     setImageToken('');
   }
-  // 没设 token 时原样输出，和以前一字不差
+
   assert.equal(markdownImageUrl('C:\\a.png'), '/api/file?path=C%3A%2Fa.png');
   assert.equal(attachmentUrl('/x/y.png'), '/api/attachment?path=%2Fx%2Fy.png');
 });
 
 test('markdown 图片：带空格的绝对路径补上尖括号，别处不动', () => {
-  // Windows 用户目录、中文目录：marked 原本会把整条当文字
+
   assert.equal(
     wrapSpacedImagePaths('![](C:\\Users\\张三 Ding\\a.png)'),
     '![](<C:\\Users\\张三 Ding\\a.png>)',
   );
   assert.equal(wrapSpacedImagePaths('![](/tmp/a b/c.png)'), '![](</tmp/a b/c.png>)');
-  // 一行里有前后文也认
+
   assert.equal(wrapSpacedImagePaths('看图 ![](C:\\a b.png) 结束'), '看图 ![](<C:\\a b.png>) 结束');
 
-  // 这些一概不碰：围栏代码块、带 title 的、相对路径、没空格的
   const fenced = '```md\n![](/a b/c.png)\n```\n';
   assert.equal(wrapSpacedImagePaths(fenced), fenced);
   const titled = '![](/a%20b.png "标题 在这里")';
@@ -1002,20 +950,17 @@ test('助手消息：独占一行的附件路径也出卡片，代码块里的�
   const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
   const html = turn.children[0];
 
-  // 和用户消息一样：换成缩略图卡片，路径本身不露出来
   assert.ok(html.includes('<figure class="att-thumb">'), '助手消息里的附件路径也该出卡片');
   assert.ok(html.includes('/api/attachment?path='));
   assert.ok(html.includes('alt="shot.png"'));
   assert.ok(!html.includes(att), '路径不该原样出现在 HTML 里');
   assert.ok(html.includes('跑完了，截图在这'), '前后文照旧');
 
-  // 代码块里画的就是语法本身，不许换
   const fenced = assistantMsg([{ type: 'text', text: `路径长这样：\n\n\`\`\`\n${att}\n\`\`\`\n` }]);
   const code = buildTurns([userMsg('看下'), fenced], null, false, md).find((t) => t.children).children[0];
   assert.ok(!code.includes('att-thumb'), '围栏代码块里的路径不要变成卡片');
   assert.ok(code.includes(att));
 
-  // 不在附件库里的路径仍然只是文字（那是 /api/file 的地盘）
   const other = assistantMsg([{ type: 'text', text: '/Users/x/Downloads/a.png' }]);
   const plain = buildTurns([userMsg('看下'), other], null, false, md).find((t) => t.children).children[0];
   assert.ok(!plain.includes('att-thumb'));
@@ -1035,9 +980,9 @@ test('附件：发送时按位置拼路径，和引用、文字同一个顺序',
     composeMessage([text('图'), att(7), quote(1)], [q], [a]),
     `图\n\n${a.path}\n\n> 原文`,
   );
-  // 附件不在库里（被删了）就跳过，别塞 undefined
+
   assert.equal(composeMessage([att(9)], [], [a]), '');
-  // 只有附件也能发
+
   assert.equal(composeMessage([att(7)], [], [a]), a.path);
 });
 
@@ -1045,7 +990,7 @@ test('附件：会话名/预览里不带附件路径', () => {
   const pathA = '/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png';
   assert.equal(stripAttachmentPaths(`看看这个\n\n${pathA}`), '看看这个');
   assert.equal(stripAttachmentPaths(`${pathA}\n\n${pathA}`), '');
-  // 普通文字里的路径不动：只有整行是路径才当附件
+
   assert.equal(stripAttachmentPaths('错误在 /Users/x/app.js 第 3 行'), '错误在 /Users/x/app.js 第 3 行');
   assert.equal(stripAttachmentPaths('看看\n\n\n\n后面'), '看看\n\n后面');
 });
@@ -1063,7 +1008,6 @@ test('render：压缩标记单独成段，不会混进一轮里被当成工具�
   const segs = buildTurns(msgs, null, false, md);
   assert.equal(segs.length, 5, '用户气泡 / 一轮 / 压缩标记 / 用户气泡 / 一轮');
 
-  // 关键：标记不能落进上一轮的 msgs 里，否则会污染 TURN_CACHE 的 key 和这轮的用时
   const firstTurn = segs[1];
   assert.ok(!firstTurn.html.includes('compact-sep'), '上一轮不该吞掉压缩标记');
 
@@ -1075,12 +1019,10 @@ test('render：压缩标记单独成段，不会混进一轮里被当成工具�
   assert.match(sep.html, /聊了很早期的事/, '摘要要能在展开后看到');
   assert.ok(!sep.children, '标记不是"一轮"，没有就地更新的 children');
 
-  // 标记之后那一轮重新开始，不会和前面那轮并在一起
   const lastTurn = segs[4];
   assert.ok(lastTurn.html.includes('后来的回答'));
   assert.ok(!lastTurn.html.includes('很早的回答'));
 
-  // 没有摘要（或老文件没这个字段）时也不能崩
   const bare = buildTurns([{ role: 'compactionSummary', timestamp: 1 }], null, false, md);
   assert.equal(bare.length, 1);
   assert.ok(bare[0].html.includes('上下文已压缩'));
@@ -1099,7 +1041,7 @@ test('codeLinkHref：整段就是一个网址才换成链接，混了别的东�
   assert.equal(codeLinkHref(' http://localhost:3000 '), 'http://localhost:3000');
   assert.equal(codeLinkHref('www.a.com/b'), 'http://www.a.com/b');
   assert.equal(codeLinkHref('HTTPS://A.com'), 'HTTPS://A.com');
-  // 只该复制的、或者要猜协议的，不碰
+
   assert.equal(codeLinkHref('localhost:3000'), null);
   assert.equal(codeLinkHref('127.0.0.1:8080'), null);
   assert.equal(codeLinkHref('a.com/x'), null);
@@ -1110,8 +1052,6 @@ test('codeLinkHref：整段就是一个网址才换成链接，混了别的东�
   assert.equal(codeLinkHref(''), null);
   assert.equal(codeLinkHref(undefined), null);
 });
-
-// ---------- 高亮 ----------
 
 test('render：每条消息、每个块都带稳定的高亮锚点', () => {
   const msgs = [
@@ -1131,7 +1071,7 @@ test('render：每条消息、每个块都带稳定的高亮锚点', () => {
   assert.match(html, /<div class="md" data-hl="1:t2">/, '同一消息的第二段不能撞名');
   assert.match(html, /data-hl="1:h0"/, '思考也能标');
   assert.match(html, /data-hl="2:r"/, '工具结果也能标');
-  // 锚点跟着消息下标走，不跟 DOM 顺序走
+
   const shiftedTurns = buildTurns([userMsg('前面还有一句', 0), ...msgs], null, false, md);
   const shifted = shiftedTurns.map((t) => t.html).join('') + shiftedTurns.map(actionsBodyOf).join('');
   assert.match(shifted, /data-hl="1:u"/);
@@ -1184,13 +1124,11 @@ test('marksHtml：锚点对不上原文的，明确标出来，不安静地装�
   assert.match(html, /class="mark-row stale"/, '失效的行要能一眼看出来');
   assert.match(html, /class="mark-row stale gone"/, '完全找不到的再降一档');
   assert.ok(!/mark-row stale"[^>]*>\s*<span class="mark-main">\s*<span class="mark-text">还好的/.test(html), '正常那条不该带失效标记');
-  // 失效的也留着文字和删除按钮：知道当初标了什么，也还能清掉
+
   assert.match(html, /被改过的/);
   assert.match(html, /data-mark-del="2"/);
 });
 
-// 会话里的图片块不随快照走（只留 mimeType / 体积），所以"哪张图在哪"得能算出来：
-// 展开折叠组时按 (角色, 时间戳, 块序号) 回去取那一张。
 test('render：图片块能定位成按需取的 URL（带 token，缺 session 就不给）', () => {
   setImageToken('tok123');
   const msg = {
@@ -1213,7 +1151,6 @@ test('render：图片块能定位成按需取的 URL（带 token，缺 session �
   assert.equal(u.searchParams.get('call'), 'call1', '有 toolCallId 就带上，同毫秒的并发消息也能分开');
   assert.equal(u.searchParams.get('t'), 'tok123', 'img 发不了请求头，token 只能进 URL');
 
-  // 还没落到某条会话上（刚点开 workspace）：宁可不给地址，也别拼一个必然 404 的
   assert.equal(sessionImageUrl({ ws: 'w1', session: null, message: msg, block: 1 }), null);
   assert.equal(sessionImageUrl({ ws: '', session: 'a.jsonl', message: msg, block: 1 }), null);
 

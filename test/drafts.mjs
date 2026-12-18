@@ -1,8 +1,4 @@
-// 输入框草稿存档的单元测试。纯逻辑 + 一个假 storage，不碰浏览器。
-//
-// 这里守的关键约定：切会话 / 刷新页面之后，没发出去的文字、引用、附件
-// 还要能原样摆回输入框；所以"存进去→读出来"必须逐字段对得上，
-// 坏数据、过期数据、超大的数据都不能把别的草稿带坏。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -83,7 +79,7 @@ test('drafts：老存档里的引用没有 text，读出来靠 full 还原原文
   const storage = fakeStorage();
   const old = {
     draft: [{ kind: 'quote', id: 3 }],
-    // 以前只存 full（发送用）和首行摘要，原文没地方存
+
     quotes: [{ id: 3, full: '> 第一行\n>\n>  第二行', line: '第一行', rows: 3 }],
     atts: [],
     at: Date.now(),
@@ -118,8 +114,6 @@ test('drafts：只有空白不算草稿，只有附件（占位符已删）算',
   assert.deepEqual(r, { ok: true, skipped: true }, '没东西可存就别写');
   assert.equal(readDraft(draftKeyOf('w', null), storage), null);
 
-  // 文本里删掉占位符只是不再引用，文件还在、卡片也留着（见 README）：
-  // 这份草稿得能存下来，否则切走/刷新之后卡片就没了，删会话时也找不到文件路径
   const onlyAtt = writeDraft(
     draftKeyOf('w', null),
     { draft: [], quotes: [], atts: [att], draftKey: 'k' },
@@ -256,7 +250,7 @@ test('drafts：开页面时清掉过期的，总量超了从最老的开始删',
 test('drafts：清掉的草稿要把它引用的附件路径交出来', () => {
   const storage = fakeStorage();
   const now = Date.UTC(2026, 0, 1);
-  // 文件在磁盘上，存档一删就没人认领了：调用方得知道删哪几个
+
   writeDraft(
     'w1\n',
     { draft: [{ kind: 'att', id: 1 }], quotes: [], atts: [{ id: 1, path: '/h/attachments/w1/s/a__1.png' }] },
@@ -268,7 +262,6 @@ test('drafts：清掉的草稿要把它引用的附件路径交出来', () => {
   assert.equal(removed[0].key, 'w1\n');
   assert.deepEqual(removed[0].paths, ['/h/attachments/w1/s/a__1.png']);
 
-  // 没有附件的草稿给个空数组，调用方不用判空
   writeDraft('w2\n', { draft: [{ kind: 'text', text: 'hi' }], quotes: [], atts: [] }, storage, now - DRAFT_TTL - 1);
   const second = pruneDrafts(storage, now);
   assert.deepEqual(second[0].paths, []);

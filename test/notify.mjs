@@ -1,4 +1,3 @@
-// 通知：什么时候该弹、弹出来长什么样。规则都是纯函数，浏览器那层用假的替身。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -31,7 +30,7 @@ test('通知正文：只留第一句，别让通知占两行', () => {
   assert.equal(previewOf('好了！下一句不该出现。'), '好了！');
   assert.equal(previewOf('有问题吗？后面那段别要'), '有问题吗？');
   assert.equal(previewOf('没有标点的一整句'), '没有标点的一整句', '没标点就不切');
-  // 英文句点不参与切分：缩写和小数点太多，切错比不切难看
+
   assert.equal(previewOf('Done. Next sentence.'), 'Done. Next sentence.');
 });
 
@@ -64,8 +63,6 @@ test('通知标题：优先会话名，没有就退回 workspace', () => {
   assert.equal(titleOf('', 'demo'), 'yam · demo');
   assert.equal(titleOf(null, null), 'yam');
 });
-
-// ---- 真的 new 一个 Notification 的那层：用假的替身接住 ----
 
 function fakeNotification(permission = 'granted') {
   const box = { permission, made: [], asked: 0 };
