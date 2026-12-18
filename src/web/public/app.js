@@ -4244,16 +4244,77 @@ function overviewSessions() {
   return withUnread(w?.sessions?.items || S.detail?.sessionsList || []);
 }
 
+const LIVE_ELAPSED = /正在运行中，用时 [^<]*/;
+const timelineSig = (html) => stripDelay(html).replace(LIVE_ELAPSED, '正在运行中，用时');
+const ACTION_BODY_HTML = new WeakMap();
+const LOADED_TOOL_DETAILS = new WeakSet();
+
 function patchTurn(node, children, prev) {
   const changed = [];
   for (let i = 0; i < children.length; i++) {
-    if (node.children[i] && prev[i] === children[i]) continue;
+    const cur = node.children[i];
+    const actions = cur?.classList?.contains('actions') || false;
+    const same =
+      cur &&
+      (prev[i] === children[i] ||
+        (actions && typeof prev[i] === 'string' && timelineSig(prev[i]) === timelineSig(children[i])));
+    if (same) {
+      if (actions) syncActionsBody(cur);
+      continue;
+    }
     if (node.children[i]) node.children[i].outerHTML = children[i];
     else node.insertAdjacentHTML('beforeend', children[i]);
     if (node.children[i]) changed.push(node.children[i]);
   }
   while (node.children.length > children.length) node.lastElementChild.remove();
   return changed;
+}
+
+function syncActionsBody(d) {
+  if (!d?.open || !d.classList?.contains('actions')) return;
+  const body = d.querySelector(':scope > .actions-body');
+  if (!body) return;
+  const html = actionBody(d.dataset.k);
+  if (html === undefined || ACTION_BODY_HTML.get(body) === html) return;
+  ACTION_BODY_HTML.set(body, html);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const oldByKey = new Map();
+  for (const el of body.children) {
+    const key = el.dataset?.k;
+    if (key && !oldByKey.has(key)) oldByKey.set(key, el);
+  }
+  const kept = new Set();
+  const next = [...tpl.content.children].map((el) => {
+    const key = el.dataset?.k;
+    const old = key ? oldByKey.get(key) : null;
+    if (!old) return el;
+    oldByKey.delete(key);
+    const sameShape = old.tagName === el.tagName && old.className === el.className && old.dataset.block === el.dataset.block;
+    const preserve =
+      sameShape &&
+      (old.innerHTML === el.innerHTML ||
+        LOADED_TOOL_DETAILS.has(old) ||
+        old.dataset.lazy === 'loading' ||
+        (old.dataset.lazy === '1' && el.dataset.lazy === '1'));
+    if (!preserve) return el;
+    const oldSummary = old.querySelector(':scope > summary');
+    const newSummary = el.querySelector(':scope > summary');
+    if (oldSummary && newSummary && oldSummary.innerHTML !== newSummary.innerHTML) oldSummary.innerHTML = newSummary.innerHTML;
+    kept.add(old);
+    return old;
+  });
+  const added = next.filter((el) => !kept.has(el));
+  for (let i = 0; i < next.length; i++) {
+    const cur = body.children[i];
+    if (cur !== next[i]) body.insertBefore(next[i], cur || null);
+  }
+  while (body.children.length > next.length) body.lastElementChild.remove();
+  for (const el of added) {
+    highlightAll(el);
+    addCopyButtons(el);
+  }
+  restoreOpen(body);
 }
 
 function restoreOpen(root) {
@@ -4279,6 +4340,7 @@ function materializeActions(d) {
   delete d.dataset.lazy;
   const body = d.querySelector(':scope > .actions-body');
   if (body) {
+    ACTION_BODY_HTML.set(body, html);
     highlightAll(body);
     addCopyButtons(body);
     restoreOpen(body);
@@ -4287,7 +4349,9 @@ function materializeActions(d) {
 }
 
 async function openLazyDetails(d) {
-  if (d?.classList?.contains('actions')) materializeActions(d);
+  if (d?.classList?.contains('actions')) {
+    if (!materializeActions(d)) syncActionsBody(d);
+  }
   await fillToolBody(d);
 }
 
@@ -4329,6 +4393,7 @@ async function fillToolBody(d) {
     }
     d.insertAdjacentHTML('beforeend', `<pre>${esc(text)}</pre>`);
     delete d.dataset.lazy;
+    LOADED_TOOL_DETAILS.add(d);
     dropAnchorCache(d);
     return;
   }
@@ -4354,6 +4419,7 @@ async function fillToolBody(d) {
   }
   d.insertAdjacentHTML('beforeend', html.length ? html.join('') : '<pre></pre>');
   delete d.dataset.lazy;
+  LOADED_TOOL_DETAILS.add(d);
   dropAnchorCache(d);
 }
 

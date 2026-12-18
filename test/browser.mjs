@@ -1447,6 +1447,119 @@ test('web：被截断的工具输出和思考展开时才取全文（真浏览�
   }
 });
 
+test('web：正在运行的动作组流式更新时不重建，点一下就能展开（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'running-actions', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+    await page.evaluate(
+      `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = 'toolstream:3000';
+                document.getElementById('btn-send').disabled = false; })()`,
+    );
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
+    await page.evaluate(`window.__liveActions = document.querySelector('#timeline details.actions')`);
+    assert.ok(await page.waitFor(`document.getElementById('live-total')?.textContent.includes('1 秒')`, { tries: 60 }), '运行中的用时每秒往前走');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#timeline details.actions') === window.__liveActions`),
+      true,
+      '流式更新和秒数跳动都不能重建正在运行的动作组外壳',
+    );
+
+    const rect = await page.evaluate(
+      `(() => { const r = document.querySelector('#timeline details.actions > summary').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+    );
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 80));
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+    assert.ok(await page.waitFor(`document.querySelector('#timeline details.actions')?.open === true`), '按着期间还在流式更新，松手也要能展开');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions > .actions-body')`), '展开后要把动作正文建出来');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：展开着的运行中动作组，thinking / toolcall / toolResult 跟着同步，懒壳不被提前撑开（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'running-actions-sync', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+    await page.evaluate(
+      `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = 'thinktool';
+                document.getElementById('btn-send').disabled = false; })()`,
+    );
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
+    await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[open] .actions-body')`), '动作组已经展开');
+    await page.evaluate(`window.__liveActions = document.querySelector('#timeline details.actions')`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[open] .actions-body details.think')`), '展开着的动作组里先出现思考');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions[open] .actions-body details.tool[data-k="tc:call1"]')`), '新出现的 toolcall 要同步进已展开的动作组');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#timeline details.actions[open] .actions-body details.tool[data-k="tc:call1"] pre')?.textContent.includes('echo hi')`),
+      'toolcall 结束时参数要补全',
+    );
+    assert.ok(
+      await page.waitFor(
+        `(() => { const d = document.querySelector('#timeline details.actions[open] .actions-body details.tool[data-k="tc:call1"]'); return d && d.dataset.lazy === '1' && !d.querySelector('pre'); })()`,
+      ),
+      '换成工具结果后仍然是懒壳，不能因为展开外层就把正文全拉出来',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('#timeline details.actions') === window.__liveActions`), true, '同步内层时不能把外层动作组整块换掉');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline details.actions')?.open`), true, '同步完之后动作组还要保持展开');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('web：长会话首屏只画尾部，加载更早后视野不跳（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
