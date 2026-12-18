@@ -917,7 +917,7 @@ function sessHtml(wsId, s, { current, busy, flat = false }) {
     <span class="dot ${state}"${busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''}
       title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
-    <button class="x" data-del-sess-ws="${esc(wsId)}" data-del-sess-file="${esc(s.file)}" title="删除这条会话">×</button>
+    <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">归档</button>
   </div>`;
 }
 
@@ -1105,10 +1105,10 @@ function renderSidebar() {
         startRename(el.dataset.sessWs, el.dataset.sessFile);
       };
     }
-    for (const el of document.querySelectorAll('[data-del-sess-file]')) {
+    for (const el of document.querySelectorAll('[data-archive-sess-file]')) {
       el.onclick = (e) => {
         e.stopPropagation();
-        deleteSession(el.dataset.delSessWs, el.dataset.delSessFile);
+        archiveSession(el.dataset.archiveSessWs, el.dataset.archiveSessFile);
       };
     }
   }
@@ -1608,12 +1608,15 @@ async function saveSessionName(wsId, file, name) {
   }
 }
 
-async function deleteSession(wsId, file) {
-  if (!(await confirmModal('删除这条会话？', '文件会从 pi 的会话目录里删掉，不能恢复。', '删除'))) return;
+async function archiveSession(wsId, file) {
+  if (!(await confirmModal('归档这条会话？', '归档后不再显示在这个 workspace 的会话列表里，pi 的会话文件不会被删。', '归档'))) return;
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
+    await api(`/api/ws/${encodeURIComponent(wsId)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ session: file }),
+    });
   } catch (err) {
-    await alertModal(err.message, '删除失败');
+    await alertModal(err.message, '归档失败');
     return;
   }
 
