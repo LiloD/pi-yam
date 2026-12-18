@@ -222,6 +222,88 @@ function handle(cmd) {
         return;
       }
 
+      if (cmd.message === 'thinktool') {
+        streaming = true;
+        const startedAt = Date.now();
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        setTimeout(() => {
+          out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: '先想一下再跑命令' } });
+        }, 10);
+        setTimeout(() => {
+          out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'toolcall_start', contentIndex: 1, id: 'call1', toolName: 'bash' } });
+        }, 120);
+        setTimeout(() => {
+          const assistant = {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: '先想一下再跑命令' },
+              { type: 'toolCall', id: 'call1', name: 'bash', arguments: { command: 'echo hi' } },
+            ],
+            stopReason: 'toolUse',
+            timestamp: startedAt,
+          };
+          out({ type: 'message_end', message: assistant });
+          messages = messages.concat(assistant);
+        }, 200);
+        setTimeout(() => {
+          const result = {
+            role: 'toolResult',
+            toolCallId: 'call1',
+            toolName: 'bash',
+            content: [{ type: 'text', text: 'hi\n' }],
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_start', message: result });
+          out({ type: 'message_end', message: result });
+          messages = messages.concat(result);
+        }, 600);
+        setTimeout(() => {
+          streaming = false;
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+        }, 1400);
+        return;
+      }
+
+      const toolStreamMatch = /^toolstream:(\d+)$/.exec(cmd.message);
+      if (toolStreamMatch) {
+        streaming = true;
+        const ms = Math.max(1, Number(toolStreamMatch[1]) || 1);
+        const startedAt = Date.now();
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: 'call1', toolName: 'bash' } });
+        let step = 0;
+        const tick = () => {
+          if (Date.now() - startedAt >= ms) {
+            const assistant = {
+              role: 'assistant',
+              content: [{ type: 'toolCall', id: 'call1', name: 'bash', arguments: { command: 'sleep' } }],
+              stopReason: 'toolUse',
+              timestamp: startedAt,
+            };
+            streaming = false;
+            out({ type: 'message_end', message: assistant });
+            const result = {
+              role: 'toolResult',
+              toolCallId: 'call1',
+              toolName: 'bash',
+              content: [{ type: 'text', text: 'done' }],
+              timestamp: Date.now(),
+            };
+            out({ type: 'message_start', message: result });
+            out({ type: 'message_end', message: result });
+            messages = messages.concat(assistant, result);
+            out({ type: 'agent_end', messages, willRetry: false });
+            out({ type: 'agent_settled', aborted: false });
+            return;
+          }
+          out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, id: 'call1', delta: `chunk-${step++} ` } });
+          setTimeout(tick, 25);
+        };
+        setTimeout(tick, 25);
+        return;
+      }
+
       if (cmd.message === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
