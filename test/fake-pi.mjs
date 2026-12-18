@@ -228,6 +228,51 @@ function handle(cmd) {
         return;
       }
 
+      const streamMatch = /^stream:(\d+)$/.exec(cmd.message);
+      if (streamMatch) {
+        streaming = true;
+        const chunks = Math.max(1, Number(streamMatch[1]) || 1);
+        const startedAt = Date.now();
+        const parts = [];
+        const assistant = {
+          role: 'assistant',
+          content: [{ type: 'text', text: '' }],
+          stopReason: 'stop',
+          usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+          timestamp: startedAt,
+        };
+        out({ type: 'message_start', message: { ...assistant, content: [] } });
+        let step = 0;
+        const emit = () => {
+          const piece = `chunk-${step} `;
+          parts.push(piece);
+          out({
+            type: 'message_update',
+            usage: {},
+            assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: piece },
+          });
+          step += 1;
+          if (step < chunks) {
+            setTimeout(emit, 15);
+            return;
+          }
+          const text = `${parts.join('')}STREAM-DONE`;
+          out({
+            type: 'message_update',
+            usage: {},
+            assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'STREAM-DONE' },
+          });
+          assistant.content[0].text = text;
+          streaming = false;
+          out({ type: 'message_end', message: assistant });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(assistant);
+        };
+        setTimeout(emit, 0);
+        return;
+      }
+
       const assistant = {
         role: 'assistant',
         content: [{ type: 'text', text: `echo: ${cmd.message}` }],

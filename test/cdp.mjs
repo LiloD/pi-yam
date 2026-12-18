@@ -197,6 +197,7 @@ export async function openBrowser({ tag = 'run', width = 1000, height = 800, dpr
       }
     },
     evaluate,
+    cdp: (method, params = {}, timeout = 20000) => b.send(method, params, sessionId, timeout),
 
     waitFor: async (expr, { every = 50, tries = 200 } = {}) => {
       for (let i = 0; i < tries; i++) {

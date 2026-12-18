@@ -1601,6 +1601,55 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal(sameAfter.unchanged, true);
 });
 
+test('web：onMetric 能收集请求、会话扫描、transcript 缓存和正文定位数据', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const events = [];
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    onMetric: (event) => events.push(event),
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+  const longText = 'M'.repeat(PREVIEW_CHARS + 100);
+  const file = writeSession(sessionsRoot, created.workspace, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '跑一下' }], timestamp: 1 } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big.log' } }], timestamp: 2 } },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:03.000Z', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: longText }], timestamp: 3 } },
+  ]);
+
+  await get('/api/state');
+  const transcriptUrl = `/api/ws/w1/transcript?session=${encodeURIComponent(file)}`;
+  const tr = await (await get(transcriptUrl)).json();
+  const same = await (await get(`${transcriptUrl}&v=${encodeURIComponent(tr.version)}`)).json();
+  assert.equal(same.unchanged, true);
+  const body = await (
+    await get(`/api/ws/w1/session-text?session=${encodeURIComponent(file)}&role=toolResult&ts=3&block=0&call=c1`)
+  ).json();
+  assert.equal(body.text, longText);
+
+  assert.ok(events.some((e) => e.name === 'http' && e.path === '/api/state' && e.bytes > 0));
+  assert.ok(events.some((e) => e.name === 'session-scan' && e.mode === 'full' && e.bytes > 0));
+  const cold = events.find((e) => e.name === 'transcript' && e.cacheHit === false);
+  assert.ok(cold && cold.readBytes > 0 && cold.jsonBytes > 0);
+  assert.ok(events.some((e) => e.name === 'transcript' && e.cacheHit === true && e.unchanged === true && e.readBytes === 0));
+  assert.ok(events.some((e) => e.name === 'session-block' && e.readBytes > 0));
+  assert.ok(events.some((e) => e.name === 'http' && e.path === '/api/ws/:id/session-text' && e.bytes > 0));
+});
+
 test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {
   const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) };
   const text = { type: 'text', text: 'Read image file [image/png]' };

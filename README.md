@@ -167,3 +167,18 @@ npm test                  # 全量：逻辑 + HTTP + 真浏览器
 npm run test:browser      # 只跑浏览器测试
 YAM_BROWSER=none npm test # 跳过浏览器测试
 ```
+
+端到端性能 verify 独立于 `npm test`，用接近真实规模的长会话（2 个长会话 + 1 个小会话，共约 7 MB / 1760 条消息）在真浏览器里跑常用路径：
+
+```bash
+npm run verify:perf                         # 默认跑 3 次取中位数
+npm run verify:perf -- --runs 1             # 快速跑一轮
+npm run verify:perf -- --only expand-tool   # 只跑某个场景
+npm run verify:perf -- --baseline baseline.json   # 和指定 baseline 比较
+npm run verify:perf -- --save-baseline      # 把当前结果存成 .yam/perf-baseline.json
+npm run verify:perf -- --report perf.json   # 写完整 JSON 报告
+```
+
+覆盖场景：冷启动打开长会话、同一 workspace 内切换会话、已连接 agent 反复看进度、流式回复到结束、展开工具/思考与高亮跳转、加载更早消息。每个场景同时采前端和上游数据：点击到可见耗时、DOM 节点数、MutationObserver 变更数、long task、JS heap、Resource Timing 请求数/字节数；服务端通过可选 `onMetric` 收集 HTTP 耗时/响应大小、会话扫描读取字节数、transcript 缓存命中与解析耗时、正文定位读取字节数与消息索引命中。
+
+判定分三层：确定性结构断言（是否重传完整 transcript、是否重复拉 `get_entries`、首屏是否只渲染尾部、容器是否原地更新、滚动位置是否稳定等）直接失败；耗时项同时看绝对预算和 baseline 相对回归（按指标类型带噪声地板：一般耗时 `baseline * 1.25 + 10ms` 告警、`baseline * 1.5 + 25ms` 失败，冷启动/进程启动等噪声项用 `+25ms / +60ms`；baseline 为 0 或环境不一致时不做相对耗时判定）；退出码只在确定性检查失败或耗时明显回归时非 0。timing baseline 默认放本机 `.yam/perf-baseline.json`，不提交进仓库。CI 在 ubuntu-latest / Node 22 上跑 3 轮，并把 `perf-report.json` 作为 artifact 上传。
