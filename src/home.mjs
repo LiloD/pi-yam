@@ -6,5 +6,5 @@ export function defaultHome() {
 }
 
 export function homeFrom(values = {}, env = process.env) {
-  return path.resolve(values.home ?? env.YAM_HOME ?? defaultHome());
+  return path.resolve(values.home || env.YAM_HOME || defaultHome());
 }
