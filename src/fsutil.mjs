@@ -1,6 +1,4 @@
-// 几个小工具：原子写 JSON、读 JSON、睡觉。
-// watch 的 daemon 和扩展都会在没锁的情况下读写同一批文件，写必须走 tmp + rename，
-// 否则另一边可能读到半截 JSON（尤其是 state.json / cursor.json 这种每秒都在动的）。
+
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -25,4 +23,33 @@ export function writeJsonAtomic(file, data, { mkdir = true } = {}) {
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function realpathOr(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+
+export function readFileRange(file, offset, length) {
+  const buf = Buffer.alloc(length);
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    let read = 0;
+    while (read < length) {
+      const n = fs.readSync(fd, buf, read, length - read, offset + read);
+      if (!n) break;
+      read += n;
+    }
+    return read === length ? buf : buf.subarray(0, read);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
 }

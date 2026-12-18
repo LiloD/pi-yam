@@ -1,6 +1,4 @@
-// yam web 的测试：协议层、agent 记账、HTTP 接口、以及"web 是独立模块"这条边界。
-//
-// 全部用假 pi（test/fake-pi.mjs）跑，不叫模型、不联网、不碰 ~/.pi。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,7 +37,6 @@ function makeHome() {
   return { base, home, repo };
 }
 
-// 和 pi 的编码保持一致（含"去掉开头那个分隔符"），别自己另发明一套。
 const encodeCwd = (dir) => encodeSessionDir(fs.realpathSync.native(dir));
 
 function writeSession(sessionsRoot, wsDir, lines) {
@@ -49,8 +46,6 @@ function writeSession(sessionsRoot, wsDir, lines) {
   fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
   return file;
 }
-
-// ---- 边界 ----
 
 test('web 是独立模块：core 不 import 它，bin 只动态加载', () => {
   const srcRoot = path.join(HERE, '..', 'src');
@@ -64,8 +59,6 @@ test('web 是独立模块：core 不 import 它，bin 只动态加载', () => {
   assert.match(bin, /import\(['"][^'"]*web\/server\.mjs['"]\)/, 'bin 里 web 应该是动态 import');
   assert.doesNotMatch(bin, /^import .*web\/server\.mjs/m, 'bin 里不该有静态 import');
 });
-
-// ---- 协议 ----
 
 test('pi-rpc：只按 LF 切分，U+2028 / U+2029 留在字符串里', async () => {
   const dir = tmp('yam-rpc-');
@@ -106,12 +99,6 @@ process.stdin.on('end', () => process.exit(0));
   await rpc.stop();
 });
 
-// 看图的会话能长到几十 MB，而 get_entries 的响应是**一整行**——管道按 64KB 分块送过来。
-// 以前每来一块就往同一个字符串上 += 再 indexOf 一遍，是 O(n²)：32MB 要 3.8 秒，
-// 表现就是点开会话时卡在“读取 workspace…”。
-//
-// 这里不比绝对时间：机器快慢差几倍，阈值很容易失效（旧实现在快 3 倍的机器上也能
-// 混过 2 秒）。比的是**随数据量的增长**：线性实现 8 倍数据约 8 倍时间，O(n²) 是 64 倍。
 test('pi-rpc：单行响应的切分时间随数据量线性增长（不是 O(n²)）', async () => {
   const dir = tmp('yam-rpc-big-');
   const script = path.join(dir, 'big-pi.mjs');
@@ -129,7 +116,6 @@ process.stdin.on('data', (chunk) => {
     if (!line.trim()) continue;
     const cmd = JSON.parse(line);
     if (cmd.type === 'big') {
-      // 和真 pi 一样一次写出整行（管道还是会把它切成几百块）
       process.stdout.write(JSON.stringify({ type: 'before_big', size: cmd.size }) + '\\n');
       process.stdout.write(JSON.stringify({ id: cmd.id, type: 'response', command: 'big', success: true, data: { text: 'x'.repeat(cmd.size) } }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'after_big', size: cmd.size }) + '\\n');
@@ -157,17 +143,14 @@ process.stdin.on('end', () => process.exit(0));
   try {
     const small = 4 * 1024 * 1024;
     const big = 32 * 1024 * 1024;
-    // 各量两次取小的那个：次数不多，但能把一次 GC/调度抖动按下去
+
     const s = Math.min(await timeIt(small), await timeIt(small));
     const b = Math.min(await timeIt(big), await timeIt(big));
     assert.equal(events.find((e) => e.type === 'before_big' && e.size === big)?.type, 'before_big', '大行之前的事件先到');
 
-    // 线性：8 倍数据约 8 倍时间（实测 ~6-8）；O(n²)：~64。取 20 落在两边各 2.5 倍之外。
-    // 给 small 一个下限，免得几毫秒的测量误差把比值放大成噪声。
     const ratio = b / Math.max(s, 4);
     assert.ok(ratio < 20, `数据量 8 倍，切行时间不该是 ${ratio.toFixed(1)} 倍（线性≈8，O(n²)≈64；4MB ${s}ms / 32MB ${b}ms）`);
 
-    // 大行之后紧跟的那一行不能丢：它证明“攒块 -> 切行”之后残余状态是干净的
     await rpc.request('ping');
     assert.ok(
       events.some((e) => e.type === 'after_big' && e.size === big),
@@ -177,8 +160,6 @@ process.stdin.on('end', () => process.exit(0));
     await rpc.stop();
   }
 });
-
-// ---- agent 记账 ----
 
 test('agents：按 (workspace, session) 复用，fresh 每次新建', async () => {
   const events = [];
@@ -207,7 +188,6 @@ test('agents：按 (workspace, session) 复用，fresh 每次新建', async () =
     assert.match(snap.messages[1].content[0].text, /你好/);
     assert.ok('live' in snap, '快照要带 live 字段，切回会话时靠它接上没写完的消息');
 
-    // 事件要带 key / sessionFile：前端靠它判断"这是不是我正在看的会话"
     assert.ok(events.length > 0);
     assert.ok(events.every((e) => e.key === d.key));
     assert.ok(
@@ -225,24 +205,19 @@ test('agents：跑着的时候发消息是插入（steer），中止把队列一
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
   try {
     const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
-    // 'slow' 让假 pi 停在“正在跑”的状态，不自己收尾
+
     const first = await hub.prompt(a.key, 'slow');
     assert.equal(first.disposition, 'started');
 
-    // 跑着的时候再发一条：pi 只接受指明了 streamingBehavior 的，否则整个拒。
-    // 这里能拿到 queued，就说明 yam 确实按“插入”发出去了。
     const queued = await hub.prompt(a.key, '插一句');
     assert.equal(queued.disposition, 'queued');
     const update = events.find((e) => e.type === 'queue_update' && e.steering.length === 1);
     assert.ok(update, '排队后要有 queue_update，前端靠它摆“已插入”的气泡');
 
-    // 中止：先摘队列再停（不摘的话 pi 会接着发它们，等于没停）；
-    // 摘下来的字要交回前端，放回输入框。
     const cleared = await hub.abort(a.key);
     assert.deepEqual(cleared.steering, ['插一句']);
     assert.equal(hub.agents.get(a.key)?.streaming, false);
 
-    // 中止的那一轮收成一条 stopReason=aborted 的消息，前端据此标“已被主动终止”
     const snap = await hub.snapshotOf(a.key);
     assert.equal(snap.messages.at(-1).stopReason, 'aborted');
   } finally {
@@ -251,15 +226,13 @@ test('agents：跑着的时候发消息是插入（steer），中止把队列一
   }
 });
 
-// 连着 agent 时的两条出站路都得瘦身：快照（POST /start 的响应）和实时事件（SSE 原样转发）。
-// 不然实时跑的时候每读一张图就往浏览器灌几 MB，而那张图根本没人看。
 test('agents：图片 base64 不随快照 / 事件出进程', async () => {
   const events = [];
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
   try {
     const a = await hub.start({ ws: 'w', dir: HERE, session: null });
     await hub.prompt(a.key, 'image');
-    // 事件和响应走同一条流，先后说不准：先多一次往返（快照）再把账算清楚
+
     const snap = await hub.snapshotOf(a.key);
 
     const ended = events.filter((e) => e.type === 'message_end' && e.message?.role === 'toolResult');
@@ -279,11 +252,9 @@ test('agents：图片 base64 不随快照 / 事件出进程', async () => {
   }
 });
 
-// 老版本 pi 没有 get_entries，快照会退回 get_messages（压缩后的投影）。那条路上也得
-// 剥掉图片 —— 不然换个 pi 版本就又把几十 MB base64 送回浏览器了。
 test('agents：get_entries 不支持时走 get_messages，图片同样不随快照出进程', async () => {
   const events = [];
-  process.env.FAKE_PI_NO_ENTRIES = '1'; // 假 pi 读它决定要不要装作老版本
+  process.env.FAKE_PI_NO_ENTRIES = '1';
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
   try {
     const a = await hub.start({ ws: 'w', dir: HERE, session: null });
@@ -321,7 +292,6 @@ test('agents：快照按 agent 缓存，新消息增量补入，不重复拉 get
     assert.deepEqual(after.messages.map((m) => m.role), ['user', 'assistant']);
     assert.match(after.messages[1].content[0].text, /你好/);
 
-    // 流式中的 delta / live 不碰 entries 缓存：进度照看，不重拉整棵树
     await hub.prompt(a.key, 'slow');
     const live = await hub.snapshotOf(a.key);
     assert.equal(count(), 3, '发 slow 后重建一次缓存');
@@ -334,7 +304,6 @@ test('agents：快照按 agent 缓存，新消息增量补入，不重复拉 get
     assert.equal(count(), 3, 'abort 的 message_end 走增量追加');
     assert.equal(afterAbort.messages.at(-1).stopReason, 'aborted');
 
-    // 压缩会改写 entry 链：缓存作废，下次快照重新取一次
     await hub.compact(a.key);
     await hub.snapshotOf(a.key);
     assert.equal(count(), 4, '压缩之后要重新拉一次');
@@ -402,7 +371,6 @@ test('web：/start 快照没变时带版本只回状态，不重传 messages', a
   assert.equal(same.key, first.key);
   assert.ok(sameRaw.length < 600, `未变化响应要小，实际 ${sameRaw.length}`);
 
-  // 发一句：快照缓存作废，下一次带旧版本仍要整份返回（新版本）
   await post('/api/ws/w1/prompt', { message: '你好' });
   const changed = await (await post('/api/ws/w1/start', { v: first.version })).json();
   assert.notEqual(changed.version, first.version);
@@ -411,10 +379,6 @@ test('web：/start 快照没变时带版本只回状态，不重传 messages', a
   assert.ok(changed.messages.length >= 1);
 });
 
-// ---- token ----
-
-// token 落盘的唯一理由：重启之后浏览器里那份 cookie 还得认。所以这里验的不是"有个文件"，
-// 而是"同一个 home 起两次、拿到的还是同一个 token"，以及主动换 token 只有删文件一条路。
 test('web token：存在 <home>/.token，重启复用，删掉才换', async () => {
   const { base: dir, home } = makeHome();
   const sessionRoot = path.join(dir, 'pi-sessions');
@@ -437,14 +401,12 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'token 文件只该给自己读');
     }
 
-    // 重启：同一个 token，老 URL 照样过鉴权（书签 / 开着的标签页不用重抄）
     const b = await start();
     assert.equal(b.token, first, '重启要复用同一个 token');
     const origin = `http://127.0.0.1:${b.port}`;
     assert.equal((await fetch(`${origin}/api/state?t=${first}`)).status, 200);
     await stop(b);
 
-    // 文件被放宽过权限：读回来的时候顺手收紧
     if (process.platform !== 'win32') {
       fs.chmodSync(file, 0o644);
       const wide = await start();
@@ -453,14 +415,12 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       await stop(wide);
     }
 
-    // 文件被截断 / 手改坏了：就地改写成合法的，别让之后每次重启都换 token
     fs.writeFileSync(file, 'not-a-token', 'utf8');
     const c = await start();
     assert.match(c.token, /^[0-9a-f]{24}$/);
     assert.equal(fs.readFileSync(file, 'utf8').trim(), c.token);
     await stop(c);
 
-    // .token 是软链时不跟着它写：换掉目录项本身，不能把软链指的文件冲掉
     const victim = path.join(home, 'victim.txt');
     fs.writeFileSync(victim, '别动我', 'utf8');
     let linked = false;
@@ -469,7 +429,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       fs.symlinkSync(victim, file);
       linked = true;
     } catch {
-      // Windows 没开发者模式建不了软链：这段跳过
+
     }
     if (linked) {
       const s = await start();
@@ -479,13 +439,11 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       await stop(s);
     }
 
-    // 删文件 = 唯一一种换 token 的办法（上一步建不了软链时文件已经不在，所以 force）
     fs.rmSync(file, { force: true });
     const d = await start();
     assert.notEqual(d.token, c.token);
     await stop(d);
 
-    // 每个 home 一份：换 --home 就是换控制台身份
     const other = makeHome();
     const e = await start(other.home);
     assert.notEqual(e.token, d.token);
@@ -493,8 +451,6 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     await stop(e);
     fs.rmSync(other.base, { recursive: true, force: true });
 
-    // .token 这个位置被目录占了：写不进去也别把控制台弄挂，退回内存 token，
-    // 并且不许把一个目录换成文件、也不许在 home 里留 .tmp 垃圾。
     fs.rmSync(file, { force: true });
     fs.mkdirSync(file);
     const f = await start();
@@ -509,7 +465,6 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     await stop(f);
     fs.rmSync(file, { recursive: true, force: true });
 
-    // 终端里那行得指出 token 在哪、怎么换：删文件是唯一的换法，不写出来没人知道
     fs.rmSync(file, { force: true });
     const logs = [];
     const realLog = console.log;
@@ -529,8 +484,6 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-
-// ---- HTTP ----
 
 test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，别端上一份假的', async (t) => {
   const { base: dir, home } = makeHome();
@@ -561,34 +514,29 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   ).json();
   const wsDir = created.workspace;
 
-  // 两份都在
   let both = await (await get('/api/ws/w1/agents')).json();
   assert.ok(both.role?.text.includes('测试用。'));
   assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
   assert.ok(both.role.display.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
-  // 体积是文件 tab 那套预览条要用的（路径 + 体积 + 打开），按文件的真实字节数
+
   assert.equal(both.role.size, fs.statSync(path.join(home, 'roles', 'dev', 'AGENTS.md')).size);
 
-  // role 那份被删：role 归 null，workspace 那份照旧（它本来就不依赖 role）
   const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
   fs.rmSync(roleAgents);
   both = await (await get('/api/ws/w1/agents')).json();
   assert.equal(both.role, null, '没有就返回 null，不要拿别的文件顶上');
   assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
 
-  // workspace 那份被删：反过来
   fs.writeFileSync(roleAgents, '重新生成的 role 文本\n', 'utf8');
   fs.rmSync(path.join(wsDir, 'AGENTS.md'));
   both = await (await get('/api/ws/w1/agents')).json();
   assert.ok(both.role?.text.includes('重新生成的 role 文本'));
   assert.equal(both.workspace, null);
 
-  // 两份都没了：前端据此显示"这个 workspace 里没有 AGENTS.md"
   fs.rmSync(roleAgents);
   both = await (await get('/api/ws/w1/agents')).json();
   assert.deepEqual(both, { role: null, workspace: null });
 
-  // .yam.json 里的 role 被写成 ../..：不许顺着它读到 home 外面，当成没有 role。
   const metaFile = path.join(wsDir, '.yam.json');
   const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
   fs.writeFileSync(metaFile, JSON.stringify({ ...meta, role: '../..' }), 'utf8');
@@ -596,7 +544,6 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   both = await (await get('/api/ws/w1/agents')).json();
   assert.equal(both.role, null, '坏 role 不能变成读到 home 外面那份');
 });
-
 
 test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 state 变化', async (t) => {
   const { base: dir, home } = makeHome();
@@ -654,7 +601,6 @@ test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 sta
   assert.equal(first.state.fires, 0);
   assert.equal(first.state.summary, null);
 
-  // daemon 跑过一轮后 state.json 变了：接口立刻反映最新状态（前端轮询靠它）
   writeState(home, a.id, {
     ...readState(home, a.id),
     summary: 'deploy=ready',
@@ -674,7 +620,6 @@ test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 sta
   const r2 = await (await get('/api/ws/w2/watches')).json();
   assert.deepEqual(r2.watches.map((w) => w.id), ['w2-watch'], 'w2 只看自己的 watch');
 
-  // 没有 watch 的 workspace 返回空数组（不是报错）
   await post('/api/workspaces', { role: 'dev', id: 'w3' });
   const none = await (await get('/api/ws/w3/watches')).json();
   assert.deepEqual(none.watches, []);
@@ -704,24 +649,19 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     await new Promise((r) => srv.server.close(r));
   });
 
-  // 没 token 一律 401
   assert.equal((await fetch(`${base}/api/state`)).status, 401);
 
-  // 前端模块要按 JS 的类型发：drafts.mjs 是被 app.js import 的，
-  // MIME 不对浏览器会直接拒绝执行（模块的严格 MIME 检查），整页就白了
   const mod = await fetch(`${base}/drafts.mjs`, { headers: H });
   assert.equal(mod.status, 200);
   assert.match(mod.headers.get('content-type') || '', /javascript/);
   assert.match(await mod.text(), /export function draftKeyOf/);
 
-  // 空状态
   let state = await (await get('/api/state')).json();
-  // 附件上限由服务端给，前端别再写死一个 25MB
+
   assert.equal(state.maxAttachmentBytes, 25 * 1024 * 1024);
   assert.deepEqual(state.workspaces, []);
   assert.equal(state.roles[0].name, 'dev');
 
-  // 建 workspace（走 init）
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   assert.equal(created.instance, 'w1');
   assert.equal(created.created, true);
@@ -738,28 +678,24 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  // AGENTS.md 不再跟着详情接口返回，改成真打开那个 tab 时走文件接口读
+
   assert.equal(detail.agentsMd, undefined);
-  // 两份文本一次拿全：role 那份进系统提示（身份 + 资源），workspace 那份只讲目录规矩。
+
   const both = await (await get('/api/ws/w1/agents')).json();
   assert.ok(both.role.text.includes('### repo'), 'role 那份要带资源地图');
   assert.ok(both.role.path.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
   assert.ok(both.workspace.text.includes('worktree add'), 'workspace 那份要讲怎么开副本');
   assert.doesNotMatch(both.workspace.text, /### repo/, 'workspace 那份不该出现资源小节');
-  // 物理文件仍然能直接读（文件 tab 靠它）
+
   const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
   assert.equal(agentsMd.text, both.workspace.text);
 
-  // 文件浏览限定在 workspace / 资源根内
   const outside = path.join(home, '..', 'outside.txt');
   fs.writeFileSync(outside, 'secret');
   assert.equal((await get(`/api/ws/w1/file?path=${encodeURIComponent(outside)}`)).status, 500);
 
-  // 跨站请求直接拒
   assert.equal((await post('/api/workspaces', { role: 'dev', id: 'w2' }, { origin: 'http://evil.example' })).status, 403);
 
-  // 新会话 + 发消息（假 pi）
-  // 顺手把 spawn 的 argv 抓下来：两个入口（up / web）必须给 pi 同一条系统提示参数。
   const argvLog = path.join(dir, 'argv.jsonl');
   process.env.FAKE_PI_ARGV_FILE = argvLog;
   const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
@@ -777,12 +713,10 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   state = await (await get('/api/state')).json();
   assert.equal(state.workspaces[0].agent.count, 1);
 
-  // 用量统计：pi 的 get_session_stats 原样透传（上下文占用靠它）
   const stats = await (await get(`/api/ws/w1/stats?key=${encodeURIComponent(started.key)}`)).json();
   assert.equal(stats.connected, true);
   assert.equal(stats.contextUsage.contextWindow, 1000);
 
-  // 写一份 pi 的会话文件，验证只读渲染（system 不出现、活动分支按 parent 链走）
   const sessionFile = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
     { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'system', content: 'sys' } },
@@ -790,7 +724,6 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }] } },
   ]);
 
-  // 会话的 agent 状态：挂上去之后 attached=true、空闲时 streaming=false
   const attachedAgent = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
   const withAgent = await (await get('/api/ws/w1')).json();
   const attachedItem = withAgent.sessionsList.find((s) => s.file === sessionFile);
@@ -803,33 +736,26 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(transcript.messages[0].content[0].text, '你好');
 
   const withSession = await (await get('/api/ws/w1')).json();
-  // 回归：/api/state 里的会话列表不能被数组下标影响。
-  // 以前写成 rows.map(workspaceRow) 时，下标当了「要几条会话」，第 0 个 workspace 拿到 0 条，
-  // 磁盘上的会话一条都列不出来（只剩假 pi 补进来的那条）。
+
   const stateNow = await (await get('/api/state')).json();
   const w1State = stateNow.workspaces.find((w) => w.id === 'w1');
   assert.ok(w1State.sessions.items.some((s) => s.file === sessionFile), 'state 里要列出磁盘上的会话');
-  // 注意这里不查长度：假 pi 上报的 sessionFile 是个不存在的路径（/fake/session.jsonl），
-  // 而已连接的会话会被补进列表，所以长度不是 1。真 pi 一定给真实文件，不会多出这条。
+
   assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
 
-  // 删会话：文件真的没了，列表跟着空
   const delSession = await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sessionFile)}`, { method: 'DELETE', headers: H });
   assert.equal(delSession.status, 200);
   assert.equal(fs.existsSync(sessionFile), false);
   assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
 
-  // 断开
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
   assert.equal(stopped.stopped, true);
   state = await (await get('/api/state')).json();
   assert.equal(state.workspaces[0].agent.count, 0);
 
-  // 断开之后统计接口就是 connected: false，不再报错
   const noStats = await (await get(`/api/ws/w1/stats?key=${encodeURIComponent(started.key)}`)).json();
   assert.equal(noStats.connected, false);
 
-  // role 预览：只读。没点保存时，profile.yaml 和 workspace 里的 AGENTS.md 都不该动。
   const roleFile = path.join(home, 'roles', 'dev', 'profile.yaml');
   const roleYaml = fs.readFileSync(roleFile, 'utf8');
   const agentsFile = path.join(wsDir, 'AGENTS.md');
@@ -845,17 +771,12 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(fs.readFileSync(roleFile, 'utf8'), roleYaml, '预览不该改 profile.yaml');
   assert.equal(fs.readFileSync(agentsFile, 'utf8'), agentsBefore, '预览不该重写 workspace 里的 AGENTS.md');
 
-  // 删 workspace
   const delWs = await fetch(`${base}/api/workspaces/w1`, { method: 'DELETE', headers: H });
   assert.equal(delWs.status, 200);
   assert.equal(fs.existsSync(wsDir), false);
   assert.deepEqual((await (await get('/api/state')).json()).workspaces, []);
 });
 
-// pi 1.8 的 getDefaultSessionDirPath：
-//   `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`
-// 这里钉住字面结果：少掉"去头部斜杠"那一步会变成 ---Users-x-y--，
-// 目录名对不上，会话列表就永远是空的。
 test('会话目录名与 pi 的编码逐字一致', () => {
   assert.equal(encodeSessionDir('/Users/x/y'), '--Users-x-y--');
   assert.equal(encodeSessionDir('/tmp/a-b_c'), '--tmp-a-b_c--');
@@ -890,14 +811,12 @@ test('web：改 role 的资源之后，workspace 重渲染成功，历史还在'
   const made = await (await call('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = made.workspace;
 
-  // 先有一条带内容的会话：改 role 不该把它弄丢
   const sessionFile = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
     { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '改一下 role' }] } },
     { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: '改完跑 init' }] } },
   ]);
 
-  // agent 挂着的时候改 role 也得成功：只是重渲染 AGENTS.md 和 meta，不碰进程
   assert.equal((await call('/api/ws/w1/start', {})).status, 200);
   assert.equal(srv.hub.wsAgents('w1').length, 1);
 
@@ -907,14 +826,11 @@ test('web：改 role 的资源之后，workspace 重渲染成功，历史还在'
   ).json();
   assert.equal(saved.affected[0].ok, true, '重渲染应该成功');
 
-  // 改的是配置，不是会话：已经连上的 agent 不该被停掉
   assert.equal(srv.hub.wsAgents('w1').length, 1);
 
-  // 历史仍然读得出来
   const hist = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.equal(hist.messages.at(-1).content[0].text, '改完跑 init');
 
-  // 重渲染之后还能接着起新会话
   assert.equal((await call('/api/ws/w1/start', { fresh: true })).status, 200);
 });
 
@@ -941,7 +857,6 @@ test('web：接上的会话在最近 12 条之外，也要出现在侧栏列表�
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = created.workspace;
 
-  // 13 条会话，第 0 条最旧：只取最近 12 条时会落在窗口外面
   const sdir = path.join(sessionsRoot, encodeSessionDir(fs.realpathSync.native(wsDir)));
   fs.mkdirSync(sdir, { recursive: true });
   const files = [];
@@ -1003,7 +918,6 @@ test('web：会话元数据增量扫描——追加只读新行，半行不吞�
   assert.equal(it.messages, 2);
   assert.equal(it.preview, '第一句');
 
-  // 追加：改名 session_info + 一条新 user 消息，只应增量读到新增行
   fs.appendFileSync(
     file,
     JSON.stringify({ type: 'session_info', id: 'n1', parentId: 'm2', timestamp: '2026-01-01T00:00:03.000Z', name: '改了名' }) +
@@ -1023,7 +937,6 @@ test('web：会话元数据增量扫描——追加只读新行，半行不吞�
   assert.equal(it.messages, 3);
   assert.equal(it.preview, '第一句', '预览仍取第一条 user 消息');
 
-  // 半行（模拟正在写）：不能吞掉、也不能算进消息数
   fs.appendFileSync(
     file,
     '{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"user","content":[{"type":"text","text":"第三',
@@ -1032,12 +945,10 @@ test('web：会话元数据增量扫描——追加只读新行，半行不吞�
   it = await item();
   assert.equal(it.messages, 3, '写到一半的行先不算');
 
-  // 把半行补完：下一次扫描从上次的完整行偏移接着读，能完整看到 m4
   fs.appendFileSync(file, '句"}],"timestamp":5}}\n', 'utf8');
   it = await item();
   assert.equal(it.messages, 4, '半行补完后要计数');
 
-  // 整个文件被换掉（不同 inode）：不能拿旧偏移乱读，得全量重扫
   const next = path.join(path.dirname(file), 'replacement.tmp');
   fs.writeFileSync(
     next,
@@ -1102,14 +1013,13 @@ test('web：会话按「最后一次用户提问的时间」排序，改名和 a
   const C_NAME = '2026-01-01T00-00-30-000Z_c.jsonl';
   const a = mk(A_NAME, 'sa', T0, T0 + 5000);
   const b = mk(B_NAME, 'sb', T0 + 10_000, T0 + 20_000);
-  // c 从来没被提问过（刚建的空会话）：退到创建时间，所以它排最前。
+
   const c = mk(C_NAME, 'sc', T0 + 30_000, null);
 
   const list = async () => (await (await get('/api/state')).json()).workspaces[0].sessions.items;
   const order = async () => (await list()).map((s) => path.basename(s.file));
   assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], '按提问时间排；没提问过的退到创建时间');
 
-  // agent 干活（assistant 消息 + 更晚的写入）不该把它顶上去
   fs.appendFileSync(
     a,
     JSON.stringify({
@@ -1122,12 +1032,10 @@ test('web：会话按「最后一次用户提问的时间」排序，改名和 a
   );
   assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], 'assistant 消息不该改变顺序');
 
-  // 改名（往末尾追加 session_info）也不该改变顺序，但名字要立刻生效
   await post('/api/ws/w1/rename', { session: b, name: '改个名字' });
   assert.deepEqual(await order(), [C_NAME, B_NAME, A_NAME], '改名不该改变顺序');
   assert.equal((await list()).find((s) => s.file === b)?.name, '改个名字', '改完名应该马上能看到');
 
-  // 只有用户再问一句才会动
   fs.appendFileSync(
     a,
     JSON.stringify({
@@ -1163,7 +1071,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   assert.equal(created.instance, 'w1');
 
-  // 上传：原始字节直接当 body，不套 base64
   const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
   const session = '2026-01-01T00-00-00-000Z_test.jsonl';
   const up = await fetch(
@@ -1178,8 +1085,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.ok(a.path.startsWith(path.join(home, 'attachments', 'w1', '2026-01-01T00-00-00-000Z_test') + path.sep), a.path);
   assert.deepEqual(fs.readFileSync(a.path), bytes, '落盘的就是原文件');
 
-  // 预览：<img> 走 cookie，不带头也行；没 token 一律 401。
-  // 地址由客户端从 path 现拼（服务端不再回 url——那个不带 token）。
   const attachUrl = `${base}/api/attachment?path=${encodeURIComponent(a.path)}`;
   const img = await fetch(attachUrl, { headers: { cookie: `yam=${srv.token}` } });
   assert.equal(img.status, 200);
@@ -1187,8 +1092,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.deepEqual(Buffer.from(await img.arrayBuffer()), bytes);
   assert.equal((await fetch(attachUrl)).status, 401);
 
-  // 附件目录里放一个指向外面的目录联接（Windows 上 mklink /J 不需要管理员权限）：
-  // 字面看还在里面，解析软链之后在外面 —— 一律不给读、也不给删。
   const outside = path.join(dir, 'outside');
   fs.mkdirSync(outside, { recursive: true });
   fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
@@ -1197,7 +1100,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   try {
     fs.symlinkSync(outside, link, 'junction');
   } catch {
-    linked = false; // 没有建软链的权限就跳过这一段
+    linked = false;
   }
   if (linked) {
     const sneaky = path.join(link, 'secret.txt');
@@ -1209,7 +1112,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
     assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret', '外面那份不能被动');
   }
 
-  // 新会话（还没有 session 文件）里，同一次编辑的几个文件要落在一个 draft 目录
   const draftUp = async (name) =>
     (await (
       await fetch(`${base}/api/ws/w1/attachment?name=${encodeURIComponent(name)}&draft=abcd1234`, {
@@ -1223,14 +1125,12 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.equal(path.dirname(d1.path), path.dirname(d2.path), '同一个 draft 应该共用一个目录');
   assert.match(path.basename(path.dirname(d1.path)), /^draft-abcd1234$/);
 
-  // 非图片当下载：别让粘进来的 html 在 yam 的源里跑起来
   const html = await fetch(`${base}/api/ws/w1/attachment?name=x.html`, { method: 'POST', headers: H, body: Buffer.from('<script>1</script>') });
   const h = await html.json();
   const served = await fetch(`${base}/api/attachment?path=${encodeURIComponent(h.path)}`, { headers: H });
   assert.match(served.headers.get('content-type'), /application\/octet-stream/);
   assert.match(served.headers.get('content-disposition'), /^attachment/);
 
-  // 日志/文本内联显示，点一下就是预览而不是下载
   const log = await (
     await fetch(`${base}/api/ws/w1/attachment?name=x.log`, { method: 'POST', headers: H, body: Buffer.from('boom') })
   ).json();
@@ -1238,7 +1138,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.match(logServed.headers.get('content-type'), /^text\/plain/);
   assert.match(logServed.headers.get('content-disposition'), /^inline/);
 
-  // 别的 workspace 删不了；目录外的路径也读不到
   const wrong = await fetch(`${base}/api/ws/w9/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
   assert.equal(wrong.status, 400);
   assert.ok(fs.existsSync(a.path));
@@ -1246,7 +1145,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
     assert.equal((await fetch(`${base}/api/attachment?path=${encodeURIComponent(p)}`, { headers: H })).status, 404, p);
   }
 
-  // 删会话时，按会话存的附件一起删
   const sfile = writeSession(path.join(dir, 'sessions'), created.workspace, [
     { type: 'session', version: 3, id: 's9', timestamp: new Date().toISOString(), cwd: created.workspace },
   ]);
@@ -1265,7 +1163,6 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   );
   assert.equal(fs.existsSync(path.dirname(attached.path)), false, '会话没了，附件目录也该没了');
 
-  // 删掉：文件没了，空目录也收掉
   const del = await fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
   assert.equal(del.status, 200);
   assert.equal(fs.existsSync(a.path), false);
@@ -1305,7 +1202,6 @@ test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录
   const del = (p) =>
     fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE', headers: H });
 
-  // 粘两次同一个文件：每次都是新落盘名，谁也不会覆盖谁
   const a1 = await up();
   const a2 = await up();
   assert.notEqual(a1.path, a2.path, '两次粘贴不该落到同一个文件上');
@@ -1313,26 +1209,22 @@ test('web：同一个文件粘两次、删掉一份、再粘一次 —— 目录
   assert.equal(fs.readdirSync(path.dirname(a1.path)).length, 2);
   assert.deepEqual(fs.readFileSync(a2.path), bytes, '内容原样');
 
-  // 点 × 删掉第一份：只有它没了
   assert.equal((await del(a1.path)).status, 200);
   assert.equal(fs.existsSync(a1.path), false);
   assert.ok(fs.existsSync(a2.path), '别误删另一份');
-  // 再删一次（浏览器重试 / 双击）不该炸，也不该报成功
+
   const again = await del(a1.path);
   assert.equal(again.status, 200);
   assert.equal((await again.json()).deleted, false, '已经不在了就别谎报删掉了');
 
-  // 再粘一次：回到同一个目录，前两份的状态不受影响
   const a3 = await up();
   assert.equal(path.dirname(a3.path), path.dirname(a1.path));
   assert.equal(fs.readdirSync(path.dirname(a3.path)).length, 2, 'a2 + a3');
 
-  // 全删光，空的会话目录也要收掉（不然 attachments 下会堆一层空目录）
   assert.equal((await del(a2.path)).status, 200);
   assert.equal((await del(a3.path)).status, 200);
   assert.equal(fs.existsSync(path.dirname(a1.path)), false, '空目录应该被收掉');
 
-  // 删整个 workspace：attachments/<ws> 不该留下来
   const leftover = await up();
   assert.ok(fs.existsSync(leftover.path));
   assert.equal((await fetch(`${base}/api/workspaces/w1`, { method: 'DELETE', headers: H })).status, 200);
@@ -1356,31 +1248,25 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
     await new Promise((r) => srv.server.close(r));
   });
 
-  // 和附件不是一个目录：这里就是磁盘上任意一个文件
   const shot = path.join(dir, '截图 1.png');
   const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x07]);
   fs.writeFileSync(shot, bytes);
   const url = (p, extra = '') => `${base}/api/file?path=${encodeURIComponent(p)}${extra}`;
 
-  // 鉴权同其他接口：<img src> 靠 cookie
   assert.equal((await fetch(url(shot))).status, 401);
 
-  // 只带 header 的请求（接口都这么发）顺带把 cookie 校准了：<img> 发不了请求头，
-  // 而 cookie 不分端口，上一次 yam web 的旧 token 会被带过来。
   const headerOnly = await fetch(url(shot), { headers: H, redirect: 'manual' });
   assert.equal(headerOnly.status, 302);
   assert.match(headerOnly.headers.get('set-cookie') || '', new RegExp(`yam=${srv.token}`));
-  // 带着旧 token 的 cookie 也得被盖掉，否则图片永远 401，而接口看着一切正常。
+
   const stale = await fetch(url(shot), { headers: { ...H, cookie: 'yam=old-token' }, redirect: 'manual' });
   assert.equal(stale.status, 302);
   assert.match(stale.headers.get('set-cookie') || '', new RegExp(`yam=${srv.token}`));
-  // 已经是当前 token 了就不用再发一遍 Set-Cookie
+
   const withCookie = await fetch(url(shot), { headers: { cookie: `yam=${srv.token}` }, redirect: 'manual' });
   assert.equal(withCookie.status, 302);
   assert.equal(withCookie.headers.get('set-cookie'), null);
 
-  // 图片的 URL 上带 token（<img> 发不了请求头）：跳转不能把它弄丢，
-  // 没 cookie 也要能拿到字节——这条就是“图打不开”那只 bug 的落脚点。
   const tokened = await fetch(url(shot, `&t=${srv.token}`), { redirect: 'manual' });
   assert.equal(tokened.status, 302);
   const tokenedNext = new URL(tokened.headers.get('location'), url(shot));
@@ -1388,17 +1274,15 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   const noCookie = await fetch(tokenedNext);
   assert.equal(noCookie.status, 200, '没 cookie 单靠 URL 上的 t 也该拿到图');
   assert.deepEqual(Buffer.from(await noCookie.arrayBuffer()), bytes);
-  // 别人家的 token 不能借着跳转带过去
+
   const foreign = await fetch(url(shot, '&t=someone-else'), { headers: H, redirect: 'manual' });
   assert.equal(new URL(foreign.headers.get('location'), url(shot)).searchParams.get('t'), null);
 
-  // 第一次不带版本号：302 到带版本的那份，且不缓存
   const first = await fetch(url(shot), { headers: H, redirect: 'manual' });
   assert.equal(first.status, 302, '缺版本号应该重定向');
   assert.equal(first.headers.get('cache-control'), 'private, no-store');
   const versioned = new URL(first.headers.get('location'), url(shot));
 
-  // 带版本那份：字节原样、类型对、只能当资源不能当页面
   const ok = await fetch(versioned, { headers: { cookie: `yam=${srv.token}` } });
   assert.equal(ok.status, 200);
   assert.match(ok.headers.get('content-type'), /^image\/png/);
@@ -1407,24 +1291,20 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   assert.match(ok.headers.get('cache-control'), /immutable/);
   assert.deepEqual(Buffer.from(await ok.arrayBuffer()), bytes);
 
-  // 浏览器不手动跟：默认跟随重定向也应该直接拿到图
   const followed = await fetch(url(shot), { headers: H });
   assert.equal(followed.status, 200);
   assert.deepEqual(Buffer.from(await followed.arrayBuffer()), bytes);
 
-  // 文件一改，版本号就变 —— 否则浏览器会一直给旧图
   fs.writeFileSync(shot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x08, 0x09]));
   const again = new URL((await fetch(url(shot), { headers: H, redirect: 'manual' })).headers.get('location'), url(shot));
   assert.notEqual(again.searchParams.get('v'), versioned.searchParams.get('v'));
 
-  // svg 也是图：这条路由只给人看，响应带 sandbox CSP，脚本跑不起来
   const svg = path.join(dir, 'logo.svg');
   fs.writeFileSync(svg, '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>');
   const svgOk = await fetch(new URL((await fetch(url(svg), { headers: H, redirect: 'manual' })).headers.get('location'), url(svg)), { headers: H });
   assert.match(svgOk.headers.get('content-type'), /^image\/svg\+xml/);
   assert.match(svgOk.headers.get('content-security-policy'), /sandbox/);
 
-  // 版本号里带着 ctime：同样大小、mtime 又被写回去（cp -p / rsync -t），也得认出变了
   const stamp = new Date(1_700_000_000_000);
   const same = path.join(dir, 'same-size.png');
   const versionOf = async () => {
@@ -1434,15 +1314,13 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   fs.writeFileSync(same, Buffer.from('aaaa'));
   fs.utimesSync(same, stamp, stamp);
   const v1 = await versionOf();
-  // 版本号里的 ctime 是毫秒精度（见 server.mjs 的 version）：两次写落在同一毫秒里，
-  // ctime 会被 round 抹平，这条断言就会假失败。隔开几毫秒再写，测的才是“改写能认出来”。
+
   await new Promise((r) => setTimeout(r, 5));
   fs.writeFileSync(same, Buffer.from('bbbb'));
   fs.utimesSync(same, stamp, stamp);
   assert.equal(fs.statSync(same).size, 4);
   assert.notEqual(await versionOf(), v1, '同大小 + 相同 mtime，也要换个版本号');
 
-  // 相对路径、目录、不存在的文件、UNC 都不行
   assert.equal((await fetch(url('shot.png'), { headers: H })).status, 400);
   assert.equal((await fetch(url(dir), { headers: H })).status, 403);
   assert.equal((await fetch(url(path.join(dir, 'nope.png')), { headers: H })).status, 404);
@@ -1489,7 +1367,6 @@ test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   assert.equal(res.status, 200, '连着 agent 不该再被拦下');
   assert.equal((await res.json()).name, '跑着也能改');
 
-  // 走的是 pi 的 set_session_name：文件里只该有一条 session_info，不是 yam 又追加一条
   const written = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('"session_info"'));
   assert.equal(written.length, 1, '名字应该由 pi 写进文件');
   const list = (await (await get('/api/ws/w1')).json()).sessionsList;
@@ -1521,8 +1398,6 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = created.workspace;
 
-  // 压缩发生在 m3 之后：chain 是 m1(系统) → m2 → m3 → cmp → m4。
-  // 老消息 m2/m3 必须还在（会话文件是事实来源），压缩本身也要摆出来。
   const file = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
     { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'system', content: 'sys' } },
@@ -1552,8 +1427,6 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
 });
 
-// 看图多的会话能到几十 MB，而时间流根本不渲染工具结果里的图（只取 text 块）。
-// 所以出进程之前把 base64 换掉：既省管道 / HTTP / JSON.parse，又按需取图留了锤点。
 test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和体积', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
@@ -1577,7 +1450,6 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   ).json();
   const wsDir = created.workspace;
 
-  // 一张 3MB 的假图：正好是那条“雷頓教授”会话里单张截图的量级
   const IMG = 'A'.repeat(3 * 1024 * 1024);
   const file = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
@@ -1612,7 +1484,6 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   assert.equal(body[1].data, undefined, 'data 要去掉');
   assert.equal(body[1].bytes, Math.round((IMG.length * 3) / 4), '留个体积，界面上想说“这里本来有张图”有的是依据');
 
-  // 真要看图的时候才按 (角色, 时间戳, 块序号) 回来取那一张
   const q = (extra) =>
     `${base}/api/ws/w1/session-image?session=${encodeURIComponent(file)}&role=toolResult&ts=2&block=1&call=call1${extra || ''}`;
   const shot = await fetch(q(`&t=${srv.token}`));
@@ -1624,7 +1495,6 @@ test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和
   assert.equal(bytes.length, (IMG.length * 3) / 4, '解出来的字节数要对上');
   assert.equal(bytes.toString('base64'), IMG, '内容和会话文件里那一块一致');
 
-  // 其它块 / 别的消息 / 越界的会话都必须拿不到东西
   assert.equal((await fetch(q().replace('block=1', 'block=0') + `&t=${srv.token}`)).status, 404, '文本块不能当图下发');
   assert.equal((await fetch(q().replace('ts=2', 'ts=99') + `&t=${srv.token}`)).status, 404, '对不上消息就没有');
   assert.equal((await fetch(q().replace('call=call1', 'call=nope') + `&t=${srv.token}`)).status, 404, 'toolCallId 对不上也没有');
@@ -1696,7 +1566,6 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal(tr1.messages[2].content[0].text.length, PREVIEW_CHARS);
   assert.equal(tr1.messages[2].content[0].truncated, true);
 
-  // 带着同一个 version 再来：文件没变，只回一句 unchanged，不重传正文
   const sameRaw = await (await get(`${urlPath}&v=${encodeURIComponent(tr1.version)}`)).text();
   assert.ok(sameRaw.length < 500, `未变化时响应要小，实际 ${sameRaw.length}`);
   const same = JSON.parse(sameRaw);
@@ -1704,7 +1573,6 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal(same.version, tr1.version);
   assert.equal(same.messages, undefined);
 
-  // 展开时才按 (角色, 时间戳, 块序号) 回来取完整那块
   const textQuery = (role, ts, block, extra = '') =>
     `/api/ws/w1/session-text?session=${encodeURIComponent(file)}&role=${role}&ts=${ts}&block=${block}${extra}`;
   const toolBody = await (await get(textQuery('toolResult', 3, 0, '&call=call1'))).json();
@@ -1715,7 +1583,6 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal((await get(textQuery('toolResult', 99, 0, '&call=call1'))).status, 404, '时间戳对不上也没有');
   assert.equal((await get(textQuery('toolResult', 3, 0, '&call=nope'))).status, 404, 'toolCallId 对不上也没有');
 
-  // 文件追加了新内容：旧 version 失效，重新读并换新版本号；之后同一新 version 又能命中
   fs.appendFileSync(
     file,
     JSON.stringify({
@@ -1735,7 +1602,7 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
 });
 
 test('timeline：图片 base64 往外送之前换成体积（不改原对象，不碰别的块）', () => {
-  const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) }; // 4000 base64 字符 = 3000 字节
+  const img = { type: 'image', mimeType: 'image/png', data: 'A'.repeat(4000) };
   const text = { type: 'text', text: 'Read image file [image/png]' };
   const msg = { role: 'toolResult', toolCallId: 'c1', content: [text, img] };
   const plain = { role: 'assistant', content: [{ type: 'text', text: '没图' }] };
@@ -1746,10 +1613,9 @@ test('timeline：图片 base64 往外送之前换成体积（不改原对象，�
   assert.equal(out[0].content[0], text, '文本块对象原样传递，不复制');
   assert.equal(out[0].toolCallId, 'c1', '消息自己的字段（将来按它回去取图）不能丢');
   assert.equal(out[1], plain, '没图的消息不造新对象');
-  // 原对象不能改：它可能还挂在 entry 上，别的地方也在用
+
   assert.equal(msg.content[1].data.length, 4000);
 
-  // 边界：非数组 content（字符串 / 没有 content）、非数组入参都得原样退货
   assert.equal(stripImageData({ role: 'user', content: '字符串' }).content, '字符串');
   assert.equal(stripImageData({ role: 'user' }).content, undefined);
   assert.equal(withoutImageData(undefined), undefined);
@@ -1803,7 +1669,7 @@ test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () 
     { type: 'message', id: 'm1', parentId: 'h', message: { role: 'system', content: 'sys' } },
     { type: 'message', id: 'm2', parentId: 'm1', message: { role: 'user', content: [{ type: 'text', text: '早' }] } },
     { type: 'message', id: 'm3', parentId: 'm2', message: { role: 'assistant', content: [{ type: 'text', text: '早的回' }] } },
-    // 分叉出去的旧分支：不在活动链上，不该铺出来
+
     { type: 'message', id: 'x1', parentId: 'm2', message: { role: 'assistant', content: [{ type: 'text', text: '废弃分支' }] } },
     {
       type: 'compaction',
@@ -1825,9 +1691,8 @@ test('timeline：entry 链折成时间流（活动分支 + 压缩标记）', () 
   assert.equal(msgs[2].tokensBefore, 84933);
   assert.equal(msgs[2].timestamp, Date.parse('2026-01-01T00:00:03.000Z'));
 
-  // 不给 leafId 时退化成"最后一条带 id 的 entry"，读会话文件走这条
   assert.deepEqual(foldEntries(entries).map((m) => m.role), ['user', 'assistant', 'compactionSummary', 'user']);
-  // 空会话、空 leafId 都不能炸
+
   assert.deepEqual(foldEntries([], null), []);
   assert.deepEqual(foldEntries(undefined), []);
 });
@@ -1874,7 +1739,7 @@ test('timeline：yam watch 的 custom_message 进时间流（display=false 的�
   assert.equal(w.details.watchIds[0], 'pre-redis-cache');
   assert.match(w.content, /第 2 次/);
   assert.equal(w.timestamp, Date.parse('2026-01-01T00:00:02.000Z'));
-  // 只读历史（不传 leafId）也走同一套折叠
+
   assert.deepEqual(foldEntries(entries).map((m) => m.role), ['user', 'custom', 'assistant']);
 });
 
@@ -1884,7 +1749,7 @@ test('timeline：父链被写坏（成环）时不能挂死', () => {
     { type: 'message', id: 'b', parentId: 'a', message: { role: 'assistant', content: [{ type: 'text', text: 'B' }] } },
     { type: 'message', id: 'c', parentId: 'b', message: { role: 'assistant', content: [{ type: 'text', text: 'C' }] } },
   ];
-  // 成环：a→c→b→a…；没有防护的话这里会转死在 while 里
+
   const msgs = foldEntries(entries, 'c');
   assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'assistant'].slice(0, msgs.length));
   assert.ok(msgs.length <= 3, `成环时只该走一遍，实际 ${msgs.length} 条`);
@@ -1916,7 +1781,6 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
     { type: 'message', timestamp: Date.now(), message: { role: 'user', content: [{ type: 'text', text: '聊了很多' }] } },
   ]);
 
-  // 没连 agent：压缩没有进程可做，直接拒（前端那时也不渲染按钮）
   assert.equal((await post('/api/ws/w1/compact', { session: file })).status, 409);
 
   const started = await (await post('/api/ws/w1/start', { session: file })).json();
@@ -1926,7 +1790,6 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   assert.equal(data.tokensBefore, 84000);
   assert.match(data.summary, /摘要/);
 
-  // 失败要原样把 pi 的话带回去（会话太短 / 已经压过），前端当 banner 显示
   srv.hub.compact = async () => {
     throw new Error('Nothing to compact (session too small)');
   };
@@ -1969,7 +1832,6 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
   await post('/api/ws/w1/prompt', { message: '第一句', key: started.key });
   await post('/api/ws/w1/prompt', { message: '第二句', key: started.key });
 
-  // 页面上看到的就是这个快照：user 消息带时间戳，分叉就靠它定位（前端没有 entry id）
   const snap = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
   const users = snap.messages.filter((m) => m.role === 'user');
   assert.deepEqual(
@@ -1978,7 +1840,6 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
     '刚发出去的两句也要在快照里',
   );
 
-  // 定位不到的消息：直接拒，而且不能顺手建出一个新会话（那才是最烦的失败方式）
   const beforeFiles = filesNow();
   assert.equal(
     (await post('/api/ws/w1/prompt', { message: 'x', session: sessionFile, forkAt: 424242, key: started.key })).status,
@@ -1986,7 +1847,6 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
   );
   assert.deepEqual(filesNow(), beforeFiles, '定位失败不该留下任何新会话文件');
 
-  // 父会话起过名的，用它当前的名字（优先于第一条消息）
   await post('/api/ws/w1/rename', { session: sessionFile, name: '老会话' });
 
   const before = fs.readFileSync(sessionFile, 'utf8');
@@ -1997,20 +1857,16 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
   const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
   assert.equal(named?.name, 'fork - 老会话', '父会话的名字优先于第一条消息');
 
-  // 连接跟着搬到新会话上：key 也得换，否则旧文件的键还占着这个进程
   const detail = await (await get('/api/ws/w1')).json();
   assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
   assert.equal(detail.agents[0].key, `w1::${r.sessionFile}`);
 
-  // 旧会话一个字都不动
   assert.equal(fs.readFileSync(sessionFile, 'utf8'), before);
 
-  // 接着用：消息发到新会话上
   const again = await (await post('/api/ws/w1/prompt', { message: '再说一句', key: r.key })).json();
   assert.equal(again.sessionFile, r.sessionFile);
 });
 
-// 只看历史（没连 agent）时点分叉：服务端顺手起一个 pi，分叉完它守在新会话上。
 test('web：只是看历史也能分叉，新会话只留分叉点之前的对话', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
@@ -2040,32 +1896,25 @@ test('web：只是看历史也能分叉，新会话只留分叉点之前的对�
     { type: 'message', id: 'm3', parentId: 'm2', message: { role: 'user', content: [{ type: 'text', text: '后来的一问' }], timestamp: 1003 } },
   ]);
 
-  // 页面这条路：直接读文件渲染历史，消息上带的就是文件里的时间戳
   const tr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   const users = tr.messages.filter((m) => m.role === 'user');
   assert.deepEqual(users.map((m) => m.timestamp), [1001, 1003]);
 
-  // 助手消息不是分叉点（它的时间戳和用户消息不同）
   assert.equal((await post('/api/ws/w1/prompt', { message: 'x', session: sessionFile, forkAt: 1002 })).status, 400);
 
   const r = await (await post('/api/ws/w1/prompt', { message: '改过的后来的一问', session: sessionFile, forkAt: users[1].timestamp })).json();
 
-  // 分叉完连接就在新会话上了
   const detail = await (await get('/api/ws/w1')).json();
   assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
 
-  // 新会话自己带个名字：历史是从父会话抄的，第一条用户消息一样，不起名两侧栏会同名
   const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
   assert.equal(named?.name, 'fork - 早的一问', '父标题拼在 fork - 后面');
 
-  // 新会话的文件里只剩分叉点之前的两条，原来那条一字未动
   const forkTr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(r.sessionFile)}`)).json();
   assert.deepEqual(forkTr.messages.map((m) => m.content[0].text), ['早的一问', '早的一答']);
   assert.match(fs.readFileSync(sessionFile, 'utf8'), /后来的一问/);
 });
 
-// 分叉成功、句子没发出去：接口要把新会话一并回给前端（否则用户会停在旧会话里重试，
-// 重试又在旧会话上再分叉一次，留下一堆孤儿会话）。
 test('web：分叉成功但发送失败时，新会话要跟着错误一起回', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
@@ -2093,7 +1942,6 @@ test('web：分叉成功但发送失败时，新会话要跟着错误一起回',
   ]);
   const started = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
 
-  // 让分叉后的那次 prompt 挂掉（fork 本身是好的）
   srv.hub.prompt = async () => {
     throw new Error('pi 挂了');
   };
@@ -2106,9 +1954,6 @@ test('web：分叉成功但发送失败时，新会话要跟着错误一起回',
   assert.ok(body.key, '新会话的 agent key 也要带上');
 });
 
-// 文件面板的"还有更多"只该因为真的还有条目才出现。
-// 上一版拿 readdir 的总数跟筛过的条目数比，结果是：目录里只要有个 .git，
-// 12 个条目的目录也会写"目录太大，只列了前 400 项"。
 test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才算）', async () => {
   const { base, home, repo } = makeHome();
   const srv = await serve({
@@ -2126,7 +1971,6 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
 
-    // 一个 .git + 三个文件：条目数是 3，不该报"还有更多"
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     for (const n of ['a.txt', 'b.txt', 'c.txt']) fs.writeFileSync(path.join(repo, n), 'x', 'utf8');
 
@@ -2136,13 +1980,11 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
     assert.equal(r.entries.length, 3, '.git 不算条目');
     assert.equal(r.truncated, false, '只有 .git 之外没东西了，不能报截断');
 
-    // 再塞到 400 条以上：列表停在 400，并且如实说还有更多
     for (let i = 0; i < 400; i++) fs.writeFileSync(path.join(repo, `f${String(i).padStart(3, '0')}.txt`), 'x', 'utf8');
     r = await tree(repo);
     assert.equal(r.entries.length, 400, '上限 400 条');
     assert.equal(r.truncated, true, '超过上限要标记截断');
 
-    // 空目录也是"没有截断"，别让空目录显示"还有更多"
     const empty = path.join(repo, 'empty');
     fs.mkdirSync(empty);
     r = await tree(empty);
@@ -2155,8 +1997,6 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
   }
 });
 
-// 心跳是页面判断"连接还活着吗"的唯一信号（注释行浏览器看不见），所以它必须是
-// 真事件、并且帧格式不能错：少了结尾空行，EventSource 根本不会派发。
 test('web：/api/events 的心跳是一条真事件（不是注释行）', async () => {
   const { base, home } = makeHome();
   const srv = await serve({
@@ -2176,7 +2016,6 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type') || '', /text\/event-stream/);
 
-    // 连接建立的那一行是注释（只用来把响应头冲出去），页面不靠它
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -2200,20 +2039,17 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
   }
 });
 
-// 「用系统程序打开」到底交给谁。看着是琐事，但 Windows 上传错一个 flag 的后果是
-// 一堆“看不见、切不过去、也关不掉”的窗口——所以这里把 windowsHide 钉住。
 test('web：交给系统的命令按平台来，且不许藏窗口', () => {
   const win = openCommandFor('C:\\a b\\c', 'win32');
   assert.equal(win.cmd, 'explorer.exe');
-  // 带空格的路径走参数数组，不过 shell——不然 “C:\a b” 会被拆成两个参数
+
   assert.deepEqual(win.args, ['C:\\a b\\c']);
   assert.equal(win.options.stdio, 'ignore');
   assert.equal(win.options.detached, true);
   assert.equal(openCommandFor('/x', 'darwin').cmd, 'open');
   assert.equal(openCommandFor('/x', 'linux').cmd, 'xdg-open');
   for (const platform of ['win32', 'darwin', 'linux']) {
-    // windowsHide 会变成子进程的 SW_HIDE：explorer 新开的窗口因此不可见。
-    // 只钉"不能是 true"——将来加别的无害选项不该让这条测试红。
+
     assert.notEqual(
       openCommandFor('/x', platform).options.windowsHide,
       true,
@@ -2222,9 +2058,6 @@ test('web：交给系统的命令按平台来，且不许藏窗口', () => {
   }
 });
 
-
-// /open 是唯一一个"真的动系统"的接口：路径校验、realpath、交给谁，都得钉住。
-// 注入一个假的 opener，不然这条测试会往测试机上刷资源管理器窗口。
 test('web：/open 只接受范围内的路径，并交 realpath 之后的那一个', async () => {
   const { base, home, repo } = makeHome();
   const opened = [];
@@ -2245,32 +2078,26 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
     await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
     const open = (p) => fetch(`${url}/api/ws/w1/open`, { method: 'POST', headers: H, body: JSON.stringify({ path: p }) });
 
-    // 目录：回 realpath，opener 拿到的也是它
     const ok = await open(repo);
     assert.equal(ok.status, 200);
     const body = await ok.json();
     assert.equal(body.path, fs.realpathSync.native(repo));
     assert.deepEqual(opened, [body.path], '交出去的必须是 realpath 之后那个，不是请求里那串');
 
-    // 文件也能交给系统（预览条上那个按钮）
     const file = path.join(repo, 'a.txt');
     fs.writeFileSync(file, 'x', 'utf8');
     assert.equal((await open(file)).status, 200);
     assert.equal(opened.at(-1), fs.realpathSync.native(file));
 
-    // 越界：workspace 和资源根之外的一律不开
     const outside = path.join(base, 'outside');
     fs.mkdirSync(outside, { recursive: true });
     const bad = await open(outside);
     assert.notEqual(bad.status, 200, '范围外的路径不能开');
     assert.equal(opened.length, 2, '被拒的请求不该真的去开');
 
-    // ../ 这种写法同理（服务端 resolve 之后再判断）
     assert.notEqual((await open(path.join(repo, '..', '..'))).status, 200);
     assert.equal(opened.length, 2);
 
-    // AGENTS.md 那两份：role 那份在 ~/.yam/roles/<role>/ 下，不在 workspace 范围里，
-    // 所以不能按路径传，只能按 which 认这两个已知文件
     const openWhich = (which) =>
       fetch(`${url}/api/ws/w1/open`, { method: 'POST', headers: H, body: JSON.stringify({ which }) });
     const wsAgents = path.join(home, 'workspaces', 'w1', 'AGENTS.md');
@@ -2279,11 +2106,11 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
     const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
     assert.equal((await openWhich('role')).status, 200);
     assert.equal(opened.at(-1), roleAgents, 'role 那份也要真的能开');
-    // 写错的值不许静默落到 role 那份（客户端打错一个字母，不该打开另一份还回 ok）
+
     const before400 = opened.length;
     assert.equal((await openWhich('workspac')).status, 400);
     assert.equal(opened.length, before400);
-    // 文件不在了就说清楚，别去开一个不存在的路径
+
     fs.rmSync(roleAgents);
     const before = opened.length;
     assert.equal((await openWhich('role')).status, 404);

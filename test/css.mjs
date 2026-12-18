@@ -1,5 +1,4 @@
-// 样式表的“编译期”检查：没有构建步骤，最容易漏的就是括号这类结构错误。
-// 浏览器会宽松地跳过孤立的 }，所以肉眼和页面测试都不一定看得出来。
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

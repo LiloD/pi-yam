@@ -1,8 +1,5 @@
-// `yam watch …` / `yam watchd` 的命令行实现。
-//
-// 单独成文件是为了让 bin/yam.mjs 保持分发器的样子，也让 CLI 的行为能直接从测试里调。
+
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
@@ -25,6 +22,7 @@ import {
 } from './watch.mjs';
 import { ensureDaemon, daemonStatus, stopDaemon, runDaemon, notifyDaemon } from './watchd.mjs';
 import { pendingCount } from './inbox.mjs';
+import { homeFrom } from './home.mjs';
 
 export const WATCH_USAGE = `yam watch — 等外部状态变化，变了叫醒当前会话
 
@@ -114,10 +112,6 @@ const WATCH_HELP_OPTIONS = {
   json: { type: 'boolean' },
 };
 
-function homeOf(values, env = process.env) {
-  return path.resolve(values.home ?? env.YAM_HOME ?? path.join(os.homedir(), '.yam'));
-}
-
 function relTime(target, now = Date.now()) {
   if (!Number.isFinite(target)) return '-';
   const diff = target - now;
@@ -143,7 +137,6 @@ function usageError(line) {
   return new Error(`${line}\n\n${WATCH_USAGE}`);
 }
 
-// `yam watchd [--home …]`：前台 daemon。
 export async function watchdCommand(args, { env = process.env } = {}) {
   const { values } = parseArgs({
     args,
@@ -158,7 +151,7 @@ export async function watchdCommand(args, { env = process.env } = {}) {
     process.stdout.write('yam watchd [--home <dir>] [--idle <时长|0>]  前台跑 watch daemon\n');
     return;
   }
-  const home = path.resolve(values.home ?? env.YAM_HOME ?? path.join(os.homedir(), '.yam'));
+  const home = homeFrom(values, env);
   let idleMs;
   if (values.idle !== undefined) {
     idleMs = String(values.idle).trim() === '0' ? 0 : parseDurationMs(values.idle, { name: '--idle' });
@@ -166,7 +159,6 @@ export async function watchdCommand(args, { env = process.env } = {}) {
   await runDaemon({ home, idleMs });
 }
 
-// `yam watch <子命令> …`
 export async function watchCommand(args, { cwd = process.cwd(), env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
   const [sub, ...rest] = args;
   const out = (s) => stdout.write(`${s}\n`);
@@ -240,7 +232,7 @@ async function watchAdd(args, { cwd, env, out }) {
     throw new Error(`多余的参数: ${positionals.join(' ')}（检查命令要放在 -- 后面）`);
   }
 
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const id = values.id || generatedWatchId(home);
   assertWatchId(id);
 
@@ -346,7 +338,7 @@ async function watchTest(args, { env, out }) {
   }
   const id = positionals[0];
   if (!id || positionals.length > 1) throw new Error('用法: yam watch test <id>');
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const spec = readSpec(home, id);
   if (!spec) throw new Error(`没有这个 watch: ${id}`);
   const state = readState(home, id);
@@ -402,7 +394,7 @@ function watchLs(args, { env, out }) {
     out(WATCH_USAGE);
     return;
   }
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const rows = listWatches(home);
   rows.sort((a, b) => (a.spec.createdAt || 0) - (b.spec.createdAt || 0));
   if (values.json) {
@@ -468,7 +460,7 @@ function watchLog(args, { env, out }) {
   }
   const id = positionals[0];
   if (!id || positionals.length > 1) throw new Error('用法: yam watch log <id> [-n 20]');
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const file = path.join(watchDir(home, id), 'log.jsonl');
   if (!fs.existsSync(file)) throw new Error(`没有这个 watch 或还没有检查记录: ${id}`);
   const n = values.n === undefined ? 20 : Number(values.n);
@@ -512,7 +504,7 @@ function watchRm(args, { env, out }) {
     return;
   }
   if (positionals.length === 0) throw new Error('用法: yam watch rm <id> [<id>…]');
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   for (const id of positionals) {
     removeWatch({ home, id });
     out(`已删除 watch ${id}`);
@@ -528,14 +520,14 @@ async function watchSetPhase(args, { env, out, action }) {
   }
   const id = positionals[0];
   if (!id || positionals.length > 1) throw new Error(`用法: yam watch ${action} <id>`);
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   if (action === 'pause') {
     pauseWatch({ home, id });
     notifyDaemon(home);
     out(`已暂停 watch ${id}`);
   } else {
     resumeWatch({ home, id });
-    // daemon 可能在 paused 期间因空闲已退出：ensureDaemon 会拉起或唤醒它
+
     await ensureDaemon(home);
     out(`已恢复 watch ${id}`);
   }
@@ -547,7 +539,7 @@ function watchStatus(args, { env, out }) {
     out(WATCH_USAGE);
     return;
   }
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const daemon = daemonStatus(home);
   const rows = listWatches(home);
   const counts = {};
@@ -572,7 +564,7 @@ async function watchStop(args, { env, out }) {
     out(WATCH_USAGE);
     return;
   }
-  const home = homeOf(values, env);
+  const home = homeFrom(values, env);
   const r = await stopDaemon(home);
   out(r.stopped ? `已停止 watch daemon（pid ${r.pid}）` : 'watch daemon 本来就没在跑');
 }

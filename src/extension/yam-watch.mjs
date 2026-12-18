@@ -1,20 +1,11 @@
-// yam-watch：pi 扩展，只做一件事——把本会话 inbox 里的事件投进对话。
-//
-// yam 的 `up` 和 web 起 pi 时都会带上 `-e <这个文件>`，并设置 YAM_HOME。
-// 它不轮询、不跑检查（那是 yam watchd 的事），也不认识 workspace / role：
-//   - session_start：看住 inbox/<sessionId>.jsonl（fs.watch + 兜底轮询），
-//     把 cursor 之后的完整行读出来，合并成一条 custom message，
-//     pi.sendMessage(..., { deliverAs: 'followUp', triggerTurn: true })。
-//     agent 空闲就立刻起一轮，正忙就排在当前这轮后面，不打断。
-//   - session_shutdown：关掉 watch / 定时器。
-// 会话没开着时事件就留在文件里，下次 session_start 再补——lazy 但不会丢。
+
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { inboxFile, readUnread, ackEvents, formatEventsMessage } from '../inbox.mjs';
+import { homeFrom } from '../home.mjs';
 
 function homeOf() {
-  return process.env.YAM_HOME ? path.resolve(process.env.YAM_HOME) : path.join(os.homedir(), '.yam');
+  return homeFrom({}, process.env);
 }
 
 export default function yamWatchExtension(pi) {
@@ -24,7 +15,7 @@ export default function yamWatchExtension(pi) {
     if (cleanup) cleanup();
 
     const sessionId = ctx?.sessionManager?.getSessionId?.();
-    if (!sessionId) return; // ephemeral 会话没有 id：没有 inbox 可看
+    if (!sessionId) return;
 
     const home = homeOf();
     const file = inboxFile(home, sessionId);
@@ -52,7 +43,7 @@ export default function yamWatchExtension(pi) {
           again = false;
           const res = readUnread(home, sessionId);
           if (!res.events.length) {
-            // 只有坏行/重复行时也推进 offset，免得每次都从头扫一遍
+
             if (res.offset !== res.prevOffset) ackEvents(home, sessionId, { offset: res.offset, ids: [] });
             break;
           }
@@ -70,13 +61,13 @@ export default function yamWatchExtension(pi) {
               { deliverAs: 'followUp', triggerTurn: true },
             );
           } catch {
-            break; // 发送失败：不推进 cursor，下一次再试
+            break;
           }
           ackEvents(home, sessionId, { offset: res.offset, ids });
           if (res.hasMore) again = true;
         } while (again && !stopped);
       } catch {
-        // 扩展里的文件错误不该把会话弄崩；下一轮再说
+
       } finally {
         busy = false;
       }
@@ -97,7 +88,7 @@ export default function yamWatchExtension(pi) {
       });
       watcher.on('error', () => {});
     } catch {
-      watcher = null; // 有些平台/场景 watch 失败：还有兜底轮询
+      watcher = null;
     }
 
     const pollMs = Math.max(20, Number(process.env.YAM_WATCH_POLL_MS) || 2000);
@@ -118,7 +109,6 @@ export default function yamWatchExtension(pi) {
       cleanup = null;
     };
 
-    // 等 session_start 这一轮走完再投递：启动中间态不适合同步塞消息。
     kick = setTimeout(() => deliver(), 0);
     kick.unref?.();
   });

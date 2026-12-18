@@ -286,7 +286,6 @@ test('decideTick：检查失败不触发，退避重试；连续失败到上限�
   assert.match(f3.event.error, /超时/);
   assert.equal(f3.state.baseline, state.baseline);
 
-  // 失败后再成功：计数清零，重新按指纹判断
   const recovered = decideTick({ spec, state: f1.state, result: { ok: true, exit: 0, stdout: 'a\n', stderr: '', ms: 1, error: null }, now: 90_000 });
   assert.equal(recovered.event, null, '指纹没变不触发');
   assert.equal(recovered.state.consecutiveFailures, 0);
@@ -329,14 +328,12 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     const spec = baseSpec({
       id: 't-run',
       owner: { sessionId: 'sess-1', sessionFile: '/fake', workspaceId: 'w1', workspaceDir: ws, role: 'dev' },
-      // 正常/失败路径给足启动时间（Windows CI 上 node 冷启动偶尔会超过 300ms）；超时路径单独用短超时。
+
       check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 3000, everyMs: 1000 },
     });
     const ok = await runCheck({ home, spec });
     assert.equal(ok.ok, true);
-    // Windows 的临时目录可能同时出现 8.3 短名（RUNNER~1）和长名（runneradmin）：
-    // YAM_WORKSPACE 保留登记时的原样路径，process.cwd() 可能被系统解析成另一种写法，
-    // 比较 cwd 时先做 realpath 归一化。
+
     const [envWs, watchId, runCwd, mode] = ok.stdout.split('|');
     assert.equal(envWs, ws);
     assert.equal(watchId, 't-run');
@@ -389,7 +386,7 @@ test('runCheck：超时连同检查脚本 fork 的子进程一起杀掉（不留
     assert.equal(spawned, 1);
     assert.equal(res.ok, false);
     assert.match(res.error, /超时/);
-    assert.ok(killCheckTree({ pid: null }) === undefined); // 空 child 不报错
+    assert.ok(killCheckTree({ pid: null }) === undefined);
     const pid = Number(fs.readFileSync(path.join(ws, 'child.pid'), 'utf8'));
     let alive = true;
     for (let i = 0; i < 40 && alive; i++) {
@@ -422,12 +419,12 @@ test('同一个 watch id 删除重登记后：instanceId 和事件 id 都不重�
     assert.ok(w1.spec.instanceId && w2.spec.instanceId);
     assert.notEqual(w1.spec.instanceId, w2.spec.instanceId, '重新登记要换 instanceId');
     assert.notEqual(e1.id, e2.id, '同 id 重登记后的第一条事件不能和旧事件撞 id');
-    // 同一实例同一 seq：payload 相同 -> 同一个 id（崩溃重放可去重）；payload 不同 -> 不同 id（不能误吞新状态）
+
     const e1again = decideTick({ spec: w1.spec, state: primed(), result: ok('b'), now: 9999 }).event;
     const e1diff = decideTick({ spec: w1.spec, state: primed(), result: ok('c'), now: 9999 }).event;
     assert.equal(e1again.id, e1.id, '相同 payload 重放 id 稳定');
     assert.notEqual(e1diff.id, e1.id, 'payload 变了 id 也要变');
-    // 老 spec 没 instanceId 时退回 createdAt，仍然能生成 id
+
     const legacy = { ...w1.spec };
     delete legacy.instanceId;
     const e3 = decideTick({ spec: { ...legacy, createdAt: 123 }, state: primed(), result: ok('b'), now: 3000 }).event;
@@ -450,11 +447,11 @@ test('保留名（daemon.lock / daemon.log）不能当 watch id，rm 不会误�
       assert.throws(() => removeWatch({ home, id: bad }), /不合法/);
     }
     assert.ok(fs.existsSync(lockPath), 'daemon.lock 没被删');
-    // 目录存在但没有 spec/state（不是 watch）也不能被 rm 删掉
+
     fs.mkdirSync(path.join(home, 'watches', 'not-a-watch'));
     assert.throws(() => removeWatch({ home, id: 'not-a-watch' }), /没有这个 watch/);
     assert.ok(fs.existsSync(path.join(home, 'watches', 'not-a-watch')));
-    // --file 的脚本名不能和 watch 自己的元数据/日志撞名（加了 --interpreter 也不能）
+
     for (const name of ['spec.json', 'state.json', 'log.jsonl']) {
       assert.throws(
         () =>
@@ -513,7 +510,7 @@ test('rm 与在跑的 tick 并发：删掉之后不会被写回/复活目录', a
       env: envFor('sess-race'),
     });
     const tick = executeTick({ home, id: 'race' });
-    await new Promise((r) => setTimeout(r, 40)); // 让检查先跑起来，再删
+    await new Promise((r) => setTimeout(r, 40));
     removeWatch({ home, id: 'race' });
     const out = await tick;
     assert.equal(out, null, '删掉后这次 tick 结果应被丢弃');
@@ -574,7 +571,7 @@ test('inbox：只消费完整行，坏行/重复行跳过并推进 offset，批�
     const sid = 'sess-inbox';
     const file = inboxFile(home, sid);
     appendEvent(home, sid, { id: 'e1', watchId: 'w', kind: 'change', note: 'n', payload: { stdout: 'a' } });
-    // 手动塞半行
+
     fs.appendFileSync(file, '{"id":"e2","watchId":"w"');
 
     const first = readUnread(home, sid);
@@ -583,7 +580,6 @@ test('inbox：只消费完整行，坏行/重复行跳过并推进 offset，批�
     assert.equal(pendingCount(home, sid), 1, '半行不算未读完整事件');
     ackEvents(home, sid, { offset: first.offset, ids: ['e1'] });
 
-    // 补完这一行 + 一条坏行 + 新事件
     fs.appendFileSync(file, ',"kind":"change","note":"","payload":{"stdout":"b"}}\nnot json\n');
     appendEvent(home, sid, { id: 'e3', watchId: 'w', kind: 'change', note: '', payload: { stdout: 'c' } });
 
@@ -598,7 +594,6 @@ test('inbox：只消费完整行，坏行/重复行跳过并推进 offset，批�
     ackEvents(home, sid, { offset: third.offset, ids: ['e3'] });
     assert.equal(pendingCount(home, sid), 0);
 
-    // 重放同一个 id（daemon 崩溃后重发）：seen 去重，事件不再吐出
     appendEvent(home, sid, { id: 'e3', watchId: 'w', kind: 'change', note: '', payload: { stdout: 'c' } });
     const replay = readUnread(home, sid);
     assert.equal(replay.events.length, 0);
@@ -658,7 +653,7 @@ test('log.jsonl 超过 2MB 才裁剪，保留最近 5000 行（一天 30s 间隔
     addWatch({ home, id: 'logcap', check: { argv: ['node', '-e', '0'], everyMs: 30_000 }, cwd: ws, env: envFor('sess-log') });
     const file = path.join(watchDir(home, 'logcap'), 'log.jsonl');
     const line = JSON.stringify({ at: 1, exit: 0, ms: 1, fp: 'x'.repeat(100) }) + '\n';
-    fs.writeFileSync(file, line.repeat(17000)); // ~2.2MB (> TICK_LOG_MAX_BYTES)
+    fs.writeFileSync(file, line.repeat(17000));
     appendTickLog(home, 'logcap', { at: 2, exit: 0, ms: 1, fired: false });
     const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
     assert.equal(lines.length, 5000);

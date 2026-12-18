@@ -99,7 +99,6 @@ test('扩展：session_start 后投递未读事件，走 followUp + triggerTurn�
       assert.equal(readCursor(home, sid).offset, size, '投递后 cursor 前进到文件末尾');
       assert.deepEqual(readCursor(home, sid).seen, ['evt_mr-123_1']);
 
-      // 会话开着的时候来了新事件：fs.watch + 轮询能在几百毫秒内送到
       appendEvent(home, sid, event('evt_mr-123_2', { fireNumber: 2, payload: { exit: 0, stdout: 'comments=new\n', stderr: '', truncated: false } }));
       await waitFor(() => s.sent.length === 2);
       assert.match(s.sent[1].message.content, /第 2 次/);
@@ -218,7 +217,6 @@ test('扩展：同一个事件 id 重复写两行只投递一次；ephemeral 会
       assert.equal(s.sent.length, 1);
       await s.emit('session_shutdown', { reason: 'quit' }, s.ctx);
 
-      // ephemeral 会话（没有 sessionId）：session_start 什么都不挂
       const eph = makeSession(null);
       await eph.emit('session_start', { reason: 'startup' }, eph.ctx);
       await sleep(80);

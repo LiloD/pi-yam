@@ -31,7 +31,6 @@ function yam(args, { cwd, env } = {}) {
   });
 }
 
-// Windows 上子进程刚退出时目录/文件句柄可能晚一点释放：清理临时目录带重试，别让测试收尾偶发 EBUSY。
 async function rmTree(dir) {
   let last = null;
   for (let i = 0; i < 80; i++) {
@@ -81,7 +80,7 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
   const ws = makeWorkspace(root);
   const sid = 'sess-cli';
   try {
-    // 检查脚本：输出 workspace 里的 state.txt
+
     fs.writeFileSync(path.join(ws, 'state.txt'), 'state=one\n', 'utf8');
     fs.writeFileSync(
       path.join(ws, 'check.mjs'),
@@ -116,22 +115,19 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     assert.equal(added.owner.workspaceId, 'w1');
     assert.equal(added.daemon.running, true);
     assert.ok(Number.isInteger(added.daemon.pid));
-    // 脚本被拷进 watch 目录、argv 指向副本
+
     assert.ok(fs.existsSync(path.join(home, 'watches', 't1', 'check.mjs')));
     assert.deepEqual(added.argv, ['node', path.join(home, 'watches', 't1', 'check.mjs')]);
 
-    // daemon 第一次检查：只建基线
     await waitFor(() => readState(home, 't1')?.baseline != null);
     assert.equal(listWatches(home)[0].state.phase, 'active');
     assert.equal(readUnread(home, sid).events.length, 0, '基线不出声');
 
-    // 状态变了 -> 触发事件（every 是 30s 了，测试里把 nextTickAt 拨到现在模拟时间到点 + .wake 唤醒）
     fs.writeFileSync(path.join(ws, 'state.txt'), 'state=two\n', 'utf8');
     const cur = readState(home, 't1');
     writeState(home, 't1', { ...cur, nextTickAt: Date.now() - 1 });
     notifyDaemon(home);
-    // 事件先写、状态后写（executeTick 的崩溃重放顺序），只等事件会在 Windows 上
-    // 撞进两步之间：读到的 phase 还是 active，后面的断言就偶发挂。两个都到位再读。
+
     await waitFor(() => readUnread(home, sid).events.length === 1 && readState(home, 't1')?.phase === 'done');
     const ev = readUnread(home, sid).events[0];
     assert.equal(ev.watchId, 't1');
@@ -142,7 +138,6 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     assert.equal(readState(home, 't1').phase, 'done', '--once 触发后结束');
     assert.equal(readState(home, 't1').fires, 1);
 
-    // ls --json
     const ls = JSON.parse(yam(['watch', 'ls', '--home', home, '--json'], { cwd: ws }));
     assert.equal(ls.length, 1);
     assert.equal(ls[0].id, 't1');
@@ -150,20 +145,17 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     assert.equal(ls[0].fires, 1);
     assert.equal(ls[0].summary, 'state=two');
 
-    // test：立刻跑一次，不改状态不发事件（现在和已记录的指纹相同）
     const tested = JSON.parse(yam(['watch', 'test', 't1', '--home', home, '--json'], { cwd: ws }));
     assert.equal(tested.ok, true);
     assert.match(tested.stdout, /state=two/);
     assert.match(tested.compare, /指纹相同/);
     assert.equal(readUnread(home, sid).events.length, 1, 'test 不发事件');
 
-    // log
     const logLines = yam(['watch', 'log', 't1', '--home', home, '--json'], { cwd: ws }).trim().split('\n');
     assert.equal(logLines.length, 2);
     assert.equal(JSON.parse(logLines[0]).fired, false);
     assert.equal(JSON.parse(logLines[1]).fired, true);
 
-    // 第二个 watch：pause / resume / rm
     const add2 = JSON.parse(
       yam(
         ['watch', 'add', '--home', home, '--id', 't2', '--every', '30s', '--note', '盯着', '--json', '--', process.execPath, 'check.mjs'],
@@ -178,7 +170,6 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     yam(['watch', 'rm', 't2', '--home', home], { cwd: ws });
     assert.equal(listWatches(home).some((w) => w.id === 't2'), false);
 
-    // status / stop
     const st = JSON.parse(yam(['watch', 'status', '--home', home, '--json'], { cwd: ws }));
     assert.equal(st.daemon.running, true);
     assert.equal(st.watches, 1);
@@ -352,7 +343,7 @@ test('daemon：长睡期间能被 .wake 立刻唤醒去处理新 watch', async (
     const ac = new AbortController();
     const p = runDaemon({ home, idleMs: 60_000, maxSleepMs: 60_000, log: () => {}, signal: ac.signal });
     await waitFor(() => readState(home, 'wake-one')?.baseline != null);
-    // 此时 daemon 已经睡到 60s 之后；新加一个 watch 并戳 .wake，应在毫秒级被捡起来
+
     addWatch({
       home,
       id: 'wake-two',
@@ -390,8 +381,8 @@ test('daemon：边跑边 rm 不会 ENOTEMPTY，也不会把目录复活', async 
     const ac = new AbortController();
     const p = runDaemon({ home, idleMs: 60_000, maxSleepMs: 500, log: () => {}, signal: ac.signal });
     await waitFor(() => readState(home, 'race')?.baseline != null);
-    await sleep(80); // 让它多写几次 state/log
-    removeWatch({ home, id: 'race' }); // 不应抛 ENOTEMPTY
+    await sleep(80);
+    removeWatch({ home, id: 'race' });
     await sleep(120);
     assert.equal(fs.existsSync(watchDir(home, 'race')), false, '删掉后不能被 daemon 写回来');
     ac.abort();
