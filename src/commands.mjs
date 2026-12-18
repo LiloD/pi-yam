@@ -34,6 +34,24 @@ export function roleAgentsOf(home, role) {
   return path.join(path.dirname(roleFileOf(home, role)), 'AGENTS.md');
 }
 
+export function roleMemoryOf(home, role) {
+  return path.join(path.dirname(roleFileOf(home, role)), 'memory');
+}
+
+export function ensureRoleMemory(home, role) {
+  const dir = roleMemoryOf(home, role);
+  fs.mkdirSync(path.join(dir, 'notes'), { recursive: true });
+  const index = path.join(dir, 'MEMORY.md');
+  if (!fs.existsSync(index)) {
+    try {
+      fs.writeFileSync(index, '# Memory\n', { encoding: 'utf8', flag: 'wx' });
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+  return dir;
+}
+
 export function init({ home, role, as, force }) {
   const p = paths(home);
   const roleFile = roleFileOf(home, role);
@@ -192,14 +210,17 @@ function writeWorkspaceAgents(wsDir) {
 
 function writeRoleAgents(home, role, profile, { strict = false } = {}) {
   const file = roleAgentsOf(home, role);
+  const memory = roleMemoryOf(home, role);
   const md = renderRolePrompt({
     role: profile.id,
     prompt: profile.prompt,
     append: profile.append,
     resources: profile.resources,
+    memory,
   });
   try {
     fs.writeFileSync(file, md, 'utf8');
+    ensureRoleMemory(home, role);
   } catch (e) {
     if (strict) throw new Error(`写不了 role 渲染结果（${file}）：${e.message}`);
 

@@ -93,6 +93,8 @@ yam 把角色渲染成两份文本：
 - `~/.yam/roles/<role>/AGENTS.md`：身份、资源地图、routing。通过 `pi --append-system-prompt` 进系统提示，同一 role 的所有 workspace 共用。
 - `<workspace>/AGENTS.md`：目录纪律（要改代码先 `git worktree` 开副本、草稿放 `tmp/`、用完清理）。Pi 按 cwd 自动加载，所有 workspace 相同。
 
+每个 role 还有一份自己的长期记忆：`~/.yam/roles/<role>/memory/MEMORY.md`（索引和精简笔记）和 `notes/<topic>.md`（按需读的细节）。role 的 `AGENTS.md` 里只写路径和“什么该写、什么时候写”的约定，不内联正文；agent 跨 session、跨 workspace 共用这份记忆。
+
 也就是说，**worktree 由 agent 按任务自己开**，yam 不管副本和分支。`profile.yaml` 是唯一真源，改完在网页里保存会立刻重渲染。
 
 ![role 编辑](assets/web-role.png)
@@ -112,7 +114,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
 - **workspace 与会话**：侧栏新建、删除、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；草稿、高亮标记、上次停留位置都会保留。
-- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace 和资源根内的文件；查看当前 workspace 的 watch 状态。
+- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。
 
 ## 命令
@@ -151,6 +153,7 @@ yam watch pause <id> / resume <id> / rm <id> / stop
 ```
 ~/.yam/
 ├── roles/<role>/profile.yaml   # role 定义（唯一真源）
+├── roles/<role>/memory/        # role 长期记忆：MEMORY.md + notes/
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志
 ├── inbox/                      # 每个会话的事件队列与已读游标

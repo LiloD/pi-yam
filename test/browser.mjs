@@ -461,7 +461,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].map((b) => b.textContent)`),
-      ['workspace', 'repo'],
+      ['workspace', 'memory', 'repo'],
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
@@ -477,6 +477,21 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.evaluate(`document.querySelector('#pane-files .crumbs').textContent`),
       /[\\/]workspaces[\\/]/,
       '面包屑那行要带上根上面那段路径',
+    );
+
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'memory').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'MEMORY.md')`),
+      'memory 目录里该看到 MEMORY.md',
+    );
+    assert.ok(
+      await page.evaluate(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'notes/')`),
+      'memory 目录里该看到 notes/',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'workspace').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'AGENTS.md')`),
+      '切回 workspace',
     );
 
     await page.evaluate(`window.__crumbsStyle = (() => {

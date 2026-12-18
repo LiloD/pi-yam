@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -521,6 +521,7 @@ export async function serve({
     const meta = readMeta(dir);
     const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
     const agents = hub.wsAgents(id);
+    const memory = roleMemoryRoot(meta);
     return {
       ...row,
       agents,
@@ -529,6 +530,7 @@ export async function serve({
 
       roots: [
         { id: 'workspace', path: realish(dir) },
+        ...(memory ? [{ id: 'memory', path: memory }] : []),
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
@@ -574,10 +576,23 @@ export async function serve({
     return { ws: id, daemon: daemonStatus(root), watches };
   }
 
+  function roleMemoryRoot(meta) {
+    if (!meta?.role) return null;
+    try {
+      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
+      const dir = roleMemoryOf(root, meta.role);
+      if (!fs.existsSync(dir)) ensureRoleMemory(root, meta.role);
+      return realish(dir);
+    } catch {
+      return null;
+    }
+  }
+
   function browseRoots(dir) {
     const meta = readMeta(dir);
     const roots = [];
-    for (const p of [dir, ...resourcesOf(meta).map((r) => r.path)]) {
+    for (const p of [dir, roleMemoryRoot(meta), ...resourcesOf(meta).map((r) => r.path)]) {
+      if (!p) continue;
       try {
         roots.push(fs.realpathSync.native(p));
       } catch {}
@@ -1034,12 +1049,14 @@ export async function serve({
         if (req.method === 'POST' && parts[2] === 'preview') {
           const body = await readRequestBody(req);
           try {
-            const profile = normalizeProfile(parseYaml(body.yaml || ''), path.join(paths(root).roles, body.name || 'preview', 'profile.yaml'));
+            const roleName = body.name || 'preview';
+            const profile = normalizeProfile(parseYaml(body.yaml || ''), path.join(paths(root).roles, roleName, 'profile.yaml'));
             const md = renderRolePrompt({
               role: profile.id,
               prompt: profile.prompt,
               append: profile.append,
               resources: profile.resources,
+              memory: roleMemoryOf(root, roleName),
             });
             return json(200, { ok: true, md, workspace: renderWorkspaceRules() });
           } catch (err) {

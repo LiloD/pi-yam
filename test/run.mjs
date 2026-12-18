@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf } from '../src/commands.mjs';
+import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf, roleMemoryOf } from '../src/commands.mjs';
 import { resolveShimEntry } from '../src/spawn.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { watchExtensionArgs } from '../src/watch.mjs';
@@ -263,7 +263,7 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
     const md2 = roleMd(home, 'blank');
     assert.match(
       md2,
-      /git status` 干净。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
+      /git status` 干净。\n\n## Memory\n\n[\s\S]*\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
       '没写 append 就由 yam 那节收尾（图片 + watch 路由 + help 指针三条）',
     );
     assert.match(md2, /路由到 `yam watch`[^\n]*不要用 `sleep`/, 'prompt 要讲清什么时候该用 watch');
@@ -289,7 +289,7 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     assert.doesNotMatch(md, /动手前先读资源目录/, '没有资源时不写资源目录那句');
     assert.match(
       md,
-      /^帮忙整理笔记。\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
+      /^帮忙整理笔记。\n\n## Memory\n\n[\s\S]*\n\n## yam\n\n- .*Markdown 图片语法[^\n]*\n- .*路由到 `yam watch`[^\n]*\n- .*yam watch --help[^\n]*\n$/,
       '没资源也有 yam 那节（图片 + watch 路由 + help 指针三条）',
     );
     assert.match(md, /路由到 `yam watch`[^\n]*不要用 `sleep`/, 'prompt 要讲清什么时候该用 watch');
@@ -502,6 +502,45 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
 
     assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
     assert.ok(!wsMd(a.workspace).includes(instA));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('role memory：AGENTS.md 只给路由，不内联正文，不覆盖已有内容', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-memory-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'dev', ['prompt: 你是 dev。']);
+    const { workspace } = init({ home, role: 'dev', as: 'w1' });
+
+    const memory = roleMemoryOf(home, 'dev');
+    assert.equal(memory, path.join(home, 'roles', 'dev', 'memory'));
+    assert.ok(fs.statSync(memory).isDirectory());
+    assert.ok(fs.statSync(path.join(memory, 'notes')).isDirectory());
+
+    const index = path.join(memory, 'MEMORY.md');
+    assert.ok(fs.existsSync(index));
+    fs.writeFileSync(index, '用户偏好：回答用中文。\n', 'utf8');
+    fs.writeFileSync(path.join(memory, 'notes', 'build.md'), '只在用户问构建时读的细节。\n', 'utf8');
+
+    init({ home, role: 'dev', as: 'w2' });
+    prepareWorkspace(home, workspace);
+    assert.equal(fs.readFileSync(index, 'utf8'), '用户偏好：回答用中文。\n', '重渲染不能覆盖已有的 MEMORY.md');
+
+    const md = roleMd(home, 'dev');
+    assert.match(md, /## Memory/);
+    assert.ok(md.includes(`${memory.replace(/\\/g, '/')}/`), '要有 role memory 的绝对路径');
+    assert.match(md, /MEMORY\.md.*开始处理任务前先读/);
+    assert.match(md, /notes\/<topic>\.md/);
+    assert.match(md, /写什么：/);
+    assert.match(md, /什么时候写：/);
+    assert.doesNotMatch(md, /用户偏好：回答用中文/, 'MEMORY.md 正文不内联进 AGENTS.md');
+    assert.doesNotMatch(md, /只在用户问构建时读的细节/, 'notes 正文也不内联');
+
+    assert.ok(!fs.existsSync(path.join(workspace, 'memory')), 'v1 不建 workspace memory');
+    remove({ home, instance: 'w1' });
+    assert.equal(fs.readFileSync(index, 'utf8'), '用户偏好：回答用中文。\n', '删 workspace 不删 role memory');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

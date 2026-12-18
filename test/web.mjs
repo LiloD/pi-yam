@@ -678,6 +678,11 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
+  const memoryDir = path.join(home, 'roles', 'dev', 'memory');
+  assert.ok(detail.roots.some((r) => r.id === 'memory' && same(r.path, memoryDir)), 'role memory 也要出现在文件 tab 的根里');
+  const memoryTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(memoryDir)}`)).json();
+  assert.ok(memoryTree.entries.some((e) => e.name === 'MEMORY.md'));
+  assert.ok(memoryTree.entries.some((e) => e.name === 'notes' && e.dir));
 
   assert.equal(detail.agentsMd, undefined);
 
@@ -765,6 +770,8 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(preview.ok, true);
   assert.ok(preview.md.includes('### repo'));
   assert.ok(preview.md.includes('改过的提示'), '预览该用编辑器里的内容');
+  assert.ok(preview.md.includes('## Memory'), '预览也要带上 memory 路由');
+  assert.ok(preview.md.includes(path.join(home, 'roles', 'dev', 'memory').replace(/\\/g, '/')), '预览里的 memory 路径指向这个 role');
   assert.ok(preview.md.trimEnd().endsWith('只在本地跑测试。'), '预览该带上 append');
   assert.ok(preview.workspace.includes('worktree add'), '预览也要给出 workspace 那份（常量）');
   assert.doesNotMatch(preview.workspace, /### repo/, 'workspace 那份跟 role 无关');
