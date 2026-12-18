@@ -1250,6 +1250,12 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
   assert.equal((await (await fetch(`${base}/api/ws/w1/archive`, { method: 'POST', headers: H, body: JSON.stringify({ session: sfile }) })).json()).archived, true);
   assert.equal(fs.existsSync(sfile), true, '归档不能删会话文件');
   assert.equal(fs.existsSync(path.dirname(attached.path)), true, '归档不能删会话附件');
+  assert.equal(
+    (await fetch(`${base}/api/ws/w1/session?session=${encodeURIComponent(sfile)}`, { method: 'DELETE', headers: H })).status,
+    200,
+  );
+  assert.equal(fs.existsSync(sfile), false, '显式删除要删掉会话文件');
+  assert.equal(fs.existsSync(path.dirname(attached.path)), false, '显式删除也要收掉会话附件目录');
 
   const del = await fetch(`${base}/api/ws/w1/attachment?path=${encodeURIComponent(a.path)}`, { method: 'DELETE', headers: H });
   assert.equal(del.status, 200);
