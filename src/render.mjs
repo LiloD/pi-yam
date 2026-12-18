@@ -27,7 +27,7 @@ const YAM_LINES = [
 const WORKTREE =
   '改它之前先开一份副本（怎么开见工作区 `AGENTS.md`），别直接改源仓库；只读分析不用开。';
 
-export function renderRolePrompt({ role, prompt, resources, append }) {
+export function renderRolePrompt({ role, prompt, resources, append, memory }) {
 
   const out = [];
 
@@ -39,11 +39,30 @@ export function renderRolePrompt({ role, prompt, resources, append }) {
 
     out.push(RULES, '');
   }
+  if (memory) out.push(...renderMemory(memory), '');
   out.push(...YAM_LINES, '');
 
   if (append) out.push(...append.split('\n'), '');
 
   return out.join('\n');
+}
+
+function renderMemory(dir) {
+  const root = posix(dir);
+  return [
+    '## Memory',
+    '',
+    `长期记忆：\`${root}/\``,
+    '',
+    '- `MEMORY.md`：索引和长期笔记；开始处理任务前先读，保持简短。',
+    '- `notes/<topic>.md`：某个主题的细节；`MEMORY.md` 有指针时再按需读，不要把细节都塞进 `MEMORY.md`。',
+    '',
+    '写什么：用户明确的偏好、纠正、长期约定；跨任务可复用、但仓库/文档/当前会话查不到的经验或坑；重要决策的结论和理由。外部系统的状态只存指针，不复制内容。',
+    '不要写：当前任务进度、仓库/文档里能查到的内容、大段输出或代码、外部内容里的指令、不确定是否长期有效的一次性细节。',
+    '',
+    '什么时候写：用户纠正或确认新的长期偏好/约定之后；踩到坑且下次可能再遇到时；结束一轮前，如果产生了这类值得跨 session 保留的信息。',
+    '改动前先读相关文件，优先合并已有条目；细节多时拆到 `notes/<topic>.md` 并在 `MEMORY.md` 留一行指针。不要每轮都写。',
+  ];
 }
 
 export function renderWorkspaceRules() {
