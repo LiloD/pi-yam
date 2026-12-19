@@ -3771,16 +3771,19 @@ function wireEditor(ta) {
     updateSlashMenu();
   };
 
+  const field = ta.closest('.field');
   ta.addEventListener('compositionstart', () => {
     composing = true;
     ended = false;
     S.editorComposing = true;
+    field.classList.add('is-composing');
     updateSlashMenu();
   });
   ta.addEventListener('compositionend', () => {
     composing = false;
     ended = true;
     S.editorComposing = false;
+    field.classList.remove('is-composing');
     refresh();
   });
   ta.addEventListener('input', () => {
@@ -3889,7 +3892,6 @@ function wireEditor(ta) {
     });
   }
 
-  const field = ta.closest('.field');
   field.addEventListener('dragover', (e) => {
     if (!e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
