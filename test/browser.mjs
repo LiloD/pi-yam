@@ -2459,3 +2459,69 @@ test('web：扩展的对话框、通知、状态、组件和预填文本都能�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('web：中文输入法组合期间输入框文字要可见，镜像层不叠字（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'ime-composition', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`));
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+
+    await page.evaluate(`(() => { const el = document.getElementById('input'); el.focus(); el.value = '开头'; el.setSelectionRange(2, 2); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.cdp('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 });
+
+    assert.ok(await page.waitFor(`document.querySelector('.composer .field').classList.contains('is-composing')`), '组合开始要标记 composing');
+    const during = await page.evaluate(`(() => {
+      const input = document.getElementById('input');
+      const mirror = document.getElementById('input-mirror');
+      return {
+        color: getComputedStyle(input).color,
+        mirror: getComputedStyle(mirror).visibility,
+        value: input.value,
+      };
+    })()`);
+    assert.notEqual(during.color, 'rgba(0, 0, 0, 0)', '组合期间 textarea 文字不能透明');
+    assert.equal(during.mirror, 'hidden', '组合期间镜像层要藏起来，避免和预编辑文字叠在一起');
+
+    await page.cdp('Input.insertText', { text: '你好' });
+    assert.ok(await page.waitFor(`!document.querySelector('.composer .field').classList.contains('is-composing')`), '提交后要退出 composing');
+    const after = await page.evaluate(`(() => {
+      const input = document.getElementById('input');
+      const mirror = document.getElementById('input-mirror');
+      return {
+        value: input.value,
+        color: getComputedStyle(input).color,
+        mirror: getComputedStyle(mirror).visibility,
+        mirrorText: mirror.innerText,
+      };
+    })()`);
+    assert.match(after.value, /你好$/, '输入法提交的文字要进输入框');
+    assert.equal(after.color, 'rgba(0, 0, 0, 0)', '提交后 textarea 文字恢复透明');
+    assert.equal(after.mirror, 'visible', '提交后镜像层恢复');
+    assert.ok(after.mirrorText.includes('你好'), '镜像层要跟上提交后的文字');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
