@@ -3791,8 +3791,8 @@ function wireEditor(ta) {
     S.draft = readEditor();
     updatePlaceholder();
     growEditor(ta);
-    if (composing) return;
     paintRefs();
+    if (composing) return;
     renderAtts();
     renderQuotes();
     saveDraftSoon();
