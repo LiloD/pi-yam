@@ -485,6 +485,51 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
   }
 });
 
+test('web：/commands 从 pi 读命令，去掉本机路径，按 workspace 校验连接', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  await post('/api/workspaces', { role: 'dev', id: 'w1' });
+  await post('/api/workspaces', { role: 'dev', id: 'w2' });
+
+  const before = await (await get('/api/ws/w1/commands')).json();
+  assert.deepEqual(before, { connected: false, commands: [] }, '没连 agent 时明确说没连上');
+
+  const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
+  const raw = await (await get(`/api/ws/w1/commands?key=${encodeURIComponent(started.key)}`)).text();
+  assert.ok(!raw.includes('secret'), `响应里不能带本机路径：${raw}`);
+  const listed = JSON.parse(raw);
+  assert.equal(listed.connected, true);
+  assert.equal(listed.key, started.key);
+  assert.deepEqual(listed.commands, [
+    { name: 'skill:review', description: '审查改动', source: 'skill' },
+    { name: 'review', description: '代码审查模板', source: 'prompt' },
+    { name: 'deploy', description: '部署命令', source: 'extension' },
+  ], '只投影名字、描述、来源，控制字符要清掉');
+
+  const fromSession = await (await get(`/api/ws/w1/commands?session=${encodeURIComponent(started.sessionFile)}`)).json();
+  assert.equal(fromSession.connected, true, '不给 key 时可以用 session 找到 agent');
+  assert.equal(fromSession.commands.length, 3);
+
+  const crossWs = await (await get(`/api/ws/w2/commands?key=${encodeURIComponent(started.key)}`)).json();
+  assert.deepEqual(crossWs, { connected: false, commands: [] }, '别的 workspace 的 key 不能用');
+});
+
 test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，别端上一份假的', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({

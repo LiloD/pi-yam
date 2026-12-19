@@ -116,6 +116,37 @@ function loadOrCreateToken(file, { quiet = false } = {}) {
   }
 }
 
+const COMMAND_MAX = 200;
+const COMMAND_SCAN_MAX = 500;
+const COMMAND_NAME_MAX = 120;
+const COMMAND_DESC_MAX = 200;
+
+function cleanCommandText(value, max) {
+  const text = String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function projectCommands(list) {
+  const out = [];
+  const arr = Array.isArray(list) ? list : [];
+  for (const raw of arr.slice(0, COMMAND_SCAN_MAX)) {
+    if (out.length >= COMMAND_MAX) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const name = cleanCommandText(raw.name, COMMAND_NAME_MAX);
+    if (!name || !/^[^\s/]+$/u.test(name)) continue;
+    if (raw.source !== 'extension' && raw.source !== 'prompt' && raw.source !== 'skill') continue;
+    out.push({
+      name,
+      description: cleanCommandText(raw.description, COMMAND_DESC_MAX),
+      source: raw.source,
+    });
+  }
+  return out;
+}
+
 export async function serve({
   home,
   port = 7777,
@@ -1347,6 +1378,18 @@ export async function serve({
             return json(200, { connected: true, ...(await hub.stats(a.key)) });
           } catch (err) {
             return json(200, { connected: false, error: err.message });
+          }
+        }
+
+        if (req.method === 'GET' && action === 'commands') {
+          const key = url.searchParams.get('key') || '';
+          const session = url.searchParams.get('session') || null;
+          const a = (key && hub.agents.get(key)) || (session ? hub.findFor(id, session) : null);
+          if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
+          try {
+            return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
+          } catch (err) {
+            return json(200, { connected: true, key: a.key, commands: [], error: err.message });
           }
         }
 

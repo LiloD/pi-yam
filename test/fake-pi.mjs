@@ -69,6 +69,21 @@ function handle(cmd) {
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
 
+    case 'get_commands':
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_commands',
+        success: true,
+        data: {
+          commands: [
+            { name: 'skill:review', description: '审查改动', source: 'skill', sourceInfo: { path: 'C:/secret/skills/review/SKILL.md' } },
+            { name: 'review', description: '代码审查模板', source: 'prompt', sourceInfo: { path: 'C:/secret/templates/review.md' } },
+            { name: 'deploy', description: '部署命令\u0007', source: 'extension', sourceInfo: { path: 'C:/secret/ext/deploy.ts' } },
+          ],
+        },
+      });
+
     case 'get_entries': {
 
       if (process.env.FAKE_PI_NO_ENTRIES) {

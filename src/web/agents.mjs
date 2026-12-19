@@ -349,6 +349,14 @@ export class AgentHub {
     return res.data;
   }
 
+  async commands(key) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    const res = await a.rpc.request('get_commands');
+    if (!res.success) throw new Error(res.error || 'get_commands 失败');
+    return res.data?.commands || [];
+  }
+
   async prompt(key, message) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');

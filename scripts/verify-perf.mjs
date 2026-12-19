@@ -643,8 +643,8 @@ async function scenarioStreamingReply(ctx) {
     const timeline = document.getElementById('timeline');
     const input = document.getElementById('input');
     input.focus();
-    input.textContent = 'stream:12';
-    document.getElementById('btn-send').disabled = false;
+    input.value = 'stream:12';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
     document.getElementById('btn-send').click();
     const wait = (ready, timeout) => new Promise((resolve, reject) => {
       const check = () => {
