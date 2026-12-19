@@ -86,3 +86,25 @@ test('还原：会话文件没了，退回那个 workspace 的清单，而不是
   const got = resolveLastView({ ws: 'a', session: '/s/gone.jsonl' }, [wsOf('a', ['/s/2.jsonl'])]);
   assert.deepEqual(got, { ws: 'a', session: null });
 });
+
+test('还原：成员 agent 的会话也能恢复，不退回默认 agent', () => {
+  const ws = {
+    id: 'a',
+    defaultAgent: 'dev',
+    members: [
+      { name: 'dev', sessions: { items: [] } },
+      { name: 'review', sessions: { items: [{ file: '/s/r.jsonl' }] } },
+    ],
+    sessions: { items: [] },
+  };
+  assert.deepEqual(resolveLastView({ ws: 'a', session: '/s/r.jsonl' }, [ws]), {
+    ws: 'a',
+    session: '/s/r.jsonl',
+    agent: 'review',
+  });
+  assert.deepEqual(resolveLastView({ ws: 'a', session: '/s/r.jsonl', agent: 'review' }, [ws]), {
+    ws: 'a',
+    session: '/s/r.jsonl',
+    agent: 'review',
+  });
+});

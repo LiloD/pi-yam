@@ -2923,3 +2923,137 @@ body,
   font-size: 12px;
   line-height: 1.55;
 }
+
+.att-badge {
+  flex: none;
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 700;
+}
+.sess.attention .t {
+  color: var(--warn);
+}
+.yama-msg {
+  margin: 10px 0;
+  border: 1px solid #3b5b8c;
+  border-radius: 8px;
+  background: rgba(42, 58, 92, 0.35);
+  padding: 8px 12px;
+}
+.yama-msg.attention {
+  border-color: var(--warn);
+  background: rgba(224, 175, 104, 0.12);
+}
+.yama-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.yama-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #141414;
+  font-weight: 700;
+  font-size: 11px;
+}
+.yama-from {
+  color: var(--text);
+  font-weight: 600;
+}
+.yama-label {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+}
+.yama-att {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--warn);
+  color: #1b1b1b;
+  font-weight: 700;
+}
+.yama-msg .md {
+  margin: 0;
+}
+.yama-data {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.yama-data pre {
+  margin: 4px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  overflow-x: auto;
+}
+.modal-label {
+  display: block;
+  margin: 10px 0 4px;
+  color: var(--dim);
+  font-size: 12px;
+}
+.modal-error {
+  margin-top: 10px;
+  color: var(--err);
+  font-size: 12px;
+}
+.yama-send {
+  margin: 10px 0;
+  border: 1px solid #3f6f55;
+  border-radius: 8px;
+  background: rgba(50, 100, 75, 0.2);
+  padding: 8px 12px;
+}
+.yama-send .yama-badge {
+  background: #6cc38a;
+}
+.yama-send .md {
+  margin: 0;
+}
+.yama-send.err {
+  border-color: var(--err);
+  background: rgba(240, 113, 120, 0.12);
+}
+.yama-send-error {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  color: var(--err);
+}
+.yama-msg-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.yama-from[data-jump-agent] {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.agent-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.agent-picker-label {
+  color: var(--dim);
+  font-size: 12px;
+}
+.agent-picker select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.agent-picker select:hover {
+  border-color: var(--accent);
+}

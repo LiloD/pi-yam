@@ -1,6 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
-import { briefOfToolCall } from './messages.mjs';
+import { briefOfToolCall, parseYamMsgCommand } from './messages.mjs';
+export { parseYamMsgCommand };
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -190,6 +191,62 @@ function watchSummaryOf(m) {
   return { title: inner, note: watchNoteOf(text), stopped: false };
 }
 
+function yamMessageParts(m) {
+  const d = m.details || {};
+  const first = Array.isArray(d.messages) && d.messages.length ? d.messages[0] : {};
+  const from = first.from?.agent ?? d.from?.agent ?? null;
+  const label = first.label ?? d.label ?? null;
+  const attention = Boolean(d.attention ?? first.attention);
+  const data = first.data ?? d.data ?? null;
+  const text = typeof first.text === 'string' ? first.text : textOf(m.content);
+  return { from, label, attention, data, text, id: first.id || d.msgId || '' };
+}
+
+function yamCardHtml(parts, key, time) {
+  const { from, label, attention, data, text, id } = parts;
+  const body = parts.md ? parts.md(text) : `<pre>${esc(text)}</pre>`;
+  const dataHtml =
+    data !== null && data !== undefined
+      ? `<details class="yama-data"><summary>data</summary><pre>${esc(JSON.stringify(data, null, 2))}</pre></details>`
+      : '';
+  return `<div class="yama-msg${attention ? ' attention' : ''}" data-k="${esc(key)}"${id ? ` data-msg-id="${esc(id)}"` : ''}>
+    <div class="yama-head">
+      <span class="yama-badge">MSG</span>
+      <span class="yama-from"${from ? ` data-jump-agent="${esc(from)}"` : ''}>来自 ${esc(from || '用户')}</span>
+      ${label ? `<span class="yama-label">${esc(label)}</span>` : ''}
+      ${attention ? '<span class="yama-att">需要关注</span>' : ''}
+      ${time ? `<span class="msg-time">${esc(time)}</span>` : ''}
+    </div>
+    <div class="md">${body}</div>
+    ${dataHtml}
+  </div>`;
+}
+
+function yamMessageHtml(m, mi = -1, md = null) {
+  const key = mi >= 0 ? `msg:${mi}` : `msg:${m.timestamp || 0}`;
+  const time = m.timestamp ? msgTime(m.timestamp) : '';
+  const list = Array.isArray(m.details?.messages) ? m.details.messages : [];
+  if (list.length > 1) {
+    const cards = list
+      .map((item, i) => {
+        const parts = {
+          from: item.from?.agent ?? null,
+          label: item.label ?? null,
+          attention: Boolean(item.attention),
+          data: item.data ?? null,
+          text: typeof item.text === 'string' ? item.text : '',
+          id: item.id || '',
+          md,
+        };
+        return yamCardHtml(parts, `${key}:${i}`, item.at ? msgTime(item.at) : time);
+      })
+      .join('');
+    return `<div class="yama-msg-group" data-k="${esc(key)}">${cards}</div>`;
+  }
+  const parts = yamMessageParts(m);
+  return yamCardHtml({ ...parts, md }, key, time);
+}
+
 function watchEventHtml(m, mi = -1) {
   const text = textOf(m.content);
   const { title, note, stopped } = watchSummaryOf(m);
@@ -270,10 +327,18 @@ function extendSegCache(c, messages) {
 
     if (!m || m.role === 'system') continue;
     if (m.role === 'custom') {
-      if (m.customType !== 'yam-watch') continue;
-      c.userAt = m.timestamp || Date.now();
-      c.turn = null;
-      c.segs.push({ kind: 'watch', msg: m });
+      if (m.customType === 'yam-watch') {
+        c.userAt = m.timestamp || Date.now();
+        c.turn = null;
+        c.segs.push({ kind: 'watch', msg: m });
+        continue;
+      }
+      if (m.customType === 'yam-msg') {
+        c.userAt = m.timestamp || Date.now();
+        c.turn = null;
+        c.segs.push({ kind: 'yamMsg', msg: m });
+        continue;
+      }
       continue;
     }
     if (m.role === 'compactionSummary') {
@@ -325,6 +390,7 @@ function splitTurnSegments(messages, live, running) {
 
     } else if (live.role === 'custom') {
       if (live.customType === 'yam-watch') segs = segs.concat([{ kind: 'watch', msg: live }]);
+      else if (live.customType === 'yam-msg') segs = segs.concat([{ kind: 'yamMsg', msg: live }]);
     } else if (live.role === 'compactionSummary') {
       segs = segs.concat([{ kind: 'compact', msg: live, si: base.sep }]);
     } else if (live.role === 'user') {
@@ -386,6 +452,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     }
 
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
+    if (s.kind === 'yamMsg') return { html: yamMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1, md) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
     return turnHtml(s, ctx, live, md, msgIndex);
   });
@@ -415,10 +482,10 @@ function turnHtml(turn, ctx, live, md, msgIndex) {
     if (at > end) end = at;
     const mi = msgIndex.get(m) ?? -1;
     if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti, md, mi));
-    else parts.push(toolPart(m, ctx, turn.ti, mi));
+    else parts.push(toolPart(m, ctx, turn.ti, mi, md));
   }
 
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, md);
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -446,12 +513,42 @@ function turnHtml(turn, ctx, live, md, msgIndex) {
   return entry;
 }
 
-function toolPart(m, ctx, ti, mi = -1) {
+function yamSendHtml(m, call, key, mi, md) {
+  const parsed = parseYamMsgCommand(call?.brief || '');
+  if (!parsed) return null;
+  const failed = Boolean(m.isError);
+  const time = m.timestamp ? msgTime(m.timestamp) : '';
+  const body = parsed.text ? md ? md(parsed.text) : `<pre>${esc(parsed.text)}</pre>` : '';
+  const dataHtml =
+    parsed.data !== null && parsed.data !== undefined
+      ? `<details class="yama-data"><summary>data</summary><pre>${esc(
+          typeof parsed.data === 'string' ? parsed.data : JSON.stringify(parsed.data, null, 2),
+        )}</pre></details>`
+      : '';
+  const errText = failed ? String(textOf(m.content) || '发送失败').trim() : '';
+  return `<div class="yama-send${failed ? ' err' : ''}" data-k="${esc(key)}"${anchorAttr(mi, 'r')}>
+    <div class="yama-head">
+      <span class="yama-badge">→ MSG</span>
+      <span class="yama-from" data-jump-agent="${esc(parsed.target)}">发给 ${esc(parsed.target)}</span>
+      ${parsed.label ? `<span class="yama-label">${esc(parsed.label)}</span>` : ''}
+      ${parsed.attention ? '<span class="yama-att">需要关注</span>' : ''}
+      ${time ? `<span class="msg-time">${esc(time)}</span>` : ''}
+    </div>
+    ${body ? `<div class="md">${body}</div>` : ''}
+    ${dataHtml}
+    ${errText ? `<pre class="yama-send-error">${esc(errText)}</pre>` : ''}
+  </div>`;
+}
+
+function toolPart(m, ctx, ti, mi = -1, md = null) {
 
   const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
   const call = ctx.calls.get(m.toolCallId);
   const name = m.toolName || call?.name || 'tool';
   const brief = call?.brief || '';
+  const key = m.toolCallId ? `tc:${m.toolCallId}` : `tr:${ti}:${m.timestamp || 0}`;
+  const send = yamSendHtml(m, call, key, mi, md);
+  if (send) return { kind: 'yam-send', html: send, at };
   return {
     kind: 'action',
     sub: 'tool',
@@ -464,7 +561,7 @@ function toolPart(m, ctx, ti, mi = -1) {
   };
 }
 
-function renderTurn(parts, turn = {}, ti = 0) {
+function renderTurn(parts, turn = {}, ti = 0, md = null) {
   const out = [];
   let actions = [];
   let gi = 0;
@@ -521,7 +618,8 @@ export function phaseDelay(seed = '', cycle = SPIN_CYCLE) {
   const text = String(seed);
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
   const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
-  return `-${((docTime + h / 100) % cycle).toFixed(2)}s`;
+  const delay = Math.floor(((docTime + h / 100) % cycle) * 100) / 100;
+  return `-${delay.toFixed(2)}s`;
 }
 
 const prefersReducedMotion = () => Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
@@ -1065,8 +1163,16 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
   return out;
 }
 
+const IS_WINDOWS = typeof navigator !== 'undefined' && /^Win/i.test(navigator.platform || '');
+function samePath(a, b) {
+  if (a == null || b == null) return false;
+  const x = String(a);
+  const y = String(b);
+  return IS_WINDOWS ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
-  const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
+  const keep = (s) => !onlyAttached || s.attached || (current != null && samePath(s.file, current));
   return items.filter(keep).slice(0, limit);
 }
 

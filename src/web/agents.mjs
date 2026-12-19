@@ -1,11 +1,14 @@
 
 import fs from 'node:fs';
-import path from 'node:path';
 import { PiRpc } from './pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData, slimTranscript, slimMessage } from './timeline.mjs';
 import { yamExtensionArgs } from '../extensions.mjs';
 import { homeFrom } from '../home.mjs';
+import { agentEnv, agentRuntimeArgs, ensureDir } from '../agents.mjs';
 import { applyDeltaToMessage, inTimelineMessage } from './public/messages.mjs';
+
+const foldPath = (p) => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
+const samePath = (a, b) => Boolean(a && b) && foldPath(a) === foldPath(b);
 
 function invalidateSnapshot(a) {
   a.snapshotMessages = null;
@@ -146,27 +149,34 @@ export class AgentHub {
     if (this.timer) clearInterval(this.timer);
   }
 
-  listByWs(ws) {
-    return [...this.agents.values()].filter((a) => a.ws === ws);
+  listByWs(ws, agent = null) {
+    return [...this.agents.values()].filter((a) => a.ws === ws && (agent === null || agent === undefined || a.agent === agent));
   }
 
-  findBySession(ws, file) {
+  findBySession(ws, file, agent = null) {
     if (!file) return null;
-    return this.listByWs(ws).find((a) => a.sessionFile === file) || null;
+    return this.listByWs(ws, agent).find((a) => samePath(a.sessionFile, file)) || null;
   }
 
-  findLatest(ws) {
-    return this.listByWs(ws).find((a) => a.kind === 'latest') || null;
+  findLatest(ws, agent = null) {
+    return this.listByWs(ws, agent).find((a) => a.kind === 'latest') || null;
   }
 
-  findFor(ws, session) {
-    return session ? this.findBySession(ws, session) : this.findLatest(ws);
+  findFor(ws, session, agent = null) {
+    return session ? this.findBySession(ws, session, agent) : this.findLatest(ws, agent);
+  }
+
+  findTask(ws, agent, task) {
+    if (!agent || !task) return null;
+    return this.listByWs(ws, agent).find((a) => a.task === task) || null;
   }
 
   status(a) {
     return {
       key: a.key,
       ws: a.ws,
+      agent: a.agent ?? null,
+      task: a.task ?? null,
       running: true,
       streaming: a.streaming,
       sessionId: a.sessionId,
@@ -180,45 +190,103 @@ export class AgentHub {
     };
   }
 
-  wsAgents(ws) {
-    return this.listByWs(ws).map((a) => this.status(a));
+  wsAgents(ws, agent = null) {
+    return this.listByWs(ws, agent).map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false, roleAgents = null, snapshot = true }) {
+  async start({
+    ws,
+    dir,
+    session,
+    fresh = false,
+    roleAgents = null,
+    snapshot = true,
+    agent = null,
+    scoped = false,
+    agentConfig = null,
+    sessionDir = null,
+    envSessionDir = null,
+    task = null,
+  }) {
 
     if (!fresh) {
-      const existing = this.findFor(ws, session);
+      const existing = session ? this.findFor(ws, session, agent) : task ? this.findTask(ws, agent, task) : this.findFor(ws, null, agent);
       if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
     }
 
     const kind = fresh ? 'new' : session ? 'session' : 'latest';
+    const prefix = scoped ? `${ws}::${agent}` : ws;
     const key = fresh
-      ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-      : `${ws}::${session || 'latest'}`;
+      ? task
+        ? `${prefix}::task:${task}`
+        : `${prefix}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+      : `${prefix}::${session || 'latest'}`;
     if (this.starting.has(key)) return this.starting.get(key);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, snapshot }).finally(() => this.starting.delete(key));
+    const job = this._start({
+      key,
+      ws,
+      dir,
+      session,
+      kind,
+      fresh,
+      roleAgents,
+      snapshot,
+      agent,
+      scoped,
+      agentConfig,
+      sessionDir,
+      envSessionDir,
+      task,
+    }).finally(() => this.starting.delete(key));
     this.starting.set(key, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh, roleAgents, snapshot = true }) {
+  async _start({
+    key,
+    ws,
+    dir,
+    session,
+    kind,
+    fresh,
+    roleAgents,
+    snapshot = true,
+    agent: agentName = null,
+    scoped = false,
+    agentConfig = null,
+    sessionDir = null,
+    envSessionDir = null,
+    task = null,
+  }) {
     const args = ['--mode', 'rpc'];
 
     if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
+    const runtime = agentConfig ? agentRuntimeArgs({ home: this.home, config: agentConfig, sessionDir }) : sessionDir ? ['--session-dir', sessionDir] : [];
+    if (runtime.length) args.unshift(...runtime);
     const ext = yamExtensionArgs();
     if (ext.length) args.unshift(...ext);
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c');
+    if (sessionDir) ensureDir(sessionDir);
 
+    const env = agentEnv({ home: this.home, workspace: ws, agent: agentName, task });
+    if (envSessionDir) env.PI_CODING_AGENT_SESSION_DIR = envSessionDir;
     const rpc = new PiRpc({
       exe: this.pi,
       cwd: dir,
       args,
-      env: { YAM_HOME: path.resolve(this.home) },
+      env,
     }).start();
+    let resolveReady;
+    const ready = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
     const agent = {
       key,
       ws,
+      agent: agentName,
+      task,
+      scoped,
       kind,
       rpc,
       streaming: false,
@@ -241,6 +309,7 @@ export class AgentHub {
       userEntryIds: new Map(),
       pendingUi: new Map(),
       uiTimers: new Map(),
+      ready,
     };
     this.agents.set(key, agent);
 
@@ -253,6 +322,8 @@ export class AgentHub {
       this.onEvent({
         ws,
         key,
+        agent: agent.agent,
+        task: agent.task || null,
         type: agent.stopping ? 'agent_stopped' : 'agent_exit',
         code: info.code,
         signal: info.signal,
@@ -298,6 +369,8 @@ export class AgentHub {
         sessionId: agent.sessionId,
         startedAt: agent.startedAt,
         version: snapshotVersionOf(agent),
+        agent: agent.agent,
+        task: agent.task || null,
       };
       if (rec.type === 'agent_start') agent.streaming = true;
       if (rec.type === 'agent_settled') agent.streaming = false;
@@ -319,8 +392,10 @@ export class AgentHub {
       agent.sessionFile = state.data.sessionFile || agent.sessionFile;
       agent.messageCount = state.data.messageCount || 0;
       agent.model = state.data.model ? `${state.data.model.provider}/${state.data.model.id}` : null;
+      resolveReady();
       return snapshot ? this.snapshotOf(key) : this.status(agent);
     } catch (err) {
+      resolveReady();
       agent.stopping = true;
       this.agents.delete(key);
       await rpc.stop().catch(() => {});
@@ -346,6 +421,7 @@ export class AgentHub {
   async snapshotOf(key, retry = 0) {
     const a = this.agents.get(key);
     if (!a) return null;
+    if (a.ready) await a.ready;
     let messages = a.snapshotMessages;
     if (messages === null) {
       const epoch = a.snapshotEpoch;
@@ -453,7 +529,7 @@ export class AgentHub {
     a.userEntryIds = new Map();
     invalidateSnapshot(a);
 
-    const newKey = `${a.ws}::${a.sessionFile}`;
+    const newKey = a.scoped ? `${a.ws}::${a.agent}::${a.sessionFile}` : `${a.ws}::${a.sessionFile}`;
     if (newKey !== a.key && !this.agents.has(newKey)) {
       this.agents.delete(a.key);
       a.key = newKey;
@@ -513,7 +589,7 @@ export class AgentHub {
       for (const [key, a] of [...this.agents]) {
         if (a.streaming || now - a.lastAt < this.idleMs) continue;
         await this.stop(key);
-        this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
+        this.onEvent({ ws: a.ws, key, agent: a.agent, task: a.task || null, type: 'agent_idle_stop', startedAt: a.startedAt });
       }
     } finally {
       this.sweeping = false;
