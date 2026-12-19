@@ -478,7 +478,7 @@ test('一个 role 可以起多个 workspace', () => {
   }
 });
 
-test('两份文本各归各位：workspace 那份对所有 role 逐字相同', () => {
+test('两份文本各归各位：workspace 文本是通用规则，不内联成员 roster', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-split-'));
   try {
     const home = path.join(root, '.yam');
@@ -494,14 +494,13 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
     const a2 = init({ home, role: 'a', as: instA2 });
     const b = init({ home, role: 'b', as: 'role-inst-b1-4b6e' });
 
-    assert.equal(wsMd(a.workspace), wsMd(a2.workspace));
-
-    assert.equal(wsMd(a.workspace), wsMd(b.workspace));
-
+    assert.equal(wsMd(a.workspace), wsMd(a2.workspace), '同 role 的 workspace 文本一致');
+    assert.equal(wsMd(a.workspace), wsMd(b.workspace), 'workspace 文本不随 role 或成员变化');
+    assert.doesNotMatch(wsMd(a.workspace), /- `main`（role:/, '不内联成员 roster');
+    assert.match(wsMd(a.workspace), /yam msg <agent>/);
+    assert.match(wsMd(a.workspace), /yam agent ls/);
     assert.notEqual(roleMd(home, 'a'), roleMd(home, 'b'));
     for (const inst of [instA, instA2]) assert.ok(!roleMd(home, 'a').includes(inst), 'role 那份不能提到实例');
-
-    assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
     assert.ok(!wsMd(a.workspace).includes(instA));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

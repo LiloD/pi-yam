@@ -672,3 +672,51 @@ test('watchExtensionArgs 指向真实存在的扩展文件', () => {
   assert.equal(readSpec(path.dirname(path.dirname(path.dirname(args[1]))), 'nope'), null);
   assert.ok(watchRoot('/x').endsWith(path.join('x', 'watches')));
 });
+
+test('runCheck 清理 agent 会话环境变量，保留 YAM_WORKSPACE 目录语义', async () => {
+  const root = tmp();
+  const keys = [
+    'YAM_AGENT',
+    'YAM_TASK',
+    'YAM_WORKSPACE_ID',
+    'YAM_WORKSPACE',
+    'PI_SESSION_ID',
+    'PI_SESSION_FILE',
+    'PI_CODING_AGENT_SESSION_DIR',
+  ];
+  const old = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  try {
+    const home = path.join(root, '.yam');
+    const ws = makeWorkspace(root);
+    const script = path.join(ws, 'env-check.mjs');
+    fs.writeFileSync(
+      script,
+      "process.stdout.write(JSON.stringify({ agent: process.env.YAM_AGENT ?? null, task: process.env.YAM_TASK ?? null, wsId: process.env.YAM_WORKSPACE_ID ?? null, ws: process.env.YAM_WORKSPACE ?? null, session: process.env.YAM_SESSION_ID ?? null, sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null }));",
+      'utf8',
+    );
+    for (const k of keys) process.env[k] = 'leak';
+    process.env.YAM_WORKSPACE = ws;
+    process.env.PI_SESSION_ID = 'leak-session';
+    process.env.PI_SESSION_FILE = '/fake/leak.jsonl';
+    const spec = baseSpec({
+      id: 't-env',
+      owner: { sessionId: 'sess-owner', sessionFile: '/fake/owner.jsonl', workspaceId: 'w1', workspaceDir: ws, role: 'dev' },
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 3000, everyMs: 1000 },
+    });
+    const res = await runCheck({ home, spec });
+    assert.equal(res.ok, true, res.stderr || res.error);
+    const seen = JSON.parse(res.stdout);
+    assert.equal(seen.agent, null);
+    assert.equal(seen.task, null);
+    assert.equal(seen.wsId, null);
+    assert.equal(seen.ws, ws);
+    assert.equal(seen.session, 'sess-owner');
+    assert.equal(seen.sessionDir, null);
+  } finally {
+    for (const k of keys) {
+      if (old[k] === undefined) delete process.env[k];
+      else process.env[k] = old[k];
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

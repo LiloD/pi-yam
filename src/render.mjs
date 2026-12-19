@@ -65,8 +65,16 @@ function renderMemory(dir) {
   ];
 }
 
+const AGENT_LINES = [
+  '',
+  '## Agents',
+  '',
+  '需要给同 workspace 的其他 agent 发消息时，用 `yam msg <agent> "..."`（可选 `--label`、`--data`、`--attention`）；用 `yam agent ls` 查看当前 workspace 的成员。',
+  '每个 agent 有独立会话；不要修改其他 agent 的工作文件或目录。',
+];
+
 export function renderWorkspaceRules() {
-  return [...WORKSPACE_LINES, ''].join('\n');
+  return [...WORKSPACE_LINES, ...AGENT_LINES, ''].join('\n');
 }
 
 function defaultPrompt(role, resources) {

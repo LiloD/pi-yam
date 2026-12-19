@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 let buf = '';
 let messages = [];
@@ -10,8 +12,59 @@ const uiPending = new Map();
 const argv = process.argv.slice(2);
 
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
+if (process.env.FAKE_PI_ENV_FILE) {
+  fs.appendFileSync(
+    process.env.FAKE_PI_ENV_FILE,
+    `${JSON.stringify({
+      agent: process.env.YAM_AGENT ?? null,
+      workspaceId: process.env.YAM_WORKSPACE_ID ?? null,
+      workspace: process.env.YAM_WORKSPACE ?? null,
+      task: process.env.YAM_TASK ?? null,
+      sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null,
+    })}\n`,
+  );
+}
+
+function readSessionId(file) {
+  try {
+    const first = fs.readFileSync(file, 'utf8').split('\n')[0];
+    const parsed = JSON.parse(first);
+    if (parsed?.type === 'session' && typeof parsed.id === 'string' && parsed.id) return parsed.id;
+  } catch {}
+  return null;
+}
+
+function writeSessionHeader(file, id) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(
+        file,
+        `${JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`,
+        'utf8',
+      );
+    }
+  } catch {}
+}
+
 const sessionArg = argv.indexOf('--session');
-let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
+const sessionDirArg = argv.indexOf('--session-dir');
+let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || null;
+let sessionId = sessionFile ? readSessionId(sessionFile) : null;
+if (!sessionFile) {
+  sessionId = `fake-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const dir =
+    sessionDirArg >= 0
+      ? argv[sessionDirArg + 1]
+      : process.env.FAKE_PI_SESSION_DIR || process.env.PI_CODING_AGENT_SESSION_DIR || null;
+  sessionFile = dir
+    ? path.join(dir, `2026-01-01T00-00-00-000Z_${sessionId}.jsonl`)
+    : path.join(os.tmpdir(), `yam-fake-${sessionId}.jsonl`);
+  writeSessionHeader(sessionFile, sessionId);
+} else if (!sessionId) {
+  sessionId = path.basename(sessionFile, '.jsonl').replace(/^.*_/, '') || 'fake-session';
+  writeSessionHeader(sessionFile, sessionId);
+}
 
 function loadHistory(file) {
   try {
@@ -72,7 +125,7 @@ function handle(cmd) {
           steeringMode: 'all',
           followUpMode: 'all',
           sessionFile,
-          sessionId: 'fake-session',
+          sessionId,
           autoCompactionEnabled: true,
           messageCount: messages.length,
           pendingMessageCount: 0,
@@ -126,8 +179,9 @@ function handle(cmd) {
       const text = (messages[idx].content || []).map((c) => c.text || '').join('');
       const kept = messages.slice(0, idx);
       const next = sessionFile.replace(/\.jsonl$/, '') + '-fork.jsonl';
+      sessionId = `fake-fork-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
       const lines = [
-        { type: 'session', version: 3, id: 'fake-fork', cwd: process.cwd(), timestamp: new Date().toISOString() },
+        { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() },
         ...kept.map((m, i) => ({
           type: 'message',
           id: `e${i + 1}`,
@@ -184,7 +238,7 @@ function handle(cmd) {
         success: true,
         data: {
           sessionFile,
-          sessionId: 'fake-session',
+          sessionId,
           userMessages: 1,
           assistantMessages: 1,
           toolCalls: 0,

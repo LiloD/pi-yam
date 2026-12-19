@@ -8,7 +8,11 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, ensureRoleMemory, findExe, init, generatedId, remove, addAgent, META } from '../commands.mjs';
+import { normalizeMeta, agentListOf, agentSessionDir, ensureDir as ensureAgentDir } from '../agents.mjs';
+import { agentMailboxId } from '../message.mjs';
+import { readTaskStore, recordTaskSession, taskInfo, taskOfAgentSession, tasksOfAgentSession, forgetWorkspaceTasks, forgetTaskSession, normalizeTaskId, isValidTaskId } from '../tasks.mjs';
+import { inboxFile, readUnread, inboxRoot, readAllEvents, readDelivered } from '../inbox.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -186,6 +190,116 @@ export async function serve({
     },
   });
 
+  const autoCooldown = new Map();
+  const autoFailures = new Map();
+  let autoTimer = null;
+  let autoKick = null;
+  let autoDebounce = null;
+  let autoWatcher = null;
+  let autoChecking = false;
+  let autoAgain = false;
+
+  const noteAutoFailure = (key, now, err) => {
+    const failures = (autoFailures.get(key) || 0) + 1;
+    autoFailures.set(key, failures);
+    const base = err?.status === 409 ? 60_000 : 5000 * 2 ** Math.min(failures - 1, 6);
+    autoCooldown.set(key, now + Math.min(base, 10 * 60_000));
+  };
+
+  const noteAutoSuccess = (key) => {
+    autoFailures.delete(key);
+  };
+
+  function autoStartPendingAgents() {
+    if (autoChecking) {
+      autoAgain = true;
+      return;
+    }
+    autoChecking = true;
+    try {
+      const now = Date.now();
+      for (const row of list({ home: root })) {
+        const meta = metaOf(row.workspace);
+        if (!meta) continue;
+        const store = readTaskStore(root, row.instance);
+        const taskEntries = Object.entries(store.tasks).filter(([, task]) => {
+          const main = task.agents?.[meta.defaultAgent];
+          return Boolean(
+            main?.sessionFile && fs.existsSync(main.sessionFile) && !isArchived(row.instance, main.sessionFile),
+          );
+        });
+        const taskIds = new Set(taskEntries.map(([taskId]) => taskId));
+        for (const name of Object.keys(meta.agents)) {
+          const agentTaskOf = (a) =>
+            a.task ||
+            (a.sessionId ? taskOfAgentSession(root, row.instance, name, a.sessionId) : null) ||
+            null;
+          const generalKey = `${row.instance}\u0000${name}\u0000general`;
+          if ((autoCooldown.get(generalKey) || 0) <= now) {
+            const mailbox = agentMailboxId(row.instance, name);
+            const file = inboxFile(root, mailbox);
+            if (fs.existsSync(file)) {
+              const delivered = readDelivered(root, mailbox);
+              const pending = readAllEvents(root, mailbox).filter((e) => !delivered.has(e.id));
+              if (pending.length) {
+                const hasTaskless = pending.some((e) => !e.task);
+                const task =
+                  pending.find(
+                    (e) => typeof e.task === 'string' && isValidTaskId(e.task) && taskIds.has(e.task),
+                  )?.task || null;
+                const invalidOnly = !task && !hasTaskless;
+                const running = hub.listByWs(row.instance, name);
+                const covered = task ? running.some((a) => agentTaskOf(a) === task) : running.length > 0;
+                if (!invalidOnly && !covered) {
+                  autoCooldown.set(generalKey, now + 5000);
+                  const job = task
+                    ? startAgent(row.instance, { agent: name, task, snapshot: false })
+                    : startAgent(row.instance, { agent: name, fresh: true, snapshot: false });
+                  job
+                    .then(() => noteAutoSuccess(generalKey))
+                    .catch((err) => noteAutoFailure(generalKey, now, err));
+                }
+              }
+            }
+          }
+          for (const [task, taskRec] of taskEntries) {
+            if (!isValidTaskId(task)) continue;
+            const key = `${row.instance}\u0000${name}\u0000${task}`;
+            if ((autoCooldown.get(key) || 0) > now) continue;
+            if (hub.findTask(row.instance, name, task)) continue;
+            const stored = taskRec.agents?.[name];
+            if (!stored?.sessionFile) continue;
+            if (isArchived(row.instance, stored.sessionFile) || !fs.existsSync(stored.sessionFile)) continue;
+            const mailbox = agentMailboxId(row.instance, name, task);
+            const file = inboxFile(root, mailbox);
+            if (!fs.existsSync(file)) continue;
+            const res = readUnread(root, mailbox, { maxEvents: 1, maxBytes: 1024 * 1024 });
+            if (!res.events.length) continue;
+            autoCooldown.set(key, now + 5000);
+            startAgent(row.instance, { agent: name, task, snapshot: false })
+              .then(() => noteAutoSuccess(key))
+              .catch((err) => noteAutoFailure(key, now, err));
+          }
+        }
+      }
+    } finally {
+      autoChecking = false;
+      if (autoAgain) {
+        autoAgain = false;
+        scheduleAutoStart();
+      }
+    }
+  }
+
+  function scheduleAutoStart() {
+    if (autoDebounce) return;
+    autoDebounce = setTimeout(() => {
+      autoDebounce = null;
+      autoStartPendingAgents();
+    }, 120);
+    autoDebounce.unref?.();
+  }
+
   function broadcast(ev) {
     const line = `data: ${JSON.stringify(ev)}\n\n`;
     for (const res of clients) {
@@ -219,6 +333,16 @@ export async function serve({
     return readJsonFile(path.join(dir, META));
   }
 
+  function metaOf(dir) {
+    const raw = readMeta(dir);
+    if (!raw) return null;
+    try {
+      return normalizeMeta(raw);
+    } catch {
+      return null;
+    }
+  }
+
   const fold = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
 
   const realish = realpathOr;
@@ -239,12 +363,26 @@ export async function serve({
     return path.join(sessionsRoot, encodeSessionDir(realish(dir)));
   }
 
+  function sessionDirForAgent(id, agentName, meta = metaOf(wsDir(id))) {
+    const dir = wsDir(id);
+    if (!meta) return sessionDir(dir);
+    if (!meta.agents[agentName]) throw new Error(`这个 workspace 没有 agent "${agentName}"`);
+    const custom = agentSessionDir(root, id, agentName, meta);
+    return custom || sessionDir(dir);
+  }
+
+  function sessionDirsOf(id, meta) {
+    if (!meta) return [['main', sessionDir(wsDir(id))]];
+    return Object.keys(meta.agents).map((name) => [name, sessionDirForAgent(id, name, meta)]);
+  }
+
   const sessionCache = new Map();
   const profileCache = new Map();
   const watchCache = new Map();
   const messageIndexCache = new Map();
 
   const archiveFile = path.join(root, '.archived-sessions.json');
+  const attentionFile = path.join(root, '.attention-seen.json');
 
   function readArchived() {
     const raw = readJsonFile(archiveFile);
@@ -259,6 +397,53 @@ export async function serve({
   }
 
   let archived = readArchived();
+
+  function readAttentionSeen() {
+    const raw = readJsonFile(attentionFile);
+    const out = new Map();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, map] of Object.entries(raw)) {
+      if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+      const inner = new Map();
+      for (const [name, at] of Object.entries(map)) {
+        if (typeof name === 'string' && name && Number.isFinite(Number(at))) inner.set(name, Number(at));
+      }
+      if (inner.size) out.set(id, inner);
+    }
+    return out;
+  }
+
+  let attentionSeen = readAttentionSeen();
+
+  function saveAttentionSeen(next) {
+    const data = {};
+    for (const [id, map] of next) if (map.size) data[id] = Object.fromEntries(map);
+    writeJsonAtomic(attentionFile, data);
+    attentionSeen = next;
+  }
+
+  function attentionAckOf(id, file) {
+    return attentionSeen.get(id)?.get(path.basename(file)) || 0;
+  }
+
+  function ackSessionAttention(id, real) {
+    const scan = scanSession(real);
+    const at = scan?.attentionAt || 0;
+    if (!at || attentionAckOf(id, real) >= at) return false;
+    const next = new Map(attentionSeen);
+    const inner = new Map(next.get(id) || []);
+    inner.set(path.basename(real), at);
+    next.set(id, inner);
+    saveAttentionSeen(next);
+    return true;
+  }
+
+  function forgetAttentionWorkspace(id) {
+    if (!attentionSeen.has(id)) return;
+    const next = new Map(attentionSeen);
+    next.delete(id);
+    saveAttentionSeen(next);
+  }
 
   function saveArchived(next) {
     const data = {};
@@ -314,11 +499,20 @@ export async function serve({
     }
   }
 
-  const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0 };
+  const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0, attentionAt: 0, lastPromptAt: 0 };
 
   function listItem(file, scan) {
     const s = scan || EMPTY_SCAN;
-    return { file, size: s.size, mtime: s.mtime, id: s.id, name: s.name, preview: s.preview, messages: s.messages };
+    return {
+      file,
+      size: s.size,
+      mtime: s.mtime,
+      id: s.id,
+      name: s.name,
+      preview: s.preview,
+      messages: s.messages,
+      attention: Boolean(s.attentionAt && s.attentionAt > (s.lastPromptAt || 0)),
+    };
   }
 
   function dropCachedSessions(pred) {
@@ -378,12 +572,22 @@ export async function serve({
       out.name = (e.name || '').trim() || null;
       return;
     }
+    if (e.type === 'custom_message') {
+      if (e.customType === 'yam-msg' && e.details?.attention) {
+        const at = Date.parse(e.timestamp);
+        if (Number.isFinite(at) && at > (out.attentionAt || 0)) out.attentionAt = at;
+      }
+      return;
+    }
     if (e.type !== 'message') return;
     out.messages += 1;
+    const at = typeof e.message?.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
+    if (e.message?.role === 'custom' && e.message?.customType === 'yam-msg' && e.message?.details?.attention) {
+      if (Number.isFinite(at) && at > (out.attentionAt || 0)) out.attentionAt = at;
+      return;
+    }
     if (e.message?.role !== 'user') return;
     if (!out.preview) out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
-
-    const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
     if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
   }
 
@@ -444,6 +648,7 @@ export async function serve({
       id: null,
       headerAt: 0,
       lastPromptAt: 0,
+      attentionAt: 0,
       name: null,
       preview: '',
       messages: 0,
@@ -470,28 +675,46 @@ export async function serve({
 
   const sortAtOf = (s) => Math.max(s.headerAt || 0, s.lastPromptAt || 0);
 
-  function listSessions(id, limit = 30) {
-    const sdir = sessionDir(wsDir(id));
-    let names;
-    try {
-      names = fs.readdirSync(sdir);
-    } catch {
-      return { total: 0, items: [] };
+  function listSessions(id, limit = 30, { agent = null } = {}) {
+    const meta = metaOf(wsDir(id));
+    let targets;
+    if (meta) {
+      const wanted = agent !== null && agent !== undefined ? agent : meta.defaultAgent;
+      if (!meta.agents[wanted]) throw new Error(`这个 workspace 没有 agent "${wanted}"`);
+      targets = [[wanted, sessionDirForAgent(id, wanted, meta)]];
+    } else {
+      if (agent !== null && agent !== undefined) return { total: 0, items: [] };
+      targets = [[null, sessionDir(wsDir(id))]];
     }
-    const files = names.filter((n) => n.endsWith('.jsonl') && !isArchived(id, n));
-
-    const live = new Set(files.map((n) => fold(path.join(sdir, n))));
-    forgetMissingInDir(sdir, live);
 
     const items = [];
-    for (const n of files) {
-      const file = path.join(sdir, n);
-      const scan = scanSession(file);
-      if (scan) items.push({ file, scan });
+    for (const [agentName, sdir] of targets) {
+      let names;
+      try {
+        names = fs.readdirSync(sdir);
+      } catch {
+        continue;
+      }
+      const files = names.filter((n) => n.endsWith('.jsonl') && !isArchived(id, n));
+      const live = new Set(files.map((n) => fold(path.join(sdir, n))));
+      forgetMissingInDir(sdir, live);
+
+      for (const n of files) {
+        const file = path.join(sdir, n);
+        const scan = scanSession(file);
+        if (scan) items.push({ file, scan, agent: agentName });
+      }
     }
 
     items.sort((a, b) => sortAtOf(b.scan) - sortAtOf(a.scan) || (a.file < b.file ? 1 : -1));
-    return { total: items.length, items: items.slice(0, limit).map((it) => listItem(it.file, it.scan)) };
+    return {
+      total: items.length,
+      items: items.slice(0, limit).map((it) => {
+        const row = { ...listItem(it.file, it.scan), agent: it.agent };
+        if (row.attention && (it.scan.attentionAt || 0) <= attentionAckOf(id, it.file)) row.attention = false;
+        return row;
+      }),
+    };
   }
 
   function profileInfo(file) {
@@ -539,56 +762,140 @@ export async function serve({
 
   function resourcesOf(meta) {
     if (!meta) return [];
-    const info = profileInfo(roleFileOf(root, meta.role));
-    if (info.error) return [];
-    return info.profile.resources.map((r) => ({ id: r.id, path: r.root }));
+    let normalized;
+    try {
+      normalized = normalizeMeta(meta);
+    } catch {
+      return [];
+    }
+    const out = [];
+    const seen = new Set();
+    for (const cfg of Object.values(normalized.agents)) {
+      const info = profileInfo(roleFileOf(root, cfg.role));
+      if (info.error) continue;
+      for (const r of info.profile.resources) {
+        const key = `${r.id}\u0000${r.root}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ id: r.id, path: r.root });
+      }
+    }
+    return out;
   }
 
-  function agentsFilesOf(dir) {
+  function agentsFilesOf(dir, agentName = null) {
     let role = null;
+    let agent = null;
     try {
-      const meta = readMeta(dir);
-      role = meta ? roleAgentsOf(root, meta.role) : null;
+      const raw = readMeta(dir);
+      if (raw) {
+        const meta = normalizeMeta(raw);
+        agent = agentName || meta.defaultAgent;
+        const cfg = meta.agents[agent];
+        if (cfg) role = roleAgentsOf(root, cfg.role);
+      }
     } catch {
       role = null;
     }
-    return { role, workspace: path.join(dir, 'AGENTS.md') };
+    return { role, workspace: path.join(dir, 'AGENTS.md'), agent };
   }
 
   function visibleAgents(id) {
     return hub.wsAgents(id).filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
   }
 
-  function workspaceRow(row, sessionLimit = 12) {
-    const meta = readMeta(row.workspace);
-    const resources = resourcesOf(meta);
-    const sessions = listSessions(row.instance, sessionLimit);
-    const agents = visibleAgents(row.instance);
-
-    const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
-    const items = sessions.items.map((s) => {
-      const a = agentOf.get(fold(s.file));
-      return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+  function attachedItems(id, meta, items, live, tasks) {
+    const out = items.map((s) => {
+      const files = new Set([fold(s.file)]);
+      const task = s.id ? tasks.tasks[s.id] : null;
+      for (const info of Object.values(task?.agents || {})) {
+        if (info?.sessionFile) files.add(fold(info.sessionFile));
+      }
+      const running = live.filter((a) => a.sessionFile && files.has(fold(a.sessionFile)));
+      return {
+        ...s,
+        attached: running.length > 0,
+        streaming: running.some((a) => a.streaming),
+        runningAgents: running.map((a) => a.agent).filter(Boolean),
+      };
     });
-
-    const known = new Set(items.map((s) => fold(s.file)));
-    for (const a of agents) {
+    const known = new Set(out.map((s) => fold(s.file)));
+    const mainAgent = meta?.defaultAgent || null;
+    for (const a of live) {
       if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
+      if (mainAgent && a.agent && a.agent !== mainAgent) continue;
       known.add(fold(a.sessionFile));
-      items.push({
+      out.push({
         ...listItem(a.sessionFile, scanSession(a.sessionFile)),
+        agent: a.agent ?? null,
         attached: true,
         streaming: Boolean(a.streaming),
+        runningAgents: a.agent ? [a.agent] : [],
       });
+    }
+    return out;
+  }
+
+  function memberRow(id, agent, live, sessionLimit) {
+    const sessions = listSessions(id, sessionLimit, { agent: agent.name });
+    const ownLive = live.filter((a) => a.agent === agent.name);
+    return {
+      name: agent.name,
+      role: agent.role,
+      default: agent.default,
+      sessions: {
+        count: sessions.total,
+        items: sessions.items.map((s) => {
+          const live = ownLive.find((a) => a.sessionFile && fold(a.sessionFile) === fold(s.file));
+          return { ...s, attached: Boolean(live), streaming: Boolean(live?.streaming) };
+        }),
+      },
+      running: ownLive.length > 0,
+      streaming: ownLive.some((a) => a.streaming),
+      attention: sessions.items.filter((s) => s.attention).length,
+    };
+  }
+
+  function workspaceRow(row, sessionLimit = 12) {
+    const raw = readMeta(row.workspace);
+    let meta = null;
+    try {
+      meta = raw ? normalizeMeta(raw) : null;
+    } catch {}
+    const resources = resourcesOf(raw);
+    const sessions = listSessions(row.instance, sessionLimit);
+    const agents = visibleAgents(row.instance);
+    const tasks = readTaskStore(root, row.instance);
+    const items = attachedItems(row.instance, meta, sessions.items, agents, tasks);
+    const members = meta
+      ? agentListOf(meta).map((agent) => memberRow(row.instance, agent, agents, sessionLimit))
+      : [];
+    if (meta?.defaultAgent) {
+      for (const [taskId, task] of Object.entries(tasks.tasks)) {
+        let helperAttention = 0;
+        for (const [name, info] of Object.entries(task.agents || {})) {
+          if (name === meta.defaultAgent || !info?.sessionFile) continue;
+          const m = members.find((x) => x.name === name);
+          const s = m?.sessions.items.find((it) => fold(it.file) === fold(info.sessionFile));
+          if (s?.attention) helperAttention += 1;
+        }
+        if (!helperAttention) continue;
+        const mainFile = task.agents?.[meta.defaultAgent]?.sessionFile || null;
+        const item =
+          items.find((s) => (mainFile && fold(s.file) === fold(mainFile)) || (s.id && s.id === taskId)) || null;
+        if (item) item.helperAttention = helperAttention;
+      }
     }
     return {
       id: row.instance,
-      role: row.role,
+      role: meta?.role || raw?.role || row.role,
+      defaultAgent: meta?.defaultAgent || null,
       dir: row.workspace,
       resources,
+      members,
       sessions: { count: sessions.total, items },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
-      error: meta ? null : `${row.workspace} 里没有 ${META}`,
+      error: raw ? null : `${row.workspace} 里没有 ${META}`,
     };
   }
 
@@ -615,7 +922,6 @@ export async function serve({
     const meta = readMeta(dir);
     const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
     const agents = visibleAgents(id);
-    const memory = roleMemoryRoot(meta);
     return {
       ...row,
       agents,
@@ -624,7 +930,7 @@ export async function serve({
 
       roots: [
         { id: 'workspace', path: realish(dir) },
-        ...(memory ? [{ id: 'memory', path: memory }] : []),
+        ...memoryRootsOf(meta).map((m) => ({ id: m.id, path: m.path })),
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
@@ -670,22 +976,46 @@ export async function serve({
     return { ws: id, daemon: daemonStatus(root), watches };
   }
 
-  function roleMemoryRoot(meta) {
-    if (!meta?.role) return null;
+  function roleMemoryFor(role) {
+    if (!role) return null;
     try {
-      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
-      const dir = roleMemoryOf(root, meta.role);
-      if (!fs.existsSync(dir)) ensureRoleMemory(root, meta.role);
+      if (!fs.existsSync(roleFileOf(root, role))) return null;
+      const dir = roleMemoryOf(root, role);
+      if (!fs.existsSync(dir)) ensureRoleMemory(root, role);
       return realish(dir);
     } catch {
       return null;
     }
   }
 
+  function memoryRootsOf(meta) {
+    if (!meta) return [];
+    let normalized;
+    try {
+      normalized = normalizeMeta(meta);
+    } catch {
+      const one = roleMemoryFor(meta.role);
+      return one ? [{ id: 'memory', path: one }] : [];
+    }
+    const roles = [];
+    const add = (role) => {
+      if (role && !roles.includes(role) && fs.existsSync(roleFileOf(root, role))) roles.push(role);
+    };
+    add(normalized.role);
+    for (const cfg of Object.values(normalized.agents)) add(cfg.role);
+    return roles
+      .map((role) => ({
+        id: role === normalized.role ? 'memory' : `memory:${role}`,
+        path: roleMemoryFor(role),
+      }))
+      .filter((m) => m.path);
+  }
+
   function browseRoots(dir) {
     const meta = readMeta(dir);
     const roots = [];
-    for (const p of [dir, roleMemoryRoot(meta), ...resourcesOf(meta).map((r) => r.path)]) {
+    const memory = memoryRootsOf(meta).map((m) => m.path);
+    for (const p of [dir, ...memory, ...resourcesOf(meta).map((r) => r.path)]) {
       if (!p) continue;
       try {
         roots.push(fs.realpathSync.native(p));
@@ -809,42 +1139,214 @@ export async function serve({
     }
   }
 
-  async function startAgent(id, { session, fresh = false, snapshot = true } = {}) {
-    if (session && isArchived(id, session)) {
+  function findSessionFileById(id, agent, sessionId) {
+    const want = String(sessionId || '').toLowerCase();
+    if (!want) return null;
+    for (const s of listSessions(id, 1000, { agent }).items) {
+      if (String(s.id || '').toLowerCase() === want) return s.file;
+    }
+    return null;
+  }
+
+  async function startAgent(id, { session, fresh = false, snapshot = true, agent = null, task = null } = {}) {
+    const dir = wsDir(id);
+    const meta = metaOf(dir);
+    if (!meta) throw new Error(`不是 yam 实例: ${dir}`);
+    let targetAgent = agent || null;
+    if (targetAgent && !meta.agents[targetAgent]) {
+      throw new Error(`这个 workspace 没有 agent "${targetAgent}"`);
+    }
+    const taskId = task ? normalizeTaskId(task) : null;
+    const explicitFresh = Boolean(fresh);
+    let resolvedSession = session || null;
+    let wantFresh = explicitFresh && !taskId;
+
+    if (taskId) {
+      const defaultAgent = meta.defaultAgent;
+      let store = readTaskStore(root, id);
+      let taskRec = store.tasks[taskId];
+      const mainInfo = taskRec?.agents?.[defaultAgent];
+      if (!mainInfo?.sessionFile || !fs.existsSync(mainInfo.sessionFile) || isArchived(id, mainInfo.sessionFile)) {
+        const mainFile = findSessionFileById(id, defaultAgent, taskId);
+        if (mainFile && !isArchived(id, mainFile)) {
+          recordTaskSession(root, id, {
+            taskId,
+            agent: defaultAgent,
+            sessionId: taskId,
+            sessionFile: mainFile,
+            mainAgent: defaultAgent,
+          });
+          store = readTaskStore(root, id);
+          taskRec = store.tasks[taskId];
+        }
+      }
+      const ownerForTask = targetAgent || defaultAgent;
+      const stored = taskRec?.agents?.[ownerForTask];
+      if (
+        !resolvedSession &&
+        stored?.sessionFile &&
+        fs.existsSync(stored.sessionFile) &&
+        !isArchived(id, stored.sessionFile)
+      ) {
+        resolvedSession = stored.sessionFile;
+      }
+      if (!resolvedSession && ownerForTask === defaultAgent) {
+        const mainFile = findSessionFileById(id, defaultAgent, taskId);
+        if (mainFile && !isArchived(id, mainFile)) resolvedSession = mainFile;
+      }
+      if (!resolvedSession) wantFresh = true;
+      else wantFresh = false;
+    }
+
+    if (resolvedSession) {
+      try {
+        sessionPathOf(dir, resolvedSession);
+      } catch (err) {
+        err.status = 400;
+        throw err;
+      }
+      const owner = agentOfSession(id, resolvedSession, meta);
+      if (targetAgent && owner && owner !== targetAgent) {
+        throw new Error(`这条会话属于 agent "${owner}"，不是 "${targetAgent}"`);
+      }
+      if (!owner) {
+        const err = new Error('不是这个 workspace 的会话文件');
+        err.status = 400;
+        throw err;
+      }
+      if (!targetAgent) targetAgent = owner;
+    }
+    if (!targetAgent) targetAgent = meta.defaultAgent;
+    if (taskId && resolvedSession) {
+      const mapped = tasksOfAgentSession(root, id, targetAgent, null, resolvedSession);
+      if (mapped.length && !mapped.includes(taskId)) {
+        const err = new Error(`这条会话已经属于 task "${mapped[0]}"，不能挂到 "${taskId}"`);
+        err.status = 400;
+        throw err;
+      }
+      if (!mapped.length && targetAgent === meta.defaultAgent) {
+        const sid = scanSession(resolvedSession)?.id || null;
+        if (sid && sid !== taskId) {
+          const err = new Error('会话和 task 对不上');
+          err.status = 400;
+          throw err;
+        }
+      }
+    }
+    if (resolvedSession && isArchived(id, resolvedSession)) {
       const err = new Error('这个会话已归档');
       err.status = 409;
       throw err;
     }
-    const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
 
-    const existing = fresh ? null : hub.findFor(id, session || null);
-    if (existing) return snapshot ? hub.snapshotOf(existing.key) : hub.status(existing);
+    let existing = null;
+    if (!wantFresh || (taskId && !resolvedSession)) {
+      existing = resolvedSession
+        ? hub.findFor(id, resolvedSession, targetAgent)
+        : taskId
+          ? hub.findTask(id, targetAgent, taskId)
+          : hub.findFor(id, null, targetAgent);
+    }
+    if (existing) return snapshot ? await hub.snapshotOf(existing.key) : hub.status(existing);
 
-    const { roleAgents } = prepareWorkspace(root, real);
+    const prepared = prepareWorkspace(root, real, targetAgent);
 
-    const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
-    const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, snapshot });
+    let target = resolvedSession || null;
+    if (!target && !wantFresh && !taskId) target = listSessions(id, 1, { agent: targetAgent }).items[0]?.file || null;
+    const startFresh = wantFresh || (!target && Boolean(archived.get(id)?.size));
+    const sessionDir = agentSessionDir(root, id, targetAgent, prepared.meta);
+    if (sessionDir) ensureAgentDir(sessionDir);
+    const envSessionDir = sessionDir ? null : sessionDirForAgent(id, targetAgent, prepared.meta);
+    const snap = await hub.start({
+      ws: id,
+      dir: real,
+      session: target,
+      fresh: startFresh,
+      roleAgents: prepared.roleAgents,
+      snapshot,
+      agent: targetAgent,
+      scoped: targetAgent !== prepared.meta.defaultAgent,
+      agentConfig: prepared.meta.agents[targetAgent],
+      sessionDir,
+      envSessionDir,
+      task: taskId,
+    });
+    if (snap?.sessionId) {
+      let boundTask = null;
+      if (taskId) {
+        recordTaskSession(root, id, {
+          taskId,
+          agent: targetAgent,
+          sessionId: snap.sessionId,
+          sessionFile: snap.sessionFile,
+          mainAgent: prepared.meta.defaultAgent,
+        });
+        boundTask = taskId;
+      } else if (targetAgent === prepared.meta.defaultAgent) {
+        recordTaskSession(root, id, {
+          taskId: snap.sessionId,
+          agent: targetAgent,
+          sessionId: snap.sessionId,
+          sessionFile: snap.sessionFile,
+          mainAgent: prepared.meta.defaultAgent,
+        });
+        boundTask = snap.sessionId;
+      }
+      if (boundTask) {
+        const live = hub.agents.get(snap.key);
+        if (live && !live.task) live.task = boundTask;
+      }
+    }
+    return snap;
   }
 
-  function agentKey(id, session) {
-    const a = hub.findFor(id, session || null);
+  function agentKey(id, session, agent = null) {
+    const a = hub.findFor(id, session || null, agent);
     if (!a) throw new Error('这个会话还没连上 agent');
     return a.key;
   }
 
-  function sessionPathOf(dir, file) {
-    const sdir = sessionDir(dir);
-    let real, sdirReal;
+  function agentOfSession(id, file, meta = metaOf(wsDir(id))) {
+    if (!file) return null;
+    let real;
     try {
       real = fs.realpathSync.native(path.resolve(file));
-      sdirReal = fs.realpathSync.native(sdir);
+    } catch {
+      return null;
+    }
+    for (const [agentName, sdir] of sessionDirsOf(id, meta)) {
+      let sdirReal;
+      try {
+        sdirReal = fs.realpathSync.native(sdir);
+      } catch {
+        continue;
+      }
+      if (fold(real).startsWith(fold(sdirReal) + path.sep)) return agentName;
+    }
+    return null;
+  }
+
+  function sessionPathOf(dir, file) {
+    let real;
+    try {
+      real = fs.realpathSync.native(path.resolve(file));
     } catch {
       throw new Error('会话文件不存在');
     }
-    if (!fold(real).startsWith(fold(sdirReal) + path.sep)) throw new Error('不是这个 workspace 的会话文件');
-    return real;
+    const meta = metaOf(dir);
+    const id = meta?.instance || path.basename(dir);
+    const dirs = meta ? sessionDirsOf(id, meta) : [[null, sessionDir(dir)]];
+    for (const [, sdir] of dirs) {
+      let sdirReal;
+      try {
+        sdirReal = fs.realpathSync.native(sdir);
+      } catch {
+        continue;
+      }
+      if (fold(real).startsWith(fold(sdirReal) + path.sep)) return real;
+    }
+    throw new Error('不是这个 workspace 的会话文件');
   }
 
   const MESSAGE_INDEX_MAX = 16;
@@ -1172,9 +1674,15 @@ export async function serve({
 
           const affected = [];
           for (const row of list({ home: root })) {
-            if (row.role !== parts[2]) continue;
+            const meta = metaOf(row.workspace);
+            const matching = meta
+              ? Object.entries(meta.agents).filter(([, cfg]) => cfg.role === parts[2]).map(([name]) => name)
+              : row.role === parts[2]
+                ? [null]
+                : [];
+            if (!matching.length) continue;
             try {
-              prepareWorkspace(root, row.workspace);
+              for (const agentName of matching) prepareWorkspace(root, row.workspace, agentName);
               affected.push({ id: row.instance, ok: true });
             } catch (err) {
               affected.push({ id: row.instance, ok: false, error: err.message });
@@ -1245,10 +1753,16 @@ export async function serve({
         if (req.method === 'POST' && !parts[2]) {
           const body = await readRequestBody(req);
           if (!body.role) return json(400, { error: '缺少 role' });
-          if (body.id && !LOWER_ID_RE.test(body.id)) {
+          if (body.id && (!LOWER_ID_RE.test(body.id) || !isSafePathName(body.id))) {
             return json(400, { error: 'id 只能用小写字母、数字、. _ -，且以字母或数字开头' });
           }
-          const r = init({ home: root, role: body.role, as: body.id || undefined });
+          const r = init({
+            home: root,
+            role: body.role,
+            as: body.id || undefined,
+            agents: body.agents,
+            defaultAgent: body.defaultAgent,
+          });
           return json(200, {
             instance: r.instance,
             workspace: r.workspace,
@@ -1261,8 +1775,10 @@ export async function serve({
           const id = decodeURIComponent(parts[2]);
           await hub.stopWs(id);
 
-          forgetDir(sessionDir(wsDir(id)));
+          for (const [, sdir] of sessionDirsOf(id, metaOf(wsDir(id)))) forgetDir(sdir);
           forgetArchivedWorkspace(id);
+          forgetAttentionWorkspace(id);
+          forgetWorkspaceTasks(root, id);
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
         }
@@ -1274,13 +1790,38 @@ export async function serve({
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
-        if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
+        if (req.method === 'GET' && action === 'sessions') {
+          return json(200, listSessions(id, 30, { agent: url.searchParams.get('agent') || null }));
+        }
+        if (req.method === 'GET' && action === 'members') {
+          const meta = metaOf(wsDir(id));
+          return json(200, {
+            defaultAgent: meta?.defaultAgent || null,
+            agents: meta ? agentListOf(meta) : [],
+          });
+        }
+        if (req.method === 'GET' && action === 'task') {
+          const task = url.searchParams.get('task');
+          if (!task) return json(400, { error: '缺少 task 参数' });
+          try {
+            normalizeTaskId(task);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          return json(200, taskInfo(root, id, task, hub.wsAgents(id), { isArchived: (f) => isArchived(id, f) }));
+        }
+        if (req.method === 'POST' && action === 'agents') {
+          const body = await readRequestBody(req);
+          if (!body.name || !body.role) return json(400, { error: '缺少 name 或 role' });
+          const r = addAgent({ home: root, instance: id, name: body.name, role: body.role });
+          return json(200, { ok: true, agent: { name: r.name, role: r.role }, meta: r.meta });
+        }
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
 
         if (req.method === 'GET' && action === 'watches') return json(200, watchesOf(id));
         if (req.method === 'GET' && action === 'agents') {
-          const files = agentsFilesOf(wsDir(id));
+          const files = agentsFilesOf(wsDir(id), url.searchParams.get('agent') || null);
           const read = (file) => {
             if (!file) return null;
             try {
@@ -1332,7 +1873,7 @@ export async function serve({
             if (body.which !== 'role' && body.which !== 'workspace') {
               return json(400, { error: 'which 只能是 role 或 workspace' });
             }
-            const file = agentsFilesOf(wsDir(id))[body.which];
+            const file = agentsFilesOf(wsDir(id), body.agent || null)[body.which];
             if (!file || !fs.existsSync(file)) return json(404, { error: '这份 AGENTS.md 不在了' });
             open(file);
             return json(200, { ok: true, path: file });
@@ -1341,9 +1882,22 @@ export async function serve({
           open(real);
           return json(200, { ok: true, path: real });
         }
+        if (req.method === 'POST' && action === 'attention-ack') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), body.session);
+          const changed = ackSessionAttention(id, real);
+          if (changed) broadcast({ ws: id, type: 'attention_ack', sessionFile: real });
+          return json(200, { ok: true, changed });
+        }
         if (req.method === 'POST' && action === 'start') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) });
+          const snap = await startAgent(id, {
+            session: body.session,
+            fresh: Boolean(body.fresh),
+            agent: body.agent || null,
+            task: body.task || null,
+          });
 
           if (body.v && snap?.version && snap.version === body.v) {
             const { messages: _messages, ...rest } = snap;
@@ -1354,9 +1908,13 @@ export async function serve({
 
         if (req.method === 'POST' && action === 'reload') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const a = hub.findFor(id, body.session || null);
+          const a = body.session
+            ? hub.findFor(id, body.session, body.agent || null)
+            : body.task
+              ? hub.findTask(id, body.agent || null, body.task)
+              : hub.findFor(id, null, body.agent || null);
           if (a) await hub.stop(a.key);
-          return json(200, await startAgent(id, { session: body.session }));
+          return json(200, await startAgent(id, { session: body.session, agent: body.agent || null, task: body.task || null }));
         }
         if (req.method === 'POST' && action === 'stop') {
           const body = await readRequestBody(req).catch(() => ({}));
@@ -1364,7 +1922,11 @@ export async function serve({
             await hub.stopWs(id);
             return json(200, { stopped: true });
           }
-          const a = body.key ? hub.agents.get(body.key) : hub.findFor(id, body.session || null);
+          if (body.key) {
+            const found = hub.agents.get(body.key);
+            if (found && found.ws !== id) return json(400, { error: '这个 key 不属于当前 workspace' });
+          }
+          const a = body.key ? hub.agents.get(body.key) : hub.findFor(id, body.session || null, body.agent || null);
           if (!a) return json(200, { stopped: false });
           await hub.stop(a.key);
           return json(200, { stopped: true });
@@ -1372,7 +1934,18 @@ export async function serve({
 
         if (req.method === 'GET' && action === 'stats') {
           const key = url.searchParams.get('key') || '';
-          const a = key ? hub.agents.get(key) : hub.findFor(id, url.searchParams.get('session') || null);
+          const session = url.searchParams.get('session') || null;
+          const agentParam = url.searchParams.get('agent') || null;
+          const taskParam = url.searchParams.get('task') || null;
+          const keyed = key ? hub.agents.get(key) : null;
+          if (keyed && keyed.ws !== id) return json(400, { error: '这个 key 不属于当前 workspace' });
+          const a = key
+            ? keyed
+            : session
+              ? hub.findFor(id, session, agentParam)
+              : taskParam
+                ? hub.findTask(id, agentParam, taskParam)
+                : hub.findFor(id, null, agentParam);
           if (!a) return json(200, { connected: false });
           try {
             return json(200, { connected: true, ...(await hub.stats(a.key)) });
@@ -1384,7 +1957,17 @@ export async function serve({
         if (req.method === 'GET' && action === 'commands') {
           const key = url.searchParams.get('key') || '';
           const session = url.searchParams.get('session') || null;
-          const a = (key && hub.agents.get(key)) || (session ? hub.findFor(id, session) : null);
+          const agentParam = url.searchParams.get('agent') || null;
+          const taskParam = url.searchParams.get('task') || null;
+          const a =
+            (key && hub.agents.get(key)) ||
+            (session
+              ? hub.findFor(id, session, agentParam)
+              : taskParam && agentParam
+                ? hub.findTask(id, agentParam, taskParam)
+                : agentParam
+                  ? hub.findLatest(id, agentParam)
+                  : null);
           if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
           try {
             return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
@@ -1440,8 +2023,19 @@ export async function serve({
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
 
           const existing = body.key ? hub.agents.get(body.key) : null;
+          if (existing && existing.ws !== id) {
+            return json(400, { error: '这个 key 不属于当前 workspace' });
+          }
 
-          const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), snapshot: false }));
+          const agent =
+            existing ||
+            (await startAgent(id, {
+              session: body.session,
+              fresh: Boolean(body.fresh),
+              snapshot: false,
+              agent: body.agent || null,
+              task: body.task || null,
+            }));
 
           let key = agent.key;
           if (body.forkAt) {
@@ -1452,6 +2046,23 @@ export async function serve({
             } catch (err) {
               return json(400, { error: err.message });
             }
+            const forked = hub.agents.get(key);
+            if (forked) {
+              const meta = metaOf(wsDir(id));
+              const isDefault = forked.agent && meta && forked.agent === meta.defaultAgent;
+              if (isDefault) forked.task = forked.sessionId || forked.task || null;
+              const taskForFork = forked.task || (isDefault ? forked.sessionId : null);
+              if (taskForFork && forked.sessionId) {
+                recordTaskSession(root, id, {
+                  taskId: taskForFork,
+                  agent: forked.agent || meta?.defaultAgent || null,
+                  sessionId: forked.sessionId,
+                  sessionFile: forked.sessionFile,
+                  mainAgent: meta?.defaultAgent,
+                });
+              }
+
+            }
             if (parentTitle) await nameSession(hub.agents.get(key), `fork - ${parentTitle}`);
           }
           let d;
@@ -1460,16 +2071,32 @@ export async function serve({
           } catch (err) {
 
             const a = hub.agents.get(key) || agent;
-            return json(500, { error: err.message, key, sessionFile: a.sessionFile });
+            return json(500, {
+              error: err.message,
+              key,
+              sessionFile: a.sessionFile,
+              sessionId: a.sessionId || null,
+              agent: a.agent || null,
+              task: a.task || null,
+            });
           }
           const a = hub.agents.get(key) || agent;
-          return json(200, { key, sessionFile: a.sessionFile, disposition: d.disposition });
+          return json(200, {
+            key,
+            agent: a.agent || null,
+            task: a.task || null,
+            sessionId: a.sessionId || null,
+            sessionFile: a.sessionFile,
+            disposition: d.disposition,
+          });
         }
 
         if (req.method === 'POST' && action === 'compact') {
           const body = await readRequestBody(req).catch(() => ({}));
 
-          const a = (body.key && hub.agents.get(body.key)) || hub.findFor(id, body.session || null);
+          const keyed = body.key ? hub.agents.get(body.key) : null;
+          if (keyed && keyed.ws !== id) return json(400, { error: '这个 key 不属于当前 workspace' });
+          const a = keyed || hub.findFor(id, body.session || null, body.agent || null);
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
 
@@ -1480,7 +2107,15 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'abort') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const key = body.key || agentKey(id, body.session);
+          if (body.key !== undefined && typeof body.key !== 'string') {
+            return json(400, { error: 'key 必须是字符串' });
+          }
+          if (body.key) {
+            const found = hub.agents.get(body.key);
+            if (!found) return json(409, { error: '这个会话还没连上 agent' });
+            if (found.ws !== id) return json(400, { error: '这个 key 不属于当前 workspace' });
+          }
+          const key = body.key || agentKey(id, body.session, body.agent || null);
           return json(200, await hub.abort(key));
         }
 
@@ -1506,6 +2141,7 @@ export async function serve({
           const real = sessionPathOf(wsDir(id), body.session);
 
           archiveSession(id, real);
+          forgetTaskSession(root, id, { sessionFile: real });
           const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           return json(200, { archived: true });
@@ -1515,11 +2151,13 @@ export async function serve({
           if (!file) return json(400, { error: '缺少 session 参数' });
           const real = sessionPathOf(wsDir(id), file);
 
+          const scan = scanSession(real);
           const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           unarchiveSession(id, real);
           fs.unlinkSync(real);
           forgetSession(real);
+          forgetTaskSession(root, id, { sessionFile: real, sessionId: scan?.id || null });
 
           const key = path.basename(real, '.jsonl');
           if (SAFE_ID_RE.test(key)) {
@@ -1596,8 +2234,41 @@ export async function serve({
     console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
   }
 
+  try {
+    fs.mkdirSync(inboxRoot(root), { recursive: true });
+    autoWatcher = fs.watch(inboxRoot(root), (_evt, name) => {
+      if (!name || String(name).endsWith('.cursor.json')) return;
+      scheduleAutoStart();
+    });
+    autoWatcher.on('error', () => {});
+  } catch {
+    autoWatcher = null;
+  }
+  autoTimer = setInterval(autoStartPendingAgents, 2000);
+  autoTimer.unref?.();
+  autoKick = setTimeout(() => scheduleAutoStart(), 150);
+  autoKick.unref?.();
+  server.on('close', () => {
+    if (autoTimer) clearInterval(autoTimer);
+    autoTimer = null;
+    if (autoKick) clearTimeout(autoKick);
+    autoKick = null;
+    if (autoDebounce) clearTimeout(autoDebounce);
+    autoDebounce = null;
+    try {
+      autoWatcher?.close();
+    } catch {}
+    autoWatcher = null;
+  });
+
   const shutdown = async () => {
     clearInterval(beat);
+    if (autoTimer) clearInterval(autoTimer);
+    if (autoKick) clearTimeout(autoKick);
+    if (autoDebounce) clearTimeout(autoDebounce);
+    try {
+      autoWatcher?.close();
+    } catch {}
     hub.dispose();
     for (const res of clients) {
       try {

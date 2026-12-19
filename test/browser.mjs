@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { addWatch } from '../src/watch.mjs';
+import { recordTaskSession } from '../src/tasks.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -205,8 +206,10 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
 
     await say('第一句');
     assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现在时间流里');
+    assert.ok(srv.hub.listByWs('w1')[0]?.task, '默认主会话 fresh 启动后要回填 task id');
 
     const oldKey = srv.hub.listByWs('w1')[0]?.key;
+    const firstSession = srv.hub.listByWs('w1')[0]?.sessionFile;
     assert.match(String(oldKey), /^w1::new-/, '新会话的 key 是实例号');
 
     const broadcast = srv.hub.onEvent;
@@ -214,7 +217,7 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     await srv.hub.stop(oldKey);
     srv.hub.onEvent = broadcast;
 
-    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: '/fake/session.jsonl' });
+    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: firstSession });
     assert.notEqual(again.key, oldKey, '服务端换了一个实例，key 不一样了');
 
     assert.ok(
@@ -2068,7 +2071,8 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.equal(texts.length, 2);
     assert.equal(texts[0], '旧问');
     assert.match(texts[1], /^新问（改过）/, '发出去的是改过的那句');
-    assert.match(texts[1], /shot.*\.png/, '图片路径跟着发出去了');
+    const sentHtml = await page.evaluate(`document.querySelectorAll('.msg.user')[1]?.innerHTML || ''`);
+    assert.match(`${texts[1]}\n${sentHtml}`, /shot.*\.png/, '图片路径（或渲染出的附件卡片）跟着发出去了');
     assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '旧会话一个字都不动');
   } finally {
     if (page) await page.close();
@@ -2555,6 +2559,317 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：侧栏只列主 agent 任务，header 下拉切换 agent 加载同一任务的会话（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  fs.mkdirSync(path.join(home, 'roles', 'review'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'roles', 'review', 'profile.yaml'), `id: review\nprompt: 你是 review。\n`, 'utf8');
+  fs.mkdirSync(path.join(home, 'roles', 'ops'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'roles', 'ops', 'profile.yaml'), `id: ops\nprompt: 你是 ops。\n`, 'utf8');
+
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (
+      await fetch(`${url}/api/workspaces`, {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({
+          role: 'dev',
+          id: 'w1',
+          defaultAgent: 'dev',
+          agents: [
+            { name: 'dev', role: 'dev' },
+            { name: 'review', role: 'review' },
+          ],
+        }),
+      })
+    ).json();
+
+    const devFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '开发 issue 55' }], timestamp: 1730000000000 },
+      { role: 'assistant', content: [{ type: 'text', text: '开始处理 issue 55' }], timestamp: 1730000000001 },
+    ], 'main-task');
+
+    const reviewDir = path.join(home, 'sessions', 'w1', 'review');
+    fs.mkdirSync(reviewDir, { recursive: true });
+    const reviewFile = path.join(reviewDir, '2026-01-01T00-00-00-000Z_review.jsonl');
+    const reviewLines = [
+      { type: 'session', version: 3, id: 'review-sess', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+      {
+        type: 'custom_message',
+        id: 'c1',
+        parentId: null,
+        timestamp: '2026-01-01T00:00:01.000Z',
+        customType: 'yam-msg',
+        content: '[yam msg] 来自 dev',
+        display: true,
+        details: {
+          eventIds: ['m-1'],
+          msgId: 'm-1',
+          from: { workspace: 'w1', agent: 'dev' },
+          label: '评审请求',
+          attention: true,
+          data: { round: 1 },
+          messages: [
+            {
+              id: 'm-1',
+              from: { workspace: 'w1', agent: 'dev' },
+              text: '请评审这次改动',
+              label: '评审请求',
+              attention: true,
+              data: { round: 1 },
+            },
+          ],
+        },
+      },
+      {
+        type: 'message',
+        id: 'm2',
+        parentId: 'c1',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: '好的，我看一下' }], timestamp: 1730000000002 },
+      },
+    ];
+    fs.writeFileSync(reviewFile, reviewLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+
+    recordTaskSession(home, 'w1', {
+      taskId: 's1',
+      agent: 'dev',
+      sessionId: 'main-task',
+      sessionFile: devFile,
+      mainAgent: 'dev',
+    });
+    recordTaskSession(home, 'w1', {
+      taskId: 's1',
+      agent: 'review',
+      sessionId: 'review-sess',
+      sessionFile: reviewFile,
+      mainAgent: 'dev',
+    });
+
+    page = await openBrowser({ tag: 'multi-agent', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏要有主 agent 的任务会话');
+    const sidebar = await page.evaluate(`document.getElementById('ws-list').innerText`);
+    assert.match(sidebar, /开发 issue 55/);
+    assert.doesNotMatch(sidebar, /review-sess|请评审这次改动/, '侧栏不显示 review 的会话');
+
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('main')?.dataset.wsId === 'w1' && !!document.getElementById('tabs-nav')`), '进入 workspace');
+    assert.equal(await page.evaluate(`!!document.getElementById('agent-select')`), false, '还没有任务时不显示切换 agent 的下拉框');
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('agent-select')`), 'header 要有 agent 下拉框');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#agent-select option')].map((o) => o.value)`),
+      ['dev', 'review'],
+    );
+    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'dev');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
+    assert.match(
+      await page.evaluate(`document.getElementById('agent-select').options[1].textContent`),
+      /review · review · ⚠ 1/,
+      'header 下拉要标出其他 agent 的 attention 数',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-sess-file] .att-badge')?.textContent`),
+      '⚠1',
+      '侧栏主任务行要汇总其他 agent 的 attention',
+    );
+
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.yama-msg.attention')`), '切到 review 要加载同一任务下 review 的会话');
+    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
+    const cardText = await page.evaluate(`document.querySelector('.yama-msg.attention').innerText`);
+    assert.match(cardText, /来自 dev/);
+    assert.match(cardText, /评审请求/);
+    assert.match(cardText, /请评审这次改动/);
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, 'review 会话不新增侧栏条目');
+
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('pane-agents')?.innerText.includes('你是 review')`), 'AGENTS.md 看当前选中 agent 的 role');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+
+    // 快速 A→B 切换时，A 迟到的 transcript 不能覆盖 B 的 timeline
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__origFetch = orig;
+      window.__devTranscriptStarted = false;
+      window.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s.includes('/transcript?') && decodeURIComponent(s).includes('main-task')) {
+          window.__devTranscriptStarted = true;
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        return orig(url, opts);
+      };
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('.yama-msg .yama-from[data-jump-agent="dev"]').click(), true`);
+    assert.ok(await page.waitFor(`window.__devTranscriptStarted === true`), '切回 dev 的 transcript 请求已发出');
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`), '快速切回 review 后应显示 review 的 timeline');
+    await page.evaluate(`new Promise((r) => setTimeout(r, 500))`);
+    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
+    const raceText = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.match(raceText, /好的，我看一下/);
+    assert.doesNotMatch(raceText, /开始处理 issue 55/, 'dev 迟到的 timeline 不能串到 review 会话里');
+    assert.match(await page.evaluate(`document.getElementById('tabs-nav').innerText`), /对话/);
+
+    await page.evaluate(`document.getElementById('btn-add-agent').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('add-agent-name')`), '要有添加 agent 的弹窗');
+    await page.evaluate(`(() => {
+      const n = document.getElementById('add-agent-name');
+      n.value = 'ops';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('add-agent-role').value = 'ops';
+      document.querySelector('.modal form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#agent-select option')].some((o) => o.value === 'ops')`), '添加后下拉框出现 ops');
+
+    await page.evaluate(`document.querySelector('.yama-msg .yama-from[data-jump-agent="dev"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`), '点卡片来源能跳回主 agent');
+    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'dev');
+
+    // 每个 agent 会话的草稿互不串
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.value = 'review draft only';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await page.evaluate(`new Promise((r) => setTimeout(r, 600))`);
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'dev';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '', 'dev 会话不能看到 review 的草稿');
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), 'review draft only', '切回 review 草稿还在');
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'dev';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
+
+    // 发消息后立刻切 agent：迟到的 /prompt 响应不能把当前视图改回旧 agent，也不能把草稿写回来
+    await page.evaluate(`(() => {
+      window.fetch = async (url, opts) => {
+        const orig = window.__origFetch || window.fetch.bind(window);
+        const s = String(url);
+        if (s.includes('/prompt') && opts && typeof opts.body === 'string' && opts.body.includes('race send')) {
+          window.__sendRace = true;
+          const res = await orig(url, opts);
+          await new Promise((r) => setTimeout(r, 350));
+          return res;
+        }
+        return orig(url, opts);
+      };
+      window.__sendRace = false;
+      return true;
+    })()`);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.value = 'race send';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`window.__sendRace === true`), 'send 请求已经发出');
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
+    await page.evaluate(`new Promise((r) => setTimeout(r, 500))`);
+    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
+    const sendRaceText = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.doesNotMatch(sendRaceText, /race send|echo: race send/, '旧 agent 迟到的 send 响应不能串进 review');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), 'review draft only', '旧请求不能覆盖当前 review 草稿');
+
+    // 主 agent 分叉并发送后，新 task 要保留，不能切到 review 时又变成“还没有任务”
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'dev';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-act="fork"]')`), '主会话的用户消息要有 fork 入口');
+    await page.evaluate(`document.querySelector('[data-act="fork"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.edit-input')`), '进入编辑分叉');
+    await page.evaluate(`(() => {
+      const ta = document.querySelector('.edit-input');
+      ta.value = '改过的主会话问题';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.edit-send').click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('改过的主会话问题')`), '分叉后的新主会话要加载');
+    await page.evaluate(`(() => {
+      const s = document.getElementById('agent-select');
+      s.value = 'review';
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('agent-select').value === 'review'`), '新 fork task 下仍能切到 review');
+    assert.ok(
+      await page.waitFor(`!(document.getElementById('main')?.innerText || '').includes('先发一条消息开始当前任务')`),
+      '主 agent fork 后要把新 task 留下，不能丢掉任务',
+    );
+  } finally {
+    if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    await srv.hub.stopAll();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

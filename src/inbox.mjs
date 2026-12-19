@@ -58,9 +58,9 @@ function readFrom(file, offset) {
   }
 }
 
-export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxBytes = BATCH_MAX_BYTES } = {}) {
+export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxBytes = BATCH_MAX_BYTES, cursorId = sessionId } = {}) {
   const file = inboxFile(home, sessionId);
-  const cursor = readCursor(home, sessionId);
+  const cursor = readCursor(home, cursorId);
   const snap = readFrom(file, cursor.offset);
   if (!snap) return { events: [], offset: 0, prevOffset: 0, hasMore: false };
   const { base, buf } = snap;
@@ -112,15 +112,57 @@ export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxB
   return { events, offset: base + pos, prevOffset: base, hasMore };
 }
 
-export function ackEvents(home, sessionId, { offset, ids = [] }) {
-  const cur = readCursor(home, sessionId);
+
+export function deliveredFile(home, sessionId) {
+  return path.join(inboxRoot(home), `${sessionKey(sessionId)}.delivered`);
+}
+
+export function readDelivered(home, sessionId) {
+  try {
+    const text = fs.readFileSync(deliveredFile(home, sessionId), 'utf8');
+    return new Set(text.split('\n').map((x) => x.trim()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+export function markDelivered(home, sessionId, ids = []) {
+  const list = ids.filter((x) => typeof x === 'string' && x);
+  if (!list.length) return;
+  fs.mkdirSync(inboxRoot(home), { recursive: true });
+  fs.appendFileSync(deliveredFile(home, sessionId), `${list.join('\n')}\n`, 'utf8');
+}
+
+export function readAllEvents(home, sessionId, { maxEvents = 2000 } = {}) {
+  const file = inboxFile(home, sessionId);
+  const snap = readFrom(file, 0);
+  if (!snap) return [];
+  const text = snap.buf.toString('utf8');
+  const events = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev.id !== 'string' || !ev.id) continue;
+    events.push(ev);
+    if (events.length >= maxEvents) break;
+  }
+  return events;
+}
+
+export function ackEvents(home, sessionId, { offset, ids = [], cursorId = sessionId }) {
+  const cur = readCursor(home, cursorId);
   const seen = [...cur.seen];
   for (const id of ids) {
     if (typeof id === 'string' && !seen.includes(id)) seen.push(id);
   }
   while (seen.length > SEEN_MAX) seen.shift();
   const nextOffset = Math.max(0, Number.isInteger(offset) ? offset : cur.offset);
-  writeJsonAtomic(cursorFile(home, sessionId), {
+  writeJsonAtomic(cursorFile(home, cursorId), {
     v: 1,
     offset: nextOffset,
     seen,
