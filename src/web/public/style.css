@@ -1249,12 +1249,6 @@ body.row-dragging {
 .composer .editor::placeholder {
   color: var(--dim);
 }
-.composer .field.is-composing .editor {
-  color: var(--text);
-}
-.composer .field.is-composing .editor-mirror {
-  visibility: hidden;
-}
 .composer .editor-mirror .ref-att {
   background-color: rgba(122, 162, 247, 0.22);
   color: #cfdcff;
