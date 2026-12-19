@@ -2373,3 +2373,89 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('web：扩展的对话框、通知、状态、组件和预填文本都能在 Web 里交互（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'ext-ui', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`));
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+
+    const send = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+    const toastHas = (text) => page.waitFor(`[...document.querySelectorAll('.toast')].some((x) => x.textContent.includes(${JSON.stringify(text)}))`);
+
+    await send('ext-select');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`), 'select 要弹出来');
+    assert.equal(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-title').textContent`), '选一个');
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('.ext-ui-modal .ui-choice')].map((x) => x.textContent)`), ['Alpha', 'Beta']);
+    await page.evaluate(`document.querySelectorAll('.ext-ui-modal .ui-choice')[1].click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`), '选完要关闭');
+    assert.ok(await toastHas('picked:Beta'), 'Pi 收到选择后发来的通知要显示');
+
+    await send('ext-confirm');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`));
+    assert.ok(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-body').textContent.includes('继续？')`));
+    await page.evaluate(`document.querySelector('.ext-ui-modal button.primary').click(), true`);
+    assert.ok(await toastHas('confirmed:true'));
+
+    await send('ext-input');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-input')`));
+    await page.evaluate(`(() => { document.querySelector('.ext-ui-modal .modal-input').value = '小明'; document.querySelector('.ext-ui-modal button.primary').click(); })()`);
+    assert.ok(await toastHas('name:小明'));
+
+    await send('ext-editor');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-textarea')`));
+    assert.equal(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-textarea').value`), 'line1\nline2');
+    await page.evaluate(`(() => { document.querySelector('.ext-ui-modal .modal-textarea').value = '改过\\n第二行'; document.querySelector('.ext-ui-modal button.primary').click(); })()`);
+    assert.ok(await toastHas('edited:改过\n第二行'));
+
+    await send('ext-input');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-input')`));
+    await page.evaluate(`document.querySelector('.ext-ui-modal').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`), 'Esc 取消对话框');
+    assert.ok(await toastHas('name:cancelled'), '取消也要把响应发给 pi');
+
+    await send('ext-surface');
+    assert.ok(await toastHas('扩展通知'));
+    assert.ok(await page.waitFor(`document.getElementById('status').innerText.includes('扩展状态')`), 'setStatus 要显示在状态栏');
+    assert.ok(await page.waitFor(`document.querySelector('#ext-widgets-above .ext-widget')?.innerText.includes('WIDGET-A')`), 'setWidget 要显示');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '预填内容'`), 'set_editor_text 要预填输入框');
+
+    await send('ext-timed');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`), '带 timeout 的对话框会弹出来');
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`, { tries: 100 }), '超时后对话框要自己关掉');
+    assert.ok(await toastHas('timeout-resolved'), 'pi 侧超时后的通知照样显示');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

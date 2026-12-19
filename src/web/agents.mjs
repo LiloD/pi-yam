@@ -21,6 +21,30 @@ function snapshotVersionOf(a) {
   return a.snapshotMessages ? `${a.startedAt}:${a.snapshotRev || 0}` : null;
 }
 
+const UI_DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
+
+function uiRequestOf(rec) {
+  const out = { type: 'extension_ui_request', id: rec.id, method: rec.method };
+  for (const key of [
+    'title',
+    'options',
+    'message',
+    'placeholder',
+    'prefill',
+    'timeout',
+    'notifyType',
+    'statusKey',
+    'statusText',
+    'widgetKey',
+    'widgetLines',
+    'widgetPlacement',
+    'text',
+  ]) {
+    if (rec[key] !== undefined) out[key] = rec[key];
+  }
+  return out;
+}
+
 function indexSnapshotTools(messages) {
   const answered = new Set();
   const calls = new Map();
@@ -152,6 +176,7 @@ export class AgentHub {
       model: a.model,
       startedAt: a.startedAt,
       live: Boolean(a.live),
+      pendingUi: a.pendingUi.size ? [...a.pendingUi.values()] : [],
     };
   }
 
@@ -214,11 +239,15 @@ export class AgentHub {
       snapshotAnswered: null,
       snapshotToolCalls: null,
       userEntryIds: new Map(),
+      pendingUi: new Map(),
+      uiTimers: new Map(),
     };
     this.agents.set(key, agent);
 
     rpc.onExit((info) => {
       if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
+      for (const timer of agent.uiTimers.values()) clearTimeout(timer);
+      agent.uiTimers.clear();
       agent.live = null;
 
       this.onEvent({
@@ -238,6 +267,18 @@ export class AgentHub {
       const rec = raw.message ? { ...raw, message: stripImageData(raw.message) } : raw;
       agent.lastAt = Date.now();
 
+      if (rec.type === 'extension_ui_request' && UI_DIALOG_METHODS.has(rec.method) && rec.id) {
+        const pending = uiRequestOf(rec);
+        agent.pendingUi.set(rec.id, pending);
+        if (typeof rec.timeout === 'number' && rec.timeout > 0) {
+          const timer = setTimeout(() => {
+            if (agent.pendingUi.get(rec.id) === pending) agent.pendingUi.delete(rec.id);
+            agent.uiTimers.delete(rec.id);
+          }, rec.timeout + 500);
+          timer.unref?.();
+          agent.uiTimers.set(rec.id, timer);
+        }
+      }
       if (rec.type === 'message_start' && rec.message?.role === 'assistant') {
         agent.live = { ...rec.message, content: [] };
       } else if (rec.type === 'message_update') {
@@ -355,6 +396,16 @@ export class AgentHub {
     const res = await a.rpc.request('get_commands');
     if (!res.success) throw new Error(res.error || 'get_commands 失败');
     return res.data?.commands || [];
+  }
+
+  uiRespond(key, id, response) {
+    const a = this.agents.get(key);
+    if (!a) return false;
+    a.pendingUi.delete(id);
+    const timer = a.uiTimers.get(id);
+    if (timer) clearTimeout(timer);
+    a.uiTimers.delete(id);
+    return a.rpc.send({ type: 'extension_ui_response', id, ...response });
   }
 
   async prompt(key, message) {

@@ -1326,6 +1326,63 @@ body.row-dragging {
 .composer .slash-empty.err {
   color: var(--err);
 }
+.composer .ext-widgets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.composer .ext-widgets[hidden] {
+  display: none;
+}
+.composer #ext-widgets-below {
+  margin-top: 6px;
+  margin-bottom: 0;
+}
+.composer .ext-widget {
+  margin: 0;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--dim);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.toasts {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 28px));
+}
+.toast {
+  padding: 9px 12px;
+  border: 1px solid #2f4a37;
+  border-radius: 8px;
+  background: #16231a;
+  color: #9ad3a8;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+  cursor: pointer;
+}
+.toast.warning {
+  border-color: #5a4526;
+  background: #2b2519;
+  color: #f2d29c;
+}
+.toast.error {
+  border-color: #5c2a2e;
+  background: #2a1a1d;
+  color: #ffb3b8;
+}
 
 ::highlight(yam-mark) {
   background-color: rgba(240, 200, 96, 0.3);
@@ -2819,4 +2876,50 @@ body,
 .modal-actions button {
   padding: 7px 16px;
   border-radius: 8px;
+}
+.ext-ui-modal {
+  z-index: 110;
+}
+.ui-dialog-context {
+  margin: -8px 0 12px;
+  color: var(--dim);
+  font-size: 11px;
+}
+.ui-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(50vh, 380px);
+  overflow-y: auto;
+  margin-bottom: 0;
+}
+.ui-choice {
+  width: 100%;
+  padding: 8px 12px;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ui-choice:hover,
+.ui-choice:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg-3);
+}
+.ui-empty {
+  color: var(--dim);
+  font-size: 12px;
+}
+.modal-textarea {
+  min-height: 140px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
 }

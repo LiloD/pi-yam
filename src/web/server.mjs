@@ -1393,6 +1393,23 @@ export async function serve({
           }
         }
 
+        if (req.method === 'POST' && action === 'ui-response') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const key = typeof body.key === 'string' ? body.key : '';
+          const uiId = typeof body.id === 'string' ? body.id : '';
+          const a = key ? hub.agents.get(key) : null;
+          if (!a || a.ws !== id) return json(404, { error: '这个会话还没连上 agent' });
+          if (!uiId) return json(400, { error: '缺少请求 id' });
+          let response;
+          if (body.cancelled === true) response = { cancelled: true };
+          else if (typeof body.value === 'string') response = { value: body.value };
+          else if (typeof body.confirmed === 'boolean') response = { confirmed: body.confirmed };
+          else return json(400, { error: '响应格式不对' });
+          const ok = hub.uiRespond(key, uiId, response);
+          if (ok) broadcast({ ws: id, key, startedAt: a.startedAt, type: 'extension_ui_resolved', id: uiId });
+          return json(200, { ok });
+        }
+
         if (req.method === 'POST' && action === 'attachment') {
           if (!fs.existsSync(wsDir(id))) return json(404, { error: `没有这个 workspace: ${id}` });
           const buf = await readBinary(req, MAX_BYTES);
