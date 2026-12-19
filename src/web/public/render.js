@@ -618,7 +618,8 @@ export function phaseDelay(seed = '', cycle = SPIN_CYCLE) {
   const text = String(seed);
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
   const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
-  return `-${((docTime + h / 100) % cycle).toFixed(2)}s`;
+  const delay = Math.floor(((docTime + h / 100) % cycle) * 100) / 100;
+  return `-${delay.toFixed(2)}s`;
 }
 
 const prefersReducedMotion = () => Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);

@@ -3803,15 +3803,25 @@ function updateWorkspaceShellInPlace() {
   wireWorkspaceChrome();
 
   const box = document.getElementById('timeline');
+  const keepLive = Boolean(
+    box && !S.overview && (S.streaming || S.pendingConnect || S.live) && box.firstElementChild,
+  );
   if (box) {
-    box.innerHTML = '';
     box.dataset.editKey = '';
     timelineKeys.set(box, viewKey());
     pinnedTop = null;
+    if (!keepLive) {
+      box.innerHTML = '';
+      S.rendered = { count: 0, last: '', lastChildren: null };
+      S.overview = false;
+    }
   }
-  S.rendered = { count: 0, last: '', lastChildren: null };
-  S.overview = false;
-  restoreFollow();
+  if (!keepLive) restoreFollow();
+  else if (!box) {
+    S.rendered = { count: 0, last: '', lastChildren: null };
+    S.overview = false;
+    restoreFollow();
+  }
   renderEditor();
   renderAtts();
   renderQuotes();

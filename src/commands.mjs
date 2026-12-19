@@ -104,15 +104,15 @@ function withMetaLock(wsDir, fn) {
       fs.closeSync(fd);
       break;
     } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+      if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
       try {
         const st = fs.statSync(lock);
-        if (Date.now() - st.mtimeMs > 15_000) {
+        if (Date.now() - st.mtimeMs > 30_000) {
           fs.rmSync(lock, { force: true });
           continue;
         }
       } catch {}
-      if (Date.now() - started > 3000) throw new Error(`workspace meta 被占用: ${file}`);
+      if (Date.now() - started > 10_000) throw new Error(`workspace meta 被占用: ${file}`);
       sleepSync(5 + Math.floor(Math.random() * 15));
     }
   }

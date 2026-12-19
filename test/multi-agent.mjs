@@ -791,9 +791,13 @@ test('tasks store：多进程并发写入不丢映射，forgetTaskSession 清理
             const code =
               `import { recordTaskSession } from ${JSON.stringify(moduleUrl)};\n` +
               `recordTaskSession(${JSON.stringify(home)}, 'w1', { taskId: 'task-shared', agent: 'agent${i}', sessionId: 's${i}', sessionFile: '/fake/s${i}.jsonl', mainAgent: 'dev' });`;
-            const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: 'ignore' });
+            const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+              stdio: ['ignore', 'ignore', 'pipe'],
+            });
+            let stderr = '';
+            child.stderr.on('data', (d) => (stderr += d));
             child.on('error', reject);
-            child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`child exit ${code}`))));
+            child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`child exit ${code}: ${stderr.trim()}`))));
           }),
       ),
     );

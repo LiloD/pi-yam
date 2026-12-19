@@ -163,15 +163,15 @@ function withTaskLock(home, workspace, fn) {
       fs.closeSync(fd);
       break;
     } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+      if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
       try {
         const st = fs.statSync(lock);
-        if (Date.now() - st.mtimeMs > 15_000) {
+        if (Date.now() - st.mtimeMs > 30_000) {
           fs.rmSync(lock, { force: true });
           continue;
         }
       } catch {}
-      if (Date.now() - started > 3000) {
+      if (Date.now() - started > 10_000) {
         const busy = new Error(`tasks store 被占用: ${file}`);
         busy.code = 'ELOCKED';
         throw busy;
