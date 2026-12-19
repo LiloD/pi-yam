@@ -5,6 +5,7 @@ let buf = '';
 let messages = [];
 let streaming = false;
 let steering = [];
+const uiPending = new Map();
 
 const argv = process.argv.slice(2);
 
@@ -44,6 +45,18 @@ function handle(cmd) {
       fs.appendFileSync(countFile, `${cmd.type}\n`);
     } catch {}
   }
+  if (cmd.type === 'extension_ui_response') {
+    const pending = uiPending.get(cmd.id);
+    if (pending) {
+      uiPending.delete(cmd.id);
+      pending(cmd);
+    }
+    return;
+  }
+  const askUi = (request, onResponse) => {
+    uiPending.set(request.id, onResponse);
+    out({ type: 'extension_ui_request', ...request });
+  };
   switch (cmd.type) {
     case 'get_state':
       return out({
@@ -68,6 +81,21 @@ function handle(cmd) {
 
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
+
+    case 'get_commands':
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'get_commands',
+        success: true,
+        data: {
+          commands: [
+            { name: 'skill:review', description: '审查改动', source: 'skill', sourceInfo: { path: 'C:/secret/skills/review/SKILL.md' } },
+            { name: 'review', description: '代码审查模板', source: 'prompt', sourceInfo: { path: 'C:/secret/templates/review.md' } },
+            { name: 'deploy', description: '部署命令\u0007', source: 'extension', sourceInfo: { path: 'C:/secret/ext/deploy.ts' } },
+          ],
+        },
+      });
 
     case 'get_entries': {
 
@@ -184,6 +212,114 @@ function handle(cmd) {
         steering.push(cmd.message);
         out({ type: 'queue_update', steering: [...steering], followUp: [] });
         out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'queued' } });
+        return;
+      }
+
+      const extKind = /^ext-([a-z]+)$/.exec(cmd.message)?.[1];
+      if (extKind) {
+        out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+        const finish = (reply = '') => {
+          const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
+          const assistant = {
+            role: 'assistant',
+            content: [{ type: 'text', text: reply || `echo: ${cmd.message}` }],
+            stopReason: 'stop',
+            usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+            timestamp: Date.now(),
+          };
+          out({ type: 'agent_start' });
+          out({ type: 'message_start', message: user });
+          out({ type: 'message_end', message: user });
+          out({ type: 'message_start', message: { ...assistant, content: [] } });
+          out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: assistant.content[0].text } });
+          out({ type: 'message_end', message: assistant });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(user, assistant);
+        };
+        if (extKind === 'notify') {
+          out({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: '扩展通知', notifyType: 'warning' });
+          finish();
+          return;
+        }
+        if (extKind === 'surface') {
+          out({ type: 'extension_ui_request', id: 'st1', method: 'setStatus', statusKey: 'demo', statusText: '扩展状态' });
+          out({
+            type: 'extension_ui_request',
+            id: 'w1',
+            method: 'setWidget',
+            widgetKey: 'demo',
+            widgetLines: ['WIDGET-A', 'WIDGET-B'],
+            widgetPlacement: 'aboveEditor',
+          });
+          out({ type: 'extension_ui_request', id: 't1', method: 'set_editor_text', text: '预填内容' });
+          out({ type: 'extension_ui_request', id: 'n2', method: 'notify', message: '扩展通知', notifyType: 'warning' });
+          finish();
+          return;
+        }
+        if (extKind === 'select') {
+          askUi({ id: 's1', method: 'select', title: '选一个', options: ['Alpha', 'Beta'] }, (resp) => {
+            out({
+              type: 'extension_ui_request',
+              id: 'n3',
+              method: 'notify',
+              message: `picked:${resp.cancelled ? 'cancelled' : resp.value}`,
+              notifyType: 'info',
+            });
+            finish(`picked ${resp.value}`);
+          });
+          return;
+        }
+        if (extKind === 'confirm') {
+          askUi({ id: 'c1', method: 'confirm', title: '确认吗', message: '继续？' }, (resp) => {
+            out({
+              type: 'extension_ui_request',
+              id: 'n4',
+              method: 'notify',
+              message: `confirmed:${resp.cancelled ? 'cancelled' : resp.confirmed}`,
+              notifyType: 'info',
+            });
+            finish();
+          });
+          return;
+        }
+        if (extKind === 'input') {
+          askUi({ id: 'i1', method: 'input', title: '输入名字', placeholder: 'name' }, (resp) => {
+            out({
+              type: 'extension_ui_request',
+              id: 'n5',
+              method: 'notify',
+              message: `name:${resp.cancelled ? 'cancelled' : resp.value}`,
+              notifyType: 'info',
+            });
+            finish();
+          });
+          return;
+        }
+        if (extKind === 'editor') {
+          askUi({ id: 'e1', method: 'editor', title: '编辑多行', prefill: 'line1\nline2' }, (resp) => {
+            out({
+              type: 'extension_ui_request',
+              id: 'n6',
+              method: 'notify',
+              message: `edited:${resp.cancelled ? 'cancelled' : resp.value}`,
+              notifyType: 'info',
+            });
+            finish();
+          });
+          return;
+        }
+        if (extKind === 'timed') {
+          askUi({ id: 'tm1', method: 'confirm', title: '会超时的确认', message: '等待超时', timeout: 80 }, () => {});
+          setTimeout(() => {
+            if (!uiPending.has('tm1')) return;
+            uiPending.delete('tm1');
+            out({ type: 'extension_ui_request', id: 'n7', method: 'notify', message: 'timeout-resolved', notifyType: 'info' });
+            finish();
+          }, 150);
+          return;
+        }
+        finish();
         return;
       }
 

@@ -116,6 +116,37 @@ function loadOrCreateToken(file, { quiet = false } = {}) {
   }
 }
 
+const COMMAND_MAX = 200;
+const COMMAND_SCAN_MAX = 500;
+const COMMAND_NAME_MAX = 120;
+const COMMAND_DESC_MAX = 200;
+
+function cleanCommandText(value, max) {
+  const text = String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function projectCommands(list) {
+  const out = [];
+  const arr = Array.isArray(list) ? list : [];
+  for (const raw of arr.slice(0, COMMAND_SCAN_MAX)) {
+    if (out.length >= COMMAND_MAX) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const name = cleanCommandText(raw.name, COMMAND_NAME_MAX);
+    if (!name || !/^[^\s/]+$/u.test(name)) continue;
+    if (raw.source !== 'extension' && raw.source !== 'prompt' && raw.source !== 'skill') continue;
+    out.push({
+      name,
+      description: cleanCommandText(raw.description, COMMAND_DESC_MAX),
+      source: raw.source,
+    });
+  }
+  return out;
+}
+
 export async function serve({
   home,
   port = 7777,
@@ -1348,6 +1379,35 @@ export async function serve({
           } catch (err) {
             return json(200, { connected: false, error: err.message });
           }
+        }
+
+        if (req.method === 'GET' && action === 'commands') {
+          const key = url.searchParams.get('key') || '';
+          const session = url.searchParams.get('session') || null;
+          const a = (key && hub.agents.get(key)) || (session ? hub.findFor(id, session) : null);
+          if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
+          try {
+            return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
+          } catch (err) {
+            return json(200, { connected: true, key: a.key, commands: [], error: err.message });
+          }
+        }
+
+        if (req.method === 'POST' && action === 'ui-response') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const key = typeof body.key === 'string' ? body.key : '';
+          const uiId = typeof body.id === 'string' ? body.id : '';
+          const a = key ? hub.agents.get(key) : null;
+          if (!a || a.ws !== id) return json(404, { error: '这个会话还没连上 agent' });
+          if (!uiId) return json(400, { error: '缺少请求 id' });
+          let response;
+          if (body.cancelled === true) response = { cancelled: true };
+          else if (typeof body.value === 'string') response = { value: body.value };
+          else if (typeof body.confirmed === 'boolean') response = { confirmed: body.confirmed };
+          else return json(400, { error: '响应格式不对' });
+          const ok = hub.uiRespond(key, uiId, response);
+          if (ok) broadcast({ ws: id, key, startedAt: a.startedAt, type: 'extension_ui_resolved', id: uiId });
+          return json(200, { ok });
         }
 
         if (req.method === 'POST' && action === 'attachment') {

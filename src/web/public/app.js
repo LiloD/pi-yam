@@ -58,6 +58,8 @@ import { readLastView, writeLastView, clearLastView, resolveLastView } from './l
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 import { langOf, isImage } from './file-kind.mjs';
 import { applyDeltaToMessage } from './messages.mjs';
+import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
+import { detectSlashTrigger, filterCommands, moveHighlight } from './input-trigger.mjs';
 
 const app = document.getElementById('app');
 
@@ -162,8 +164,15 @@ const S = {
 
   draftKey: newDraftKey(),
   uploading: 0,
-  editorRange: null,
+  editorSel: null,
+  editorComposing: false,
   stats: null,
+
+  commands: { id: null, loading: false, items: [], error: null, connected: false },
+  slash: { open: false, hit: null, index: -1, items: [], dismissed: null },
+
+  extUi: { dialogs: [], active: null, modalEl: null, known: new Set(), status: new Map(), widgets: new Map(), widgetSeq: 0 },
+  agentStarts: new Map(),
 
   openDetails: new Set(),
   agentKey: null,
@@ -497,13 +506,6 @@ function init() {
     true,
   );
 
-  document.addEventListener('selectionchange', () => {
-    const ed = editorEl();
-    const sel = document.getSelection();
-    if (!ed || !sel?.rangeCount) return;
-    const range = sel.getRangeAt(0);
-    if (ed.contains(range.startContainer)) S.editorRange = range.cloneRange();
-  });
   S.sideMode = readSideMode();
   build();
   restoreSideWidth();
@@ -1334,8 +1336,10 @@ async function attachSnapshot(file) {
   S.echoed = null;
   S.live = pickLive(S.live, snap.live || null);
   S.agentKey = snap.key;
+  rememberAgentStart(snap.key, snap.startedAt);
   S.streaming = Boolean(snap.streaming);
   S.cost = sumCost(S.messages);
+  ingestPendingUi(snap);
   if (S.detail) {
     S.detail.agents = [snap, ...(S.detail.agents || []).filter((a) => a.key !== snap.key)];
   }
@@ -1439,6 +1443,7 @@ async function loadTranscript(file, { ifChanged = false } = {}) {
 
 async function connectAgent() {
   S.pendingConnect = true;
+  resetCommands();
   try {
     S.banner = null;
     const a = await api(`/api/ws/${encodeURIComponent(S.view.id)}/start`, {
@@ -1446,6 +1451,7 @@ async function connectAgent() {
       body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
     });
     S.agentKey = a.key;
+    rememberAgentStart(a.key, a.startedAt);
     if (a.sessionFile) {
       S.view.session = a.sessionFile;
       S.view.fresh = false;
@@ -1460,6 +1466,7 @@ async function connectAgent() {
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
+    ingestPendingUi(a);
     refreshStats();
   } catch (err) {
     showError(err);
@@ -1473,6 +1480,8 @@ async function connectAgent() {
 async function disconnectAgent() {
   const key = S.agentKey;
   S.stats = null;
+  resetCommands();
+  if (key) clearAgentUi(S.view.id, key);
   try {
     await api(`/api/ws/${encodeURIComponent(S.view.id)}/stop`, {
       method: 'POST',
@@ -1579,6 +1588,326 @@ const confirmModal = async (title, body = '', okText = '确定') => (await openM
 const alertModal = async (body, title = '出错了') => {
   await openModal({ title, body, okText: '确定', cancelText: null });
 };
+
+function uiKey(ws, key, name) {
+  return `${ws}\0${key}\0${name}`;
+}
+
+function uiKnownKey(key, id) {
+  return `${key}\0${id}`;
+}
+
+function toastHost() {
+  let host = document.getElementById('toasts');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'toasts';
+    host.className = 'toasts';
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
+function showExtensionNotice(message, type = 'info') {
+  const text = String(message ?? '').trim();
+  if (!text) return;
+  const el = document.createElement('div');
+  el.className = `toast ${type === 'warning' || type === 'error' ? type : 'info'}`;
+  el.textContent = text;
+  toastHost().appendChild(el);
+  const timer = setTimeout(() => el.remove(), 8000);
+  el.addEventListener('click', () => {
+    clearTimeout(timer);
+    el.remove();
+  });
+}
+
+function setExtensionStatus(ev) {
+  const statusKey = ev.statusKey;
+  if (!statusKey) return;
+  const k = uiKey(ev.ws, ev.key || '', statusKey);
+  if (typeof ev.statusText === 'string' && ev.statusText) {
+    S.extUi.status.set(k, { ws: ev.ws, key: ev.key || '', text: ev.statusText });
+  } else {
+    S.extUi.status.delete(k);
+  }
+  paintStatus();
+}
+
+function setExtensionWidget(ev) {
+  const widgetKey = ev.widgetKey;
+  if (!widgetKey) return;
+  const k = uiKey(ev.ws, ev.key || '', widgetKey);
+  if (Array.isArray(ev.widgetLines)) {
+    S.extUi.widgets.set(k, {
+      ws: ev.ws,
+      key: ev.key || '',
+      lines: ev.widgetLines.map(String),
+      placement: ev.widgetPlacement === 'belowEditor' ? 'belowEditor' : 'aboveEditor',
+      order: ++S.extUi.widgetSeq,
+    });
+  } else {
+    S.extUi.widgets.delete(k);
+  }
+  paintExtWidgets();
+}
+
+function paintExtWidgets() {
+  const above = document.getElementById('ext-widgets-above');
+  const below = document.getElementById('ext-widgets-below');
+  const active = S.view.kind === 'ws' && S.agentKey;
+  const items = active
+    ? [...S.extUi.widgets.values()].filter((w) => w.ws === S.view.id && w.key === S.agentKey).sort((a, b) => a.order - b.order)
+    : [];
+  for (const [host, placement] of [
+    [above, 'aboveEditor'],
+    [below, 'belowEditor'],
+  ]) {
+    if (!host) continue;
+    const list = items.filter((w) => w.placement === placement);
+    host.hidden = !list.length;
+    host.innerHTML = list.map((w) => `<pre class="ext-widget">${esc(w.lines.join('\n'))}</pre>`).join('');
+  }
+}
+
+function rememberAgentStart(key, startedAt) {
+  if (!key || !startedAt) return;
+  S.agentStarts.set(key, startedAt);
+}
+
+function isStaleAgentEvent(ev) {
+  if (!ev?.key || !ev.startedAt) return false;
+  const known = S.agentStarts.get(ev.key);
+  if (known && known !== ev.startedAt) return true;
+  const cur = S.view.kind === 'ws' && ev.ws === S.view.id ? (S.detail?.agents || []).find((a) => a.key === ev.key) : null;
+  return Boolean(cur?.startedAt && cur.startedAt !== ev.startedAt);
+}
+
+function applyExtensionEditorText(ev) {
+  if (S.view.kind !== 'ws' || ev.ws !== S.view.id) return;
+  if (ev.sessionFile && S.view.session && !sameLoose(ev.sessionFile, S.view.session)) return;
+  const keyMatch = Boolean(ev.key && S.agentKey && ev.key === S.agentKey);
+  const sessionMatch = Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
+  const pendingNew = !S.agentKey && !S.view.session && S.pendingConnect;
+  if (!keyMatch && !sessionMatch && !pendingNew) return;
+  const el = editorEl();
+  if (!el) return;
+  el.value = String(ev.text ?? '');
+  const caret = el.value.length;
+  el.setSelectionRange(caret, caret);
+  S.editorSel = { start: caret, end: caret };
+  S.draft = readEditor();
+  updatePlaceholder();
+  paintRefs();
+  growEditor(el);
+  renderAtts();
+  renderQuotes();
+  saveDraftSoon();
+  updateSlashMenu();
+}
+
+function enqueueExtensionDialog(ev) {
+  if (!ev.id) return;
+  const knownKey = uiKnownKey(ev.key || '', ev.id);
+  if (S.extUi.known.has(knownKey)) return;
+  S.extUi.known.add(knownKey);
+  S.extUi.dialogs.push({
+    ws: ev.ws,
+    key: ev.key || '',
+    sessionFile: ev.sessionFile || null,
+    id: ev.id,
+    method: ev.method,
+    title: typeof ev.title === 'string' ? ev.title : '',
+    options: Array.isArray(ev.options) ? ev.options.map(String) : [],
+    message: typeof ev.message === 'string' ? ev.message : '',
+    placeholder: typeof ev.placeholder === 'string' ? ev.placeholder : '',
+    prefill: typeof ev.prefill === 'string' ? ev.prefill : '',
+    timeout: Number.isFinite(ev.timeout) && ev.timeout > 0 ? Number(ev.timeout) : 0,
+    timer: 0,
+    keyHandler: null,
+  });
+  showNextExtensionDialog();
+}
+
+function extensionDialogHtml(item) {
+  const title = item.title || 'Pi 扩展请求';
+  const head = `<div class="modal-head">
+    <span class="modal-title">${esc(title)}</span>
+    <button type="button" class="modal-x" title="关闭">×</button>
+  </div>`;
+  const ctx = `<div class="ui-dialog-context">来自 Pi 扩展${item.ws ? ` · ${esc(item.ws)}` : ''}</div>`;
+  if (item.method === 'select') {
+    const options = item.options.length
+      ? item.options
+          .map((opt, i) => `<button type="button" class="ui-choice" role="option" data-ui-choice="${i}">${esc(opt)}</button>`)
+          .join('')
+      : '<div class="ui-empty">没有可选项</div>';
+    return `<form class="modal-card ui-dialog-card">${head}${ctx}<div class="modal-body ui-options" role="listbox">${options}</div><div class="modal-actions"><button type="button" class="cancel">取消</button></div></form>`;
+  }
+  if (item.method === 'confirm') {
+    const body = item.message ? `<div class="modal-body">${esc(item.message).replace(/\n/g, '<br>')}</div>` : '';
+    return `<form class="modal-card ui-dialog-card">${head}${ctx}${body}<div class="modal-actions"><button type="button" class="cancel">取消</button><button type="submit" class="primary">确定</button></div></form>`;
+  }
+  if (item.method === 'input') {
+    return `<form class="modal-card ui-dialog-card">${head}${ctx}<div class="modal-body"><input class="modal-input" placeholder="${esc(item.placeholder)}" autocomplete="off" spellcheck="false" /></div><div class="modal-actions"><button type="button" class="cancel">取消</button><button type="submit" class="primary">确定</button></div></form>`;
+  }
+  return `<form class="modal-card ui-dialog-card">${head}${ctx}<div class="modal-body"><textarea class="modal-input modal-textarea" rows="8" spellcheck="false">${esc(item.prefill)}</textarea></div><div class="modal-actions"><button type="button" class="cancel">取消</button><button type="submit" class="primary">确定</button></div></form>`;
+}
+
+function showNextExtensionDialog() {
+  if (S.extUi.active) return;
+  const item = S.extUi.dialogs.shift();
+  if (!item) return;
+  S.extUi.active = item;
+  const el = document.createElement('div');
+  el.className = 'modal ext-ui-modal';
+  el.innerHTML = extensionDialogHtml(item);
+  document.body.appendChild(el);
+  S.extUi.modalEl = el;
+
+  const cancel = () => respondExtensionDialog(item, { cancelled: true });
+  el.querySelector('.modal-x')?.addEventListener('click', cancel);
+  el.querySelector('.cancel')?.addEventListener('click', cancel);
+  el.addEventListener('mousedown', (e) => {
+    if (e.target === el) cancel();
+  });
+  item.keyHandler = (e) => {
+    if (S.extUi.active !== item) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cancel();
+      return;
+    }
+    if (item.method === 'select' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const choices = [...el.querySelectorAll('.ui-choice')];
+      if (!choices.length) return;
+      e.preventDefault();
+      const dir = e.key === 'ArrowDown' ? 1 : -1;
+      const at = choices.indexOf(document.activeElement);
+      const next = at < 0 ? choices[dir > 0 ? 0 : choices.length - 1] : choices[(at + dir + choices.length) % choices.length];
+      next?.focus();
+    }
+  };
+  document.addEventListener('keydown', item.keyHandler);
+
+  if (item.method === 'select') {
+    for (const btn of el.querySelectorAll('.ui-choice')) {
+      btn.addEventListener('click', () => respondExtensionDialog(item, { value: item.options[Number(btn.dataset.uiChoice)] ?? '' }));
+    }
+    const first = el.querySelector('.ui-choice');
+    if (first) first.focus();
+    else el.querySelector('.cancel')?.focus();
+  } else {
+    const form = el.querySelector('form');
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      if (item.method === 'confirm') respondExtensionDialog(item, { confirmed: true });
+      else if (item.method === 'input') respondExtensionDialog(item, { value: el.querySelector('.modal-input')?.value ?? '' });
+      else respondExtensionDialog(item, { value: el.querySelector('.modal-textarea')?.value ?? '' });
+    };
+    const field = el.querySelector('.modal-input');
+    if (field) {
+      field.focus();
+      if (field instanceof HTMLInputElement) field.select();
+      else field.setSelectionRange(field.value.length, field.value.length);
+    } else {
+      el.querySelector('button.primary')?.focus();
+    }
+  }
+
+  if (item.timeout) {
+    item.timer = setTimeout(() => {
+      if (S.extUi.active !== item) return;
+      closeExtensionDialog(item);
+      showNextExtensionDialog();
+    }, item.timeout + 250);
+  }
+}
+
+function closeExtensionDialog(item) {
+  if (S.extUi.active !== item) return;
+  if (item.timer) clearTimeout(item.timer);
+  if (item.keyHandler) document.removeEventListener('keydown', item.keyHandler);
+  item.keyHandler = null;
+  S.extUi.modalEl?.remove();
+  S.extUi.modalEl = null;
+  S.extUi.active = null;
+  S.extUi.known.delete(uiKnownKey(item.key, item.id));
+}
+
+function respondExtensionDialog(item, response) {
+  if (S.extUi.active !== item) return;
+  closeExtensionDialog(item);
+  api(`/api/ws/${encodeURIComponent(item.ws)}/ui-response`, {
+    method: 'POST',
+    body: JSON.stringify({ key: item.key, id: item.id, ...response }),
+  }).catch((err) => showExtensionNotice(`扩展请求响应失败：${err.message}`, 'error'));
+  showNextExtensionDialog();
+}
+
+function resolveExtensionDialog(ws, key, id) {
+  const knownKey = uiKnownKey(key, id);
+  S.extUi.known.delete(knownKey);
+  S.extUi.dialogs = S.extUi.dialogs.filter((d) => !(d.ws === ws && d.key === key && d.id === id));
+  if (S.extUi.active && S.extUi.active.ws === ws && S.extUi.active.key === key && S.extUi.active.id === id) {
+    const item = S.extUi.active;
+    closeExtensionDialog(item);
+    showNextExtensionDialog();
+  }
+}
+
+function clearAgentUi(ws, key) {
+  for (const [k, entry] of [...S.extUi.status]) {
+    if (entry.ws === ws && entry.key === key) S.extUi.status.delete(k);
+  }
+  for (const [k, entry] of [...S.extUi.widgets]) {
+    if (entry.ws === ws && entry.key === key) S.extUi.widgets.delete(k);
+  }
+  for (const k of [...S.extUi.known]) {
+    if (k.startsWith(`${key}\0`)) S.extUi.known.delete(k);
+  }
+  S.extUi.dialogs = S.extUi.dialogs.filter((d) => !(d.ws === ws && d.key === key));
+  if (S.extUi.active && S.extUi.active.ws === ws && S.extUi.active.key === key) {
+    const item = S.extUi.active;
+    closeExtensionDialog(item);
+    showNextExtensionDialog();
+  }
+  paintStatus();
+  paintExtWidgets();
+}
+
+function handleExtensionUiEvent(ev) {
+  if (!ev || ev.type !== 'extension_ui_request' || !ev.method) return;
+  switch (ev.method) {
+    case 'notify':
+      showExtensionNotice(ev.message, ev.notifyType);
+      break;
+    case 'setStatus':
+      setExtensionStatus(ev);
+      break;
+    case 'setWidget':
+      setExtensionWidget(ev);
+      break;
+    case 'set_editor_text':
+      applyExtensionEditorText(ev);
+      break;
+    case 'select':
+    case 'confirm':
+    case 'input':
+    case 'editor':
+      enqueueExtensionDialog(ev);
+      break;
+    default:
+      break;
+  }
+}
+
+function ingestPendingUi(snap) {
+  for (const req of snap?.pendingUi || []) {
+    if (!req?.id || !req.method) continue;
+    handleExtensionUiEvent({ ...req, type: 'extension_ui_request', ws: S.view.id, key: snap.key, sessionFile: snap.sessionFile });
+  }
+}
 
 async function startRename(wsId, file) {
   const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => x.file === file);
@@ -1829,8 +2158,6 @@ const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'H1', 'H2', 'H3', 'H4'
 
 const editorEl = () => document.getElementById('input');
 
-const REF_RE = /<(图片|文件|引用)\s*(\d+)\s*:\s*[^<>]*>/g;
-
 const shortText = (s, n) => {
   const t = String(s ?? '').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
@@ -1877,8 +2204,6 @@ function editorIndex(root) {
   return { text: parts.join(''), segs };
 }
 
-const editorText = (root) => editorIndex(root).text;
-
 function rangeInIndex(segs, start, end) {
 
   const point = (offset) => {
@@ -1910,19 +2235,15 @@ function rangeInIndex(segs, start, end) {
 }
 
 function paintRefs() {
-  if (!globalThis.CSS?.highlights) return;
-  const root = editorEl();
-  if (!root) return;
-  const att = [];
-  const quote = [];
-  const { text, segs } = editorIndex(root);
-  for (const m of text.matchAll(REF_RE)) {
-    if (!refTarget(m[1], Number(m[2]))) continue;
-    const r = rangeInIndex(segs, m.index, m.index + m[0].length);
-    if (r) (m[1] === '引用' ? quote : att).push(r);
-  }
-  CSS.highlights.set('yam-att', new Highlight(...att));
-  CSS.highlights.set('yam-quote', new Highlight(...quote));
+  const el = editorEl();
+  const mirror = document.getElementById('input-mirror');
+  if (!el || !mirror) return;
+  const parts = splitRefSpans(el.value, (kind, id) => Boolean(refTarget(kind, id)));
+  const html = parts
+    .map((p) => (p.kind ? `<span class="ref ref-${p.kind}">${esc(p.text)}</span>` : esc(p.text)))
+    .join('');
+  mirror.innerHTML = html ? `${html}${el.value.endsWith('\n') ? '\n' : ''}` : '';
+  mirror.scrollTop = el.scrollTop;
 }
 
 const MARK_PAINT = 'yam-mark';
@@ -2546,92 +2867,72 @@ function removeAttachment(id) {
   editorEl()?.focus();
 }
 
+function rememberEditorSel(el = editorEl()) {
+  if (!el) return;
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? start;
+  S.editorSel = { start, end };
+}
+
+function editorSelection(el = editorEl()) {
+  if (!el) return { start: 0, end: 0 };
+  const max = el.value.length;
+  const live = S.editorSel || { start: el.selectionStart ?? max, end: el.selectionEnd ?? max };
+  const start = Math.max(0, Math.min(max, live.start ?? max));
+  const end = Math.max(start, Math.min(max, live.end ?? start));
+  return { start, end };
+}
+
+function growEditor(el = editorEl()) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight}px`;
+  const mirror = document.getElementById('input-mirror');
+  if (mirror) mirror.scrollTop = el.scrollTop;
+}
+
 function removeRefText(kind, id) {
-  const root = editorEl();
-  if (!root) return;
-  const { text, segs } = editorIndex(root);
-  const ranges = [];
-  for (const m of text.matchAll(REF_RE)) {
-    if ((m[1] === '引用') !== (kind === 'quote')) continue;
-    if (Number(m[2]) !== Number(id)) continue;
-    let start = m.index;
-    let end = m.index + m[0].length;
-    if (text[end] === ' ') end += 1;
-
-    const lineStart = text.lastIndexOf('\n', start - 1) + 1;
-    let lineEnd = text.indexOf('\n', end);
-    if (lineEnd < 0) lineEnd = text.length;
-    if (!text.slice(lineStart, start).trim() && !text.slice(end, lineEnd).trim()) {
-      if (text[end] === '\n') end += 1;
-      else if (start > 0 && text[start - 1] === '\n') start -= 1;
-    }
-    const r = rangeInIndex(segs, start, end);
-    if (r) ranges.push(r);
-  }
-
-  const blocks = new Set();
-  for (const r of ranges) {
-    let n = r.startContainer;
-    while (n && n !== root && n.parentNode !== root) n = n.parentNode;
-    if (n && n !== root && n.nodeType === 1) blocks.add(n);
-  }
-  for (const r of ranges.reverse()) r.deleteContents();
-  for (const b of blocks) {
-    if (b.isConnected && !b.textContent.trim()) b.remove();
-  }
+  const el = editorEl();
+  if (!el) return;
+  const next = removeRefTextFrom(el.value, kind, id);
+  if (next === el.value) return;
+  const sel = editorSelection(el);
+  const caret = Math.max(0, Math.min(next.length, sel.start));
+  el.value = next;
+  el.setSelectionRange(caret, caret);
+  S.editorSel = { start: caret, end: caret };
   paintRefs();
+  growEditor(el);
 }
 
-function lineOfCaret(root) {
-  let node = getSelection()?.anchorNode || null;
-  while (node && node !== root) {
-    if (node.parentNode === root) return node.nodeType === 1 ? node : null;
-    node = node.parentNode;
-  }
-  return null;
-}
-
-const caretAt = (node, offset) => {
-  const r = document.createRange();
-  r.setStart(node, offset);
-  r.collapse(true);
-  return r;
-};
-
-function insertRefText(text, range) {
-  const root = editorEl();
-  if (!root) return;
-  const r = range && root.contains(range.startContainer) ? range : caretRange(root);
-  root.focus();
-  if (r) setCaret(root, r);
-  if (!document.execCommand?.('insertText', false, text)) {
-    const node = document.createTextNode(text);
-    if (r) {
-      r.deleteContents();
-      r.insertNode(node);
-    } else {
-      root.append(node);
-    }
-    setCaret(root, caretAt(node.parentNode, [...node.parentNode.childNodes].indexOf(node) + 1));
-  }
-  const line = lineOfCaret(root);
-  const at = line ? [...root.childNodes].indexOf(line) + 1 : root.childNodes.length;
-  if (line) setCaret(root, caretAt(root, at));
-  if (!document.execCommand?.('insertHTML', false, '<div><br></div>')) {
-    const div = document.createElement('div');
-    div.appendChild(document.createElement('br'));
-    root.insertBefore(div, root.childNodes[at] || null);
-  }
-
-  const fresh = root.childNodes[at];
-  const target = fresh?.nodeType === 1 ? fresh : lineOfCaret(root);
-  if (target && target !== line) setCaret(root, caretAt(target, 0));
+function replaceEditorRange(start, end, text) {
+  const el = editorEl();
+  if (!el) return;
+  const from = Math.max(0, Math.min(el.value.length, start));
+  const to = Math.max(from, Math.min(el.value.length, end));
+  el.focus();
+  el.setSelectionRange(from, to);
+  el.setRangeText(text, from, to, 'end');
+  const caret = Math.max(0, Math.min(el.value.length, from + text.length));
+  el.setSelectionRange(caret, caret);
+  rememberEditorSel(el);
+  S.draft = readEditor();
+  updatePlaceholder();
   paintRefs();
-  syncDraft();
+  growEditor(el);
+  renderAtts();
+  renderQuotes();
+  saveDraftSoon();
+  updateSlashMenu();
 }
 
-function insertAttachment(a, range) {
-  insertRefText(attPlaceholder(a), range);
+function insertRefText(text, selection = null) {
+  const sel = selection || editorSelection();
+  replaceEditorRange(sel.start, sel.end, `${text}\n`);
+}
+
+function insertAttachment(a, selection = null) {
+  insertRefText(attPlaceholder(a), selection);
 }
 
 async function uploadAttachment(where, file) {
@@ -2684,53 +2985,23 @@ async function addAttachments(files, range) {
 }
 
 function readEditor() {
-  const root = editorEl();
-  if (!root) return [];
-  const text = editorText(root);
-  const segs = [];
-  let last = 0;
-  for (const m of text.matchAll(REF_RE)) {
-    if (!refTarget(m[1], Number(m[2]))) continue;
-    const before = text.slice(last, m.index);
-
-    if (before) segs.push({ kind: 'text', text: before });
-    segs.push({ kind: m[1] === '引用' ? 'quote' : 'att', id: Number(m[2]) });
-    last = m.index + m[0].length;
-  }
-  const rest = text.slice(last);
-  if (rest) segs.push({ kind: 'text', text: rest });
-  return segs;
+  const el = editorEl();
+  if (!el) return [];
+  return textToSegments(el.value, (kind, id) => Boolean(refTarget(kind, id)));
 }
 
 function renderEditor() {
   const el = editorEl();
   if (!el) return;
-  el.replaceChildren();
-  let prevRef = false;
-  for (const seg of S.draft || []) {
-    if (seg.kind === 'quote' || seg.kind === 'att') {
-      let text = '';
-      if (seg.kind === 'quote') {
-        const q = quoteById(seg.id);
-        if (q) text = quotePlaceholder(q);
-      } else {
-        const a = attById(seg.id);
-        if (a) text = attPlaceholder(a);
-      }
-      if (!text) continue;
-
-      if (prevRef) el.append(document.createTextNode('\n'));
-      el.append(document.createTextNode(text));
-      prevRef = true;
-      continue;
-    }
-    if (seg.text) {
-      el.append(document.createTextNode(seg.text));
-      prevRef = false;
-    }
-  }
-  S.editorRange = null;
+  el.value = segmentsToText(S.draft || [], (kind, id) => {
+    const target = kind === 'quote' ? quoteById(id) : attById(id);
+    if (!target) return null;
+    return kind === 'quote' ? quotePlaceholder(target) : attPlaceholder(target);
+  });
+  S.editorSel = null;
+  resetSlashMenu();
   paintRefs();
+  growEditor(el);
   syncDraft();
   renderQuotes();
 }
@@ -2738,6 +3009,8 @@ function renderEditor() {
 function syncDraft() {
   S.draft = readEditor();
   updatePlaceholder();
+  paintRefs();
+  growEditor();
   saveDraftSoon();
 }
 
@@ -2805,10 +3078,8 @@ function stashAttachment(key, att, draftKey) {
 function updatePlaceholder() {
   const el = editorEl();
   if (!el) return;
-  el.dataset.placeholder = placeholder();
-  const blank = !(el.textContent || '').trim();
-
-  el.classList.toggle('is-blank', blank);
+  el.placeholder = placeholder();
+  const blank = !el.value.trim();
   const btn = document.getElementById('btn-send');
   if (btn) {
     btn.disabled = blank;
@@ -2816,27 +3087,11 @@ function updatePlaceholder() {
   }
 }
 
-function caretRange(root) {
-  const sel = document.getSelection();
-  if (sel?.rangeCount && root.contains(sel.getRangeAt(0).startContainer)) return sel.getRangeAt(0);
-  const saved = S.editorRange;
-  if (saved && root.contains(saved.startContainer)) return saved.cloneRange();
-  return null;
-}
-
-function setCaret(root, range) {
-  const sel = document.getSelection();
-  if (!sel) return;
-  sel.removeAllRanges();
-  sel.addRange(range);
-  S.editorRange = range.cloneRange();
-}
-
 function insertQuote(text) {
   const q = { ...quoteOf(text), id: ++S.quoteSeq };
   if (!q.line || !editorEl()) return;
   S.quotes.push(q);
-  insertRefText(quotePlaceholder(q), caretRange(editorEl()));
+  insertRefText(quotePlaceholder(q), editorSelection());
 }
 
 function quoteCardHtml(q) {
@@ -3204,6 +3459,7 @@ function updateWorkspaceShellInPlace() {
   updatePlaceholder();
   paintTimeline();
   paintStatus();
+  paintExtWidgets();
   paintHead();
   syncTabs();
   renderPane();
@@ -3246,9 +3502,13 @@ function renderWorkspaceShell(loading) {
         <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
         <div class="atts qcards" id="qcards" hidden></div>
         <div class="atts" id="atts" hidden></div>
+        <div class="ext-widgets" id="ext-widgets-above" hidden></div>
         <div class="field">
-          <div id="input" class="editor" contenteditable="true" spellcheck="false" data-placeholder="${placeholder()}"></div>
+          <div class="slash-menu" id="slash-menu" role="listbox" aria-label="skills 和 prompts" hidden></div>
+          <div class="editor-mirror" id="input-mirror" aria-hidden="true"></div>
+          <textarea id="input" class="editor" spellcheck="false" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu" placeholder="${esc(placeholder())}"></textarea>
         </div>
+        <div class="ext-widgets" id="ext-widgets-below" hidden></div>
         <div class="row">
           <span id="status"></span>
           <span class="spacer"></span>
@@ -3270,76 +3530,12 @@ function renderWorkspaceShell(loading) {
   wireWorkspaceChrome();
 
   const ta = document.getElementById('input');
-
-  let composing = false;
-  ta.addEventListener('compositionstart', () => {
-    composing = true;
-  });
-  ta.addEventListener('compositionend', () => {
-    composing = false;
-    paintRefs();
-    renderAtts();
-    renderQuotes();
-  });
-  ta.addEventListener('input', () => {
-    S.draft = readEditor();
-    updatePlaceholder();
-    if (composing) return;
-    paintRefs();
-    renderAtts();
-    renderQuotes();
-  });
-  ta.addEventListener('keydown', (e) => {
-
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      send();
-    }
-  });
-
-  ta.addEventListener('contextmenu', (e) => {
-    if (e.button === 2) return;
-    e.preventDefault();
-    send();
-  });
-
-  ta.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData?.files || [])];
-    if (files.length) {
-      e.preventDefault();
-
-      addAttachments(files, caretRange(ta)?.cloneRange() || null);
-      return;
-    }
-    e.preventDefault();
-    const text = e.clipboardData?.getData('text/plain') ?? '';
-    if (!text) return;
-    document.execCommand('insertText', false, text);
-    S.draft = readEditor();
-    updatePlaceholder();
-  });
-
-  const field = ta.closest('.field');
-  field.addEventListener('dragover', (e) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return;
-    e.preventDefault();
-    field.classList.add('dropping');
-  });
-  field.addEventListener('dragleave', () => field.classList.remove('dropping'));
-  field.addEventListener('drop', (e) => {
-    const files = [...(e.dataTransfer?.files || [])];
-    if (!files.length) return;
-    e.preventDefault();
-    field.classList.remove('dropping');
-
-    const r = document.caretRangeFromPoint?.(e.clientX, e.clientY);
-    addAttachments(files, r && ta.contains(r.startContainer) ? r : null);
-  });
+  wireGrip(ta);
+  wireEditor(ta);
   renderEditor();
   renderAtts();
   renderQuotes();
   applyInputH(ta.closest('.composer'));
-  wireGrip(ta);
 
   S.rendered = { count: 0, last: '', lastChildren: null };
   S.overview = false;
@@ -3347,6 +3543,7 @@ function renderWorkspaceShell(loading) {
   restoreFollow();
   paintTimeline();
   paintStatus();
+  paintExtWidgets();
   paintHead();
   renderPane();
 }
@@ -3406,6 +3603,306 @@ function placeholder() {
   const send = `（Enter 换行，${SEND_KEY}+Enter 发送）`;
   if (!S.view.session) return `输入一句话就是新开一条会话${send}`;
   return S.agentKey ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
+}
+
+const SOURCE_LABELS = { skill: 'skill', prompt: '模板', extension: '命令' };
+
+function commandsId() {
+  if (S.view.kind !== 'ws' || !S.view.id) return '';
+  return `${S.view.id}\0${S.view.session || ''}\0${S.agentKey || ''}`;
+}
+
+function resetCommands() {
+  S.commands = { id: null, loading: false, items: [], error: null, connected: false };
+}
+
+function closeSlashMenu() {
+  S.slash.open = false;
+  S.slash.hit = null;
+  S.slash.index = -1;
+  S.slash.items = [];
+  paintSlashMenu();
+}
+
+function resetSlashMenu() {
+  S.slash.dismissed = null;
+  closeSlashMenu();
+}
+
+function dismissSlashMenu() {
+  const hit = S.slash.hit;
+  if (hit) S.slash.dismissed = { query: hit.query, start: hit.start, end: hit.end };
+  closeSlashMenu();
+}
+
+function ensureCommands({ retry = false } = {}) {
+  const id = commandsId();
+  if (!id || S.commands.loading) return;
+  if (S.commands.id === id && !retry) return;
+  S.commands = { id, loading: true, items: [], error: null, connected: false };
+  const q = new URLSearchParams();
+  if (S.agentKey) q.set('key', S.agentKey);
+  if (S.view.session) q.set('session', S.view.session);
+  api(`/api/ws/${encodeURIComponent(S.view.id)}/commands?${q}`)
+    .then((r) => {
+      if (commandsId() !== id) return;
+      S.commands = {
+        id,
+        loading: false,
+        items: Array.isArray(r.commands) ? r.commands : [],
+        error: r.error || null,
+        connected: Boolean(r.connected),
+      };
+      if (S.slash.open) paintSlashMenu();
+    })
+    .catch((err) => {
+      if (commandsId() !== id) return;
+      S.commands = { id, loading: false, items: [], error: err.message, connected: false };
+      if (S.slash.open) paintSlashMenu();
+    });
+}
+
+function paintSlashMenu() {
+  const el = editorEl();
+  const menu = document.getElementById('slash-menu');
+  if (!el || !menu) return;
+  if (!S.slash.open || S.view.kind !== 'ws') {
+    menu.hidden = true;
+    menu.innerHTML = '';
+    el.setAttribute('aria-expanded', 'false');
+    el.removeAttribute('aria-activedescendant');
+    S.slash.items = [];
+    return;
+  }
+  const c = S.commands;
+  let items = [];
+  let html = '';
+  if (c.loading && !c.items.length) {
+    html = '<div class="slash-empty" role="status">正在读取 skills 和 prompts…</div>';
+  } else if (c.error) {
+    html = `<div class="slash-empty err" role="alert">读取命令失败：${esc(c.error)}</div>`;
+  } else if (!c.connected) {
+    html = '<div class="slash-empty">连接 agent 后才能列出 skills 和 prompts</div>';
+  } else {
+    items = filterCommands(c.items, S.slash.hit?.query || '');
+    if (!items.length) {
+      html = '<div class="slash-empty">没有匹配的 skills 或 prompts</div>';
+    } else {
+      S.slash.index = Math.min(Math.max(0, S.slash.index), items.length - 1);
+      html = items
+        .map(
+          (cmd, i) =>
+            `<button type="button" role="option" id="slash-opt-${i}" class="slash-item${i === S.slash.index ? ' active' : ''}" aria-selected="${i === S.slash.index}" data-slash-index="${i}"><span class="slash-name">/${esc(cmd.name)}</span><span class="slash-src">${esc(SOURCE_LABELS[cmd.source] || cmd.source || '')}</span><span class="slash-desc">${esc(cmd.description || '')}</span></button>`,
+        )
+        .join('');
+    }
+  }
+  S.slash.items = items;
+  menu.innerHTML = html;
+  menu.hidden = false;
+  el.setAttribute('aria-expanded', 'true');
+  if (items.length && S.slash.index >= 0) el.setAttribute('aria-activedescendant', `slash-opt-${S.slash.index}`);
+  else el.removeAttribute('aria-activedescendant');
+  menu.querySelector('.slash-item.active')?.scrollIntoView({ block: 'nearest' });
+}
+
+function updateSlashMenu() {
+  const el = editorEl();
+  if (!el || S.view.kind !== 'ws' || !S.view.id || document.activeElement !== el || S.editorComposing) {
+    if (S.slash.open) closeSlashMenu();
+    return;
+  }
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? start;
+  const hit = detectSlashTrigger(el.value, start, start === end);
+  if (!hit) {
+    S.slash.dismissed = null;
+    if (S.slash.open) closeSlashMenu();
+    return;
+  }
+  const d = S.slash.dismissed;
+  if (d && d.query === hit.query && d.start === hit.start && d.end === hit.end) {
+    if (S.slash.open) closeSlashMenu();
+    return;
+  }
+  S.slash.dismissed = null;
+  const same = S.slash.hit && S.slash.hit.query === hit.query && S.slash.hit.start === hit.start && S.slash.hit.end === hit.end;
+  const wasOpen = S.slash.open;
+  if (!same) S.slash.index = 0;
+  S.slash.open = true;
+  S.slash.hit = hit;
+  if (!wasOpen) ensureCommands({ retry: Boolean(S.commands.error) && S.commands.id === commandsId() });
+  else if (S.commands.id !== commandsId()) ensureCommands();
+  paintSlashMenu();
+}
+
+function moveSlash(delta) {
+  if (!S.slash.items.length) return;
+  S.slash.index = moveHighlight(S.slash.index, delta, S.slash.items.length);
+  paintSlashMenu();
+}
+
+function pickSlashIndex(index) {
+  const cmd = S.slash.items[index];
+  const hit = S.slash.hit;
+  const el = editorEl();
+  if (!cmd || !hit || !el) return;
+  S.slash.dismissed = null;
+  closeSlashMenu();
+  replaceEditorRange(hit.start, hit.end, `/${cmd.name} `);
+}
+
+function wireEditor(ta) {
+  let composing = false;
+  let ended = false;
+  const imeGuarded = (e) => {
+    const guarded = composing || ended || e.isComposing || e.keyCode === 229;
+    ended = false;
+    return guarded;
+  };
+  const refresh = () => {
+    S.draft = readEditor();
+    updatePlaceholder();
+    paintRefs();
+    growEditor(ta);
+    renderAtts();
+    renderQuotes();
+    saveDraftSoon();
+    updateSlashMenu();
+  };
+
+  ta.addEventListener('compositionstart', () => {
+    composing = true;
+    ended = false;
+    S.editorComposing = true;
+    updateSlashMenu();
+  });
+  ta.addEventListener('compositionend', () => {
+    composing = false;
+    ended = true;
+    S.editorComposing = false;
+    refresh();
+  });
+  ta.addEventListener('input', () => {
+    rememberEditorSel(ta);
+    S.draft = readEditor();
+    updatePlaceholder();
+    growEditor(ta);
+    if (composing) return;
+    paintRefs();
+    renderAtts();
+    renderQuotes();
+    saveDraftSoon();
+    updateSlashMenu();
+  });
+  ta.addEventListener('keydown', (e) => {
+    if (imeGuarded(e)) return;
+    if (S.slash.open) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        moveSlash(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        moveSlash(-1);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dismissSlashMenu();
+        return;
+      }
+      if (e.key === 'Tab' && !e.shiftKey) {
+        if (S.commands.loading) {
+          e.preventDefault();
+          return;
+        }
+        if (S.slash.items.length) {
+          e.preventDefault();
+          pickSlashIndex(S.slash.index);
+          return;
+        }
+      }
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+        if (S.commands.loading) {
+          e.preventDefault();
+          return;
+        }
+        if (S.slash.items.length) {
+          e.preventDefault();
+          pickSlashIndex(S.slash.index);
+          return;
+        }
+      }
+    }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      send();
+    }
+  });
+  ta.addEventListener('keyup', () => {
+    ended = false;
+    rememberEditorSel(ta);
+    if (!S.editorComposing) updateSlashMenu();
+  });
+  const caretSync = () => {
+    rememberEditorSel(ta);
+    updateSlashMenu();
+  };
+  ta.addEventListener('click', caretSync);
+  ta.addEventListener('mouseup', caretSync);
+  ta.addEventListener('focus', caretSync);
+  ta.addEventListener('blur', () => closeSlashMenu());
+  ta.addEventListener('scroll', () => {
+    const mirror = document.getElementById('input-mirror');
+    if (mirror) mirror.scrollTop = ta.scrollTop;
+  });
+  ta.addEventListener('contextmenu', (e) => {
+    if (e.button === 2) return;
+    e.preventDefault();
+    send();
+  });
+  ta.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) {
+      e.preventDefault();
+      addAttachments(files, editorSelection(ta));
+      return;
+    }
+    e.preventDefault();
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (!text) return;
+    const sel = editorSelection(ta);
+    replaceEditorRange(sel.start, sel.end, text);
+  });
+
+  const menu = document.getElementById('slash-menu');
+  if (menu) {
+    const keepFocus = (e) => e.preventDefault();
+    menu.addEventListener('mousedown', keepFocus);
+    menu.addEventListener('pointerdown', keepFocus);
+    menu.addEventListener('click', (e) => {
+      const row = e.target instanceof Element ? e.target.closest('[data-slash-index]') : null;
+      if (!row) return;
+      pickSlashIndex(Number(row.dataset.slashIndex));
+    });
+  }
+
+  const field = ta.closest('.field');
+  field.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    field.classList.add('dropping');
+  });
+  field.addEventListener('dragleave', () => field.classList.remove('dropping'));
+  field.addEventListener('drop', (e) => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    field.classList.remove('dropping');
+    addAttachments(files, editorSelection(ta));
+  });
 }
 
 function sessionName() {
@@ -4475,6 +4972,9 @@ function paintStatus() {
         bits.push(`上下文 ${Math.round(ctx.percent)}%`);
         title += `上下文：${ctx.tokens} / ${ctx.contextWindow} tokens`;
       }
+      for (const entry of S.extUi.status.values()) {
+        if (entry.ws === S.view.id && entry.key === S.agentKey) bits.push(entry.text);
+      }
     } else {
 
       bits.push('只读预览');
@@ -4558,7 +5058,26 @@ function notifySettled(ev) {
 function onEvent(ev) {
 
   syncCachedSessionEvent(ev);
+  const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  const stale = isStaleAgentEvent(ev);
+  if (!stale && ev.key && ev.startedAt && (ev.type === 'agent_start' || !S.agentStarts.has(ev.key))) {
+    rememberAgentStart(ev.key, ev.startedAt);
+  }
+  if (ev.type === 'extension_ui_request') {
+    if (!stale) handleExtensionUiEvent(ev);
+  }
+  if (ev.type === 'extension_ui_resolved') {
+    if (!stale) resolveExtensionDialog(ev.ws, ev.key, ev.id);
+  }
   const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  if (terminal) {
+    if (stale) {
+      if (statusEvent) refreshSidebarOnly(ev.ws);
+      return;
+    }
+    clearAgentUi(ev.ws, ev.key);
+    S.agentStarts.delete(ev.key);
+  }
 
   if (ev.type === 'agent_settled') notifySettled(ev);
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) {
@@ -4566,7 +5085,6 @@ function onEvent(ev) {
     return;
   }
 
-  const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   if (!S.agentKey && !S.pendingConnect && !terminal && ev.key && ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session)) {
     S.agentKey = ev.key;
     if (S.detail) {
@@ -4690,6 +5208,7 @@ function onEvent(ev) {
       if (idx >= 0) agents.splice(idx, 1);
       if (S.agentKey === ev.key) {
         S.agentKey = null;
+        resetCommands();
         S.streaming = false;
         S.compacting = false;
         S.stats = null;
@@ -4768,8 +5287,11 @@ async function send() {
   pinToBottom(document.getElementById('timeline'));
   const quotes = S.quotes;
   const fromOverview = !S.view.session;
-  ta.replaceChildren();
+  ta.value = '';
+  S.editorSel = null;
+  resetSlashMenu();
   paintRefs();
+  growEditor(ta);
 
   const attsUsed = new Set(draft.filter((s) => s.kind === 'att').map((s) => String(s.id)));
   S.draft = [];
@@ -4779,7 +5301,6 @@ async function send() {
   removeDraft(draftKeyOf(S.view.id, S.view.session));
   renderAtts();
   renderQuotes();
-  S.editorRange = null;
   updatePlaceholder();
 
   const echoed = S.streaming ? null : echoPrompt(message);
@@ -5156,6 +5677,7 @@ async function sendEdit() {
 }
 
 async function restartAgent() {
+  resetCommands();
   try {
     S.banner = null;
     S.live = null;
@@ -5165,6 +5687,7 @@ async function restartAgent() {
       body: JSON.stringify({ session: S.view.session || undefined }),
     });
     S.agentKey = a.key;
+    rememberAgentStart(a.key, a.startedAt);
     S.messages = a.messages || [];
     if (a.version && S.view.session) cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
     S.echoed = null;

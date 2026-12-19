@@ -197,8 +197,8 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
 
     const say = async (text) => {
       await page.evaluate(
-        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
-                  document.getElementById('btn-send').disabled = false; })()`,
+        `(() => { const el = document.getElementById('input'); el.focus(); el.value = ${JSON.stringify(text)};
+                  el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
       );
       await page.evaluate(`document.getElementById('btn-send').click(), true`);
     };
@@ -272,8 +272,8 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
 
     const say = async (text) => {
       await page.evaluate(
-        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
-                  document.getElementById('btn-send').disabled = false; })()`,
+        `(() => { const el = document.getElementById('input'); el.focus(); el.value = ${JSON.stringify(text)};
+                  el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
       );
       await page.evaluate(`document.getElementById('btn-send').click(), true`);
     };
@@ -1069,9 +1069,9 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     assert.ok(quoted.length > 0, '要选中一段文字来引用');
     assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '引用菜单也要能弹出来');
     await page.evaluate(`document.getElementById('q-ref').click(), true`);
-    assert.ok(await page.waitFor(`(CSS.highlights.get('yam-quote')?.size || 0) >= 1`), '输入框里的引用占位符也要上色');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#input-mirror .ref-quote').length >= 1`), '输入框里的引用占位符也要上色');
     assert.ok(
-      await page.evaluate(`document.getElementById('input').innerText.includes('<引用')`),
+      await page.evaluate(`document.getElementById('input').value.includes('<引用')`),
       '引用要真的插进输入框',
     );
 
@@ -1094,17 +1094,17 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`document.getElementById('qview').hidden`), 'Esc 要关掉面板');
     assert.ok(
-      await page.evaluate(`document.getElementById('input').innerText.includes('<引用')`),
+      await page.evaluate(`document.getElementById('input').value.includes('<引用')`),
       '只是看一眼，不能把引用弄掉',
     );
 
     await page.evaluate(`document.querySelector('#qcards .qcard .a-x').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('qcards').hidden`), '删完卡片条要藏起来');
     assert.ok(
-      await page.waitFor(`!document.getElementById('input').innerText.includes('<引用')`),
+      await page.waitFor(`!document.getElementById('input').value.includes('<引用')`),
       '删引用要连文本里的占位符一起删',
     );
-    assert.equal(await page.evaluate(`CSS.highlights.get('yam-quote')?.size || 0`), 0, '占位符没了就不该还有颜色');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#input-mirror .ref-quote').length`), 0, '占位符没了就不该还有颜色');
 
     const stored = await page.evaluate(`(() => {
       const key = Object.keys(localStorage).find((k) => k.startsWith('yam-marks:'));
@@ -1227,12 +1227,12 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
       await page.evaluate(`document.getElementById('q-ref').click(), true`);
     }
     assert.ok(
-      await page.waitFor(`document.getElementById('input').innerText.includes('<引用2')`),
+      await page.waitFor(`document.getElementById('input').value.includes('<引用2')`),
       '两段引用都要插进输入框',
     );
     assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 2`), '上方要出两张卡片');
 
-    const before = await page.evaluate(`document.getElementById('input').innerText`);
+    const before = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(
       /<引用1[^\n]*>\n+<引用2/.test(before),
       `两个占位符应该各占一行，实际是：${JSON.stringify(before)}`,
@@ -1240,12 +1240,12 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
 
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').value.includes('<引用2')`),
       '刷新后草稿要回来',
     );
     const after = await page.evaluate(`(() => ({
-      text: document.getElementById('input').innerText,
-      quotes: CSS.highlights.get('yam-quote')?.size || 0,
+      text: document.getElementById('input').value,
+      quotes: document.querySelectorAll('#input-mirror .ref-quote').length,
       cards: document.querySelectorAll('#qcards .qcard').length,
     }))()`);
     assert.equal(after.text, before, '刷新后的排版要和刷新前一模一样（不能把换行吞了）');
@@ -1255,7 +1255,7 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
 
     await page.evaluate(`(() => {
       const ed = document.getElementById('input');
-      ed.replaceChildren(document.createTextNode(ed.innerText.replace(/\\n+/g, '')));
+      ed.value = ed.value.replace(/\\n+/g, '');
       ed.dispatchEvent(new Event('input', { bubbles: true }));
       return true;
     })()`);
@@ -1270,22 +1270,22 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
     );
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').value.includes('<引用2')`),
       '挤成一行的老存档也要能摆回来',
     );
-    const repaired = await page.evaluate(`document.getElementById('input').innerText`);
+    const repaired = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(/<引用1[^\n]*>\n+<引用2/.test(repaired), `老存档里两个占位符也要各占一行，实际是：${JSON.stringify(repaired)}`);
 
     await page.evaluate(`document.querySelectorAll('#qcards .qcard')[0].querySelector('.a-x').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '删掉一条引用');
-    const one = await page.evaluate(`document.getElementById('input').innerText`);
+    const one = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(one.startsWith('<引用2'), `删掉第一行后不该留空行，实际是：${JSON.stringify(one)}`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用2')`),
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').value.includes('<引用2')`),
       '删完刷新还剩一条',
     );
-    const oneAfter = await page.evaluate(`document.getElementById('input').innerText`);
+    const oneAfter = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(oneAfter.startsWith('<引用2'), `刷新后也不该凭空多一行空行，实际是：${JSON.stringify(oneAfter)}`);
   } finally {
     if (page) await page.close();
@@ -1346,16 +1346,16 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
 
     await page.evaluate(`document.querySelectorAll('#qcards .qcard')[1].querySelector('.a-x').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 2`), '删掉中间一条');
-    const two = await page.evaluate(`document.getElementById('input').innerText`);
+    const two = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(/<引用1[^\n]*>\n<引用3/.test(two), `删中间一条后不能多一行空行，实际是：${JSON.stringify(two)}`);
 
     await new Promise((r) => setTimeout(r, 700));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.getElementById('input') && document.getElementById('input').innerText.includes('<引用3')`),
+      await page.waitFor(`document.getElementById('input') && document.getElementById('input').value.includes('<引用3')`),
       '刷新后剩下两条要回来',
     );
-    const twoAfter = await page.evaluate(`document.getElementById('input').innerText`);
+    const twoAfter = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(/<引用1[^\n]*>\n<引用3/.test(twoAfter), `刷新后也不能凭空多一行空行，实际是：${JSON.stringify(twoAfter)}`);
     assert.equal(await page.evaluate(`document.querySelectorAll('#qcards .qcard').length`), 2, '两张卡片都要在');
   } finally {
@@ -1474,8 +1474,8 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
     await page.evaluate(
-      `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = 'toolstream:3000';
-                document.getElementById('btn-send').disabled = false; })()`,
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'toolstream:3000';
+                el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
     );
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
@@ -1530,8 +1530,8 @@ test('web：展开着的运行中动作组，thinking / toolcall / toolResult �
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
     await page.evaluate(
-      `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = 'thinktool';
-                document.getElementById('btn-send').disabled = false; })()`,
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'thinktool';
+                el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
     );
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
@@ -1984,8 +1984,8 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
 
     const say = async (text) => {
       await page.evaluate(
-        `(() => { const el = document.getElementById('input'); el.focus(); el.textContent = ${JSON.stringify(text)};
-                  document.getElementById('btn-send').disabled = false; })()`,
+        `(() => { const el = document.getElementById('input'); el.focus(); el.value = ${JSON.stringify(text)};
+                  el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
       );
       await page.evaluate(`document.getElementById('btn-send').click(), true`);
     };
@@ -2208,7 +2208,7 @@ test('web：分叉成功但没发出去，切到新分支 + 文字回输入框�
     assert.ok(await page.waitFor(`!document.querySelector('.msg.user.editing')`), '已经分叉了，就该退出编辑态');
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '新会话已经在侧栏里了');
 
-    assert.ok(await page.waitFor(`(document.getElementById('input')?.innerText || '').trim() === '改过的旧问'`), '没发出去的文字要回输入框');
+    assert.ok(await page.waitFor(`(document.getElementById('input')?.value || '').trim() === '改过的旧问'`), '没发出去的文字要回输入框');
     assert.equal(await page.evaluate(`document.querySelector('.composer').hidden`), false, '输入框要重新露出来');
   } finally {
     if (page) await page.close();
@@ -2270,6 +2270,188 @@ test('web：回复下面那行 —— 时间 + 复制最后那段正文（真浏
 
     await clickAct('.msg-row [data-act="copy"]');
     assert.equal(await page.evaluate(`window.__copied`), '问', '点用户行复制的还是用户消息');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全不发送（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'slash-menu', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '要进到对话里');
+
+    const type = async (value, caret = value.length) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(value)};
+        el.setSelectionRange(${JSON.stringify(caret)}, ${JSON.stringify(caret)});
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+    };
+    const press = async (key) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }));
+      })()`);
+    };
+
+    await type('/');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden && document.getElementById('slash-menu').innerText.includes('连接 agent')`), '打 / 要弹出菜单，没连 agent 时说清楚');
+
+    await type('你好');
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 你好')`), '先发一句把 agent 连上');
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '新会话发完消息输入框还在');
+
+    await type('/');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 3`), '连上后要列出三条命令');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
+      ['/skill:review', '/review', '/deploy'],
+      '命令来自 pi 的 get_commands',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('input').getAttribute('aria-expanded')`), 'true');
+    assert.equal(await page.evaluate(`document.getElementById('input').getAttribute('aria-activedescendant')`), 'slash-opt-0');
+
+    await press('ArrowDown');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#slash-menu .slash-item.active .slash-name').textContent`),
+      '/review',
+      '下箭头移动高亮',
+    );
+
+    await type('/rev');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 2`), '按输入过滤');
+    await press('ArrowDown');
+    await press('Enter');
+    assert.ok(await page.waitFor(`document.getElementById('slash-menu').hidden`), '选中后菜单收起');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '/review ', '只补全命令，不自动发送');
+    assert.equal(await page.evaluate(`document.getElementById('input').getAttribute('aria-expanded')`), 'false');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 你好')`), '补全不会又发一条');
+
+    await type('/');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), '再打 / 又能弹出来');
+    await press('Escape');
+    assert.ok(await page.waitFor(`document.getElementById('slash-menu').hidden`), 'Esc 关闭菜单');
+    await type('/');
+    assert.equal(await page.evaluate(`document.getElementById('slash-menu').hidden`), true, 'Esc 关掉的同一个 / 不自己再弹');
+    await type('/d');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 1`), '继续输入就重新打开并过滤');
+    assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-name').textContent`), '/deploy');
+    await page.evaluate(`document.querySelector('#slash-menu .slash-item').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('slash-menu').hidden`), '点菜单项后收起');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '/deploy ', '点选同样补全');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：扩展的对话框、通知、状态、组件和预填文本都能在 Web 里交互（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'ext-ui', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`));
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+
+    const send = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+    const toastHas = (text) => page.waitFor(`[...document.querySelectorAll('.toast')].some((x) => x.textContent.includes(${JSON.stringify(text)}))`);
+
+    await send('ext-select');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`), 'select 要弹出来');
+    assert.equal(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-title').textContent`), '选一个');
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('.ext-ui-modal .ui-choice')].map((x) => x.textContent)`), ['Alpha', 'Beta']);
+    await page.evaluate(`document.querySelectorAll('.ext-ui-modal .ui-choice')[1].click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`), '选完要关闭');
+    assert.ok(await toastHas('picked:Beta'), 'Pi 收到选择后发来的通知要显示');
+
+    await send('ext-confirm');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`));
+    assert.ok(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-body').textContent.includes('继续？')`));
+    await page.evaluate(`document.querySelector('.ext-ui-modal button.primary').click(), true`);
+    assert.ok(await toastHas('confirmed:true'));
+
+    await send('ext-input');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-input')`));
+    await page.evaluate(`(() => { document.querySelector('.ext-ui-modal .modal-input').value = '小明'; document.querySelector('.ext-ui-modal button.primary').click(); })()`);
+    assert.ok(await toastHas('name:小明'));
+
+    await send('ext-editor');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-textarea')`));
+    assert.equal(await page.evaluate(`document.querySelector('.ext-ui-modal .modal-textarea').value`), 'line1\nline2');
+    await page.evaluate(`(() => { document.querySelector('.ext-ui-modal .modal-textarea').value = '改过\\n第二行'; document.querySelector('.ext-ui-modal button.primary').click(); })()`);
+    assert.ok(await toastHas('edited:改过\n第二行'));
+
+    await send('ext-input');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal .modal-input')`));
+    await page.evaluate(`document.querySelector('.ext-ui-modal').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`), 'Esc 取消对话框');
+    assert.ok(await toastHas('name:cancelled'), '取消也要把响应发给 pi');
+
+    await send('ext-surface');
+    assert.ok(await toastHas('扩展通知'));
+    assert.ok(await page.waitFor(`document.getElementById('status').innerText.includes('扩展状态')`), 'setStatus 要显示在状态栏');
+    assert.ok(await page.waitFor(`document.querySelector('#ext-widgets-above .ext-widget')?.innerText.includes('WIDGET-A')`), 'setWidget 要显示');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '预填内容'`), 'set_editor_text 要预填输入框');
+
+    await send('ext-timed');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`), '带 timeout 的对话框会弹出来');
+    assert.ok(await page.waitFor(`!document.querySelector('.ext-ui-modal')`, { tries: 100 }), '超时后对话框要自己关掉');
+    assert.ok(await toastHas('timeout-resolved'), 'pi 侧超时后的通知照样显示');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

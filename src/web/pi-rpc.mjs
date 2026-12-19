@@ -69,6 +69,16 @@ export class PiRpc {
     });
   }
 
+  send(record) {
+    if (this.exited) return false;
+    try {
+      this.child.stdin.write(`${JSON.stringify(record)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async stop({ timeout = 3000 } = {}) {
     if (!this.child || this.exited) return;
     const child = this.child;
