@@ -10,12 +10,33 @@ export function readJson(file) {
   }
 }
 
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
 export function writeJsonAtomic(file, data, { mkdir = true } = {}) {
   if (mkdir) fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, file);
+    let lastErr = null;
+    for (let i = 0; i < 50; i++) {
+      try {
+        fs.renameSync(tmp, file);
+        lastErr = null;
+        break;
+      } catch (err) {
+        if (err.code !== 'EPERM' && err.code !== 'EACCES' && err.code !== 'EBUSY') throw err;
+        lastErr = err;
+        sleepSync(5 + Math.floor(Math.random() * 15));
+      }
+    }
+    if (lastErr) throw lastErr;
   } finally {
     fs.rmSync(tmp, { force: true });
   }

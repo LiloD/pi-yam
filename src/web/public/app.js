@@ -4017,7 +4017,8 @@ function dismissSlashMenu() {
 
 function ensureCommands({ retry = false } = {}) {
   const id = commandsId();
-  if (!id || S.commands.loading) return;
+  if (!id) return;
+  if (S.commands.loading && S.commands.id === id) return;
   if (S.commands.id === id && !retry) return;
   S.commands = { id, loading: true, items: [], error: null, connected: false };
   const q = new URLSearchParams();
