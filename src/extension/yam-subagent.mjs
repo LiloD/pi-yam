@@ -1,0 +1,466 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { homeFrom } from '../home.mjs';
+import { workspaceNameOfEnv, findWorkspaceDir, DEFAULT_AGENT_NAME } from '../runtime.mjs';
+import {
+  listSubagents,
+  subagentCapacity,
+  deliverAgentMessage,
+  resolveSubagentLimits,
+  resolveSubagent,
+  updateSubagent,
+} from '../subagents.mjs';
+import { managerRequest, managerStatus, terminatePid } from '../subagent-manager.mjs';
+import { truncateUtf8 } from '../message.mjs';
+
+function resolveContext(ctx) {
+  const home = homeFrom({}, process.env);
+  let workspace = workspaceNameOfEnv(process.env);
+  if (!workspace) {
+    const dir = findWorkspaceDir();
+    if (dir) workspace = path.basename(dir);
+  }
+  if (!workspace) throw new Error('当前不在 yam workspace 里，subagent 工具不可用');
+  if (!fs.existsSync(path.join(home, 'workspaces', workspace, '.yam.json'))) {
+    throw new Error(`没有这个 workspace: ${workspace}`);
+  }
+
+  const sessionId = ctx?.sessionManager?.getSessionId?.() || process.env.PI_SESSION_ID || null;
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.() || process.env.PI_SESSION_FILE || null;
+  const agent = process.env.YAM_AGENT || DEFAULT_AGENT_NAME;
+  const subagentId = process.env.YAM_SUBAGENT_ID || null;
+  const name = process.env.YAM_SUBAGENT_NAME || null;
+  const rootSessionId = process.env.YAM_SUBAGENT_ROOT_SESSION || sessionId || null;
+  const rootAgent = DEFAULT_AGENT_NAME;
+  const tree = process.env.YAM_SUBAGENT_TREE || (rootSessionId ? `session:${rootSessionId}` : 'session:unknown');
+  return { home, workspace, agent, sessionId, sessionFile, subagentId, name, rootSessionId, rootAgent, tree };
+}
+
+const textResult = (text, details = {}) => ({
+  content: [{ type: 'text', text }],
+  details,
+});
+
+function requestPayload(c, over = {}) {
+  return {
+    workspace: c.workspace,
+    tree: c.tree,
+    pi: process.env.YAM_PI || 'pi',
+    limits: resolveSubagentLimits(null, process.env),
+    ...over,
+  };
+}
+
+async function managerIfRunning(c, action, payload) {
+  if (!managerStatus(c.home).running) return null;
+  try {
+    return await managerRequest(c.home, action, payload, { ensure: false });
+  } catch (err) {
+    if (managerStatus(c.home).running) throw err;
+    return null;
+  }
+}
+
+export default function yamSubagentExtension(pi) {
+  pi.registerTool({
+    name: 'subagent',
+    label: 'Subagent',
+    description:
+      '派一个全新上下文的动态子 agent 去做独立、自包含的任务。它在自己的常驻会话里运行，不共享当前对话上下文；默认继承你的 role，也可以用 role 换成另一个 role。' +
+      '调用会立刻返回子 agent 的名字，不会同步等待；完成后结果会作为 yam msg 消息自动送回。' +
+      '如果是在续做已有工作或让同一职责的 reviewer 复审，先用 subagent_list 查已有成员，优先用 subagent_send 复用而不是重复新建。',
+    promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
+    promptGuidelines: [
+      '需要并行处理相互独立的任务、隔离上下文，或需要独立复核时，用 subagent 派子 agent；prompt 要写成完整自包含的说明，因为它看不到当前对话。',
+      '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
+      'subagent 是异步的：调用后继续自己的事，不要轮询等待；结果会作为 yam msg 自动送回。子 agent 默认继承当前 role，可用 role 指定其他 role；最多 1 层委派，并发上限 8。',
+    ],
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '完整的自包含任务说明；子 agent 看不到当前对话' },
+        description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示' },
+        name: {
+          type: 'string',
+          description: '可选短名（小写字母开头，小写字母/数字/连字符，最多 32 字符，兄弟间唯一；不能叫 lead/main）',
+        },
+        role: { type: 'string', description: '可选 role 名；省略时继承当前 role' },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      if (!c.sessionId) throw new Error('缺少当前 Pi 会话信息（需要 PI_SESSION_ID）');
+      const res = await managerRequest(
+        c.home,
+        'spawn',
+        requestPayload(c, {
+          parent: {
+            agent: c.agent,
+            sessionId: c.sessionId,
+            sessionFile: c.sessionFile,
+            subagentId: c.subagentId,
+            rootSessionId: c.rootSessionId,
+          },
+          prompt: params?.prompt,
+          name: params?.name,
+          role: params?.role,
+          description: params?.description,
+        }),
+      );
+      const entry = res.entry;
+      const name = res.path || entry.path || entry.name;
+      return textResult(`started subagent ${name}`, {
+        id: entry.id,
+        name,
+        role: entry.role,
+        status: entry.status,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_send',
+    label: 'Subagent Send',
+    description:
+      '给同一棵 subagent 树里的成员发消息或继续对话：目标可以是子 agent（按 subagent_list 里的名字、路径或 id），也可以是根 agent（lead 或根 agent 名）。' +
+      '发给子 agent：done/空闲时恢复原会话开始新一轮（适合让同一 reviewer 在修复后复审，保留上下文）；starting 时排队；运行中默认 steer 插话，也可以 followUp 排在当前轮之后。' +
+      '发给根 agent 会作为一条 yam msg 消息投递。intent 用来区分普通通知和需要对方回复的问题。',
+    promptSnippet: '给 subagent 树里的成员发消息或复用已有子 agent 续做',
+    promptGuidelines: [
+      '用 subagent_list 查已有成员和路径；续做、复审或补充指令用 subagent_send：done/空闲目标会恢复原会话开始新一轮，结果仍回到它的创建者。',
+      '给运行中的子 agent 发消息，默认 mode: "steer" 立刻插话，也可 mode: "followUp" 排队到当前轮之后；starting 目标会先排队。',
+      '需要对方回答时传 intent: "question"，收到方会用 subagent_send 回复；只是通知或同步进展传 intent: "note"（无需回复）。',
+    ],
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: '目标名字/完整路径（subagent_list 里的名字或路径）、subagent id，或根的 lead / 根 agent 名' },
+        message: { type: 'string', description: '要发送的消息或续做/复审任务' },
+        mode: {
+          type: 'string',
+          enum: ['steer', 'followUp'],
+          description: '目标正在运行时的投递方式：steer 立刻插话（默认），followUp 排队到当前轮之后',
+        },
+        intent: {
+          type: 'string',
+          enum: ['note', 'question'],
+          description: 'note：通知/同步，无需回复；question：提问，需要对方用 subagent_send 回答',
+        },
+      },
+      required: ['agent', 'message'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const targetRef = String(params?.agent || '').trim();
+      if (!targetRef) throw new Error('agent 不能为空');
+      const message = params?.message;
+      if (typeof message !== 'string' || !message.trim()) throw new Error('message 不能为空');
+
+      const sender = c.name || c.agent;
+      const intent = params?.intent === 'question' ? 'question' : params?.intent === 'note' ? 'note' : null;
+      const label =
+        intent === 'question' ? 'subagent question（需要回复）' : intent === 'note' ? 'subagent note（无需回复）' : 'subagent 消息';
+      const rows = listSubagents(c.home, c.workspace, { tree: c.tree });
+      const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
+      if (targetRef === 'lead' || targetRef === rootAgent) {
+        if (!c.subagentId && c.sessionId && (c.rootSessionId || c.sessionId) === c.sessionId) {
+          throw new Error('不能给自己发消息');
+        }
+        const event = deliverAgentMessage({
+          home: c.home,
+          workspace: c.workspace,
+          toSessionId: c.rootSessionId || c.sessionId,
+          fromAgent: sender,
+          fromSessionId: c.sessionId,
+          fromSessionFile: c.sessionFile,
+          toAgent: rootAgent,
+          text: message,
+          label,
+          data: {
+            kind: 'subagent-message',
+            from: sender,
+            ...(intent ? { intent } : {}),
+            ...(intent === 'question' ? { replyWith: 'subagent_send' } : {}),
+          },
+        });
+        return textResult(`message delivered to agent ${rootAgent}`, {
+          messageId: event.id,
+          agent: rootAgent,
+          ...(intent ? { intent } : {}),
+        });
+      }
+
+      const res = await managerRequest(
+        c.home,
+        'send',
+        requestPayload(c, {
+          targetRef,
+          message,
+          from: sender,
+          intent,
+          mode: params?.mode === 'followUp' ? 'followUp' : 'steer',
+        }),
+      );
+      const entry = res.entry;
+      const name = res.path || entry.path || entry.name;
+      return textResult(`message delivered to agent ${name}`, {
+        id: entry.id,
+        agent: name,
+        status: entry.status,
+        disposition: res.disposition || null,
+        ...(intent ? { intent } : {}),
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_interrupt',
+    label: 'Subagent Interrupt',
+    description:
+      '中断一个正在运行的子 agent：清空队列并 abort 当前运行。可选 stop=true 同时停掉它的常驻 Pi 子进程（会话保留，下次 subagent_send 会恢复）。',
+    promptSnippet: '中断运行中的子 agent',
+    promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它；只想停掉常驻进程就加 stop=true。'],
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: '要中断的子 agent 名字或 id' },
+        stop: { type: 'boolean', description: '是否顺便停掉常驻 Pi 子进程（默认只中断当前运行，进程留用）' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const targetRef = String(params?.agent || '').trim();
+      if (!targetRef) throw new Error('agent 不能为空');
+      const res = await managerRequest(
+        c.home,
+        'interrupt',
+        requestPayload(c, { targetRef, stop: params?.stop === true }),
+      );
+      const entry = res.entry;
+      const name = res.path || entry?.path || targetRef;
+      const text = res.stopped
+        ? `stopped subagent ${name}`
+        : res.interrupted
+          ? `interrupted subagent ${name}`
+          : `no active run for ${name}`;
+      return textResult(text, {
+        id: entry?.id || null,
+        agent: name,
+        status: entry?.status || null,
+        interrupted: Boolean(res.interrupted),
+        stopped: Boolean(res.stopped),
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_answer',
+    label: 'Subagent Answer',
+    description: '只读查询一个 subagent 最近一次完成的回答；如果它还在运行会说明仍在工作。不消费消息、不启动新一轮。',
+    promptSnippet: '读取子 agent 最近一次完成的回答',
+    promptGuidelines: ['报告没收到、或想知道子 agent 上次回答是什么时，用 subagent_answer 只读查询，不会打扰它或触发运行。'],
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: '子 agent 名字或 id' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const targetRef = String(params?.agent || '').trim();
+      if (!targetRef) throw new Error('agent 不能为空');
+      let res = await managerIfRunning(c, 'answer', requestPayload(c, { targetRef }));
+      if (!res) {
+        const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
+        const entry = resolved.entry;
+        const busy = entry.status === 'starting' || entry.status === 'running';
+        const answer = entry.lastAnswer ?? (entry.status === 'done' ? entry.result : null) ?? null;
+        res = { entry, path: resolved.path, answer, busy, archived: Boolean(entry.archived) };
+      }
+      const entry = res.entry;
+      const name = res.path || entry?.path || targetRef;
+      const rawAnswer = res.answer ?? null;
+      const answerBytes = rawAnswer === null ? 0 : Buffer.byteLength(String(rawAnswer), 'utf8');
+      const answer = rawAnswer === null ? null : truncateUtf8(String(rawAnswer), 60 * 1024, '\n…（回答已截断，完整内容在 subagent session/store 里）');
+      const busy = Boolean(res.busy);
+      const state = busy ? `${name} is still working.` : '';
+      const text =
+        answer === null || answer === undefined
+          ? `${name} has not answered yet.${state ? ` ${state}` : ''}`
+          : state
+            ? `${state} Its latest answer:\n\n${answer}`
+            : answer;
+      return textResult(text, {
+        id: entry?.id || null,
+        agent: name,
+        status: entry?.status || null,
+        busy,
+        archived: Boolean(entry?.archived),
+        answer,
+        answerBytes,
+        answerTruncated: answerBytes > Buffer.byteLength(String(answer || ''), 'utf8'),
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_archive',
+    label: 'Subagent Archive',
+    description: '停止子 agent 当前工作并从默认列表隐藏，保留会话和最近回答；之后可以用 subagent_restore 或直接 subagent_send 恢复。',
+    promptSnippet: '归档子 agent（停止并隐藏，保留会话）',
+    promptGuidelines: ['不再需要子 agent 出现在列表里但想保留会话时用 subagent_archive；恢复用 subagent_restore，或者直接 subagent_send 也会自动取消归档。'],
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: '要归档的子 agent 名字或 id' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const targetRef = String(params?.agent || '').trim();
+      if (!targetRef) throw new Error('agent 不能为空');
+      let res = await managerIfRunning(c, 'archive', requestPayload(c, { targetRef }));
+      if (!res) {
+        const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
+        if (resolved.entry.childPid) await terminatePid(resolved.entry.childPid);
+        const updated = updateSubagent(c.home, c.workspace, resolved.entry.id, (e) => ({
+          ...e,
+          archived: true,
+          childPid: null,
+          queuedMessages: [],
+          ...(e.status === 'starting' || e.status === 'running'
+            ? {
+                status: 'error',
+                finishedAt: Date.now(),
+                currentPrompt: null,
+                pendingPrompt: null,
+                pendingResume: false,
+                result: null,
+                error: 'subagent 已归档',
+              }
+            : {}),
+        }));
+        res = { entry: updated, path: resolved.path, archived: true, stopped: false };
+      }
+      const entry = res.entry;
+      const name = res.path || entry?.path || targetRef;
+      return textResult(`archived subagent ${name}`, {
+        id: entry?.id || null,
+        agent: name,
+        status: entry?.status || null,
+        archived: true,
+        stopped: Boolean(res.stopped),
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_restore',
+    label: 'Subagent Restore',
+    description: '恢复一个被归档的子 agent，让它重新出现在 subagent_list 里；不会自动启动，下次 subagent_send 时恢复会话。',
+    promptSnippet: '恢复归档的子 agent',
+    promptGuidelines: ['用 subagent_restore 把归档的子 agent 放回列表；也可以直接 subagent_send 自动恢复。'],
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: '要恢复的子 agent 名字或 id' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const targetRef = String(params?.agent || '').trim();
+      if (!targetRef) throw new Error('agent 不能为空');
+      let res = await managerIfRunning(c, 'restore', requestPayload(c, { targetRef }));
+      if (!res) {
+        const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
+        const updated = updateSubagent(c.home, c.workspace, resolved.entry.id, (e) => ({ ...e, archived: false }));
+        res = { entry: updated, path: resolved.path, archived: false };
+      }
+      const entry = res.entry;
+      const name = res.path || entry?.path || targetRef;
+      return textResult(`restored subagent ${name}`, {
+        id: entry?.id || null,
+        agent: name,
+        status: entry?.status || null,
+        archived: false,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: 'subagent_list',
+    label: 'Subagent List',
+    description: '列出当前 subagent 树的全部成员、状态（starting / running / done / error）和并发容量；done 只表示上一轮结束，仍可用 subagent_send 继续。默认隐藏已归档成员，all=true 可一并列出。',
+    promptSnippet: '查看 subagent 树成员、状态和并发容量',
+    promptGuidelines: ['新建子 agent 或给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用；需要看归档成员时传 all: true。'],
+    parameters: {
+      type: 'object',
+      properties: {
+        all: { type: 'boolean', description: '是否包含已归档成员（默认 false）' },
+      },
+      additionalProperties: false,
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const c = resolveContext(ctx);
+      const includeArchived = params?.all === true;
+      let rows;
+      let capacity;
+      let archivedCount = 0;
+      let liveRows = null;
+      const live = await managerIfRunning(c, 'list', requestPayload(c, { includeArchived }));
+      if (live) {
+        liveRows = live.rows || [];
+        capacity = live.capacity;
+        archivedCount = live.archivedCount || 0;
+      }
+      if (liveRows) {
+        rows = liveRows;
+      } else {
+        const allRows = listSubagents(c.home, c.workspace, { tree: c.tree });
+        archivedCount = allRows.filter((row) => row.archived).length;
+        rows = includeArchived ? allRows : allRows.filter((row) => !row.archived);
+        const limits = resolveSubagentLimits(null, process.env);
+        capacity = subagentCapacity(c.home, c.workspace, c.tree, { maxActive: limits.maxActive });
+      }
+      const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
+      const lines = [`Subagent capacity: running=${capacity.running}, limit=${capacity.limit}`];
+      lines.push(`${rootAgent} [root]`);
+      for (const row of rows) {
+        const tags = [];
+        if (row.resident) tags.push('resident');
+        if (row.archived) tags.push('archived');
+        const tail = tags.length ? ` (${tags.join(', ')})` : '';
+        lines.push(`${row.path} [${row.status}] — ${row.description}${tail}`);
+      }
+      if (!includeArchived && archivedCount > 0) {
+        lines.push(`(${archivedCount} archived; pass all=true to include)`);
+      }
+      return textResult(lines.join('\n'), {
+        capacity,
+        root: rootAgent,
+        archivedCount,
+        agents: rows.map((row) => ({
+          id: row.id,
+          name: row.path,
+          status: row.status,
+          description: row.description,
+          role: row.role,
+          depth: row.depth,
+          resident: Boolean(row.resident),
+          archived: Boolean(row.archived),
+        })),
+      });
+    },
+  });
+}

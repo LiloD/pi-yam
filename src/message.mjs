@@ -1,32 +1,41 @@
 import crypto from 'node:crypto';
-import path from 'node:path';
-import { readJson } from './fsutil.mjs';
-import { appendEvent } from './inbox.mjs';
-import { META, paths } from './commands.mjs';
-import { normalizeMeta, agentConfigOf } from './agents.mjs';
-import {
-  taskOfAgentSession,
-  tasksOfAgentSession,
-  recordTaskSession,
-  soleMainTask,
-  taskSessionExists,
-  isValidTaskId,
-  normalizeTaskId,
-} from './tasks.mjs';
 
 export const MESSAGE_TEXT_MAX = 64 * 1024;
 export const MESSAGE_DATA_MAX = 64 * 1024;
 export const MESSAGE_LABEL_MAX = 200;
 
-export function agentMailboxId(workspace, agent, task = null) {
-  return task ? `agent:${workspace}:${agent}:task:${task}` : `agent:${workspace}:${agent}`;
+export function truncateUtf8(text, maxBytes, ellipsis = '…') {
+  const value = String(text ?? '');
+  const max = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (Buffer.byteLength(value, 'utf8') <= max) return value;
+  const cut = (limit) => {
+    const cap = Math.max(0, Math.floor(limit));
+    let lo = 0;
+    let hi = value.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (Buffer.byteLength(value.slice(0, mid), 'utf8') <= cap) lo = mid;
+      else hi = mid - 1;
+    }
+    let out = value.slice(0, lo);
+    if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+    return out;
+  };
+  const suffix = String(ellipsis ?? '');
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (!suffix || max <= suffixBytes) return cut(max);
+  return cut(max - suffixBytes) + suffix;
+}
+
+export function agentMailboxId(workspace, sessionId) {
+  return `agent:${workspace}:${sessionId}`;
 }
 
 export function normalizeMessageData(raw) {
   if (raw === undefined || raw === null) return null;
   let value = raw;
-  if (typeof raw === 'string') {
-    const text = raw.trim();
+  if (typeof value === 'string') {
+    const text = value.trim();
     if (!text) return null;
     try {
       value = JSON.parse(text);
@@ -48,7 +57,8 @@ export function createMessageEvent({
   fromSessionId = null,
   fromSessionFile = null,
   task = null,
-  to,
+  to = null,
+  toAgent = null,
   text,
   label = null,
   attention = false,
@@ -69,18 +79,18 @@ export function createMessageEvent({
   } else {
     label = null;
   }
-  if (task !== null && task !== undefined) task = normalizeTaskId(task);
   const payload = normalizeMessageData(data);
   const from = { workspace, agent: fromAgent ?? null };
   if (fromSessionId) from.sessionId = String(fromSessionId);
   if (fromSessionFile) from.sessionFile = String(fromSessionFile);
+  const target = typeof to === 'string' && to ? to : toAgent || 'main';
   return {
     v: 1,
     id: `m-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
     kind: 'message',
-    task: task || null,
+    task: typeof task === 'string' && task ? task : null,
     from,
-    to: { workspace, agent: to },
+    to: { workspace, agent: target },
     at: now,
     text,
     label,
@@ -89,78 +99,6 @@ export function createMessageEvent({
     thread: thread ? String(thread) : null,
     data: payload,
   };
-}
-
-export function sendAgentMessage({
-  home,
-  workspace,
-  to,
-  fromAgent = null,
-  fromSessionId = null,
-  fromSessionFile = null,
-  task = null,
-  text,
-  label,
-  attention,
-  replyTo,
-  thread,
-  data,
-}) {
-  const wsDir = paths(home).workspace(workspace);
-  const raw = readJson(path.join(wsDir, META));
-  if (!raw) throw new Error(`没有这个 workspace: ${workspace}`);
-  const meta = normalizeMeta(raw);
-  agentConfigOf(meta, to);
-  if (fromAgent !== null && fromAgent !== undefined) agentConfigOf(meta, fromAgent);
-
-  let taskId = task ? normalizeTaskId(task) : null;
-  const fromSessionKey = typeof fromSessionId === 'string' && fromSessionId ? fromSessionId : null;
-  if (fromAgent && fromSessionKey) {
-    const mapped =
-      taskOfAgentSession(home, workspace, fromAgent, fromSessionKey) ||
-      tasksOfAgentSession(home, workspace, fromAgent, null, fromSessionFile)[0] ||
-      null;
-    if (taskId && mapped && taskId !== mapped) {
-      const err = new Error(`这条会话已经属于 task "${mapped}"，不能按 "${taskId}" 发送`);
-      err.status = 409;
-      throw err;
-    }
-    if (!taskId && mapped) taskId = mapped;
-    if (!taskId && fromAgent === meta.defaultAgent && isValidTaskId(fromSessionKey)) taskId = fromSessionKey;
-    if (!taskId && fromAgent !== meta.defaultAgent) {
-      const only = soleMainTask(home, workspace, meta.defaultAgent);
-      if (only) taskId = only;
-    }
-    if (taskId && !mapped) {
-      recordTaskSession(home, workspace, {
-        taskId,
-        agent: fromAgent,
-        sessionId: fromSessionKey,
-        sessionFile: fromSessionFile,
-        mainAgent: meta.defaultAgent,
-      });
-    }
-  } else if (!taskId && (fromAgent === null || fromAgent === undefined)) {
-    taskId = soleMainTask(home, workspace, meta.defaultAgent);
-  }
-
-  const event = createMessageEvent({
-    workspace,
-    fromAgent: fromAgent ?? null,
-    fromSessionId: fromSessionKey || null,
-    fromSessionFile: fromSessionFile || null,
-    task: taskId,
-    to,
-    text,
-    label,
-    attention,
-    replyTo,
-    thread,
-    data,
-  });
-  const mailboxTask = event.task && taskSessionExists(home, workspace, event.task, to) ? event.task : null;
-  appendEvent(home, agentMailboxId(workspace, to, mailboxTask), event);
-  return event;
 }
 
 function senderName(from) {
@@ -183,5 +121,9 @@ export function formatAgentMessages(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
   if (events.length === 1) return formatOne(events[0]) + '\n';
   const head = `[yam msg] 收到 ${events.length} 条 agent 消息`;
-  return [`${head}`, '', ...events.flatMap((ev, i) => [formatOne(ev), ...(i < events.length - 1 ? ['---'] : [])])].join('\n') + '\n';
+  return [
+    head,
+    '',
+    ...events.flatMap((ev, i) => [formatOne(ev), ...(i < events.length - 1 ? ['---'] : [])]),
+  ].join('\n') + '\n';
 }

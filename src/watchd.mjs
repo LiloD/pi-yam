@@ -452,9 +452,15 @@ export async function ensureDaemon(home, { waitMs = 3000 } = {}) {
       'YAM_TASK',
       'YAM_WORKSPACE',
       'YAM_WORKSPACE_ID',
+      'YAM_SUBAGENT_ID',
+      'YAM_SUBAGENT_TREE',
+      'YAM_SUBAGENT_NAME',
+      'YAM_SUBAGENT_DEPTH',
+      'YAM_SUBAGENT_ROOT_SESSION',
       'PI_SESSION_ID',
       'PI_SESSION_FILE',
       'PI_CODING_AGENT_SESSION_DIR',
+      'PI_CODING_AGENT',
     ]) {
       delete env[key];
     }

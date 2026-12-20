@@ -1,0 +1,105 @@
+# 动态 subagent
+
+借 dsh 的模型：主 agent 在运行时用工具动态派生子 agent，成员关系、生命周期和完成通知归 yam 运行时管，不需要预先在 workspace 里声明 agent 成员。
+
+进程/句柄管理由一个按 yam home 常驻的 manager daemon（`yam subagentd`）负责，不侵入 Pi 的 agent loop：每个动态子 agent 对应一个 manager 持有的 `pi --mode rpc` 子进程，需要时启动、空闲时停掉，消息走 RPC，会话仍落在 Pi 自己的 session 文件里。
+
+## 怎么使用
+
+### 给主 agent 的常见指令
+
+- **首次派活**：让主 agent 用 `subagent` 派子 agent，任务写成自包含 prompt（子 agent 看不到当前对话）。独立任务可以并行派发；派发后主 agent 继续干别的，结果会在子 agent 结束时作为 `yam-msg` 自动送回。
+- **修复后复审**：让主 agent **先 `subagent_list`，再用 `subagent_send` 给原 reviewer 发复审任务**，不要重新 `subagent` 新建 `review2-*`。`done` / 空闲目标会恢复原会话、保留上一轮上下文；运行中的目标默认 `steer` 立刻插话，`followUp` 排在当前轮之后。
+- **提问 / 同步**：`subagent_send` 的 `intent: "question"` 表示需要对方回复，`intent: "note"` 表示无需回复的通知。
+- **控制**：`subagent_interrupt` 清队列并中断当前运行（`stop: true` 同时停常驻进程但保留会话）；`subagent_answer` 只读查最近回答；`subagent_archive` / `subagent_restore` 清理或恢复。
+- **固化流程**：把可重复的流程写进 role 的 `prompts/`，例如 `/review-round`（示例见 `examples/roles/yam/prompts/review-round.md`）。
+
+### 在 Web 里看什么
+
+- 主会话上方的 **subagents 条**：每个 chip 只显示路径和状态。
+- 点开某个 subagent：只读会话视图。banner 显示
+  - `model`：例如 `deepseek/deepseek-flash`；
+  - `tokens`：总 token 以及 input/output/cacheRead/cacheWrite；
+  - `cost`：累计费用；
+  - `context`：当前 context tokens / contextWindow（百分比）。
+- 侧栏始终只列主 agent session，subagent 不混入；返回主会话或点侧栏主会话即可退出只读视图。
+
+### 统计怎么来
+
+manager 在子 agent 启动、收到 assistant 消息（防抖）和结束时会向 Pi RPC 请求 `get_session_stats`，把 `usage`、`contextUsage` 和 `model` 写入 `~/.yam/subagents/<workspace>.json`；Web 的 subagent 列表接口直接读 store，所以子 agent 空闲回收或 manager 重启后统计数据仍在。刚创建还没跑过一轮时没有统计；如果 Pi 刚压缩完上下文、需要等下一次模型回复才能算出新的 context tokens，界面会显示 `?`（和 Pi 自己的行为一致）。
+
+### CLI
+
+```bash
+yam subagent ls [<workspace>] [--all]   # 看树/状态；manager 在跑时带 resident
+yam subagent stop                       # 停这个 yam home 的 manager（下次工具调用会自动拉起）
+yam rm <workspace>                      # 先停该 workspace 的 subagent，再删 store/会话/目录
+```
+
+## 架构
+
+```
+父 agent（Pi 进程，加载 yam-subagent 扩展）
+  │ 工具调用（HTTP + 本地 token）
+  ▼
+yam subagentd（每个 yam home 一个，首次工具调用自动拉起）
+  ├─ ~/.yam/subagents/<workspace>.json   树、状态、待执行/当前 prompt、会话信息
+  ├─ ~/.yam/subagents/daemon.json         pid / 端口 / token（0600）
+  ├─ ~/.yam/subagents/daemon.lock         单实例锁
+  ├─ ~/.yam/subagents/daemon.log
+  └─ 每个动态 subagent 一个常驻 pi --mode rpc 子进程
+       ├─ ~/.yam/sessions/<workspace>/<subagent-id>/  独立会话目录
+       └─ 完成 → 往父会话的 yam mailbox（`agent:<workspace>:<父 sessionId>`）写 `subagent done|failed`
+```
+
+manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子进程、清理 `daemon.json` 和锁。
+
+## 工具（由 yam 注入的 `yam-subagent` 扩展提供）
+
+- `subagent({ prompt, name?, description?, role? })`：派一个全新上下文的子 agent。立刻返回 `started subagent <路径>`；子 agent 在独立 Pi 会话里运行，完成后结果作为一条 yam msg 消息送回直接创建者。`role` 省略时继承当前 workspace 的 role。
+- `subagent_send({ agent, message, mode?, intent? })`：给同树成员发消息。目标是子 agent 时：
+  - 空闲/已完成：常驻进程直接开始新一轮；进程已被空闲回收就用 `--session` 恢复同一会话；
+  - 运行中：默认 `mode: "steer"` 立刻插话，`mode: "followUp"` 排队到当前轮之后；
+  - 子进程还在启动时：消息先排队，启动完成后投递。
+  目标是根 agent（`lead` 或 `main`）时投递到根会话的 mailbox，由主进程里的 yam-watch 以 `yam-msg` 卡片唤醒。
+  `intent: "question"` 表示需要对方用 `subagent_send` 回复（mailbox label / RPC prompt 会标出 asks/replyWith）；`intent: "note"` 表示通知无需回复；不传则保持普通消息。给已归档子 agent 发消息会自动取消归档并恢复会话。
+- `subagent_interrupt({ agent, stop? })`：清空队列并 `abort` 当前运行；`stop: true` 还会停掉常驻 Pi 子进程（会话保留，下次 send 恢复）。中断/超时会让该次运行以 `error` 结束并通知父 agent。
+- `subagent_answer({ agent })`：只读查询该子 agent 最近一次**完成**的回答（`lastAnswer`）；如果它正在运行，会说明仍在工作并返回上一次回答，不消费消息、不触发新运行。
+- `subagent_archive({ agent })`：停止当前工作并从默认列表隐藏，保留会话和最近回答；不会给父 agent 发失败通知。
+- `subagent_restore({ agent })`：只把归档成员放回列表，不自动启动；下次 send 时再恢复会话。
+- `subagent_list({ all? })`：列出当前树的成员、状态（`starting` / `running` / `done` / `error`）、是否 resident 和并发容量；默认隐藏已归档，`all: true` 一并列出并标 `(archived)`。
+
+## Prompt 约定与多轮复审
+
+- 工具定义（`src/extension/yam-subagent.mjs`）里的 `description`、`promptSnippet`、`promptGuidelines` 就是 Pi 最终呈现给模型的工具说明；规则会写明 `subagent` / `subagent_send` / `subagent_list` 的复用与状态语义。
+- 续做或复审同一职责的工作时，先用 `subagent_list` 查已有成员，再用 `subagent_send` 给已有 subagent 发新一轮任务；done/空闲目标会恢复原会话并保留上一轮上下文，不要习惯性地重复 `subagent` 新建 `review2-*` 之类的新成员。只有需要全新独立视角或新的并行范围时才 fresh spawn。
+- manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth，以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `Agent <name> ...` 开头，可用 `subagent_send` 提问或同步进展。信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。
+- 示例 role 的 `prompts/review-round.md`（见 `examples/roles/yam/prompts/review-round.md`）提供一个可复用的 `/review-round` 流程模板：首轮建 reviewer，修复后优先用 `subagent_send` 让同一批 reviewer 复审，并规定只读约束与 findings 输出格式。prompt template / skill 属于 role 资源，不写进 yam 核心。
+
+## 生命周期与恢复
+
+- **常驻 / 空闲回收**：子 agent 完成后对应 Pi 子进程保留（列表里显示 `(resident)`），后续 `subagent_send` 直接复用；空闲 `YAM_SUBAGENT_IDLE_MS`（默认 5 分钟）没有运行/排队后停掉子进程，状态仍是 `done`。
+- **归档/恢复**：`archive` 会停掉当前运行和常驻进程、标记 `archived`，但保留 session 文件与 `lastAnswer`；默认列表和 `yam subagent ls` 隐藏归档条目（`--all` 可看）。`restore` 或直接 `send` 会取消归档。
+- **manager 空闲退出**：没有常驻子进程、没有启动中的任务，空闲 `YAM_SUBAGENT_MANAGER_IDLE_MS`（默认 10 分钟）后退出；下次工具调用自动拉起。`yam subagent stop` 可手动停掉。
+- **超时**：`YAM_SUBAGENT_TIMEOUT_MS`（默认 30 分钟），超时后标记 `error`、停掉子进程并通知父 agent。
+- **子进程崩溃**：运行中子 Pi 进程异常退出时，manager 把当前 prompt 重新排进 store，用 `--session` 重启并重试（同一子 agent 每分钟最多 5 次，超过就标记 `error` 并通知父 agent）。启动阶段失败会缓存成 `error`，不会无限重启。
+- **manager 崩溃/重启**：manager 每次运行开始前把当前 prompt 写入 store，并把子进程 pid 记在 entry 里；下次 manager 启动时先清理仍存活的旧子进程，再扫描未完成的 `starting`/`running` 条目的 `pendingPrompt`/`currentPrompt` 重新拉起会话执行；没有可恢复 prompt 的标记 `error` 并通知。
+- **嵌套树**：子 agent 完成先按 `parentSessionId` 写父会话 mailbox；如果父本身也是 manager 管理的动态子 agent 且进程已被空闲回收，manager 会把父的会话重新拉起来，让父进程里的 yam-watch 读到消息并唤醒它。
+- **空闲后的外部事件**：子 agent 被空闲回收后，如果它的会话 inbox（watch 或 agent mailbox）出现未读事件，manager 会重新拉起它的会话，让 yam-watch 消费并唤醒它。
+- **删除 workspace**：`yam rm` 和 Web 删除 workspace 会先通过 manager 停掉该 workspace 的运行中/常驻子 agent，再删除 store、workspace 目录和 `~/.yam/sessions/<workspace>/`。
+- **限制**：`YAM_SUBAGENT_MAX_DEPTH=1`（子 agent 默认不能再派子 agent）、`YAM_SUBAGENT_MAX_ACTIVE=8`（同一棵树并发上限）。
+
+运行时数据：
+
+- `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、depth、状态、session 文件、结果、pending/current prompt、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。
+- `~/.yam/inbox/`：父会话 mailbox（`agent:<workspace>:<sessionId>`）和原有 watch 事件队列；yam-watch 同时监听两者。
+- `~/.yam/sessions/<workspace>/<subagent-id>/`：每个动态子 agent 独立会话目录，续跑复用同一 Pi 会话。
+- 调试：`yam subagent ls [<workspace>]`、`yam subagent stop`、`~/.yam/subagents/daemon.log`。
+
+## 当前边界
+
+- 只有 fresh spawn，没有 fork 父历史。
+- manager 能保证“已写入 store 的待执行任务”和“重启/重试”不丢，但 Pi 会话恢复不是 Durable 那种事务级 checkpoint：崩溃重试时如果上一次运行已经写过用户消息或执行过带副作用的工具，重试可能重复发送 prompt/重复工具调用。
+- 每个动态子 agent 有自己的 Pi 子进程，但同一 workspace 共享文件系统环境；`stop`/空闲回收会终止进程，会话靠 Pi session 文件恢复。
+- Web 会在主会话上方列出当前主会话派出的 subagent；chip 只显示名称和状态，点开后 banner 显示模型、token 明细、费用和 context，只读查看它的 transcript/状态/session 信息，不能从 Web 发消息或管理生命周期。侧栏仍然只列主 agent session，不把 subagent 当成独立会话混进去；归档的 subagent 默认隐藏。
+- manager 只监听 `127.0.0.1` 的随机端口，用 `daemon.json` 里的 token 鉴权；同机其他进程能读 `~/.yam` 就能连。

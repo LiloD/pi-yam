@@ -13,9 +13,9 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 ## 是什么
 
 - **role + workspace**：role 是模板（身份、资源地图、读取路由），workspace 是实例（一块具体干活的目录）。一个 role 可以开多个 workspace 并行。
-- **多 agent workspace**：一个 workspace 可以容纳多个平级 agent，各有自己的 role、Pi 会话和 timeline，通过 `yam msg` 互相投递消息。
 - **Web 控制台**：最常用的入口。看 workspace 和会话、继续对话、编辑 role、看文件与 watch 状态都在浏览器里。
 - **CLI**：`yam init / up / ls / rm`，网页和终端共享同一份 Pi 会话，随时切换。
+- **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
 ## 安装
@@ -75,6 +75,16 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 
 `yam up` 默认续上次会话，`--new` 开新的；`--` 之后的参数原样交给 pi。**同一个会话不要同时在终端和网页里开**——Pi 的会话文件没有锁。
 
+**3. 用 subagent（可选）**
+
+直接在对话里让主 agent 派生即可，例如：
+
+```text
+用 subagent 派两个 reviewer 并行审查当前改动：一个看生命周期/工具，一个看 Web；完成后汇总。
+```
+
+修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 role 的 prompt template，例如 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称和状态；点开后 banner 里显示 input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
+
 ## role 与 workspace
 
 `profile.yaml` 的字段：
@@ -92,66 +102,37 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 yam 把角色渲染成两份文本：
 
 - `~/.yam/roles/<role>/AGENTS.md`：身份、资源地图、routing。通过 `pi --append-system-prompt` 进系统提示，同一 role 的所有 workspace 共用。
-- `<workspace>/AGENTS.md`：目录纪律（要改代码先 `git worktree` 开副本、草稿放 `tmp/`、用完清理）和通用的多 agent 消息用法（不内联成员名单；用 `yam agent ls` 查看当前成员）。Pi 按 cwd 自动加载。
+- `<workspace>/AGENTS.md`：目录纪律（要改代码先 `git worktree` 开副本、草稿放 `tmp/`、用完清理）。Pi 按 cwd 自动加载，所有 workspace 相同。
 
 每个 role 还有一份自己的长期记忆：`~/.yam/roles/<role>/memory/MEMORY.md`（索引和精简笔记）和 `notes/<topic>.md`（按需读的细节）。role 的 `AGENTS.md` 里只写路径和“什么该写、什么时候写”的约定，不内联正文；agent 跨 session、跨 workspace 共用这份记忆。
+
+role 目录下还可以放可选的 `prompts/` 和 `skills/`：yam 启动 Pi 时会用 `--prompt-template` / `--skill` 传进去。比如 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md) 提供一个 `/review-round` 模板，把“首轮派 reviewer、修复后让同一批 reviewer 复审”的流程固定下来，避免重复新建同职责的 subagent。
 
 也就是说，**worktree 由 agent 按任务自己开**，yam 不管副本和分支。`profile.yaml` 是唯一真源，改完在网页里保存会立刻重渲染。
 
 ![role 编辑](assets/web-role.png)
 
-yam 不保存会话内容，也不管理 worktree：默认 agent 的会话由 Pi 按 cwd 存在 `~/.pi/agent/sessions/`；其他 agent 的会话放在 `~/.yam/sessions/<workspace>/<agent>/`。`yam rm` 只删整个 workspace 目录，不删任何会话（包括 `~/.yam/sessions/` 里的），主仓库里的 worktree 记录要自己 `git worktree prune`。
+yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/.pi/agent/sessions/`，yam 不存也不删；动态 subagent 的独立会话放在 `~/.yam/sessions/<workspace>/`，随 `yam rm` 一起清理。主仓库里的 worktree 记录要自己 `git worktree prune`。
 
-## 多 agent
+## 动态 subagent
 
-一个 workspace 可以有多个平级 agent，共享同一个工作目录，但各自有独立的 role、Pi 会话和 timeline。侧栏只列**主 agent**（默认 agent）的会话，每个会话代表一件事（比如“开发 issue 55”）；其他 agent 从当前任务的 header 下拉框进入，它们的会话挂在同一个任务下，不单独出现在侧栏。成员是显式声明的，不会由模型自己创建：
+主 agent 可以在运行时用工具派动态子 agent，不需要预先声明成员，也没有 `.yam.json` 成员表。
 
-```bash
-yam init repo-dev issue-42 \
-  --agent dev=repo-dev \
-  --agent review=code-reviewer \
-  --default dev
+### 怎么用
 
-# 也可以给已有 workspace 加一个
-yam agent add issue-42 review=code-reviewer
+- **派单**：让主 agent 用 `subagent({ prompt, name?, description?, role? })` 新建子 agent。子 agent 是独立 Pi 会话，看不到当前对话，所以任务 prompt 要自包含；调用立刻返回，完成后结果作为 `yam-msg` 自动送回并唤醒父会话。
+- **复用/复审**：先用 `subagent_list` 查当前树的成员、状态和容量；续做、补充任务或修复后让原 reviewer 复审，用 `subagent_send({ agent, message, mode?, intent? })`。目标 `done`/空闲时会恢复原会话开始新一轮（保留上下文，不会重复新建）；运行中默认 `steer`，也可 `followUp` 排队。只有需要全新独立视角或新的并行范围时才新建 subagent。
+- **中途控制**：`subagent_interrupt({ agent, stop? })` 清队列并中断当前运行；`stop: true` 会停常驻进程但保留会话。`subagent_answer({ agent })` 只读查询最近一次完成的回答，不消费消息也不启动运行。
+- **清理**：`subagent_archive` 停止并隐藏但保留会话和回答；`subagent_restore` 或直接 `subagent_send` 可恢复。归档默认不显示在 Web 和 `yam subagent ls` 里。
+- **固定多轮流程**：把 review/fix/复审流程放进 role 的 `prompts/`，例如 `/review-round`（`examples/roles/yam/prompts/review-round.md`）。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
+- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称和状态；点开是只读视图，banner 显示模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent，时间线展示子 agent 会话。侧栏仍只列主 agent session。
+- **CLI**：`yam subagent ls [<workspace>] [--all]` 看树和状态（运行中的 manager 会带 resident 标记），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
-yam up issue-42 --agent review
-```
+### 运行时
 
-`.yam.json` 记录 `defaultAgent` 和 `agents` 映射，每个 agent 只放 `role`，启动方式与普通 role 完全一致：
+子 agent 由每个 yam home 的常驻 `subagent manager`（`yam subagentd`）托管为常驻 `pi --mode rpc` 子进程，支持空闲回收、崩溃重试、manager 重启恢复和 inbox 唤醒；首次工具调用自动拉起 manager，不用手动起服务。管理器的 `get_session_stats` 会写入 store 的 `model` / `usage` / `contextUsage`，供 Web 展示 token、费用和 context 占比。
 
-```json
-{
-  "defaultAgent": "dev",
-  "agents": {
-    "dev": { "role": "repo-dev" },
-    "review": { "role": "code-reviewer" }
-  }
-}
-```
-
-agent 之间用通用消息协议交流：
-
-```bash
-# 人类从终端发；在 workspace 里也可以省掉 --ws
-yam msg review --label "评审请求" --data '{"round":1}' "看一下 issue-42 的改动"
-
-# 在 agent 会话里发（YAM_AGENT 由 yam 启动时注入），正文也可以从 stdin 读：yam msg dev -- -
-yam msg dev --attention --label "需要人工介入" "第 3 轮还有 blocking"
-```
-
-agent 进程里 yam 注入 `YAM_HOME`、`YAM_WORKSPACE_ID`（workspace id）、`YAM_AGENT`、`YAM_TASK`；watch 检查脚本里的 `YAM_WORKSPACE` 仍表示 workspace 目录，且不会继承 agent 会话环境变量。
-
-消息信封是 `{v,id,kind,task,from,to,at,text,label,attention,replyTo,thread,data}`；`data` 是 opaque 的 JSON 对象，yam 不解释里面是什么。agent 在 Pi 里发消息时会带上当前会话；主 agent 的会话 id 作为任务 id，其他 agent 的会话通过消息归属到同一个任务，消息 mailbox 也按 `(workspace, agent, task)` 寻址。目标 agent 离线时消息留在它的 mailbox 里，下次连接补送；`yam web` 会自动拉起离线的目标 agent，CLI 场景不自动拉起。
-
-role 目录下可以放 `prompts/*.md` 和 `skills/`，yam 启动该 role 的 agent 时会分别通过 `--prompt-template` 和 `--skill` 传给 Pi；显式工作流命令（例如示例里的 `/review-workflow`）就放在这里。review 只是示例工作流，评审轮次、severity、收敛规则都在 role prompt 和示例文件里，不在 yam 核心：
-
-- [`examples/roles/code-reviewer/profile.yaml`](examples/roles/code-reviewer/profile.yaml)
-- [`examples/workflows/review-workflow.md`](examples/workflows/review-workflow.md)
-
-工作流只操作已经声明的 agent；目标不存在时 `yam msg` 会报错并提示 `yam agent add`，不会自动补成员。
-
-多 agent 的内部模型、task store、mailbox 投递、自动拉起、不变量与已知限制见 [`docs/multi-agent.md`](docs/multi-agent.md)。
+完整生命周期、数据布局和边界见 [`docs/subagents.md`](docs/subagents.md)。
 
 ## Web 控制台
 
@@ -164,27 +145,24 @@ yam web --idle 0     # 关闭空闲回收（默认 60 分钟回收 agent）
 token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
-- **workspace 与会话**：侧栏新建、归档、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；侧栏只列主 agent 的会话（一个会话一件事），多 agent 从当前任务 header 的下拉框切换，timeline 加载该 agent 在这个任务下的会话；状态点显示运行/空闲/attention；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
-- **对话**：消息流带复制、时间、从任意用户消息分叉重开；跨 agent 的 `yam msg` 收发都显示成通用消息卡片（来源/目标、label、attention、data）并可跳转，不会藏进工具折叠组；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
-- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的 role/workspace 两份文本（多 agent 可切换查看不同 agent 的 role 文本）；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
-- **添加 agent**：workspace 头部「+ agent」可以给已有 workspace 添加成员；新建 workspace 时也可以一次填额外 agent。
+- **workspace 与会话**：侧栏新建、归档、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
+- **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称和状态）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
+- **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
+- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。
 
 ## 命令
 
 ```
-yam init <role> [<id>] [--agent name=role ...] [--default name] [--force]
-                                    建 workspace；不给 id 就生成 <role>-xxxxxx
-yam agent ls [<id>]                 列出 workspace 的 agent（在 workspace 里可省 id）
-yam agent add <id> <name>=<role>    显式加一个 agent 成员
-yam up <id> [--agent name] [--task <task>] [--new] [-- <pi 参数>]
-                                    渲染 AGENTS.md 并启动 pi
-yam msg <agent> [选项] [--] <text | ->
-                                    给同 workspace 的 agent 发消息
+yam init <role> [<id>] [--force]    建 workspace；不给 id 就生成 <role>-xxxxxx
+yam up <id> [--new] [-- <pi 参数>]  渲染 AGENTS.md 并启动 pi
 yam ls                              列出 workspace
-yam rm <id>                         删 workspace（整个目录，不删会话）
+yam rm <id>                         删 workspace（停掉它的 subagent 进程并清理状态/会话）
 yam web [--port 7777] [--idle 60]   起控制台
 yam watch <子命令>                  等外部状态变化，变了叫醒当前会话
+yam subagent ls [<workspace>] [--all]
+                                    列出动态 subagent
+  yam subagent stop                 停掉这个 yam home 的 subagent manager
 ```
 
 全局 `--home <dir>` 或 `YAM_HOME` 可以换 yam home，默认 `~/.yam`。
@@ -222,19 +200,20 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ```
 ~/.yam/
 ├── roles/<role>/profile.yaml   # role 定义（唯一真源）
+├── roles/<role>/prompts/       # 可选：/ 命令 prompt templates（如 review-round）
+├── roles/<role>/skills/        # 可选：Pi skills
 ├── roles/<role>/memory/        # role 长期记忆：MEMORY.md + notes/
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
-├── sessions/<id>/<agent>/      # 非默认 agent 的 Pi 会话目录
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志
-├── inbox/                      # 每个会话/agent mailbox 的事件队列与已读游标
+├── inbox/                      # 每个会话的事件队列、agent mailbox 与已读游标
+├── subagents/                  # subagent manager 的 store / daemon 状态 / 日志
+├── sessions/<ws>/<subagent>/   # 动态子 agent 的独立 Pi 会话目录
 ├── attachments/                # 网页粘贴/拖入的附件
 ├── .archived-sessions.json     # 网页上归档的会话（只影响显示，不删 Pi 会话）
-├── .attention-seen.json        # 网页上已查看过的 attention 消息
-├── tasks/<id>.json             # 主会话（任务）与其他 agent 会话的归属关系
 └── .token                      # 控制台 token
 ```
 
-默认 agent 的会话在 `~/.pi/agent/sessions/`，其他 agent 的在 `~/.yam/sessions/`；关掉 `yam web` 只停掉它管着的 agent，不删任何文件。
+主 agent 会话在 `~/.pi/agent/sessions/`，关掉 `yam web` 只停掉它管着的 agent，不删任何文件；`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
 ## 开发
 

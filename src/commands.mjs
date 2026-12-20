@@ -4,21 +4,10 @@ import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from './render.mjs';
 import { yamExtensionArgs } from './extensions.mjs';
-import { readJson, realpathOr, writeJsonAtomic } from './fsutil.mjs';
+import { readJson, realpathOr } from './fsutil.mjs';
 import { isSafePathName, randomSuffix } from './ids.mjs';
-import { forgetWorkspaceTasks, normalizeTaskId } from './tasks.mjs';
 import { spawnSpec } from './spawn.mjs';
-import {
-  normalizeMeta,
-  normalizeAgentConfig,
-  agentConfigOf,
-  agentsFromInput,
-  assertAgentName,
-  agentRuntimeArgs,
-  agentEnv,
-  agentSessionDir,
-  ensureDir,
-} from './agents.mjs';
+import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from './runtime.mjs';
 
 export const META = '.yam.json';
 
@@ -28,11 +17,7 @@ export function paths(home) {
     roles: path.join(base, 'roles'),
     workspaces: path.join(base, 'workspaces'),
     workspace: (id) => {
-      if (!isSafePathName(id)) {
-        const err = new Error(`workspace id 不合法: ${JSON.stringify(id)}`);
-        err.status = 400;
-        throw err;
-      }
+      if (!isSafePathName(id)) throw new Error(`workspace id 不合法: ${JSON.stringify(id)}`);
       return path.join(base, 'workspaces', id);
     },
 
@@ -53,6 +38,22 @@ export function roleAgentsOf(home, role) {
   return path.join(path.dirname(roleFileOf(home, role)), 'AGENTS.md');
 }
 
+export function ensureRoleAgents(home, role) {
+  const profile = loadRoleStrict(home, role);
+  writeRoleAgents(home, role, profile, { strict: true });
+  return roleAgentsOf(home, role);
+}
+
+function loadRoleStrict(home, role) {
+  const roleFile = roleFileOf(home, role);
+  if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
+  const profile = loadProfile(roleFile);
+  for (const r of profile.resources) {
+    if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
+  }
+  return profile;
+}
+
 export function roleMemoryOf(home, role) {
   return path.join(path.dirname(roleFileOf(home, role)), 'memory');
 }
@@ -71,179 +72,42 @@ export function ensureRoleMemory(home, role) {
   return dir;
 }
 
-function loadRoleStrict(home, role) {
+export function init({ home, role, as, force }) {
+  const p = paths(home);
   const roleFile = roleFileOf(home, role);
   if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
+
   const profile = loadProfile(roleFile);
+  const instance = as || generatedId(p, role);
+
   for (const r of profile.resources) {
     if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
   }
-  return profile;
-}
 
-function sleepSync(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {}
-  }
-}
-
-function withMetaLock(wsDir, fn) {
-  const file = path.join(wsDir, META);
-  const lock = `${file}.lock`;
-  fs.mkdirSync(wsDir, { recursive: true });
-  const started = Date.now();
-  for (;;) {
-    try {
-      const fd = fs.openSync(lock, 'wx');
-      try {
-        fs.writeSync(fd, `${process.pid}\n`);
-      } catch {}
-      fs.closeSync(fd);
-      break;
-    } catch (err) {
-      if (err.code !== 'EEXIST' && err.code !== 'EPERM' && err.code !== 'EACCES') throw err;
-      try {
-        const st = fs.statSync(lock);
-        if (Date.now() - st.mtimeMs > 30_000) {
-          fs.rmSync(lock, { force: true });
-          continue;
-        }
-      } catch {}
-      if (Date.now() - started > 10_000) throw new Error(`workspace meta 被占用: ${file}`);
-      sleepSync(5 + Math.floor(Math.random() * 15));
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.rmSync(lock, { force: true });
-    } catch {}
-  }
-}
-
-export function init({ home, role, as, force, agents: agentsInput, defaultAgent }) {
-  const p = paths(home);
-  if (!role) throw new Error('缺少 role');
-  const baseFile = roleFileOf(home, role);
-  if (!fs.existsSync(baseFile)) throw new Error(`找不到 role: ${baseFile}`);
-
-  const instance = as || generatedId(p, role);
   const wsDir = p.workspace(instance);
+
   const existed = fs.existsSync(wsDir);
-  const hasAgentsInput = agentsInput !== undefined && agentsInput !== null;
-  const hasDefaultInput = defaultAgent !== undefined && defaultAgent !== null && defaultAgent !== '';
-
-  if (!existed) {
-    const selection = agentsFromInput(agentsInput, role);
-    if (hasDefaultInput) {
-      assertAgentName(defaultAgent);
-      if (!selection.agents[defaultAgent]) {
-        throw new Error(`default agent 不存在: ${defaultAgent}（可选: ${Object.keys(selection.agents).join(', ')}）`);
-      }
-      selection.defaultAgent = defaultAgent;
+  if (existed) {
+    const meta = readJson(path.join(wsDir, META));
+    if (meta && meta.role !== role) {
+      throw new Error(`这个 workspace 是 role "${meta.role}" 的，不是 "${role}"；要换 role 先 yam rm`);
     }
-    for (const cfg of Object.values(selection.agents)) loadRoleStrict(home, cfg.role);
+    if (!force && !meta && fs.readdirSync(wsDir).some((n) => n !== META)) {
+      throw new Error(`目录已存在且不是 yam workspace: ${wsDir}\n确认要接管就加 --force（rm 时会整个目录删掉）`);
+    }
   }
+  fs.mkdirSync(wsDir, { recursive: true });
 
-  return withMetaLock(wsDir, () => {
-    const oldRaw = fs.existsSync(path.join(wsDir, META)) ? readJson(path.join(wsDir, META)) : null;
-    let oldMeta = null;
-    if (oldRaw) {
-      oldMeta = normalizeMeta(oldRaw);
-      if (oldMeta.role !== role) {
-        throw new Error(`这个 workspace 是 role "${oldMeta.role}" 的，不是 "${role}"；要换 role 先 yam rm`);
-      }
-    }
-    if (!force && !oldRaw && fs.readdirSync(wsDir).some((n) => n !== META && n !== '.yam.json.lock')) {
-      throw new Error(`目录已存在且不是 yam workspace: ${wsDir}\n确认要接管就加 --force（rm 时会整个删掉）`);
-    }
+  writeRoleAgents(home, role, profile, { strict: true });
+  writeWorkspaceAgents(wsDir);
+  writeMeta(wsDir, { role, instance });
 
-    let selection;
-    if (oldMeta && !hasAgentsInput) {
-      if (hasDefaultInput) {
-        assertAgentName(defaultAgent);
-        if (!oldMeta.agents[defaultAgent]) {
-          throw new Error(`default agent 不存在: ${defaultAgent}（可选: ${Object.keys(oldMeta.agents).join(', ')}）`);
-        }
-        if (oldMeta.defaultAgent !== defaultAgent) {
-          throw new Error(`已有 workspace 不能切换 defaultAgent（${oldMeta.defaultAgent} -> ${defaultAgent}）`);
-        }
-      }
-      selection = { agents: oldMeta.agents, defaultAgent: oldMeta.defaultAgent };
-    } else {
-      selection = agentsFromInput(agentsInput, role);
-      if (hasDefaultInput) {
-        assertAgentName(defaultAgent);
-        if (!selection.agents[defaultAgent]) {
-          throw new Error(`default agent 不存在: ${defaultAgent}（可选: ${Object.keys(selection.agents).join(', ')}）`);
-        }
-        selection.defaultAgent = defaultAgent;
-      }
-      if (oldMeta) {
-        if (oldMeta.defaultAgent !== selection.defaultAgent) {
-          throw new Error(`已有 workspace 不能切换 defaultAgent（${oldMeta.defaultAgent} -> ${selection.defaultAgent}）`);
-        }
-        const oldSig = JSON.stringify(Object.entries(oldMeta.agents).sort(([a], [b]) => a.localeCompare(b)));
-        const newSig = JSON.stringify(Object.entries(selection.agents).sort(([a], [b]) => a.localeCompare(b)));
-        if (!force && oldSig !== newSig) {
-          throw new Error('这个 workspace 已有不同的 agents；改成员用 yam agent add，或加 --force 覆盖');
-        }
-      }
-    }
-
-    const profiles = new Map();
-    for (const cfg of Object.values(selection.agents)) {
-      if (!profiles.has(cfg.role)) profiles.set(cfg.role, loadRoleStrict(home, cfg.role));
-    }
-
-    for (const [roleName, profile] of profiles) writeRoleAgents(home, roleName, profile, { strict: true });
-
-    const meta = {
-      role: selection.agents[selection.defaultAgent].role,
-      instance,
-      defaultAgent: selection.defaultAgent,
-      agents: selection.agents,
-    };
-    writeMeta(wsDir, meta);
-    writeWorkspaceAgents(wsDir, meta);
-
-    return {
-      instance,
-      workspace: wsDir,
-      created: !existed,
-      profile: profiles.get(meta.role),
-      meta,
-      rows: profiles.get(meta.role).resources.map((r) => ({ id: r.id, path: r.root })),
-    };
-  });
-}
-
-export function addAgent({ home, instance, name, role }) {
-  assertAgentName(name);
-  const wsDir = paths(home).workspace(instance);
-  return withMetaLock(wsDir, () => {
-    const raw = readJson(path.join(wsDir, META));
-    if (!raw) throw new Error(`不是 yam 实例: ${wsDir}`);
-    const meta = normalizeMeta(raw);
-    const existing = Object.keys(meta.agents).find((n) => n.toLowerCase() === name.toLowerCase());
-    if (existing) throw new Error(`agent 已存在: ${existing}`);
-
-    const agentConfig = normalizeAgentConfig({ role }, `agents.${name}`);
-    const profile = loadRoleStrict(home, agentConfig.role);
-    writeRoleAgents(home, agentConfig.role, profile, { strict: true });
-
-    const next = {
-      ...meta,
-      agents: { ...meta.agents, [name]: agentConfig },
-    };
-    writeMeta(wsDir, next, { createdAt: meta.createdAt });
-    writeWorkspaceAgents(wsDir, next);
-    return { instance, name, role: agentConfig.role, meta: next };
-  });
+  return {
+    instance,
+    workspace: wsDir,
+    created: !existed,
+    rows: profile.resources.map((r) => ({ id: r.id, path: r.root })),
+  };
 }
 
 export function generatedId(p, role) {
@@ -261,46 +125,37 @@ export function list({ home }) {
     .readdirSync(p.workspaces, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => {
-      const raw = readJson(path.join(p.workspaces, d.name, META));
-      let meta = null;
-      try {
-        meta = raw ? normalizeMeta(raw) : null;
-      } catch {}
+      const meta = readJson(path.join(p.workspaces, d.name, META));
       return {
         instance: d.name,
-        role: meta ? meta.role : raw?.role || '(unknown)',
-        defaultAgent: meta?.defaultAgent || null,
-        agents: meta ? Object.keys(meta.agents) : [],
+        role: meta ? meta.role : '(unknown)',
         workspace: path.join(p.workspaces, d.name),
       };
     });
 }
 
 export function remove({ home, instance }) {
-  const wsDir = paths(home).workspace(instance);
+  const p = paths(home);
+  const wsDir = p.workspace(instance);
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
-  forgetWorkspaceTasks(home, instance);
+  const subagentsFile = path.join(path.resolve(home), 'subagents', `${instance}.json`);
+  fs.rmSync(subagentsFile, { force: true });
+  fs.rmSync(`${subagentsFile}.lock`, { force: true });
   fs.rmSync(wsDir, { recursive: true, force: true });
-
-  if (isSafePathName(instance)) {
-    fs.rmSync(path.join(paths(home).attachments, instance), { recursive: true, force: true });
-  }
+  fs.rmSync(path.join(p.attachments, instance), { recursive: true, force: true });
+  fs.rmSync(path.join(path.resolve(home), 'sessions', instance), { recursive: true, force: true });
   return { instance, workspace: wsDir };
 }
 
-export function up({ home, instance, pi: piCmd, piArgs, fresh, agent, task = null }) {
+export function up({ home, instance, pi: piCmd, piArgs, fresh }) {
 
   const wsDir = realpathOr(paths(home).workspace(instance));
-  const metaRaw = readJson(path.join(wsDir, META));
-  if (!metaRaw) throw new Error(`不是 yam 实例: ${wsDir}`);
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
-  const meta = normalizeMeta(metaRaw);
-  const targetAgent = agent || meta.defaultAgent;
-  const selected = agentConfigOf(meta, targetAgent);
-  const taskId = task ? normalizeTaskId(task) : null;
-  const { roleAgents, warning } = prepareWorkspace(home, wsDir, targetAgent);
+  const { roleAgents, warning } = prepareWorkspace(home, wsDir);
   if (warning) console.error(`yam: ${warning}`);
 
   if (!isInteractiveTerminal() && !wantsNonInteractive(piArgs)) {
@@ -310,14 +165,12 @@ export function up({ home, instance, pi: piCmd, piArgs, fresh, agent, task = nul
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
-  const sessionDir = agentSessionDir(home, instance, targetAgent, meta);
-  if (sessionDir) ensureDir(sessionDir);
-  const agentArgs = agentRuntimeArgs({ home, config: selected.config, sessionDir });
+  const agentArgs = roleRuntimeArgs({ home, role: meta.role });
   const args = buildPiArgs({ roleAgents, piArgs, fresh, agentArgs });
   return launch(exe, args, {
     cwd: wsDir,
     stdio: 'inherit',
-    env: agentEnv({ home, workspace: instance, agent: targetAgent, task: taskId }),
+    env: agentEnv({ home, workspace: instance, agent: DEFAULT_AGENT_NAME, pi: exe }),
   });
 }
 
@@ -350,22 +203,18 @@ export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false, age
   return args;
 }
 
-export function prepareWorkspace(home, wsDir, agentName = null) {
-  const raw = readJson(path.join(wsDir, META));
-  if (!raw) throw new Error(`不是 workspace（缺 ${META}）: ${wsDir}`);
-  const meta = normalizeMeta(raw);
-  const targetAgent = agentName || meta.defaultAgent;
-  const selected = agentConfigOf(meta, targetAgent);
+export function prepareWorkspace(home, wsDir) {
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 workspace（缺 ${META}）: ${wsDir}`);
 
   fs.rmSync(path.join(wsDir, '.yam-init.md'), { force: true });
 
-  writeWorkspaceAgents(wsDir, meta);
+  writeWorkspaceAgents(wsDir);
 
-  const roleFile = roleFileOf(home, selected.config.role);
+  const roleFile = roleFileOf(home, meta.role);
   if (!fs.existsSync(roleFile)) {
     return {
       meta,
-      agent: { name: targetAgent, ...selected.config },
       profile: null,
       roleAgents: null,
       warning: `找不到 role 文件，这次启动没有身份和资源地图（${roleFile}）`,
@@ -373,20 +222,13 @@ export function prepareWorkspace(home, wsDir, agentName = null) {
   }
 
   const profile = loadProfile(roleFile);
-  const roleAgents = writeRoleAgents(home, selected.config.role, profile);
-  return { meta, agent: { name: targetAgent, ...selected.config }, profile, roleAgents };
+  const roleAgents = writeRoleAgents(home, meta.role, profile);
+  return { meta, profile, roleAgents };
 }
 
-export function writeWorkspaceAgents(wsDir, meta = null) {
-  const file = path.join(wsDir, 'AGENTS.md');
-  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  try {
-    fs.writeFileSync(tmp, renderWorkspaceRules(meta), 'utf8');
-    fs.renameSync(tmp, file);
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
-  return file;
+function writeWorkspaceAgents(wsDir) {
+  fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), renderWorkspaceRules(), 'utf8');
+  return path.join(wsDir, 'AGENTS.md');
 }
 
 function writeRoleAgents(home, role, profile, { strict = false } = {}) {
@@ -411,16 +253,12 @@ function writeRoleAgents(home, role, profile, { strict = false } = {}) {
   return file;
 }
 
-function writeMeta(wsDir, data, { createdAt } = {}) {
-  let created = createdAt;
-  if (created === undefined) {
-    const prev = readJson(path.join(wsDir, META));
-    created = prev?.createdAt;
-  }
-  if (created === undefined) created = new Date().toISOString();
-  const meta = normalizeMeta({ ...data, createdAt: created });
-  writeJsonAtomic(path.join(wsDir, META), meta);
-  return meta;
+function writeMeta(wsDir, data) {
+  fs.writeFileSync(
+    path.join(wsDir, META),
+    JSON.stringify({ ...data, createdAt: new Date().toISOString() }, null, 2) + '\n',
+    'utf8',
+  );
 }
 
 export function findExe(name) {

@@ -390,9 +390,10 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
     fs.writeFileSync(roleAgents, '身份\n', 'utf8');
     const role = ['--append-system-prompt', roleAgents];
     const ext = yamExtensionArgs();
-    assert.equal(ext.length, 4, 'yam-watch 和 yam-web 扩展都要挂在 pi 参数里');
+    assert.equal(ext.length, 6, 'yam-watch、yam-web 和 yam-subagent 扩展都要挂在 pi 参数里');
     assert.equal(ext[0], '-e');
     assert.equal(ext[2], '-e');
+    assert.equal(ext[4], '-e');
 
     assert.deepEqual(buildPiArgs(), [...ext, '-c'], '没 role 文件也默认接上次会话');
     assert.deepEqual(buildPiArgs({ roleAgents: path.join(root, 'nope.md') }), [...ext, '-c'], '文件不在就不传：pi 会拿路径当文本');
@@ -478,7 +479,7 @@ test('一个 role 可以起多个 workspace', () => {
   }
 });
 
-test('两份文本各归各位：workspace 文本是通用规则，不内联成员 roster', () => {
+test('两份文本各归各位：workspace 那份对所有 role 逐字相同', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-split-'));
   try {
     const home = path.join(root, '.yam');
@@ -494,13 +495,14 @@ test('两份文本各归各位：workspace 文本是通用规则，不内联成�
     const a2 = init({ home, role: 'a', as: instA2 });
     const b = init({ home, role: 'b', as: 'role-inst-b1-4b6e' });
 
-    assert.equal(wsMd(a.workspace), wsMd(a2.workspace), '同 role 的 workspace 文本一致');
-    assert.equal(wsMd(a.workspace), wsMd(b.workspace), 'workspace 文本不随 role 或成员变化');
-    assert.doesNotMatch(wsMd(a.workspace), /- `main`（role:/, '不内联成员 roster');
-    assert.match(wsMd(a.workspace), /yam msg <agent>/);
-    assert.match(wsMd(a.workspace), /yam agent ls/);
+    assert.equal(wsMd(a.workspace), wsMd(a2.workspace));
+
+    assert.equal(wsMd(a.workspace), wsMd(b.workspace));
+
     assert.notEqual(roleMd(home, 'a'), roleMd(home, 'b'));
     for (const inst of [instA, instA2]) assert.ok(!roleMd(home, 'a').includes(inst), 'role 那份不能提到实例');
+
+    assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
     assert.ok(!wsMd(a.workspace).includes(instA));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

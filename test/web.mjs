@@ -11,6 +11,7 @@ import { AgentHub } from '../src/web/agents.mjs';
 import { PiRpc } from '../src/web/pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData, slimTranscript, PREVIEW_CHARS } from '../src/web/timeline.mjs';
 import { addWatch, readState, writeState } from '../src/watch.mjs';
+import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -2382,4 +2383,156 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
     await new Promise((r) => srv.server.close(r));
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/跨 workspace 拒绝）', async (t) => {
+  const { base, home, repo } = makeHome();
+  const sessionsRoot = path.join(base, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const url = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) =>
+    fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(url + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const mainFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 'main-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', timestamp: 1, message: { role: 'user', content: [{ type: 'text', text: '派个 worker' }] } },
+  ]);
+  const otherFile = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 'main-other', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+  ]);
+  await post('/api/workspaces', { role: 'dev', id: 'w2' });
+
+  const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+  const mk = (name, parentSessionId, parentSessionFile, tree) =>
+    createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: parentSessionId, sessionFile: parentSessionFile },
+      tree,
+      prompt: '做点事',
+      name,
+      role: 'dev',
+      description: `${name} 的描述 <script>`,
+      pi: FAKE,
+      limits,
+    });
+
+  const worker = mk('worker', 'main-s1', mainFile, 'session:main-s1');
+  const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-w1.jsonl');
+  fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+  fs.writeFileSync(
+    subFile,
+    [
+      { type: 'session', version: 3, id: 'sub-w1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', id: 'm1', parentId: null, timestamp: 2, message: { role: 'user', timestamp: 2, content: [{ type: 'text', text: '子 agent 在干活' }] } },
+      { type: 'message', id: 'm2', parentId: 'm1', timestamp: 3, message: { role: 'assistant', timestamp: 3, content: [{ type: 'text', text: '子 agent 完成了' }] } },
+    ]
+      .map((x) => JSON.stringify(x))
+      .join('\n') + '\n',
+  );
+  updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+    ...e,
+    status: 'done',
+    sessionId: 'sub-w1',
+    sessionFile: subFile,
+    model: 'fake/fake-1',
+    usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
+    contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
+    result: '子 agent 完成了',
+    lastAnswer: '子 agent 完成了',
+    startedAt: 10,
+    finishedAt: 20,
+  }));
+
+  const pending = mk('pending', 'main-s1', mainFile, 'session:main-s1');
+  const archived = mk('old', 'main-s1', mainFile, 'session:main-s1');
+  updateSubagent(home, 'w1', archived.entry.id, (e) => ({ ...e, archived: true, status: 'done' }));
+
+  const other = mk('other', 'main-other', otherFile, 'session:main-other');
+
+  // 默认隐藏归档；all=1 一并列出
+  const visible = await (await get('/api/ws/w1/subagents')).json();
+  assert.deepEqual(
+    visible.agents.map((a) => a.name).sort(),
+    ['other', 'pending', 'worker'],
+    '默认不列已归档的子 agent，但列出这个 workspace 的所有树',
+  );
+  const all = await (await get('/api/ws/w1/subagents?all=1')).json();
+  assert.deepEqual(all.agents.map((a) => a.name).sort(), ['old', 'other', 'pending', 'worker']);
+  const w = all.agents.find((a) => a.id === worker.entry.id);
+  assert.equal(w.path, 'worker');
+  assert.equal(w.rootSessionId, 'main-s1');
+  assert.equal(w.parentSessionId, 'main-s1');
+  assert.equal(w.role, 'dev');
+  assert.equal(w.status, 'done');
+  assert.equal(w.sessionId, 'sub-w1');
+  assert.equal(w.hasSession, true);
+  assert.equal(w.description.includes('<script>'), true);
+  assert.equal(w.model, 'fake/fake-1');
+  assert.equal(w.usage.total, 3600);
+  assert.equal(w.usage.input, 1000);
+  assert.equal(w.usage.cost, 0.0123);
+  assert.equal(w.contextUsage.tokens, 3600);
+  assert.equal(w.contextUsage.contextWindow, 128000);
+  assert.equal(w.contextUsage.percent, 2.8125);
+  assert.equal('sessionFile' in w, false, '列表不直接把磁盘路径交给前端');
+  assert.equal(all.agents.find((a) => a.id === other.entry.id).rootSessionId, 'main-other');
+  assert.equal(all.agents.find((a) => a.id === archived.entry.id).archived, true);
+
+  // 只读 transcript + 版本缓存
+  const tr = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
+  assert.deepEqual(tr.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(tr.messages[0].content[0].text, '子 agent 在干活');
+  assert.equal(tr.messages[1].content[0].text, '子 agent 完成了');
+  const v = tr.version;
+  const unchanged = await (
+    await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}&v=${encodeURIComponent(v)}`)
+  ).json();
+  assert.equal(unchanged.unchanged, true);
+
+  // 还没会话文件的条目返回 pending，不报错
+  const noSession = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(pending.entry.id)}`)).json();
+  assert.equal(noSession.pending, true);
+  assert.deepEqual(noSession.messages, []);
+
+  // 懒取正文也支持 subagent
+  const text = await (
+    await get(
+      `/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=3&block=0`,
+    )
+  ).json();
+  assert.equal(text.text, '子 agent 完成了');
+  assert.equal(
+    (await get(`/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=3`)).status,
+    200,
+  );
+
+  // 跨 workspace / 不存在的 id 都不能读
+  assert.equal(
+    (await get(`/api/ws/w2/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).status,
+    404,
+  );
+  assert.equal((await get('/api/ws/w1/transcript?subagent=sub-nope')).status, 404);
+
+  // sessionFile 被改成范围外路径时必须拒绝
+  updateSubagent(home, 'w1', worker.entry.id, (e) => ({ ...e, sessionFile: mainFile }));
+  const outside = await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`);
+  assert.notEqual(outside.status, 200, '不能借 subagent 的 sessionFile 读任意路径');
+  assert.match((await outside.json()).error, /不是这个 workspace 的 subagent 会话文件/);
 });

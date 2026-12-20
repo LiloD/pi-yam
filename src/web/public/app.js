@@ -21,6 +21,8 @@ import {
   overviewHtml,
   watchesHtml,
   marksHtml,
+  subagentBarHtml,
+  subagentBannerHtml,
   quoteOf,
   composeMessage,
   sessionRows,
@@ -57,7 +59,7 @@ import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from '
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 import { langOf, isImage } from './file-kind.mjs';
-import { applyDeltaToMessage } from './messages.mjs';
+import { applyDeltaToMessage, isVisibleCustomMessage } from './messages.mjs';
 import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
 import { detectSlashTrigger, filterCommands, moveHighlight } from './input-trigger.mjs';
 
@@ -88,61 +90,16 @@ function withUnread(items = []) {
   return (items || []).map((s) => ({ ...s, unread: isUnread(S.seen, s) }));
 }
 
-function membersOf(w) {
-  return Array.isArray(w?.members) ? w.members : [];
-}
-
-function isMultiAgent(w) {
-  return membersOf(w).length > 1;
-}
-
-function pickAgent(detail, preferred = null) {
-  const members = membersOf(detail);
-  const names = members.map((m) => m.name);
-  if (preferred && (!names.length || names.includes(preferred))) return preferred;
-  if (detail?.defaultAgent && (!names.length || names.includes(detail.defaultAgent))) return detail.defaultAgent;
-  return names[0] || null;
-}
-
-function sessionItemAnywhere(file) {
-  if (!file) return null;
-  const d = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, file));
-  if (d) return d;
-  for (const m of S.detail?.members || []) {
-    const s = (m.sessions?.items || []).find((x) => sameLoose(x.file, file));
-    if (s) return s;
-  }
-  for (const w of S.state?.workspaces || []) {
-    const s = (w.sessions?.items || []).find((x) => sameLoose(x.file, file));
-    if (s) return s;
-    for (const m of w.members || []) {
-      const ms = (m.sessions?.items || []).find((x) => sameLoose(x.file, file));
-      if (ms) return ms;
-    }
-  }
-  return null;
-}
-
-function ackSessionAttention(file, item) {
-  if (!item?.attention || S.view.kind !== 'ws') return;
-  const ws = S.view.id;
-  api(`/api/ws/${encodeURIComponent(ws)}/attention-ack`, {
-    method: 'POST',
-    body: JSON.stringify({ session: file }),
-  })
-    .then(() => refreshSidebarOnly(ws))
-    .catch(() => {});
-}
-
 function markSessionSeen(file) {
   if (!file) return;
 
   S.watched[file] = watching(file);
 
-  const item = sessionItemAnywhere(file);
-  if (item) {
-    markSeen(file, item.mtime);
-    ackSessionAttention(file, item);
+  const d = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, file));
+  if (d) return markSeen(file, d.mtime);
+  for (const w of S.state?.workspaces || []) {
+    const s = (w.sessions?.items || []).find((x) => sameLoose(x.file, file));
+    if (s) return markSeen(file, s.mtime);
   }
 }
 
@@ -222,6 +179,14 @@ const S = {
   openDetails: new Set(),
   agentKey: null,
   pendingConnect: false,
+  subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
+  subTranscriptVersion: null,
+  subTranscriptSeq: 0,
+  subTranscriptPending: false,
+  pendingEditorText: null,
+  sendSeq: 0,
+  connectSeq: 0,
+  compactSeq: 0,
 
   sending: false,
 
@@ -245,7 +210,6 @@ const S = {
     truncated: false,
     agentsMd: undefined,
     agentsWhich: 'role',
-    agentsRole: null,
     loaded: false,
     loading: false,
     watchData: null,
@@ -307,7 +271,7 @@ function syncCachedSessionEvent(ev) {
   if (ev.key && entry.key && ev.key !== entry.key) return;
   const msg = ev.message;
   if (!msg || msg.role === 'system') return;
-  if (msg.role === 'custom' && (msg.display === false || msg.customType !== 'yam-watch')) return;
+  if (msg.role === 'custom' && !isVisibleCustomMessage(msg)) return;
   const current = S.view.kind === 'ws' && sameLoose(S.view.session, file) && entry.messages === S.messages;
   if (!current && Array.isArray(entry.messages)) entry.messages.push(msg);
   if (ev.version && entry.key === ev.key) entry.version = ev.version;
@@ -599,6 +563,7 @@ function init() {
   setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
   setInterval(tickWatches, 2_000);
+  setInterval(tickSubagents, 2_000);
 }
 
 function checkLive() {
@@ -724,21 +689,24 @@ function resyncFromServer() {
 
 async function doResync() {
   if (S.view.kind !== 'ws' || !S.view.session) return;
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const file = S.view.session;
-  const agent = S.view.agent;
+  const ws = S.view.id;
+  if (S.view.subagent) {
+    await loadSubagents({ quiet: true }).catch(() => {});
+    return;
+  }
+  const sig = currentViewSig();
   try {
-    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-    if (!isCurrentView(gen, wsId, file, agent)) return;
-    const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file));
-    if (attached) await attachSnapshot(file, { gen, wsId, agent });
+    const detail = await api(`/api/ws/${encodeURIComponent(ws)}`).catch(() => S.detail);
+    if (currentViewSig() !== sig || S.view.subagent) return;
+    S.detail = detail;
+    const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, S.view.session));
+    if (attached) await attachSnapshot(S.view.session);
     else {
       S.agentKey = null;
       S.streaming = false;
-      await loadTranscript(file, { gen, wsId });
+      await loadTranscript(S.view.session);
     }
-    if (!isCurrentView(gen, wsId, file, agent)) return;
+    if (currentViewSig() !== sig || S.view.subagent) return;
     paintTimeline();
     paintHead();
     paintStatus();
@@ -751,10 +719,6 @@ function applyState(next) {
   next.workspaces = applyOrder(next.workspaces || [], readOrder());
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
-  if (S.view.kind === 'ws' && S.detail) {
-    const w = (next.workspaces || []).find((x) => x.id === S.view.id);
-    if (w?.members) S.detail.members = w.members;
-  }
   trackSeen();
 }
 
@@ -784,30 +748,12 @@ async function restoreLastView() {
     renderEmpty();
     return;
   }
-  const ws = (S.state?.workspaces || []).find((w) => w.id === target.ws);
-  const member =
-    target.session && ws
-      ? (ws.members || []).find((m) =>
-          (m.sessions?.items || []).some((s) => sameLoose(s.file, target.session)),
-        )
-      : null;
-  if (member) {
-    await selectWorkspace(target.ws);
-    if (S.view.kind === 'ws' && S.view.id === target.ws) {
-      await openMemberSession(target.ws, target.session, target.agent || member.name);
-    }
-    return;
-  }
-  await selectWorkspace(target.ws, target.session, target.agent || null);
+  await selectWorkspace(target.ws, target.session);
 }
 
 function rememberView() {
   if (S.view.kind !== 'ws') return;
-  writeLastView({
-    ws: S.view.id,
-    session: S.view.mainSession || S.view.session || null,
-    agent: S.view.agent || undefined,
-  });
+  writeLastView({ ws: S.view.id, session: S.view.session || null });
 }
 
 async function refreshSidebarOnly(onlyWs) {
@@ -836,59 +782,68 @@ async function refreshSidebarOnly(onlyWs) {
 }
 
 async function refreshTranscriptIfIdle() {
-  if (S.view.kind !== 'ws' || S.agentKey || S.live || !S.view.session) return;
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const file = S.view.session;
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  if (S.view.subagent) {
+    try {
+      const res = await loadSubagentTranscript(S.view.subagent, { ifChanged: true });
+      if (!res.changed) return;
+      paintTimeline();
+      paintHead();
+      paintStatus();
+    } catch {}
+    return;
+  }
+  if (S.agentKey || S.live) return;
   try {
 
-    const res = await loadTranscript(file, { ifChanged: true, gen, wsId });
-    if (!res.changed || !isCurrentView(gen, wsId, file)) return;
+    const res = await loadTranscript(S.view.session, { ifChanged: true });
+    if (!res.changed) return;
     paintTimeline();
     paintStatus();
   } catch {}
 }
 
 async function catchUpAttach() {
-  if (S.view.kind !== 'ws' || S.agentKey || !S.view.session) return;
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const file = S.view.session;
-  const agent = S.view.agent;
-  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
-  const s =
-    sessionItemAnywhere(file) ||
-    (w?.sessions?.items || []).find((it) => sameLoose(it.file, file)) ||
-    (w?.members || []).flatMap((m) => m.sessions?.items || []).find((it) => sameLoose(it.file, file));
+  if (S.view.kind !== 'ws' || S.agentKey || S.view.subagent || S.pendingConnect || S.streaming || S.live) return;
+  const ws = S.view.id;
+  const session = S.view.session;
+  const sig = currentViewSig();
+  const w = (S.state?.workspaces || []).find((x) => x.id === ws);
+  const s = (w?.sessions?.items || []).find((it) => sameLoose(it.file, session));
   if (!s || !s.attached) return;
-  S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-  if (!isCurrentView(gen, wsId, file, agent)) return;
-  if (!(S.detail?.agents || []).some((a) => sameLoose(a.sessionFile, file))) return;
+  const detail = await api(`/api/ws/${encodeURIComponent(ws)}`).catch(() => S.detail);
+  if (currentViewSig() !== sig || S.view.subagent || S.view.session !== session) return;
+  S.detail = detail;
+  if (!(S.detail?.agents || []).some((a) => sameLoose(a.sessionFile, session))) return;
   try {
-    await attachSnapshot(file, { gen, wsId, agent });
+    await attachSnapshot(session);
   } catch {}
-  if (!isCurrentView(gen, wsId, file, agent)) return;
+  if (currentViewSig() !== sig || S.view.subagent || S.view.session !== session) return;
   renderWorkspaceShell(false);
 }
 
-const IS_WINDOWS = /^Win/i.test(globalThis.navigator?.platform || '');
-
 function sameLoose(a, b) {
-  const x = String(a || '');
-  const y = String(b || '');
-  return IS_WINDOWS ? x.toLowerCase() === y.toLowerCase() : x === y;
+  return String(a || '').toLowerCase() === String(b || '').toLowerCase();
 }
 
-let viewGen = 0;
-let agentSwitchSeq = 0;
-let sendSeq = 0;
-let compactSeq = 0;
+function currentViewSig() {
+  return `${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}`;
+}
 
-function isCurrentView(gen, wsId, session, agent = undefined) {
-  if (gen !== viewGen || S.view.kind !== 'ws' || S.view.id !== wsId) return false;
-  if (session !== undefined && !sameLoose(S.view.session, session)) return false;
-  if (agent !== undefined && S.view.agent !== agent) return false;
-  return true;
+function resetViewFlags({ preserveMain = false } = {}) {
+  if (!preserveMain) {
+    S.sendSeq++;
+    S.connectSeq++;
+    S.compactSeq++;
+    S.sending = false;
+    S.pendingConnect = false;
+    S.compacting = false;
+    S.echoed = null;
+    clearQueued();
+    resetCommands();
+    resetSlashMenu();
+  }
+  S.subTranscriptPending = false;
 }
 
 function restoreSideWidth() {
@@ -1014,18 +969,13 @@ function setSideMode(mode) {
 
 function sessHtml(wsId, s, { current, busy, flat = false }) {
   const state = busy ? 'running' : s.attached ? 'on' : '';
-  const here = current != null && sameLoose(current, s.file);
-  const helper = Number(s.helperAttention) || 0;
-  const helperBadge =
-    helper && !s.attention
-      ? `<span class="att-badge" title="这个任务下其他 agent 有 ${helper} 条需要关注">⚠${helper}</span>`
-      : '';
-  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${s.attention ? ' attention' : ''}"
+  const here = current != null && current === s.file;
+  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}"
     data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"
-    title="${esc(time(s.mtime))} · 双击改名${helper ? ` · 其他 agent 有 ${helper} 条需关注` : ''}">
+    title="${esc(time(s.mtime))} · 双击改名">
     <span class="dot ${state}"${busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''}
       title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
-    <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>${helperBadge}
+    <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
 }
@@ -1057,7 +1007,7 @@ function renderSidebar() {
     const hereWs = S.view.kind === 'ws' ? S.view.id : null;
     const rows = list
       .map((s) => {
-        const here = hereWs === s.ws && sameLoose(S.view.mainSession, s.file);
+        const here = hereWs === s.ws && S.view.session === s.file;
 
         const busy = s.streaming || (here && S.streaming);
         return sessHtml(s.ws, s, { current: here ? s.file : null, busy, flat: true });
@@ -1084,10 +1034,10 @@ function renderSidebar() {
         .map((w) => {
           const onWs = S.view.kind === 'ws' && S.view.id === w.id;
 
-          const active = onWs && !S.view.mainSession && !S.view.session;
+          const active = onWs && !S.view.session;
           const expanded = S.expanded.has(w.id);
           const onlyAttached = S.attachedOnly.has(w.id);
-          const current = onWs ? S.view.mainSession || S.view.session : null;
+          const current = onWs ? S.view.session : null;
           const all = withUnread(w.sessions?.items || []);
           const items = sessionRows(all, { onlyAttached, current });
           const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
@@ -1102,11 +1052,12 @@ function renderSidebar() {
               expanded
                 ? items
                     .map((s) => {
-                      const here = current && sameLoose(current, s.file);
+                      const here = current && current === s.file;
                       const busy = s.streaming || (here && S.streaming);
                       return sessHtml(w.id, s, { current, busy });
                     })
-                    .join('') + (more > 0 ? '<div class="sess more">还有更多…</div>' : '')
+                    .join('') +
+                  (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
                 : ''
             }</div>`;
         })
@@ -1360,41 +1311,29 @@ function renderEmpty() {
     </div>`;
 }
 
-async function selectWorkspace(id, session, agent = null) {
+async function selectWorkspace(id, session) {
   endEditQuietly();
   saveDraftNow();
-  const gen = ++viewGen;
-  agentSwitchSeq++;
-  S.view = {
-    kind: 'ws',
-    id,
-    session: session || null,
-    mainSession: session || null,
-    task: null,
-    agent: null,
-    fresh: !session,
-  };
+  S.view = { kind: 'ws', id, session: session || null, fresh: !session, subagent: null };
+  const sig = currentViewSig();
+  rememberView();
   S.detail = null;
   S.messages = [];
   S.transcriptVersion = null;
+  S.subTranscriptVersion = null;
+  S.subTranscriptSeq++;
+  S.subagents = { ws: id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  resetViewFlags();
   S.windowFrom = null;
   S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
-  sendSeq++;
-  compactSeq++;
-  S.sending = false;
-  S.echoed = null;
-  S.pendingConnect = false;
-  S.compacting = false;
   S.cost = 0;
   S.banner = null;
   S.agentKey = null;
   S.stats = null;
   cancelStatsSoon();
   clearQueued();
-  resetCommands();
-  resetSlashMenu();
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
@@ -1405,35 +1344,28 @@ async function selectWorkspace(id, session, agent = null) {
   renderWorkspaceShell(true);
 
   try {
-    S.detail = await api(`/api/ws/${encodeURIComponent(id)}`);
-    if (gen !== viewGen) return;
+    const detail = await api(`/api/ws/${encodeURIComponent(id)}`);
+    if (currentViewSig() !== sig) return;
+    S.detail = detail;
 
     const target = session || null;
-    const sessionItem = target ? (S.detail.sessionsList || []).find((x) => sameLoose(x.file, target)) : null;
-    const chosen = pickAgent(S.detail, null);
-    S.view.agent = chosen;
     S.view.session = target;
-    S.view.mainSession = target;
-    S.view.task = sessionItem?.id || null;
-    const attached = (S.detail.agents || []).find((a) => sameLoose(a.sessionFile, target) && (!chosen || !a.agent || a.agent === chosen)) || null;
+    const attached = (S.detail.agents || []).find((a) => sameLoose(a.sessionFile, target)) || null;
     S.agentKey = attached?.key || null;
     if (target) {
-      if (attached) await attachSnapshot(target, { gen, wsId: id, agent: chosen });
-      else await loadTranscript(target, { gen, wsId: id });
-      if (gen !== viewGen) return;
+      if (attached) await attachSnapshot(target);
+      else await loadTranscript(target);
     }
+    if (currentViewSig() !== sig) return;
     S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
-    rememberView();
-    const switching = Boolean(agent && agent !== chosen && S.view.task);
-    if (switching && session) markSessionSeen(session);
-    if (switching) await switchTaskAgent(agent);
-    if (gen !== viewGen) return;
+    await loadSubagents({ quiet: true });
+    if (currentViewSig() !== sig) return;
   } catch (err) {
-    if (gen !== viewGen) return;
+    if (currentViewSig() !== sig) return;
     showError(err);
   }
-  if (gen !== viewGen) return;
+  if (currentViewSig() !== sig) return;
   if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
@@ -1453,28 +1385,19 @@ function pickLive(mine, theirs) {
   return liveWeight(mine) >= liveWeight(theirs) ? mine : theirs;
 }
 
-async function attachSnapshot(file, { gen = viewGen, wsId = S.view.id, agent = S.view.agent } = {}) {
-  const task = S.view.task;
-  const current = () =>
-    gen === viewGen &&
-    S.view.kind === 'ws' &&
-    S.view.id === wsId &&
-    sameLoose(S.view.session, file) &&
-    S.view.agent === agent;
+async function attachSnapshot(file) {
   const cacheKey = cacheKeyFor(S.snapshotCache, file);
   const cached = S.snapshotCache.get(cacheKey);
-  const body = {
-    session: file,
-    agent: agent || undefined,
-    task: task || undefined,
-  };
+  const ws = S.view.id;
+  const sig = currentViewSig();
+  const body = { session: file };
 
   if (cached?.version) body.v = cached.version;
-  const snap = await api(`/api/ws/${encodeURIComponent(wsId)}/start`, {
+  const snap = await api(`/api/ws/${encodeURIComponent(ws)}/start`, {
     method: 'POST',
     body: JSON.stringify(body),
   });
-  if (!current()) return null;
+  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.session !== file || S.view.subagent) return;
   const unchanged = Boolean(snap.unchanged && cached?.messages);
   S.messages = unchanged ? cached.messages : snap.messages || [];
   if (snap.version && snap.key) {
@@ -1493,7 +1416,6 @@ async function attachSnapshot(file, { gen = viewGen, wsId = S.view.id, agent = S
     S.detail.agents = [snap, ...(S.detail.agents || []).filter((a) => a.key !== snap.key)];
   }
   refreshStats();
-  return snap;
 }
 
 async function openSession(wsId, file) {
@@ -1501,200 +1423,104 @@ async function openSession(wsId, file) {
   return selectWorkspace(wsId, file);
 }
 
-async function openMemberSession(wsId, file, agent = null) {
-  if (!(S.view.kind === 'ws' && S.view.id === wsId)) {
-    await selectWorkspace(wsId);
-    if (!(S.view.kind === 'ws' && S.view.id === wsId)) return;
-  }
-  await selectSession(file, { agent, task: null, mainSession: null, keepMain: true, member: true });
-}
-
-async function selectSession(file, { agent = null, task = null, mainSession = null, keepMain = false, member = false } = {}) {
+async function selectSession(file) {
   endEditQuietly();
   saveDraftNow();
 
-  const sameView = S.view.kind === 'ws' && sameLoose(S.view.session, file);
-  const sameAgent = !agent || agent === S.view.agent;
-  if (sameView && S.agentKey && sameAgent) {
+  if (S.view.kind === 'ws' && sameLoose(S.view.session, file) && S.agentKey && !S.view.subagent) {
     S.view.fresh = false;
     rememberView();
     return;
   }
-  const gen = ++viewGen;
-  agentSwitchSeq++;
   const wsId = S.view.id;
-  if (!keepMain) {
-    const item = sessionItemAnywhere(file);
-    const defaultName = pickAgent(S.detail, null);
-    S.view.agent = defaultName || pickAgent(S.detail, S.view.agent);
-    S.view.mainSession = file;
-    S.view.task = task || item?.id || null;
-  } else {
-    S.view.agent = agent || pickAgent(S.detail, null);
-    S.view.task = member ? task || null : task || S.view.task || null;
-    S.view.mainSession = member ? null : mainSession || S.view.mainSession || null;
-  }
   S.view.session = file;
   S.view.fresh = false;
-  sendSeq++;
-  compactSeq++;
-  S.sending = false;
-  S.agentKey = null;
-  S.echoed = null;
-  S.pendingConnect = false;
-  S.compacting = false;
-  S.messages = [];
+  S.view.subagent = null;
+  const sig = currentViewSig();
+  rememberView();
   S.transcriptVersion = null;
+  S.subTranscriptVersion = null;
+  S.subTranscriptSeq++;
+  S.subagents = { ws: wsId, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  resetViewFlags();
+  S.agentKey = null;
   S.windowFrom = null;
   S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
-  S.cost = 0;
   S.banner = null;
   S.stats = null;
   cancelStatsSoon();
-  clearQueued();
-  resetCommands();
-  resetSlashMenu();
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
-  resetPane(wsId, file, { keepWatches: true });
-  rememberView();
   try {
-    S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`);
-    if (gen !== viewGen) return;
-    if (keepMain) {
-      if (agent) S.view.agent = agent;
-    } else {
-      const chosen = pickAgent(S.detail, null);
-      if (chosen) S.view.agent = chosen;
-    }
-  } catch {
-    if (gen !== viewGen) return;
-  }
-  if (gen !== viewGen) return;
-  const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file) && (!S.view.agent || !a.agent || a.agent === S.view.agent)) || null;
+    const detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
+    if (currentViewSig() !== sig) return;
+    S.detail = detail;
+  } catch {}
+  if (currentViewSig() !== sig) return;
+  const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file)) || null;
   S.agentKey = attached?.key || null;
   try {
-    if (attached) await attachSnapshot(file, { gen, wsId, agent: S.view.agent });
-    else await loadTranscript(file, { gen, wsId });
+    if (attached) await attachSnapshot(file);
+    else await loadTranscript(file);
   } catch (err) {
-    if (gen !== viewGen) return;
+    if (currentViewSig() !== sig) return;
     showError(err);
-    await viewHistory(file, { gen });
+    await viewHistory(file);
   }
-  if (gen !== viewGen) return;
+  if (currentViewSig() !== sig) return;
   S.cost = sumCost(S.messages);
   markSessionSeen(file);
+  if (S.pendingEditorText) {
+    const pendingEditor = S.pendingEditorText;
+    if (pendingEditor.ws === wsId && (!pendingEditor.sessionFile || sameLoose(pendingEditor.sessionFile, file))) {
+      if (applyExtensionEditorText(pendingEditor)) S.pendingEditorText = null;
+    }
+  }
+  await loadSubagents({ quiet: true });
+  if (currentViewSig() !== sig) return;
 
+  resetPane(S.view.id, file, { keepWatches: true });
   renderSidebar();
   renderWorkspaceShell(false);
   ensurePaneLoaded();
 }
 
-async function taskAgentsOf(task) {
-  const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/task?task=${encodeURIComponent(task)}`);
-  return r.agents || {};
-}
-
-async function switchTaskAgent(agentName) {
-  if (S.view.kind !== 'ws' || !S.view.task) {
-    S.banner = '先发一条消息开始当前任务，再切换 agent';
-    paintHead();
-    return;
-  }
-  const wsId = S.view.id;
-  const task = S.view.task;
-  const mainSession = S.view.mainSession;
-  const gen = viewGen;
-  const seq = ++agentSwitchSeq;
-  const stillHere = () =>
-    seq === agentSwitchSeq && gen === viewGen && S.view.kind === 'ws' && S.view.id === wsId && S.view.task === task && sameLoose(S.view.mainSession, mainSession);
-  let file = null;
-  try {
-    const agents = await taskAgentsOf(task);
-    if (!stillHere()) return;
-    const defaultName = pickAgent(S.detail, null);
-    file = agentName === defaultName && mainSession ? mainSession : agents[agentName]?.sessionFile || null;
-  } catch (err) {
-    if (!stillHere()) return;
-    showError(err);
-    paintHead();
-    return;
-  }
-  if (!file) {
-    try {
-      const snap = await api(`/api/ws/${encodeURIComponent(wsId)}/start`, {
-        method: 'POST',
-        body: JSON.stringify({ agent: agentName, task }),
-      });
-      if (!stillHere()) return;
-      file = snap.sessionFile || null;
-    } catch (err) {
-      if (!stillHere()) return;
-      showError(err);
-      paintHead();
-      return;
-    }
-  }
-  if (!stillHere()) return;
-  if (!file) {
-    showError(new Error('这个 agent 还没有会话'));
-    paintHead();
-    return;
-  }
-  await selectSession(file, { agent: agentName, task, mainSession, keepMain: true });
-}
-
-async function openTask(wsId, task, agent = null) {
-  let info;
-  try {
-    info = await api(`/api/ws/${encodeURIComponent(wsId)}/task?task=${encodeURIComponent(task)}`);
-  } catch (err) {
-    showError(err);
-    return;
-  }
-  const mainFile = info.mainSessionFile;
-  if (!mainFile) {
-    await selectWorkspace(wsId);
-    return;
-  }
-  const already = S.view.kind === 'ws' && S.view.id === wsId && sameLoose(S.view.mainSession, mainFile);
-  if (!already) await selectWorkspace(wsId, mainFile);
-  if (agent && agent !== S.view.agent) await switchTaskAgent(agent);
-}
-
-async function viewHistory(file, { gen = viewGen, wsId = S.view.id } = {}) {
-  if (!isCurrentView(gen, wsId, file)) return;
+async function viewHistory(file) {
   S.live = null;
   S.streaming = false;
+  const sig = currentViewSig();
   try {
-    await loadTranscript(file, { gen, wsId });
-    if (!isCurrentView(gen, wsId, file)) return;
+    await loadTranscript(file);
   } catch (err) {
-    if (!isCurrentView(gen, wsId, file)) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.subagent) return;
     S.messages = [];
     S.transcriptVersion = null;
     if (!S.banner) showError(err);
   }
 }
 
-async function loadTranscript(file, { ifChanged = false, gen = viewGen, wsId = S.view.id } = {}) {
+async function loadTranscript(file, { ifChanged = false } = {}) {
   if (!file) {
     S.messages = [];
     S.transcriptVersion = null;
     return { changed: false };
   }
-  const current = () => isCurrentView(gen, wsId, file);
+  if (S.view.kind !== 'ws' || !sameLoose(S.view.session, file) || S.view.subagent) return { changed: false };
+  const ws = S.view.id;
+  const sig = currentViewSig();
   const cacheKey = cacheKeyFor(S.transcriptCache, file);
   const cached = S.transcriptCache.get(cacheKey);
   const prev = S.messages;
 
-  const v = cached?.version || (ifChanged && sameLoose(S.view.session, file) ? S.transcriptVersion : '');
+  const v = cached?.version || (ifChanged ? S.transcriptVersion : '');
   const q = `session=${encodeURIComponent(file)}${v ? `&v=${encodeURIComponent(v)}` : ''}`;
-  const r = await api(`/api/ws/${encodeURIComponent(wsId)}/transcript?${q}`);
-  if (!current()) return { changed: false, stale: true };
+  const r = await api(`/api/ws/${encodeURIComponent(ws)}/transcript?${q}`);
+  if (currentViewSig() !== sig || S.view.kind !== 'ws' || !sameLoose(S.view.session, file) || S.view.subagent) {
+    return { changed: false };
+  }
   if (r?.unchanged) {
     if (cached?.messages) {
       S.messages = cached.messages;
@@ -1715,34 +1541,295 @@ async function loadTranscript(file, { ifChanged = false, gen = viewGen, wsId = S
   return { changed: true };
 }
 
+function subagentById(id) {
+  if (!id) return null;
+  return (S.subagents?.rows || []).find((r) => r.id === id) || null;
+}
+
+function currentMainSessionId() {
+  if (S.view.kind !== 'ws' || !S.view.session) return null;
+  const item =
+    (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, S.view.session)) ||
+    (S.state?.workspaces || [])
+      .find((w) => w.id === S.view.id)
+      ?.sessions?.items?.find((x) => sameLoose(x.file, S.view.session));
+  if (item?.id) return item.id;
+  const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, S.view.session));
+  return attached?.sessionId || null;
+}
+
+function currentSubagentRows() {
+  if (S.view.kind !== 'ws' || !S.view.session) return [];
+  const rootId = currentMainSessionId();
+  if (!rootId) return [];
+  return (S.subagents?.rows || []).filter(
+    (r) => r.rootSessionId === rootId && (!r.archived || r.id === S.view.subagent),
+  );
+}
+
+function paintSubagentChrome() {
+  const bar = document.getElementById('subagent-bar');
+  const banner = document.getElementById('subagent-banner');
+  const composer = document.querySelector('#pane-chat .composer');
+  const active = S.view.kind === 'ws' && Boolean(S.view.session);
+  const rows = active ? currentSubagentRows() : [];
+  const error = active && S.subagents.error ? String(S.subagents.error) : '';
+  if (bar) {
+    const sig = active
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}`
+      : '';
+    if (bar._sig !== sig) {
+      const focusedId =
+        document.activeElement && bar.contains(document.activeElement)
+          ? document.activeElement.dataset.subagentId || null
+          : null;
+      bar.innerHTML = active
+        ? `${subagentBarHtml(rows, { currentId: S.view.subagent || null })}${
+            error ? `<span class="subagent-bar-error" title="${esc(error)}">${esc(error)}</span>` : ''
+          }`
+        : '';
+      bar._sig = sig;
+      for (const el of bar.querySelectorAll('[data-subagent-id]')) {
+        el.onclick = () => selectSubagent(el.dataset.subagentId);
+      }
+      if (focusedId) {
+        for (const el of bar.querySelectorAll('[data-subagent-id]')) {
+          if (el.dataset.subagentId === focusedId) el.focus();
+        }
+      }
+    }
+    bar.hidden = !(rows.length || error);
+  }
+  const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
+  if (banner) {
+    const sig = row
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      : '';
+    if (banner._sig !== sig) {
+      const backFocused = document.activeElement?.id === 'btn-subagent-back' && banner.contains(document.activeElement);
+      banner.innerHTML = row ? subagentBannerHtml(row) : '';
+      banner._sig = sig;
+      const back = banner.querySelector('#btn-subagent-back');
+      if (back) back.onclick = () => leaveSubagent();
+      if (backFocused && back) back.focus();
+    }
+    banner.hidden = !row;
+  }
+  if (composer) composer.hidden = Boolean(active && S.view.subagent);
+}
+
+let subagentLoadTimer = 0;
+let subagentPollAt = 0;
+
+function scheduleSubagents(delay = 160) {
+  clearTimeout(subagentLoadTimer);
+  subagentLoadTimer = setTimeout(() => {
+    subagentLoadTimer = 0;
+    loadSubagents({ quiet: true }).catch(() => {});
+  }, delay);
+}
+
+async function loadSubagents({ quiet = false } = {}) {
+  if (S.view.kind !== 'ws') return;
+  const ws = S.view.id;
+  const seq = ++S.subagents.seq;
+  S.subagents.loading = true;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/subagents?all=1`);
+    if (seq !== S.subagents.seq || S.view.kind !== 'ws' || S.view.id !== ws) return;
+    S.subagents.ws = ws;
+    S.subagents.rows = Array.isArray(r.agents) ? r.agents : [];
+    S.subagents.error = null;
+  } catch (err) {
+    if (seq !== S.subagents.seq || S.view.kind !== 'ws' || S.view.id !== ws) return;
+    S.subagents.error = err.message || String(err);
+  } finally {
+    if (seq === S.subagents.seq) S.subagents.loading = false;
+  }
+  subagentPollAt = Date.now();
+  paintSubagentChrome();
+  if (S.view.kind === 'ws' && S.view.subagent) {
+    try {
+      const res = await loadSubagentTranscript(S.view.subagent, { ifChanged: true });
+      if (res.changed) {
+        paintTimeline();
+        paintHead();
+        paintStatus();
+      }
+    } catch {}
+  }
+}
+
+const subagentCacheKey = (ws, agentId) => `subagent:${ws}:${agentId}`;
+
+async function loadSubagentTranscript(agentId, { ifChanged = false, fresh = false } = {}) {
+  if (!agentId) {
+    S.messages = [];
+    S.subTranscriptVersion = null;
+    return { changed: false };
+  }
+  const ws = S.view.id;
+  const seq = ++S.subTranscriptSeq;
+  const cacheKey = subagentCacheKey(ws, agentId);
+  const cached = S.transcriptCache.get(cacheKey) || null;
+  const prev = S.messages;
+  const v = fresh ? '' : cached?.version || (ifChanged && S.view.subagent === agentId ? S.subTranscriptVersion : '');
+  const q = `subagent=${encodeURIComponent(agentId)}${v ? `&v=${encodeURIComponent(v)}` : ''}`;
+  const r = await api(`/api/ws/${encodeURIComponent(ws)}/transcript?${q}`);
+  if (
+    seq !== S.subTranscriptSeq ||
+    S.view.kind !== 'ws' ||
+    S.view.id !== ws ||
+    S.view.subagent !== agentId
+  ) {
+    return { changed: false };
+  }
+  if (r?.pending) {
+    const wasPending = S.subTranscriptPending;
+    S.subTranscriptPending = true;
+    S.subTranscriptVersion = null;
+    S.echoed = null;
+    const changed = prev.length > 0 || !wasPending;
+    if (prev.length) S.messages = [];
+    S.cost = 0;
+    return { changed };
+  }
+  S.subTranscriptPending = false;
+  if (r?.unchanged) {
+    if (cached?.messages) {
+      S.messages = cached.messages;
+      S.subTranscriptVersion = cached.version || v;
+      S.echoed = null;
+      S.cost = sumCost(S.messages);
+      cacheTouch(S.transcriptCache, cacheKey);
+      return { changed: prev !== cached.messages };
+    }
+    return { changed: false };
+  }
+  S.messages = r.messages || [];
+  S.subTranscriptVersion = r.version || null;
+  S.echoed = null;
+  S.cost = sumCost(S.messages);
+  if (S.subTranscriptVersion) cachePut(S.transcriptCache, cacheKey, { version: S.subTranscriptVersion, messages: S.messages });
+  return { changed: true };
+}
+
+async function selectSubagent(id) {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  const row = subagentById(id) || currentSubagentRows().find((r) => r.id === id);
+  if (!row) return;
+  endEditQuietly();
+  saveDraftNow();
+  S.view.subagent = id;
+  S.view.fresh = false;
+  S.pane.tab = 'chat';
+  S.messages = [];
+  S.live = null;
+  S.streaming = false;
+  S.agentKey = null;
+  S.stats = null;
+  S.transcriptVersion = null;
+  S.subTranscriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
+  S.openDetails.clear();
+  clearToolBodies();
+  S.banner = null;
+  S.follow = true;
+  S.marks = [];
+  cancelStatsSoon();
+  resetViewFlags({ preserveMain: true });
+  try {
+    await loadSubagentTranscript(id, { fresh: true });
+  } catch (err) {
+    if (S.view.kind === 'ws' && S.view.subagent === id) {
+      S.messages = [];
+      S.banner = err.message;
+    }
+  }
+  if (S.view.kind !== 'ws' || S.view.subagent !== id) return;
+  S.cost = sumCost(S.messages);
+  renderSidebar();
+  renderWorkspaceShell(false);
+}
+async function leaveSubagent() {
+  if (S.view.kind !== 'ws' || !S.view.subagent) return;
+  endEditQuietly();
+  saveDraftNow();
+  const ws = S.view.id;
+  const session = S.view.session;
+  S.view.subagent = null;
+  S.view.fresh = false;
+  const sig = currentViewSig();
+  S.subTranscriptSeq++;
+  resetViewFlags({ preserveMain: true });
+  S.messages = [];
+  S.live = null;
+  S.streaming = false;
+  S.agentKey = null;
+  S.stats = null;
+  S.transcriptVersion = null;
+  S.subTranscriptVersion = null;
+  S.windowFrom = null;
+  S.pendingPrepend = null;
+  S.openDetails.clear();
+  clearToolBodies();
+  S.banner = null;
+  cancelStatsSoon();
+  try {
+    const detail = await api(`/api/ws/${encodeURIComponent(ws)}`).catch(() => S.detail);
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session || S.view.subagent) return;
+    S.detail = detail;
+    const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, session)) || null;
+    S.agentKey = attached?.key || null;
+    if (attached) await attachSnapshot(session);
+    else await loadTranscript(session);
+    if (currentViewSig() !== sig || S.view.subagent) return;
+    S.streaming = Boolean(attached?.streaming);
+  } catch (err) {
+    if (currentViewSig() !== sig || S.view.subagent) return;
+    S.messages = [];
+    showError(err);
+  }
+  if (currentViewSig() !== sig || S.view.subagent) return;
+  S.cost = sumCost(S.messages);
+  if (S.pendingEditorText) {
+    const pending = S.pendingEditorText;
+    if (pending.ws === ws && (!pending.sessionFile || sameLoose(pending.sessionFile, session))) {
+      if (applyExtensionEditorText(pending)) S.pendingEditorText = null;
+    }
+  }
+  await loadSubagents({ quiet: true }).catch(() => {});
+  if (currentViewSig() !== sig || S.view.subagent) return;
+  const marks = session ? readMarks(marksKeyOf(ws, session)) : [];
+  S.marks = marks;
+  S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
+  resetPane(ws, session, { keepWatches: true });
+  renderSidebar();
+  renderWorkspaceShell(false);
+  ensurePaneLoaded();
+}
+function tickSubagents() {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  if (document.visibilityState === 'hidden') return;
+  if (S.subagents.loading) return;
+  if (Date.now() - subagentPollAt < 1500) return;
+  loadSubagents({ quiet: true }).catch(() => {});
+}
+
 async function connectAgent() {
+  const connId = ++S.connectSeq;
   S.pendingConnect = true;
   resetCommands();
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const agent = S.view.agent;
-  const session = S.view.session;
-  const fresh = S.view.fresh;
-  const task = S.view.task;
-  const current = () =>
-    gen === viewGen &&
-    S.view.kind === 'ws' &&
-    S.view.id === wsId &&
-    S.view.agent === agent &&
-    sameLoose(S.view.session, session) &&
-    S.view.fresh === fresh;
+  const ws = S.view.id;
+  const sig = currentViewSig();
   try {
     S.banner = null;
-    const a = await api(`/api/ws/${encodeURIComponent(wsId)}/start`, {
+    const a = await api(`/api/ws/${encodeURIComponent(ws)}/start`, {
       method: 'POST',
-      body: JSON.stringify({
-        session: session || undefined,
-        fresh: fresh && !session ? true : undefined,
-        agent: agent || undefined,
-        task: task || undefined,
-      }),
+      body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
     });
-    if (!current()) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     S.agentKey = a.key;
     rememberAgentStart(a.key, a.startedAt);
     if (a.sessionFile) {
@@ -1762,64 +1849,57 @@ async function connectAgent() {
     ingestPendingUi(a);
     refreshStats();
   } catch (err) {
-    if (!current()) return;
+    if (currentViewSig() !== sig) return;
     showError(err);
+    paintHead();
   } finally {
-    if (gen === viewGen) S.pendingConnect = false;
+    if (S.connectSeq === connId) S.pendingConnect = false;
   }
-  if (!current()) return;
-  refreshSidebarOnly(wsId);
+  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+  refreshSidebarOnly(ws);
   renderWorkspaceShell(false);
 }
 
 async function disconnectAgent() {
   const key = S.agentKey;
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const session = S.view.session;
-  const agent = S.view.agent;
+  const ws = S.view.id;
+  const sig = currentViewSig();
   S.stats = null;
   resetCommands();
-  if (key) clearAgentUi(wsId, key);
+  if (key) clearAgentUi(ws, key);
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/stop`, {
+    await api(`/api/ws/${encodeURIComponent(ws)}/stop`, {
       method: 'POST',
-      body: JSON.stringify({
-        key: key || undefined,
-        session: session || undefined,
-        agent: agent || undefined,
-        task: S.view.task || undefined,
-      }),
+      body: JSON.stringify({ key: key || undefined, session: S.view.session || undefined }),
     });
-    if (!isCurrentView(gen, wsId, session, agent)) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      return;
+    }
     S.streaming = false;
     S.detail.agents = (S.detail.agents || []).filter((a) => a.key !== key);
     if (S.agentKey === key) S.agentKey = null;
   } catch (err) {
-    if (!isCurrentView(gen, wsId, session, agent)) return;
-    S.banner = err.message;
+    if (currentViewSig() === sig) {
+      S.banner = err.message;
+      paintHead();
+    }
   }
-  refreshSidebarOnly(wsId);
+  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+  refreshSidebarOnly(ws);
   renderWorkspaceShell(false);
 }
 
 function newSession() {
   endEditQuietly();
   saveDraftNow();
-  viewGen++;
-  agentSwitchSeq++;
-  sendSeq++;
-  compactSeq++;
-  S.sending = false;
-  S.agentKey = null;
-  S.echoed = null;
-  S.pendingConnect = false;
-  S.compacting = false;
   S.view.session = null;
-  S.view.mainSession = null;
-  S.view.task = null;
-  S.view.agent = pickAgent(S.detail, null);
   S.view.fresh = true;
+  S.view.subagent = null;
+  S.subTranscriptVersion = null;
+  S.subTranscriptSeq++;
+  S.subagents = { ws: S.view.id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  resetViewFlags();
   rememberView();
   restoreDraft();
   S.openDetails.clear();
@@ -1830,11 +1910,10 @@ function newSession() {
   S.pendingPrepend = null;
   S.live = null;
   S.streaming = false;
+  S.agentKey = null;
+  S.banner = null;
   S.marks = [];
   clearQueued();
-  resetCommands();
-  resetSlashMenu();
-  S.banner = null;
   S.cost = 0;
   cancelStatsSoon();
 
@@ -2003,14 +2082,18 @@ function isStaleAgentEvent(ev) {
 }
 
 function applyExtensionEditorText(ev) {
-  if (S.view.kind !== 'ws' || ev.ws !== S.view.id) return;
-  if (ev.sessionFile && S.view.session && !sameLoose(ev.sessionFile, S.view.session)) return;
+  if (S.view.kind !== 'ws' || ev.ws !== S.view.id) return false;
+  if (ev.sessionFile && S.view.session && !sameLoose(ev.sessionFile, S.view.session)) return false;
   const keyMatch = Boolean(ev.key && S.agentKey && ev.key === S.agentKey);
   const sessionMatch = Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
   const pendingNew = !S.agentKey && !S.view.session && S.pendingConnect;
-  if (!keyMatch && !sessionMatch && !pendingNew) return;
+  if (!keyMatch && !sessionMatch && !pendingNew) return false;
+  if (S.view.subagent) {
+    S.pendingEditorText = { ws: ev.ws, sessionFile: ev.sessionFile || null, key: ev.key || '', text: String(ev.text ?? '') };
+    return true;
+  }
   const el = editorEl();
-  if (!el) return;
+  if (!el) return false;
   el.value = String(ev.text ?? '');
   const caret = el.value.length;
   el.setSelectionRange(caret, caret);
@@ -2023,6 +2106,7 @@ function applyExtensionEditorText(ev) {
   renderQuotes();
   saveDraftSoon();
   updateSlashMenu();
+  return true;
 }
 
 function enqueueExtensionDialog(ev) {
@@ -2054,7 +2138,9 @@ function extensionDialogHtml(item) {
     <span class="modal-title">${esc(title)}</span>
     <button type="button" class="modal-x" title="关闭">×</button>
   </div>`;
-  const ctx = `<div class="ui-dialog-context">来自 Pi 扩展${item.ws ? ` · ${esc(item.ws)}` : ''}</div>`;
+  const base = item.sessionFile ? String(item.sessionFile).split(/[\\/]/).pop() : '';
+  const bg = S.view.subagent && item.sessionFile && S.view.session && sameLoose(item.sessionFile, S.view.session) ? ' · 主会话（后台）' : '';
+  const ctx = `<div class="ui-dialog-context">来自 Pi 扩展${item.ws ? ` · ${esc(item.ws)}` : ''}${base ? ` · 会话 ${esc(base)}` : ''}${bg}</div>`;
   if (item.method === 'select') {
     const options = item.options.length
       ? item.options
@@ -2229,7 +2315,7 @@ function ingestPendingUi(snap) {
 }
 
 async function startRename(wsId, file) {
-  const s = sessionItemAnywhere(file);
+  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => sameLoose(x.file, file));
   const { ok, value } = await openModal({
     title: '重命名会话',
 
@@ -2310,7 +2396,7 @@ async function deleteWorkspace() {
   if (
     !(await confirmModal(
       '删除 workspace？',
-      `"${id}" 整个目录会删掉，里面没提交的改动也跟着没。\npi 的会话不会被删。`,
+      `"${id}" 整个目录会删掉，里面没提交的改动也跟着没。\n主 agent 的 Pi 会话不会被删；这个 workspace 的动态 subagent 会话会一起清理。`,
       '删除',
     ))
   )
@@ -2321,8 +2407,6 @@ async function deleteWorkspace() {
     await alertModal(err.message, '删除失败');
     return;
   }
-  viewGen++;
-  agentSwitchSeq++;
   S.view = { kind: 'empty' };
   clearLastView();
   forgetPaneMemo(id);
@@ -2341,6 +2425,8 @@ async function deleteWorkspace() {
   S.live = null;
   S.agentKey = null;
   S.streaming = false;
+  S.subagents = { ws: null, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  S.subTranscriptVersion = null;
   await refresh();
   renderEmpty();
 }
@@ -2403,6 +2489,7 @@ function wireQuoteMenu() {
   };
 
   const check = () => {
+    if (S.view.subagent) return hide();
     const sel = document.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
     const range = sel.getRangeAt(0);
@@ -2673,7 +2760,7 @@ function anchorElFor(m, b) {
 let marksWritable = true;
 
 function currentMarksKey() {
-  if (S.view.kind !== 'ws' || !S.view.session) return '';
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent) return '';
   return marksKeyOf(S.view.id, S.view.session);
 }
 
@@ -3558,7 +3645,7 @@ let pinnedTop = null;
 const scrollMemo = new Map();
 const timelineKeys = new WeakMap();
 
-const viewKey = () => `${S.view.id}\u0000${S.view.session || ''}`;
+const viewKey = () => `${S.view.id}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}`;
 
 function pinToBottom(box) {
 
@@ -3669,44 +3756,16 @@ function wireGrip(ta) {
   });
 }
 
-function agentOptionLabel(m) {
-  return `${m.name} · ${m.role}${m.attention ? ` · ⚠ ${m.attention}` : ''}`;
-}
-
-function agentOptionsHtml(members) {
-  return members
-    .map(
-      (m) =>
-        `<option value="${esc(m.name)}" ${m.name === S.view.agent ? 'selected' : ''}>${esc(agentOptionLabel(m))}</option>`,
-    )
-    .join('');
-}
-
-function agentOptionsSig(members) {
-  return members.map((m) => `${m.name}:${m.role}:${m.attention || 0}`).join('|');
-}
-
 function shellHeadHtml() {
   const d = S.detail;
   const title = sessionName();
   const updated = sessionTime();
-  const members = membersOf(d);
-  const picker =
-    members.length > 1 && S.view.mainSession
-      ? `<label class="agent-picker" title="切换当前任务的 agent">
-          <span class="agent-picker-label">agent</span>
-          <select id="agent-select" aria-label="切换当前任务的 agent" data-sig="${esc(agentOptionsSig(members))}">
-            ${agentOptionsHtml(members)}
-          </select>
-        </label>`
-      : '';
   return `<div class="head">
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
-      ${picker}
       ${
-        S.view.session
+        S.view.session && !S.view.subagent
           ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip" role="img" aria-label="${S.agentKey ? '已连接' : '未连接'}" title="${S.agentKey ? '已连接' : '未连接'}"><span class="dot ${
               S.agentKey ? 'on' : ''
             }"></span></span>`
@@ -3714,7 +3773,6 @@ function shellHeadHtml() {
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
       <span class="spacer"></span>
-      <button id="btn-add-agent" title="给这个 workspace 添加一个 agent">+ agent</button>
       <button id="btn-del-ws" class="danger" title="删除这个 workspace（pi 的会话不会删）">删除</button>
     </div>`;
 }
@@ -3727,15 +3785,13 @@ function shellTabsHtml(tabs) {
       <span class="spacer"></span>
       <span class="actions">
         ${
-
-          S.view.session
+          S.view.session && !S.view.subagent
             ? `<button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>`
             : ''
         }
-        ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
+        ${S.view.session && !S.view.subagent ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
         ${
-
-          S.view.session
+          S.view.session && !S.view.subagent
             ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）"${S.agentKey ? '' : ' disabled'}>${S.compacting ? '压缩中…' : '压缩'}</button>`
             : ''
         }
@@ -3770,16 +3826,6 @@ function wireWorkspaceChrome() {
   if (btnCompact) btnCompact.onclick = compactContext;
   const btnDel = document.getElementById('btn-del-ws');
   if (btnDel) btnDel.onclick = deleteWorkspace;
-  const btnAddAgent = document.getElementById('btn-add-agent');
-  if (btnAddAgent) btnAddAgent.onclick = () => openAddAgent(S.view.id);
-  const agentSelect = document.getElementById('agent-select');
-  if (agentSelect) {
-    agentSelect.onchange = () => {
-      const name = agentSelect.value;
-      if (!name || name === S.view.agent) return;
-      switchTaskAgent(name);
-    };
-  }
   wireTabsNav();
   paintCompactBtn();
 }
@@ -3803,25 +3849,16 @@ function updateWorkspaceShellInPlace() {
   wireWorkspaceChrome();
 
   const box = document.getElementById('timeline');
-  const keepLive = Boolean(
-    box && !S.overview && (S.streaming || S.pendingConnect || S.live) && box.firstElementChild,
-  );
   if (box) {
+    box.innerHTML = '';
     box.dataset.editKey = '';
     timelineKeys.set(box, viewKey());
     pinnedTop = null;
-    if (!keepLive) {
-      box.innerHTML = '';
-      S.rendered = { count: 0, last: '', lastChildren: null };
-      S.overview = false;
-    }
   }
-  if (!keepLive) restoreFollow();
-  else if (!box) {
-    S.rendered = { count: 0, last: '', lastChildren: null };
-    S.overview = false;
-    restoreFollow();
-  }
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  S.overview = false;
+  paintSubagentChrome();
+  restoreFollow();
   renderEditor();
   renderAtts();
   renderQuotes();
@@ -3867,6 +3904,8 @@ function renderWorkspaceShell(loading) {
     ${shellTabsHtml(tabs)}
     <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
     <section class="pane" data-pane="chat" id="pane-chat" role="tabpanel" aria-labelledby="tab-chat" ${S.pane.tab === 'chat' ? '' : 'hidden'}>
+      <div class="subagent-bar" id="subagent-bar" hidden></div>
+      <div class="subagent-banner" id="subagent-banner" hidden></div>
       <div class="timeline" id="timeline"></div>
     <div class="composer">
         <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
@@ -3909,6 +3948,7 @@ function renderWorkspaceShell(loading) {
 
   S.rendered = { count: 0, last: '', lastChildren: null };
   S.overview = false;
+  paintSubagentChrome();
   bindTimeline(document.getElementById('timeline'));
   restoreFollow();
   paintTimeline();
@@ -3938,16 +3978,6 @@ function paintHead() {
     const t = sessionTime();
     when.textContent = t ? `更新于 ${t}` : '';
     when.hidden = !t;
-  }
-  const agentSelect = document.getElementById('agent-select');
-  if (agentSelect) {
-    const members = membersOf(S.detail);
-    const sig = agentOptionsSig(members);
-    if (agentSelect.dataset.sig !== sig) {
-      agentSelect.innerHTML = agentOptionsHtml(members);
-      agentSelect.dataset.sig = sig;
-    }
-    if (S.view.agent) agentSelect.value = S.view.agent;
   }
   const chip = document.getElementById('agent-chip');
   if (chip) {
@@ -3989,7 +4019,7 @@ const SOURCE_LABELS = { skill: 'skill', prompt: '模板', extension: '命令' };
 
 function commandsId() {
   if (S.view.kind !== 'ws' || !S.view.id) return '';
-  return `${S.view.id}\0${S.view.agent || ''}\0${S.view.session || ''}\0${S.agentKey || ''}`;
+  return `${S.view.id}\0${S.view.session || ''}\0${S.agentKey || ''}`;
 }
 
 function resetCommands() {
@@ -4017,15 +4047,12 @@ function dismissSlashMenu() {
 
 function ensureCommands({ retry = false } = {}) {
   const id = commandsId();
-  if (!id) return;
-  if (S.commands.loading && S.commands.id === id) return;
+  if (!id || S.commands.loading) return;
   if (S.commands.id === id && !retry) return;
   S.commands = { id, loading: true, items: [], error: null, connected: false };
   const q = new URLSearchParams();
   if (S.agentKey) q.set('key', S.agentKey);
   if (S.view.session) q.set('session', S.view.session);
-  if (S.view.agent) q.set('agent', S.view.agent);
-  if (S.view.task) q.set('task', S.view.task);
   api(`/api/ws/${encodeURIComponent(S.view.id)}/commands?${q}`)
     .then((r) => {
       if (commandsId() !== id) return;
@@ -4291,22 +4318,29 @@ function wireEditor(ta) {
 }
 
 function sessionName() {
-  const file = S.view.mainSession || S.view.session;
-  if (!file) return S.messages.length || S.live ? '新会话' : '';
-  const s = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, file));
-  const title = String(s?.name || s?.preview || '').replace(/\s+/g, ' ').trim();
-  if (title) return title;
-  const first = (S.messages || []).find((m) => m.role === 'user');
-  const text = first ? stripAttachmentPaths(textOf(first.content)).replace(/\s+/g, ' ').trim() : '';
-  return text ? text.slice(0, 72) : '(空会话)';
+  if (!S.view.session) return S.messages.length || S.live ? '新会话' : '';
+  const s = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, S.view.session));
+  let main = String(s?.name || s?.preview || '').replace(/\s+/g, ' ').trim();
+  if (!main) {
+    const first = (S.messages || []).find((m) => m.role === 'user');
+    const text = first ? stripAttachmentPaths(textOf(first.content)).replace(/\s+/g, ' ').trim() : '';
+    main = text ? text.slice(0, 72) : '(空会话)';
+  }
+  const sub = S.view.subagent ? subagentById(S.view.subagent) : null;
+  if (sub) {
+    const p = sub.path || sub.name || sub.id || '';
+    return main ? `${main} / ${p}` : p;
+  }
+  return main;
 }
 
 function sessionTime() {
-  const file = S.view.mainSession || S.view.session;
-  if (!file) return '';
-  const s = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, file));
+  if (!S.view.session) return '';
+  const sub = S.view.subagent ? subagentById(S.view.subagent) : null;
+  if (sub) return time(sub.updatedAt || sub.finishedAt || sub.startedAt || sub.createdAt);
+  const s = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, S.view.session));
   if (s?.mtime) return time(s.mtime);
-  const base = String(file).split(/[\\/]/).pop() || '';
+  const base = String(S.view.session).split(/[\\/]/).pop() || '';
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/.exec(base);
   if (!m) return '';
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
@@ -4385,8 +4419,6 @@ function resetPane(id, session = S.view.session, { keepWatches = false } = {}) {
 
     agentsWhich: 'role',
 
-    agentsRole: null,
-
     loaded: false,
     loading: false,
 
@@ -4410,6 +4442,7 @@ function tabBtn(id, label) {
 }
 
 function visibleTabs() {
+  if (S.view.subagent) return ['chat'];
   const tabs = ['chat'];
   if ((S.marks || []).length > 0) tabs.push('marks');
   tabs.push('agents', 'files');
@@ -4484,7 +4517,7 @@ let paintedPaneKey = '';
 
 function paneKey() {
   if (S.pane.tab === 'marks') return 'marks';
-  if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}\u0000${agentsRoleName() || ''}`;
+  if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}`;
   if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
   if (S.pane.tab === 'watch') return 'watch';
   return 'chat';
@@ -4556,9 +4589,8 @@ function wirePane(el) {
   el.querySelector('#agents-refresh')?.addEventListener('click', () => loadAgentsMd());
 
   for (const b of el.querySelectorAll('[data-agents]')) b.onclick = () => selectAgentsPart(b.dataset.agents);
-  for (const b of el.querySelectorAll('[data-agents-role]')) b.onclick = () => selectAgentsRole(b.dataset.agentsRole);
 
-  el.querySelector('#agents-open')?.addEventListener('click', () => openInOs({ which: agentsWhich(), agent: agentsRoleName() }));
+  el.querySelector('#agents-open')?.addEventListener('click', () => openInOs({ which: agentsWhich() }));
 
   el.querySelector('#files-refresh')?.addEventListener('click', () => loadTree(S.pane.path || defaultRoot()));
   el.querySelector('#watch-refresh')?.addEventListener('click', () => loadWatches());
@@ -4572,17 +4604,15 @@ function wirePane(el) {
 
 async function loadAgentsMd() {
   const gen = paneGen;
-  const agent = agentsRoleName();
   try {
 
-    const q = agent ? `?agent=${encodeURIComponent(agent)}` : '';
-    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/agents${q}`);
+    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/agents`);
     if (gen !== paneGen) return;
-    S.pane.agentsMd = { role: r.role, workspace: r.workspace, agent };
+    S.pane.agentsMd = { role: r.role, workspace: r.workspace };
   } catch {
     if (gen !== paneGen) return;
 
-    S.pane.agentsMd = { role: null, workspace: null, agent };
+    S.pane.agentsMd = { role: null, workspace: null };
   }
   renderPane();
 }
@@ -4713,18 +4743,11 @@ function paneMeta(file, { actions = '', note = '' } = {}) {
 
 const AGENTS_PARTS = [
   { id: 'role', label: 'role', note: '进系统提示 · 同一 role 的所有 workspace 共用', missing: 'role 文件不在了' },
-  { id: 'workspace', label: 'workspace', note: '按 cwd 自动加载 · 通用 workspace 规则与消息用法', missing: '这个文件被删了' },
+  { id: 'workspace', label: 'workspace', note: '按 cwd 自动加载 · 所有 workspace 逐字相同', missing: '这个文件被删了' },
 ];
 
 function agentsWhich() {
   return S.pane.agentsWhich === 'workspace' ? 'workspace' : 'role';
-}
-
-function agentsRoleName() {
-  const members = membersOf(S.detail);
-  const wanted = S.pane.agentsRole || S.view.agent;
-  if (wanted && (!members.length || members.some((m) => m.name === wanted))) return wanted;
-  return pickAgent(S.detail, null);
 }
 
 function selectAgentsPart(which) {
@@ -4734,31 +4757,13 @@ function selectAgentsPart(which) {
   renderPane();
 }
 
-function selectAgentsRole(name) {
-  if (!name || agentsRoleName() === name) return;
-  S.pane.agentsRole = name;
-  S.pane.agentsWhich = 'role';
-  S.pane.agentsMd = undefined;
-  loadAgentsMd();
-}
-
 function renderAgentsView() {
   const both = S.pane.agentsMd;
   const which = agentsWhich();
   const part = AGENTS_PARTS.find((p) => p.id === which) || AGENTS_PARTS[0];
-  const members = membersOf(S.detail);
-  const roleAgent = agentsRoleName();
-  const chips = isMultiAgent(S.detail)
-    ? `<button data-agents="workspace" class="${which === 'workspace' ? 'on' : ''}">workspace</button>` +
-      members
-        .map(
-          (m) =>
-            `<button data-agents-role="${esc(m.name)}" class="${which === 'role' && roleAgent === m.name ? 'on' : ''}">role:${esc(m.name)}</button>`,
-        )
-        .join('')
-    : AGENTS_PARTS.map(
-        (p) => `<button data-agents="${p.id}" class="${p.id === which ? 'on' : ''}">${p.label}</button>`,
-      ).join('');
+  const chips = AGENTS_PARTS.map(
+    (p) => `<button data-agents="${p.id}" class="${p.id === which ? 'on' : ''}">${p.label}</button>`,
+  ).join('');
 
   const bar = paneBar(
     chips,
@@ -4969,7 +4974,7 @@ function loadEarlier() {
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
   const oldCount = S.rendered.count || 0;
   const oldFirst = S.rendered.firstIndex ?? S.windowFrom;
-  const turns = buildTurns(S.messages, S.live, running, md, { from: nextFrom });
+  const turns = buildTurns(S.messages, S.live, running, md, { from: nextFrom, fork: !S.view.subagent });
   const cut = oldCount > 0 ? turns.startIndexes.findIndex((mi) => mi >= oldFirst) : 0;
   const newCount = cut >= 0 ? cut : 0;
   if (!oldCount || newCount <= 0 || turns.length < oldCount || cut < 0) {
@@ -5039,15 +5044,16 @@ function paintTimeline() {
   }
 
   const running = S.streaming || S.pendingConnect || Boolean(S.live);
+  const fork = !S.view.subagent;
   let turns;
   if (S.windowFrom == null) {
-    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS });
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork });
     S.windowFrom = turns.hidden ? turns.firstIndex : 0;
   } else {
-    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom });
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork });
     if (!turns.length && S.messages.length) {
 
-      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS });
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork });
       S.windowFrom = turns.hidden ? turns.firstIndex : 0;
     } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
 
@@ -5057,7 +5063,12 @@ function paintTimeline() {
   const hidden = turns.hidden || 0;
 
   if (!turns.length) {
-    box.innerHTML = '<div class="empty">还没有消息。<br />说点什么试试。</div>';
+    const emptyText = S.view.subagent
+      ? subagentById(S.view.subagent)?.status === 'starting'
+        ? '子 agent 正在启动，还没有会话记录。'
+        : '这个子 agent 还没有会话记录。'
+      : '还没有消息。<br />说点什么试试。';
+    box.innerHTML = `<div class="empty">${emptyText}</div>`;
     S.rendered = { count: 0, last: '', lastChildren: null };
     paintInserted(box);
     paintMarks();
@@ -5269,8 +5280,12 @@ async function openLazyDetails(d) {
   await fillToolBody(d);
 }
 
+function sessionLoc() {
+  return { ws: S.view.id, session: S.view.session, subagent: S.view.subagent || undefined };
+}
+
 async function fullBlockText(m, block, index) {
-  const path = sessionTextPath({ ws: S.view.id, session: S.view.session, message: m, block: index });
+  const path = sessionTextPath({ ...sessionLoc(), message: m, block: index });
   if (!path) throw new Error('缺少会话');
   const r = await api(path);
   const text = typeof r?.text === 'string' ? r.text : '';
@@ -5324,7 +5339,7 @@ async function fillToolBody(d) {
   if (text) html.push(`<pre>${esc(text)}</pre>`);
 
   for (const block of imageBlockIndexes(m)) {
-    const src = sessionImageUrl({ ws: S.view.id, session: S.view.session, message: m, block });
+    const src = sessionImageUrl({ ...sessionLoc(), message: m, block });
     if (src) {
       html.push(
         `<img class="tool-img" src="${esc(src)}" alt="工具结果里的图片" data-block="${block}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`,
@@ -5392,6 +5407,11 @@ function paintStatus() {
       for (const entry of S.extUi.status.values()) {
         if (entry.ws === S.view.id && entry.key === S.agentKey) bits.push(entry.text);
       }
+    } else if (S.view.subagent) {
+      const row = subagentById(S.view.subagent);
+      bits.push('只读');
+      if (row?.status) bits.push(`subagent ${row.status}`);
+      if (row?.role) bits.push(`role ${row.role}`);
     } else {
 
       bits.push('只读预览');
@@ -5447,23 +5467,8 @@ function cancelStatsSoon() {
 }
 
 function sessionItemOf(wsId, file) {
-  if (!file) return null;
-  if (S.view.kind === 'ws' && S.view.id === wsId && S.detail) {
-    const d = (S.detail.sessionsList || []).find((s) => sameLoose(s.file, file));
-    if (d) return d;
-    for (const m of S.detail.members || []) {
-      const ms = (m.sessions?.items || []).find((s) => sameLoose(s.file, file));
-      if (ms) return ms;
-    }
-  }
   const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
-  const main = (w?.sessions?.items || []).find((s) => sameLoose(s.file, file));
-  if (main) return main;
-  for (const m of w?.members || []) {
-    const ms = (m.sessions?.items || []).find((s) => sameLoose(s.file, file));
-    if (ms) return ms;
-  }
-  return null;
+  return (w?.sessions?.items || []).find((s) => sameLoose(s.file, file)) || null;
 }
 
 function lastReplyText() {
@@ -5479,33 +5484,28 @@ function notifySettled(ev) {
   const hidden = document.visibilityState === 'hidden';
   if (!shouldNotify({ supported: typeof Notification !== 'undefined', permission, hidden })) return;
   const item = sessionItemOf(ev.ws, ev.sessionFile);
-  const here = ev.ws === S.view.id && sameLoose(ev.sessionFile, S.view.session);
+  const here = ev.ws === S.view.id && !S.view.subagent && sameLoose(ev.sessionFile, S.view.session);
   const title = titleOf(item?.name || item?.preview, ev.ws);
   const body = previewOf(here ? lastReplyText() : '');
 
   const tag = ev.sessionFile || ev.key;
-  const fallbackAgent = item?.agent || ev.agent || null;
-  const w = (S.state?.workspaces || []).find((x) => x.id === ev.ws);
-  const isMember = Boolean(fallbackAgent && w?.defaultAgent && fallbackAgent !== w.defaultAgent);
-  showNotification({
-    title,
-    body,
-    tag,
-    onClick: () =>
-      ev.task
-        ? openTask(ev.ws, ev.task, fallbackAgent)
-        : isMember
-          ? openMemberSession(ev.ws, ev.sessionFile, fallbackAgent)
-          : openSession(ev.ws, ev.sessionFile),
-  });
+  showNotification({ title, body, tag, onClick: () => openSession(ev.ws, ev.sessionFile) });
 }
 
 function onEvent(ev) {
 
   syncCachedSessionEvent(ev);
-  if (ev.type === 'attention_ack') {
-    refreshSidebarOnly(ev.ws);
-    return;
+  if (
+    S.view.kind === 'ws' &&
+    ev.ws === S.view.id &&
+    (ev.type === 'agent_start' ||
+      ev.type === 'agent_settled' ||
+      ev.type === 'agent_exit' ||
+      ev.type === 'agent_stopped' ||
+      ev.type === 'agent_idle_stop' ||
+      (ev.type === 'message_end' && ev.message?.role === 'toolResult'))
+  ) {
+    scheduleSubagents();
   }
   const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   const stale = isStaleAgentEvent(ev);
@@ -5533,12 +5533,11 @@ function onEvent(ev) {
     if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
   }
-  if (ev.sessionFile && S.view.session && !sameLoose(ev.sessionFile, S.view.session)) {
-    if (statusEvent) refreshSidebarOnly(ev.ws || S.view.id);
-    return;
-  }
-  if (ev.agent && S.view.agent && ev.agent !== S.view.agent) {
-    if (statusEvent) refreshSidebarOnly(ev.ws || S.view.id);
+  if (S.view.subagent) {
+    if (ev.type === 'compaction_start') S.compacting = true;
+    else if (ev.type === 'compaction_end') S.compacting = false;
+    else if (ev.type === 'queue_update') S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+    if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
   }
 
@@ -5725,6 +5724,11 @@ function dropEcho(msg) {
 async function send() {
 
   if (S.sending) return;
+  const sendId = ++S.sendSeq;
+  const ws = S.view.id;
+  const sig = currentViewSig();
+  const draftKeyBefore = draftKeyOf(ws, S.view.session);
+  const draftKeyIdBefore = S.draftKey;
 
   ensureLive();
   if (S.uploading) {
@@ -5740,20 +5744,10 @@ async function send() {
 
   askPermission();
 
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const agent = S.view.agent;
-  let session = S.view.session;
-  const task = S.view.task;
-  const fresh = S.view.fresh;
-  const key = S.agentKey;
-  const token = ++sendSeq;
-  const stillHere = () => token === sendSeq && isCurrentView(gen, wsId, session, agent);
-
   S.follow = true;
   pinToBottom(document.getElementById('timeline'));
   const quotes = S.quotes;
-  const fromOverview = !session;
+  const fromOverview = !S.view.session;
   ta.value = '';
   S.editorSel = null;
   resetSlashMenu();
@@ -5765,7 +5759,7 @@ async function send() {
   S.quotes = [];
   S.atts = atts.filter((a) => !attsUsed.has(String(a.id)));
 
-  removeDraft(draftKeyOf(wsId, session));
+  removeDraft(draftKeyOf(S.view.id, S.view.session));
   renderAtts();
   renderQuotes();
   updatePlaceholder();
@@ -5776,46 +5770,50 @@ async function send() {
   try {
 
     await ensureLiveOpen();
-    if (!stillHere()) return;
 
-    const r = await api(`/api/ws/${encodeURIComponent(wsId)}/prompt`, {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         message,
-        session: session || undefined,
-        fresh: fresh && !key ? true : undefined,
-        key: key || undefined,
-        agent: agent || undefined,
-        task: task || undefined,
+        session: S.view.session || undefined,
+        fresh: S.view.fresh && !S.agentKey ? true : undefined,
+        key: S.agentKey || undefined,
       }),
     });
-    if (!stillHere()) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      scheduleSubagents();
+      return;
+    }
     if (r.key) S.agentKey = r.key;
     if (fromOverview) S.draftKey = newDraftKey();
     if (r.sessionFile) {
       S.view.session = r.sessionFile;
-      session = r.sessionFile;
       S.view.fresh = false;
-      const defaultName = pickAgent(S.detail, null);
-      if (!S.view.mainSession && (!r.agent || r.agent === defaultName)) {
-        S.view.mainSession = r.sessionFile;
-        S.view.task = r.sessionId || S.view.task;
-      }
-      rememberView();
     }
     S.banner = null;
     if (fromOverview && r.sessionFile) {
-
-      S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-      if (!stillHere()) return;
+      const nextSig = currentViewSig();
+      S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
+      if (currentViewSig() !== nextSig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+        refreshSidebarOnly(ws);
+        return;
+      }
       renderWorkspaceShell(false);
     } else {
       paintHead();
       paintTimeline();
     }
-    refreshSidebarOnly(wsId);
+    refreshSidebarOnly(ws);
+    scheduleSubagents();
   } catch (err) {
-    if (!stillHere()) return;
+    if (currentViewSig() !== sig) {
+      if (draft.length || atts.length) {
+        writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
+      }
+      refreshSidebarOnly(ws);
+      return;
+    }
     showError(err);
     if (echoed) dropEcho(echoed);
 
@@ -5830,7 +5828,7 @@ async function send() {
     }
     paintHead();
   } finally {
-    if (token === sendSeq) {
+    if (S.sendSeq === sendId) {
       S.pendingConnect = false;
       S.sending = false;
     }
@@ -5838,22 +5836,15 @@ async function send() {
 }
 
 async function abort() {
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const session = S.view.session;
-  const agent = S.view.agent;
+  if (S.view.kind !== 'ws' || S.view.subagent) return;
+  const ws = S.view.id;
+  const sig = currentViewSig();
   try {
-    const r = await api(`/api/ws/${encodeURIComponent(wsId)}/abort`, {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/abort`, {
       method: 'POST',
-      body: JSON.stringify({
-        key: S.agentKey || undefined,
-        session: session || undefined,
-        agent: agent || undefined,
-        task: S.view.task || undefined,
-      }),
+      body: JSON.stringify({ key: S.agentKey || undefined, session: S.view.session || undefined }),
     });
-    if (!isCurrentView(gen, wsId, session, agent)) return;
-
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     const back = [...(r?.steering || []), ...(r?.followUp || [])];
     if (back.length) {
       S.draft = readEditor();
@@ -5864,20 +5855,13 @@ async function abort() {
     clearQueued();
     schedulePaint();
   } catch (err) {
-    if (!isCurrentView(gen, wsId, session, agent)) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     S.banner = err.message;
     paintHead();
   }
 }
 
 function onTimelineClick(e) {
-  const jump = e.target instanceof Element ? e.target.closest('[data-jump-agent]') : null;
-  if (jump) {
-    e.preventDefault();
-    const agent = jump.dataset.jumpAgent;
-    if (agent && agent !== S.view.agent) switchTaskAgent(agent);
-    return;
-  }
   const btn = e.target instanceof Element ? e.target.closest('.msg-act') : null;
   if (!btn || btn.disabled) return;
   e.preventDefault();
@@ -6128,67 +6112,67 @@ async function sendEdit() {
   if (!e) return;
   const text = (e.text || '').trim();
   if (!text) return;
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const session = S.view.session;
-  const agent = S.view.agent;
+  const ws = S.view.id;
+  const session = S.view.session || null;
+  const sig = currentViewSig();
   const sendBtn = document.querySelector('.edit-send');
   if (sendBtn) sendBtn.disabled = true;
   try {
-    const task = S.view.task;
-    const mainSession = S.view.mainSession;
-    const r = await api(`/api/ws/${encodeURIComponent(wsId)}/prompt`, {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         message: text,
         session: session || undefined,
         forkAt: e.ts,
         key: S.agentKey || undefined,
-        agent: agent || undefined,
-        task: task || undefined,
       }),
     });
-    if (!isCurrentView(gen, wsId, session, agent)) return;
-
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      return;
+    }
     S.edit = null;
     showComposer(true);
     const box = document.getElementById('timeline');
     if (box) box.dataset.editKey = '';
     S.rendered = { count: 0, last: '', lastChildren: null };
-    const defaultName = pickAgent(S.detail, null);
-    const keepTask = Boolean(agent && agent !== defaultName);
     if (r?.sessionFile) {
-      if (keepTask) await selectSession(r.sessionFile, { agent, task, mainSession, keepMain: true });
-      else await selectSession(r.sessionFile, { task: r.task || r.sessionId || null });
-    } else paintTimeline();
-    await refreshSidebarOnly(wsId);
+      const targetFile = r.sessionFile;
+      await selectSession(targetFile);
+      if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent || !sameLoose(S.view.session, targetFile)) return;
+    } else {
+      paintTimeline();
+    }
+    await refreshSidebarOnly(ws);
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     S.banner = null;
     paintHead();
   } catch (err) {
-    if (!isCurrentView(gen, wsId, session, agent)) return;
-
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      return;
+    }
     if (err?.sessionFile) {
       S.edit = null;
       showComposer(true);
       const box = document.getElementById('timeline');
       if (box) box.dataset.editKey = '';
+      const targetFile = err.sessionFile;
       try {
-        const task = S.view.task;
-        const mainSession = S.view.mainSession;
-        const defaultName = pickAgent(S.detail, null);
-        const keepTask = Boolean(agent && agent !== defaultName);
-        if (keepTask) await selectSession(err.sessionFile, { agent, task, mainSession, keepMain: true });
-        else await selectSession(err.sessionFile, { task: err.task || null });
-        await refreshSidebarOnly(S.view.id);
-        S.draft = [{ kind: 'text', text }];
-        renderEditor();
-        saveDraftNow();
+        await selectSession(targetFile);
+        await refreshSidebarOnly(ws);
+        if (S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent && sameLoose(S.view.session, targetFile)) {
+          S.draft = [{ kind: 'text', text }];
+          renderEditor();
+          saveDraftNow();
+        }
       } catch {}
-      showError(err);
-      paintHead();
+      if (S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent && sameLoose(S.view.session, targetFile)) {
+        showError(err);
+        paintHead();
+      }
       return;
     }
-
     showError(err);
     paintHead();
     if (sendBtn) sendBtn.disabled = false;
@@ -6197,19 +6181,18 @@ async function sendEdit() {
 
 async function restartAgent() {
   resetCommands();
-  const gen = viewGen;
-  const wsId = S.view.id;
-  const session = S.view.session;
-  const agent = S.view.agent;
+  const ws = S.view.id;
+  const session = S.view.session || null;
+  const sig = currentViewSig();
   try {
     S.banner = null;
     S.live = null;
-    const id = encodeURIComponent(wsId);
+    const id = encodeURIComponent(ws);
     const a = await api(`/api/ws/${id}/reload`, {
       method: 'POST',
-      body: JSON.stringify({ session: session || undefined, agent: agent || undefined, task: S.view.task || undefined }),
+      body: JSON.stringify({ session: session || undefined }),
     });
-    if (!isCurrentView(gen, wsId, session, agent)) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     S.agentKey = a.key;
     rememberAgentStart(a.key, a.startedAt);
     S.messages = a.messages || [];
@@ -6218,15 +6201,15 @@ async function restartAgent() {
     S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
-
     S.pane.agentsMd = undefined;
-    S.detail = await api(`/api/ws/${id}`).catch(() => S.detail);
-    if (!isCurrentView(gen, wsId, session, agent)) return;
-    refreshSidebarOnly(wsId);
+    const detail = await api(`/api/ws/${id}`).catch(() => S.detail);
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+    S.detail = detail;
+    refreshSidebarOnly(ws);
     renderWorkspaceShell(false);
     ensurePaneLoaded();
   } catch (err) {
-    if (!isCurrentView(gen, wsId, session, agent)) return;
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     showError(err);
     renderWorkspaceShell(false);
   }
@@ -6234,24 +6217,25 @@ async function restartAgent() {
 
 async function compactContext() {
   if (!S.agentKey || S.compacting) return;
-  const gen = viewGen;
-  const wsId = S.view.id;
+  const ws = S.view.id;
   const key = S.agentKey;
-  const token = ++compactSeq;
-  const stillHere = () => gen === viewGen && token === compactSeq && S.agentKey === key;
+  const sig = currentViewSig();
+  const compactId = ++S.compactSeq;
   S.compacting = true;
   S.banner = null;
   paintHead();
   paintCompactBtn();
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/compact`, {
+    await api(`/api/ws/${encodeURIComponent(ws)}/compact`, {
       method: 'POST',
-      body: JSON.stringify({ key, agent: S.view.agent || undefined, task: S.view.task || undefined }),
+      body: JSON.stringify({ key }),
     });
   } catch (err) {
-    if (stillHere()) S.banner = err.message;
+    if (currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent) {
+      S.banner = err.message;
+    }
   } finally {
-    if (token === compactSeq) {
+    if (S.compactSeq === compactId && currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent) {
       S.compacting = false;
       paintCompactBtn();
       paintHead();
@@ -6259,85 +6243,9 @@ async function compactContext() {
   }
 }
 
-function openAddAgent(wsId) {
-  const roles = (S.state?.roles || []).filter((r) => !r.error);
-  if (!roles.length) return alertModal('还没有可用的 role。先写一个 role 再加 agent。', '添加 agent');
-  const el = document.createElement('div');
-  el.className = 'modal';
-  el.innerHTML = `
-    <form class="modal-card">
-      <div class="modal-head">
-        <span class="modal-title">添加 agent · ${esc(wsId)}</span>
-        <button type="button" class="modal-x" title="关闭">×</button>
-      </div>
-      <div class="modal-body">
-        <label class="modal-label" for="add-agent-name">名字</label>
-        <input id="add-agent-name" class="modal-input" placeholder="例如 review" autocomplete="off" spellcheck="false" />
-        <label class="modal-label" for="add-agent-role">role</label>
-        <select id="add-agent-role" class="modal-input">${roles
-          .map((r) => `<option value="${esc(r.name)}">${esc(r.name)}</option>`)
-          .join('')}</select>
-      </div>
-      <div class="modal-actions">
-        <button type="button" class="cancel">取消</button>
-        <button type="submit" class="primary">添加</button>
-      </div>
-    </form>`;
-  document.body.appendChild(el);
-  const nameInput = el.querySelector('#add-agent-name');
-  const roleInput = el.querySelector('#add-agent-role');
-  const close = () => el.remove();
-  const fail = (msg) => {
-    let err = el.querySelector('.modal-error');
-    if (!err) {
-      err = document.createElement('div');
-      err.className = 'modal-error';
-      el.querySelector('.modal-body').appendChild(err);
-    }
-    err.textContent = msg;
-  };
-  el.querySelector('.modal-x').onclick = close;
-  el.querySelector('.cancel').onclick = close;
-  el.onmousedown = (e) => {
-    if (e.target === el) close();
-  };
-  el.querySelector('form').onsubmit = async (e) => {
-    e.preventDefault();
-    const name = nameInput.value.trim();
-    const role = roleInput.value;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes('..')) return fail('名字只能用字母数字和 . _ -，不能带路径');
-    try {
-      await api(`/api/ws/${encodeURIComponent(wsId)}/agents`, {
-        method: 'POST',
-        body: JSON.stringify({ name, role }),
-      });
-      close();
-      applyState(await api('/api/state'));
-      S.expanded.add(wsId);
-      if (S.view.kind === 'ws' && S.view.id === wsId) {
-        S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
-        renderSidebar();
-        renderWorkspaceShell(false);
-      } else {
-        await selectWorkspace(wsId);
-      }
-    } catch (err) {
-      fail(err.message);
-    }
-  };
-  nameInput.focus();
-}
-
-let newWs = { role: null, id: '', auto: true, busy: false, extraAgents: '' };
+let newWs = { role: null, id: '', auto: true, busy: false };
 
 function openNewWorkspace() {
-  viewGen++;
-  agentSwitchSeq++;
-  sendSeq++;
-  compactSeq++;
-  S.sending = false;
-  S.agentKey = null;
-  S.pendingConnect = false;
   const roles = (S.state?.roles || []).filter((r) => !r.error);
   S.view = { kind: 'new' };
   newWs = {
@@ -6345,7 +6253,6 @@ function openNewWorkspace() {
     id: '',
     auto: true,
     busy: false,
-    extraAgents: newWs.extraAgents || '',
   };
   renderSidebar();
   renderNewWorkspace();
@@ -6384,11 +6291,6 @@ function renderNewWorkspace() {
         <label>这个 role 会在 workspace 里放什么</label>
         <div class="res" id="new-preview"></div>
       </div>
-      <div>
-        <label for="new-agents">额外 agent（可选）</label>
-        <input id="new-agents" spellcheck="false" placeholder="例如 review=code-reviewer，多个用逗号或换行分隔" />
-        <div class="hint">创建后也可以在 workspace 里点「+ agent」添加</div>
-      </div>
       <div class="form-actions">
         <button id="btn-create" class="primary">创建</button>
         <span id="new-status"></span>
@@ -6409,12 +6311,6 @@ function renderNewWorkspace() {
     newWs.id = inp.value.trim();
     newWs.auto = false;
     paintNewPreview();
-  };
-
-  const extra = document.getElementById('new-agents');
-  extra.value = newWs.extraAgents || '';
-  extra.oninput = () => {
-    newWs.extraAgents = extra.value;
   };
 
   document.getElementById('btn-create').onclick = createWorkspace;
@@ -6492,21 +6388,9 @@ async function createWorkspace() {
   if (st) st.textContent = '创建中…';
 
   try {
-    const extras = String(newWs.extraAgents || '')
-      .split(/[\n,]+/)
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const agents = extras.length
-      ? [{ name: 'main', role: newWs.role }, ...extras.map((spec) => {
-          const at = spec.indexOf('=');
-          const name = at > 0 ? spec.slice(0, at).trim() : '';
-          const role = at > 0 ? spec.slice(at + 1).trim() : '';
-          return { name, role };
-        })]
-      : undefined;
     const r = await api('/api/workspaces', {
       method: 'POST',
-      body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined, agents }),
+      body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined }),
     });
     applyState(await api('/api/state'));
     S.expanded.add(r.instance);
@@ -6521,13 +6405,6 @@ async function createWorkspace() {
 }
 
 async function selectRole(name) {
-  viewGen++;
-  agentSwitchSeq++;
-  sendSeq++;
-  compactSeq++;
-  S.sending = false;
-  S.agentKey = null;
-  S.pendingConnect = false;
   S.view = { kind: 'role', name };
   S.roleAffected = null;
   S.roleError = null;
@@ -6637,7 +6514,7 @@ function paintRolePreview() {
       ? `<div class="part-title">系统提示 · role<span class="part-note">进 system prompt，同一 role 的所有 workspace 共用</span></div><pre>${highlightSource(
           p.role,
           'markdown',
-        )}</pre><div class="part-title">工作区 AGENTS.md<span class="part-note">按 cwd 自动加载，含通用 workspace 规则和 yam msg 用法</span></div><pre>${highlightSource(
+        )}</pre><div class="part-title">工作区 AGENTS.md<span class="part-note">按 cwd 自动加载，所有 workspace 逐字相同</span></div><pre>${highlightSource(
           p.workspace,
           'markdown',
         )}</pre>`

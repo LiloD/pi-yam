@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import yamWatchExtension from '../src/extension/yam-watch.mjs';
 import { appendEvent, readCursor, inboxFile } from '../src/inbox.mjs';
+import { agentMailboxId, createMessageEvent } from '../src/message.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -46,18 +47,23 @@ function makeSession(sessionId) {
   };
 }
 
-function withEnv(home, fn) {
-  const oldHome = process.env.YAM_HOME;
-  const oldPoll = process.env.YAM_WATCH_POLL_MS;
+function withEnv(home, fn, extra = {}) {
+  const keys = ['YAM_HOME', 'YAM_WATCH_POLL_MS', ...Object.keys(extra)];
+  const saved = {};
+  for (const key of keys) saved[key] = process.env[key];
   process.env.YAM_HOME = home;
   process.env.YAM_WATCH_POLL_MS = '25';
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = String(value);
+  }
   return Promise.resolve()
     .then(fn)
     .finally(() => {
-      if (oldHome === undefined) delete process.env.YAM_HOME;
-      else process.env.YAM_HOME = oldHome;
-      if (oldPoll === undefined) delete process.env.YAM_WATCH_POLL_MS;
-      else process.env.YAM_WATCH_POLL_MS = oldPoll;
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     });
 }
 
@@ -109,6 +115,47 @@ test('扩展：session_start 后投递未读事件，走 followUp + triggerTurn�
       await sleep(150);
       assert.equal(s.sent.length, 2, 'session_shutdown 之后不再投递');
     });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('扩展：agent mailbox 消息作为 yam-msg 投递，走 followUp + triggerTurn', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ext-msg-'));
+  const home = path.join(root, '.yam');
+  try {
+    await withEnv(
+      home,
+      async () => {
+        const sid = 'sess-ext-msg';
+        const ev = createMessageEvent({
+          workspace: 'w1',
+          fromAgent: 'worker',
+          text: '子 agent 完成',
+          label: 'subagent done',
+          data: { kind: 'subagent-settled', id: 'sub-1' },
+        });
+        appendEvent(home, agentMailboxId('w1', sid), ev);
+        const s = makeSession(sid);
+        await s.emit('session_start', { reason: 'startup' }, s.ctx);
+        await waitFor(() => s.sent.length === 1);
+
+        const { message, options } = s.sent[0];
+        assert.equal(message.customType, 'yam-msg');
+        assert.equal(message.display, true);
+        assert.match(message.content, /来自 worker · subagent done/);
+        assert.match(message.content, /子 agent 完成/);
+        assert.equal(message.details.msgId, ev.id);
+        assert.equal(message.details.from.agent, 'worker');
+        assert.equal(message.details.data.kind, 'subagent-settled');
+        assert.deepEqual(options, { deliverAs: 'followUp', triggerTurn: true });
+
+        const size = fs.statSync(inboxFile(home, agentMailboxId('w1', sid))).size;
+        assert.equal(readCursor(home, agentMailboxId('w1', sid)).offset, size);
+        await s.emit('session_shutdown', { reason: 'quit' }, s.ctx);
+      },
+      { YAM_WORKSPACE_ID: 'w1' },
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -673,16 +673,22 @@ test('watchExtensionArgs 指向真实存在的扩展文件', () => {
   assert.ok(watchRoot('/x').endsWith(path.join('x', 'watches')));
 });
 
-test('runCheck 清理 agent 会话环境变量，保留 YAM_WORKSPACE 目录语义', async () => {
+test('runCheck 清理 agent / subagent 会话环境变量，保留 YAM_WORKSPACE 目录语义', async () => {
   const root = tmp();
   const keys = [
     'YAM_AGENT',
     'YAM_TASK',
     'YAM_WORKSPACE_ID',
     'YAM_WORKSPACE',
+    'YAM_SUBAGENT_ID',
+    'YAM_SUBAGENT_TREE',
+    'YAM_SUBAGENT_NAME',
+    'YAM_SUBAGENT_DEPTH',
+    'YAM_SUBAGENT_ROOT_SESSION',
     'PI_SESSION_ID',
     'PI_SESSION_FILE',
     'PI_CODING_AGENT_SESSION_DIR',
+    'PI_CODING_AGENT',
   ];
   const old = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   try {
@@ -691,7 +697,7 @@ test('runCheck 清理 agent 会话环境变量，保留 YAM_WORKSPACE 目录语�
     const script = path.join(ws, 'env-check.mjs');
     fs.writeFileSync(
       script,
-      "process.stdout.write(JSON.stringify({ agent: process.env.YAM_AGENT ?? null, task: process.env.YAM_TASK ?? null, wsId: process.env.YAM_WORKSPACE_ID ?? null, ws: process.env.YAM_WORKSPACE ?? null, session: process.env.YAM_SESSION_ID ?? null, sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null }));",
+      "process.stdout.write(JSON.stringify({ agent: process.env.YAM_AGENT ?? null, task: process.env.YAM_TASK ?? null, sub: process.env.YAM_SUBAGENT_ID ?? null, wsId: process.env.YAM_WORKSPACE_ID ?? null, ws: process.env.YAM_WORKSPACE ?? null, session: process.env.YAM_SESSION_ID ?? null, sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null, piAgent: process.env.PI_CODING_AGENT ?? null }));",
       'utf8',
     );
     for (const k of keys) process.env[k] = 'leak';
@@ -708,10 +714,12 @@ test('runCheck 清理 agent 会话环境变量，保留 YAM_WORKSPACE 目录语�
     const seen = JSON.parse(res.stdout);
     assert.equal(seen.agent, null);
     assert.equal(seen.task, null);
+    assert.equal(seen.sub, null);
     assert.equal(seen.wsId, null);
     assert.equal(seen.ws, ws);
     assert.equal(seen.session, 'sess-owner');
     assert.equal(seen.sessionDir, null);
+    assert.equal(seen.piAgent, null);
   } finally {
     for (const k of keys) {
       if (old[k] === undefined) delete process.env[k];

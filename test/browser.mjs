@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { addWatch } from '../src/watch.mjs';
-import { recordTaskSession } from '../src/tasks.mjs';
+import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -187,14 +187,17 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
 
-    await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [], 'stale-key');
 
     page = await openBrowser({ tag: 'key-stale', width: 1000, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
 
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '清单下面也有输入框');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '会话里要有输入框');
 
     const say = async (text) => {
       await page.evaluate(
@@ -205,23 +208,23 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     };
 
     await say('第一句');
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现在时间流里');
-    assert.ok(srv.hub.listByWs('w1')[0]?.task, '默认主会话 fresh 启动后要回填 task id');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`), '第一句要出现在时间流里');
 
     const oldKey = srv.hub.listByWs('w1')[0]?.key;
-    const firstSession = srv.hub.listByWs('w1')[0]?.sessionFile;
-    assert.match(String(oldKey), /^w1::new-/, '新会话的 key 是实例号');
+    assert.match(String(oldKey), /^w1::/, '已经连到这条真实会话');
 
     const broadcast = srv.hub.onEvent;
     srv.hub.onEvent = () => {};
     await srv.hub.stop(oldKey);
     srv.hub.onEvent = broadcast;
 
-    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: firstSession });
+    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: sessionFile, fresh: true });
+    assert.equal(again.sessionFile, sessionFile);
     assert.notEqual(again.key, oldKey, '服务端换了一个实例，key 不一样了');
+    assert.match(String(again.key), /^w1::new-/, '新实例用 new-* key，但复用同一条会话文件');
 
     assert.ok(
-      await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`),
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第二句') || false`),
       '同一个会话换了实例，时间流照样要跟上（key 过期不该等于丢消息）',
     );
 
@@ -2068,11 +2071,16 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '发完就该退出编辑态');
 
     const texts = await page.evaluate(`[...document.querySelectorAll('.msg.user')].map((e) => (e.textContent || '').trim())`);
+    const sentShot = await page.evaluate(`(() => {
+      const u = [...document.querySelectorAll('.msg.user')][1];
+      if (!u) return false;
+      if (/shot.*\\.png/i.test(u.textContent || '')) return true;
+      return [...u.querySelectorAll('img')].some((img) => /shot.*\\.png/i.test((img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '')));
+    })()`);
     assert.equal(texts.length, 2);
     assert.equal(texts[0], '旧问');
     assert.match(texts[1], /^新问（改过）/, '发出去的是改过的那句');
-    const sentHtml = await page.evaluate(`document.querySelectorAll('.msg.user')[1]?.innerHTML || ''`);
-    assert.match(`${texts[1]}\n${sentHtml}`, /shot.*\.png/, '图片路径（或渲染出的附件卡片）跟着发出去了');
+    assert.equal(sentShot, true, '图片路径跟着发出去了（渲染成图片卡片或文本路径）');
     assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '旧会话一个字都不动');
   } finally {
     if (page) await page.close();
@@ -2563,15 +2571,10 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
   }
 });
 
-test('web：侧栏只列主 agent 任务，header 下拉切换 agent 加载同一任务的会话（真浏览器）', async (t) => {
+test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列主 session（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
-  fs.mkdirSync(path.join(home, 'roles', 'review'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'roles', 'review', 'profile.yaml'), `id: review\nprompt: 你是 review。\n`, 'utf8');
-  fs.mkdirSync(path.join(home, 'roles', 'ops'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'roles', 'ops', 'profile.yaml'), `id: ops\nprompt: 你是 ops。\n`, 'utf8');
-
   const sessionsRoot = path.join(base, 'pi-sessions');
   const srv = await serve({
     home,
@@ -2587,289 +2590,105 @@ test('web：侧栏只列主 agent 任务，header 下拉切换 agent 加载同�
   try {
     const url = `http://127.0.0.1:${srv.port}`;
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
-    const created = await (
-      await fetch(`${url}/api/workspaces`, {
-        method: 'POST',
-        headers: H,
-        body: JSON.stringify({
-          role: 'dev',
-          id: 'w1',
-          defaultAgent: 'dev',
-          agents: [
-            { name: 'dev', role: 'dev' },
-            { name: 'review', role: 'review' },
-          ],
-        }),
-      })
-    ).json();
+    const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
 
-    const devFile = writeSession(sessionsRoot, created.workspace, [
-      { role: 'user', content: [{ type: 'text', text: '开发 issue 55' }], timestamp: 1730000000000 },
-      { role: 'assistant', content: [{ type: 'text', text: '开始处理 issue 55' }], timestamp: 1730000000001 },
-    ], 'main-task');
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: '主会话的问题' }] },
+      { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '主会话的回答' }] },
+    ]);
 
-    const reviewDir = path.join(home, 'sessions', 'w1', 'review');
-    fs.mkdirSync(reviewDir, { recursive: true });
-    const reviewFile = path.join(reviewDir, '2026-01-01T00-00-00-000Z_review.jsonl');
-    const reviewLines = [
-      { type: 'session', version: 3, id: 'review-sess', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
-      {
-        type: 'custom_message',
-        id: 'c1',
-        parentId: null,
-        timestamp: '2026-01-01T00:00:01.000Z',
-        customType: 'yam-msg',
-        content: '[yam msg] 来自 dev',
-        display: true,
-        details: {
-          eventIds: ['m-1'],
-          msgId: 'm-1',
-          from: { workspace: 'w1', agent: 'dev' },
-          label: '评审请求',
-          attention: true,
-          data: { round: 1 },
-          messages: [
-            {
-              id: 'm-1',
-              from: { workspace: 'w1', agent: 'dev' },
-              text: '请评审这次改动',
-              label: '评审请求',
-              attention: true,
-              data: { round: 1 },
-            },
-          ],
-        },
-      },
-      {
-        type: 'message',
-        id: 'm2',
-        parentId: 'c1',
-        timestamp: '2026-01-01T00:00:02.000Z',
-        message: { role: 'assistant', content: [{ type: 'text', text: '好的，我看一下' }], timestamp: 1730000000002 },
-      },
-    ];
-    fs.writeFileSync(reviewFile, reviewLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
-
-    recordTaskSession(home, 'w1', {
-      taskId: 's1',
-      agent: 'dev',
-      sessionId: 'main-task',
-      sessionFile: devFile,
-      mainAgent: 'dev',
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '做点小事',
+      pi: FAKE,
+      limits,
     });
-    recordTaskSession(home, 'w1', {
-      taskId: 's1',
-      agent: 'review',
-      sessionId: 'review-sess',
-      sessionFile: reviewFile,
-      mainAgent: 'dev',
-    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    fs.writeFileSync(
+      subFile,
+      [
+        { type: 'session', version: 3, id: 'sub-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '子 agent 收到的任务' }] } },
+        { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '子 agent 的结论' }] } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n',
+    );
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      sessionId: 'sub-s1',
+      sessionFile: subFile,
+      model: 'fake/fake-1',
+      usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
+      contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
+      result: '子 agent 的结论',
+      lastAnswer: '子 agent 的结论',
+      startedAt: 10,
+      finishedAt: 20,
+    }));
 
-    page = await openBrowser({ tag: 'multi-agent', width: 1100, height: 800, dpr: 1 });
+    page = await openBrowser({ tag: 'subagent-view', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏要有主 agent 的任务会话');
-    const sidebar = await page.evaluate(`document.getElementById('ws-list').innerText`);
-    assert.match(sidebar, /开发 issue 55/);
-    assert.doesNotMatch(sidebar, /review-sess|请评审这次改动/, '侧栏不显示 review 的会话');
-
-    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('main')?.dataset.wsId === 'w1' && !!document.getElementById('tabs-nav')`), '进入 workspace');
-    assert.equal(await page.evaluate(`!!document.getElementById('agent-select')`), false, '还没有任务时不显示切换 agent 的下拉框');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有主会话');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, '侧栏只列主 agent session，不把 subagent 混进去');
 
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('agent-select')`), 'header 要有 agent 下拉框');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话要渲染出来');
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id]')`), '主会话里能看到它生成的 subagent 入口');
+    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
+
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '点了 subagent 要看到它的会话');
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /session=sub-s1/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /context 3\.6k\/128\.0k \(2\.8%\)/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /cost \$0\.0123/);
+    assert.match(await page.evaluate(`document.getElementById('session-name').innerText`), /worker/);
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !el || el.hidden || el.offsetParent === null; })()`), true, 'subagent 只读，不显示输入框');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length`), 1, 'subagent 视图只留对话 tab');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, '侧栏还是只有主会话');
+    assert.equal(await page.evaluate(`document.querySelector('[data-sess-file]').classList.contains('on')`), true, '侧栏主会话保持选中');
+
+    // 轮询时内容没变就不重绘 bar/banner，焦点和节点都要保留
+    await page.evaluate(`(() => { const b = document.getElementById('btn-subagent-back'); b.focus(); window.__backNode = b; return true; })()`);
+    await new Promise((r) => setTimeout(r, 2300));
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#agent-select option')].map((o) => o.value)`),
-      ['dev', 'review'],
-    );
-    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'dev');
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
-    assert.match(
-      await page.evaluate(`document.getElementById('agent-select').options[1].textContent`),
-      /review · review · ⚠ 1/,
-      'header 下拉要标出其他 agent 的 attention 数',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('[data-sess-file] .att-badge')?.textContent`),
-      '⚠1',
-      '侧栏主任务行要汇总其他 agent 的 attention',
+      await page.evaluate(`(() => ({
+        same: document.getElementById('btn-subagent-back') === window.__backNode,
+        focused: document.activeElement === window.__backNode,
+      }))()`),
+      { same: true, focused: true },
+      '轮询不应该每 2 秒重建 DOM、丢掉焦点',
     );
 
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`!!document.querySelector('.yama-msg.attention')`), '切到 review 要加载同一任务下 review 的会话');
-    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
-    const cardText = await page.evaluate(`document.querySelector('.yama-msg.attention').innerText`);
-    assert.match(cardText, /来自 dev/);
-    assert.match(cardText, /评审请求/);
-    assert.match(cardText, /请评审这次改动/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, 'review 会话不新增侧栏条目');
+    await page.evaluate(`document.getElementById('btn-subagent-back').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '返回后主会话内容还在');
+    assert.equal(await page.evaluate(`!!document.getElementById('subagent-banner') && !document.getElementById('subagent-banner').hidden`), false, '返回后 banner 收起');
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '返回后输入框恢复');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length >= 2`), true, '返回后其余 tab 恢复');
 
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('pane-agents')?.innerText.includes('你是 review')`), 'AGENTS.md 看当前选中 agent 的 role');
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
-
-    // 快速 A→B 切换时，A 迟到的 transcript 不能覆盖 B 的 timeline
-    await page.evaluate(`(() => {
-      const orig = window.fetch.bind(window);
-      window.__origFetch = orig;
-      window.__devTranscriptStarted = false;
-      window.fetch = async (url, opts) => {
-        const s = String(url);
-        if (s.includes('/transcript?') && decodeURIComponent(s).includes('main-task')) {
-          window.__devTranscriptStarted = true;
-          await new Promise((r) => setTimeout(r, 350));
-        }
-        return orig(url, opts);
-      };
-      return true;
-    })()`);
-    await page.evaluate(`document.querySelector('.yama-msg .yama-from[data-jump-agent="dev"]').click(), true`);
-    assert.ok(await page.waitFor(`window.__devTranscriptStarted === true`), '切回 dev 的 transcript 请求已发出');
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`), '快速切回 review 后应显示 review 的 timeline');
-    await page.evaluate(`new Promise((r) => setTimeout(r, 500))`);
-    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
-    const raceText = await page.evaluate(`document.getElementById('timeline').innerText`);
-    assert.match(raceText, /好的，我看一下/);
-    assert.doesNotMatch(raceText, /开始处理 issue 55/, 'dev 迟到的 timeline 不能串到 review 会话里');
-    assert.match(await page.evaluate(`document.getElementById('tabs-nav').innerText`), /对话/);
-
-    await page.evaluate(`document.getElementById('btn-add-agent').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('add-agent-name')`), '要有添加 agent 的弹窗');
-    await page.evaluate(`(() => {
-      const n = document.getElementById('add-agent-name');
-      n.value = 'ops';
-      n.dispatchEvent(new Event('input', { bubbles: true }));
-      document.getElementById('add-agent-role').value = 'ops';
-      document.querySelector('.modal form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`[...document.querySelectorAll('#agent-select option')].some((o) => o.value === 'ops')`), '添加后下拉框出现 ops');
-
-    await page.evaluate(`document.querySelector('.yama-msg .yama-from[data-jump-agent="dev"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`), '点卡片来源能跳回主 agent');
-    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'dev');
-
-    // 每个 agent 会话的草稿互不串
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
-    await page.evaluate(`(() => {
-      const el = document.getElementById('input');
-      el.value = 'review draft only';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
-    })()`);
-    await page.evaluate(`new Promise((r) => setTimeout(r, 600))`);
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'dev';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
-    assert.equal(await page.evaluate(`document.getElementById('input').value`), '', 'dev 会话不能看到 review 的草稿');
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
-    assert.equal(await page.evaluate(`document.getElementById('input').value`), 'review draft only', '切回 review 草稿还在');
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'dev';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
-
-    // 发消息后立刻切 agent：迟到的 /prompt 响应不能把当前视图改回旧 agent，也不能把草稿写回来
-    await page.evaluate(`(() => {
-      window.fetch = async (url, opts) => {
-        const orig = window.__origFetch || window.fetch.bind(window);
-        const s = String(url);
-        if (s.includes('/prompt') && opts && typeof opts.body === 'string' && opts.body.includes('race send')) {
-          window.__sendRace = true;
-          const res = await orig(url, opts);
-          await new Promise((r) => setTimeout(r, 350));
-          return res;
-        }
-        return orig(url, opts);
-      };
-      window.__sendRace = false;
-      return true;
-    })()`);
-    await page.evaluate(`(() => {
-      const el = document.getElementById('input');
-      el.value = 'race send';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      document.getElementById('btn-send').click();
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`window.__sendRace === true`), 'send 请求已经发出');
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('好的，我看一下')`));
-    await page.evaluate(`new Promise((r) => setTimeout(r, 500))`);
-    assert.equal(await page.evaluate(`document.getElementById('agent-select').value`), 'review');
-    const sendRaceText = await page.evaluate(`document.getElementById('timeline').innerText`);
-    assert.doesNotMatch(sendRaceText, /race send|echo: race send/, '旧 agent 迟到的 send 响应不能串进 review');
-    assert.equal(await page.evaluate(`document.getElementById('input').value`), 'review draft only', '旧请求不能覆盖当前 review 草稿');
-
-    // 主 agent 分叉并发送后，新 task 要保留，不能切到 review 时又变成“还没有任务”
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'dev';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('开始处理 issue 55')`));
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-act="fork"]')`), '主会话的用户消息要有 fork 入口');
-    await page.evaluate(`document.querySelector('[data-act="fork"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('.edit-input')`), '进入编辑分叉');
-    await page.evaluate(`(() => {
-      const ta = document.querySelector('.edit-input');
-      ta.value = '改过的主会话问题';
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      document.querySelector('.edit-send').click();
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('改过的主会话问题')`), '分叉后的新主会话要加载');
-    await page.evaluate(`(() => {
-      const s = document.getElementById('agent-select');
-      s.value = 'review';
-      s.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    })()`);
-    assert.ok(await page.waitFor(`document.getElementById('agent-select').value === 'review'`), '新 fork task 下仍能切到 review');
-    assert.ok(
-      await page.waitFor(`!(document.getElementById('main')?.innerText || '').includes('先发一条消息开始当前任务')`),
-      '主 agent fork 后要把新 task 留下，不能丢掉任务',
-    );
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '点侧栏主会话也要退出 subagent 视图');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
   } finally {
     if (page) await page.close();
-    await new Promise((r) => srv.server.close(r));
     await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
