@@ -39,20 +39,47 @@ export function readCursor(home, sessionId) {
   const c = readJson(cursorFile(home, sessionId));
   const offset = c && Number.isInteger(c.offset) && c.offset >= 0 ? c.offset : 0;
   const seen = c && Array.isArray(c.seen) ? c.seen.filter((x) => typeof x === 'string') : [];
-  return { offset, seen };
+  const ino = c && Number.isInteger(c.ino) ? c.ino : null;
+  const birthtimeMs = c && Number.isFinite(c.birthtimeMs) ? c.birthtimeMs : null;
+  return { offset, seen, ino, birthtimeMs };
 }
 
-function readFrom(file, offset) {
+function cursorFileIdentity(st) {
+  return {
+    ino: Number.isInteger(st.ino) ? st.ino : null,
+    birthtimeMs: Number.isFinite(st.birthtimeMs) ? st.birthtimeMs : null,
+  };
+}
+
+function sameFileIdentity(st, cursor) {
+  if (cursor.ino == null && cursor.birthtimeMs == null) return true;
+  const cur = cursorFileIdentity(st);
+  if (cursor.ino != null && cur.ino != null && cursor.ino !== cur.ino) return false;
+  if (cursor.birthtimeMs != null && cur.birthtimeMs != null && cursor.birthtimeMs !== cur.birthtimeMs) return false;
+  return true;
+}
+
+function atLineBoundary(file, offset) {
+  if (offset <= 0) return true;
+  const prev = readFileRange(file, offset - 1, 1);
+  return prev.length === 1 && prev[0] === 0x0a;
+}
+
+function readFrom(file, offset, cursor) {
   let size;
+  let st;
   try {
-    size = fs.statSync(file).size;
+    st = fs.statSync(file);
+    size = st.size;
   } catch {
     return null;
   }
-  const start = offset > size ? 0 : offset;
-  if (start === size) return { base: start, buf: Buffer.alloc(0) };
+  const identity = cursorFileIdentity(st);
+  let start = offset > size ? 0 : offset;
+  if (start > 0 && (!sameFileIdentity(st, cursor) || !atLineBoundary(file, start))) start = 0;
+  if (start === size) return { base: start, buf: Buffer.alloc(0), identity };
   try {
-    return { base: start, buf: readFileRange(file, start, size - start) };
+    return { base: start, buf: readFileRange(file, start, size - start), identity };
   } catch {
     return null;
   }
@@ -61,9 +88,9 @@ function readFrom(file, offset) {
 export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxBytes = BATCH_MAX_BYTES } = {}) {
   const file = inboxFile(home, sessionId);
   const cursor = readCursor(home, sessionId);
-  const snap = readFrom(file, cursor.offset);
-  if (!snap) return { events: [], offset: 0, prevOffset: 0, hasMore: false };
-  const { base, buf } = snap;
+  const snap = readFrom(file, cursor.offset, cursor);
+  if (!snap) return { events: [], offset: 0, prevOffset: 0, hasMore: false, identity: null };
+  const { base, buf, identity } = snap;
   const seen = new Set(cursor.seen);
   const events = [];
   let pos = 0;
@@ -109,10 +136,10 @@ export function readUnread(home, sessionId, { maxEvents = BATCH_MAX_EVENTS, maxB
     pos = nextPos;
   }
 
-  return { events, offset: base + pos, prevOffset: base, hasMore };
+  return { events, offset: base + pos, prevOffset: base, hasMore, identity };
 }
 
-export function ackEvents(home, sessionId, { offset, ids = [] }) {
+export function ackEvents(home, sessionId, { offset, ids = [], identity = null }) {
   const cur = readCursor(home, sessionId);
   const seen = [...cur.seen];
   for (const id of ids) {
@@ -120,10 +147,19 @@ export function ackEvents(home, sessionId, { offset, ids = [] }) {
   }
   while (seen.length > SEEN_MAX) seen.shift();
   const nextOffset = Math.max(0, Number.isInteger(offset) ? offset : cur.offset);
+  let fileIdentity = identity;
+  if (!fileIdentity) {
+    try {
+      fileIdentity = cursorFileIdentity(fs.statSync(inboxFile(home, sessionId)));
+    } catch {
+      fileIdentity = {};
+    }
+  }
   writeJsonAtomic(cursorFile(home, sessionId), {
     v: 1,
     offset: nextOffset,
     seen,
+    ...fileIdentity,
     updatedAt: Date.now(),
   });
   return { offset: nextOffset, seen };
@@ -132,7 +168,7 @@ export function ackEvents(home, sessionId, { offset, ids = [] }) {
 export function pendingCount(home, sessionId) {
   const file = inboxFile(home, sessionId);
   const cursor = readCursor(home, sessionId);
-  const snap = readFrom(file, cursor.offset);
+  const snap = readFrom(file, cursor.offset, cursor);
   if (!snap) return 0;
   const { buf } = snap;
   let count = 0;

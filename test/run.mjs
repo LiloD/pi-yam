@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
 import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf, roleMemoryOf } from '../src/commands.mjs';
@@ -687,5 +688,62 @@ test('同一个 id 不能换 role', () => {
     assert.throws(() => init({ home, role: 'ops', as: 'w1' }), /是 role "dev" 的/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fsutil：writeFileAtomic 写大文件时并发读者只会看到完整内容，且不留临时文件', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-atomic-'));
+  const file = path.join(dir, 'data.txt');
+  const body = 'a'.repeat(200 * 1024) + 'END';
+  fs.writeFileSync(file, body, 'utf8');
+  const fsutil = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'fsutil.mjs');
+  const worker = path.join(dir, 'worker.mjs');
+  fs.writeFileSync(
+    worker,
+    `import { writeFileAtomic } from ${JSON.stringify(pathToFileURL(fsutil).href)};\n` +
+      `const body = ${JSON.stringify(body)};\n` +
+      `for (let i = 0; i < 40; i++) writeFileAtomic(${JSON.stringify(file)}, body, { encoding: 'utf8' });\n`,
+    'utf8',
+  );
+  try {
+    const child = spawn(process.execPath, [worker], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (c) => {
+      err += c.toString('utf8');
+    });
+    let reads = 0;
+    let bad = 0;
+    const done = new Promise((resolve, reject) => {
+      child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`worker exit ${code}: ${err}`))));
+      child.on('error', reject);
+    });
+    let finished = false;
+    done.then(
+      () => {
+        finished = true;
+      },
+      () => {
+        finished = true;
+      },
+    );
+    while (!finished && reads < 2000) {
+      const seen = fs.readFileSync(file, 'utf8');
+      reads += 1;
+      if (seen !== body) {
+        bad += 1;
+        break;
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    await done;
+    assert.equal(bad, 0, `并发读 ${reads} 次看到了半截内容`);
+    assert.equal(fs.readFileSync(file, 'utf8'), body);
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')),
+      [],
+      '不能留下临时文件',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

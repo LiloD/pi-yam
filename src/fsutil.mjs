@@ -19,27 +19,37 @@ function sleepSync(ms) {
   }
 }
 
-export function writeJsonAtomic(file, data, { mkdir = true } = {}) {
+function renameWithRetry(tmp, file) {
+  let lastErr = null;
+  for (let i = 0; i < 50; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      if (err.code !== 'EPERM' && err.code !== 'EACCES' && err.code !== 'EBUSY') throw err;
+      lastErr = err;
+      sleepSync(5 + Math.floor(Math.random() * 15));
+    }
+  }
+  throw lastErr;
+}
+
+export function writeFileAtomic(file, data, { mkdir = true, encoding = undefined, mode = undefined } = {}) {
   if (mkdir) fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  const opts = {};
+  if (encoding !== undefined) opts.encoding = encoding;
+  if (mode !== undefined) opts.mode = mode;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    let lastErr = null;
-    for (let i = 0; i < 50; i++) {
-      try {
-        fs.renameSync(tmp, file);
-        lastErr = null;
-        break;
-      } catch (err) {
-        if (err.code !== 'EPERM' && err.code !== 'EACCES' && err.code !== 'EBUSY') throw err;
-        lastErr = err;
-        sleepSync(5 + Math.floor(Math.random() * 15));
-      }
-    }
-    if (lastErr) throw lastErr;
+    fs.writeFileSync(tmp, data, opts);
+    renameWithRetry(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+export function writeJsonAtomic(file, data, { mkdir = true } = {}) {
+  writeFileAtomic(file, JSON.stringify(data, null, 2) + '\n', { mkdir, encoding: 'utf8' });
 }
 
 export function sleep(ms) {

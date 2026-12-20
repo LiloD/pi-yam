@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readJson, writeJsonAtomic } from './fsutil.mjs';
+import { readJson, writeFileAtomic, writeJsonAtomic } from './fsutil.mjs';
 import { appendEvent } from './inbox.mjs';
 import { SAFE_ID_RE, randomSuffix } from './ids.mjs';
 
@@ -12,7 +12,7 @@ export const WATCH_ID_RE = SAFE_ID_RE;
 
 export const RESERVED_WATCH_IDS = new Set(['daemon.lock', 'daemon.log']);
 
-export const RESERVED_WATCH_FILES = new Set(['spec.json', 'state.json', 'log.jsonl']);
+export const RESERVED_WATCH_FILES = new Set(['spec.json', 'state.json', 'log.jsonl', 'state.lock']);
 export const MAX_STDOUT_BYTES = 16 * 1024;
 export const MAX_STDERR_BYTES = 4 * 1024;
 export const SUMMARY_MAX = 200;
@@ -83,10 +83,121 @@ export function writeState(home, id, state) {
   writeJsonAtomic(stateFile(home, id), state, { mkdir: false });
 }
 
+function stateRevOf(state) {
+  return Number.isInteger(state?.rev) ? state.rev : 0;
+}
+
+function bumpState(state) {
+  return { ...state, rev: stateRevOf(state) + 1 };
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+function readLockPid(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function reclaimStaleLock(lock) {
+  const guard = `${lock}.reap`;
+  let fd;
+  try {
+    fd = fs.openSync(guard, 'wx');
+    fs.writeSync(fd, `${process.pid}\n`);
+  } catch {
+    try {
+      if (fd !== undefined) fs.closeSync(fd);
+    } catch {}
+    const gpid = readLockPid(guard);
+    if (!gpid || !pidAlive(gpid)) {
+      try {
+        const st = fs.statSync(guard);
+        if (Date.now() - st.mtimeMs > 250) fs.unlinkSync(guard);
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    const pid = readLockPid(lock);
+    if (pid && pidAlive(pid)) return false;
+    try {
+      fs.unlinkSync(lock);
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    try {
+      fs.unlinkSync(guard);
+    } catch {}
+  }
+}
+
+function withStateLock(home, id, fn, { timeoutMs = 5000 } = {}) {
+  const dir = watchDir(home, id);
+  const lock = path.join(dir, 'state.lock');
+  const started = Date.now();
+  for (;;) {
+    try {
+      const fd = fs.openSync(lock, 'wx');
+      try {
+        fs.writeSync(fd, `${process.pid}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES') throw e;
+      const pid = readLockPid(lock);
+      if (!pid || !pidAlive(pid)) {
+        try {
+          const st = fs.statSync(lock);
+          if (Date.now() - st.mtimeMs > 2000 && reclaimStaleLock(lock)) continue;
+        } catch {}
+      }
+      if (Date.now() - started > timeoutMs) throw new Error(`watch ${id} 的 state 锁等不到（${timeoutMs}ms）`);
+      sleepSync(2 + Math.floor(Math.random() * 5));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lock);
+    } catch {}
+  }
+}
+
 export function initialState(now = Date.now()) {
   return {
     v: 1,
     phase: 'active',
+    rev: 0,
     baseline: null,
     fingerprint: null,
     summary: null,
@@ -292,7 +403,7 @@ export function addWatch({
   try {
     if (checkScript) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(checkScript.name) || RESERVED_WATCH_FILES.has(checkScript.name)) {
-        throw new Error(`脚本名不合法: ${checkScript.name}（不能叫 spec.json / state.json / log.jsonl）`);
+        throw new Error(`脚本名不合法: ${checkScript.name}（不能叫 spec.json / state.json / log.jsonl / state.lock）`);
       }
       fs.writeFileSync(path.join(dir, checkScript.name), checkScript.content);
     }
@@ -312,35 +423,54 @@ export function removeWatch({ home, id }) {
     st = fs.lstatSync(dir);
   } catch {}
   if (!st || !st.isDirectory()) throw new Error(`没有这个 watch: ${id}`);
-
-  if (!readSpec(home, id) && !readState(home, id)) throw new Error(`没有这个 watch: ${id}`);
-
-  const state = readState(home, id);
-  if (state) {
-    try {
-      writeState(home, id, { ...state, phase: 'removing', nextTickAt: null });
-    } catch {}
+  try {
+    return withStateLock(home, id, () => {
+      if (!readSpec(home, id) && !readState(home, id)) throw new Error(`没有这个 watch: ${id}`);
+      const state = readState(home, id);
+      if (state) {
+        try {
+          writeState(home, id, bumpState({ ...state, phase: 'removing', nextTickAt: null }));
+        } catch {}
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      return { id, dir };
+    });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') throw new Error(`没有这个 watch: ${id}`);
+    throw e;
   }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  return { id, dir };
 }
 
 export function pauseWatch({ home, id }) {
-  const state = readState(home, id);
-  if (!state) throw new Error(`没有这个 watch: ${id}`);
-  if (state.phase !== 'active') throw new Error(`watch ${id} 现在是 ${state.phase}，只有 active 能暂停`);
-  const next = { ...state, phase: 'paused', nextTickAt: null };
-  writeState(home, id, next);
-  return next;
+  try {
+    return withStateLock(home, id, () => {
+      const state = readState(home, id);
+      if (!state) throw new Error(`没有这个 watch: ${id}`);
+      if (state.phase !== 'active') throw new Error(`watch ${id} 现在是 ${state.phase}，只有 active 能暂停`);
+      const next = bumpState({ ...state, phase: 'paused', nextTickAt: null });
+      writeState(home, id, next);
+      return next;
+    });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') throw new Error(`没有这个 watch: ${id}`);
+    throw e;
+  }
 }
 
 export function resumeWatch({ home, id, now = Date.now() }) {
-  const state = readState(home, id);
-  if (!state) throw new Error(`没有这个 watch: ${id}`);
-  if (state.phase !== 'paused') throw new Error(`watch ${id} 现在是 ${state.phase}，不是 paused`);
-  const next = { ...state, phase: 'active', nextTickAt: now };
-  writeState(home, id, next);
-  return next;
+  try {
+    return withStateLock(home, id, () => {
+      const state = readState(home, id);
+      if (!state) throw new Error(`没有这个 watch: ${id}`);
+      if (state.phase !== 'paused') throw new Error(`watch ${id} 现在是 ${state.phase}，不是 paused`);
+      const next = bumpState({ ...state, phase: 'active', nextTickAt: now });
+      writeState(home, id, next);
+      return next;
+    });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') throw new Error(`没有这个 watch: ${id}`);
+    throw e;
+  }
 }
 
 export function killCheckTree(child) {
@@ -503,11 +633,17 @@ export function expiredState(state, now) {
   return { ...state, phase: 'expired', finishedAt: now, nextTickAt: null };
 }
 
-export function expireWatch({ home, id, state, now }) {
-  const next = expiredState(state, now);
-  writeState(home, id, next);
-  appendTickLog(home, id, { at: now, expired: true });
-  return next;
+export function expireWatch({ home, id, now }) {
+  return withStateLock(home, id, () => {
+    const cur = readState(home, id);
+    const spec = readSpec(home, id);
+    if (!cur || !spec) return null;
+    if (cur.phase !== 'active' || !isWatchExpired(spec, now)) return cur;
+    const next = bumpState(expiredState(cur, now));
+    writeState(home, id, next);
+    appendTickLog(home, id, { at: now, expired: true });
+    return next;
+  });
 }
 
 export function decideTick({ spec, state, result, now = Date.now() }) {
@@ -677,7 +813,7 @@ export function appendTickLog(home, id, entry) {
         .split('\n')
         .filter(Boolean)
         .slice(-TICK_LOG_KEEP_LINES);
-      fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+      writeFileAtomic(file, lines.join('\n') + '\n', { encoding: 'utf8' });
     }
   } catch {
 
@@ -690,7 +826,14 @@ export async function executeTick({ home, id, now = Date.now(), onSpawn = null, 
   if (!spec || !state || state.phase !== 'active') return null;
 
   if (isWatchExpired(spec, now)) {
-    const next = expireWatch({ home, id, state, now });
+    let next = null;
+    try {
+      next = expireWatch({ home, id, now });
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return null;
+      throw e;
+    }
+    if (!next) return null;
     return { spec, state: next, event: null, result: null };
   }
 
@@ -698,26 +841,34 @@ export async function executeTick({ home, id, now = Date.now(), onSpawn = null, 
 
   if (stopping && stopping()) return null;
 
-  const stillSpec = readSpec(home, id);
-  const stillState = readState(home, id);
-  if (!stillSpec || stillSpec.createdAt !== spec.createdAt) return null;
-  if ((stillSpec.instanceId || null) !== (spec.instanceId || null)) return null;
-  if (!stillState || stillState.phase !== 'active' || stillState.seq !== state.seq) return null;
-  const decided = decideTick({ spec, state, result, now: Date.now() });
-
-  if (decided.event) appendEvent(home, spec.owner.sessionId, decided.event);
-  writeState(home, id, decided.state);
-  appendTickLog(home, id, {
-    at: now,
-    exit: result.exit,
-    ms: result.ms,
-    error: result.error || null,
-    fp: result.ok ? fingerprintOf(result.stdout) : null,
-    changed: decided.event?.kind === 'change',
-    fired: Boolean(decided.event),
-    seq: decided.state.seq,
-  });
-  return { spec, state: decided.state, event: decided.event, result };
+  try {
+    return withStateLock(home, id, () => {
+      const stillSpec = readSpec(home, id);
+      const stillState = readState(home, id);
+      if (!stillSpec || stillSpec.createdAt !== spec.createdAt) return null;
+      if ((stillSpec.instanceId || null) !== (spec.instanceId || null)) return null;
+      if (!stillState || stillState.phase !== 'active') return null;
+      if (stillState.seq !== state.seq || stateRevOf(stillState) !== stateRevOf(state)) return null;
+      const decided = decideTick({ spec: stillSpec, state: stillState, result, now: Date.now() });
+      const nextState = bumpState(decided.state);
+      if (decided.event) appendEvent(home, stillSpec.owner.sessionId, decided.event);
+      writeState(home, id, nextState);
+      appendTickLog(home, id, {
+        at: now,
+        exit: result.exit,
+        ms: result.ms,
+        error: result.error || null,
+        fp: result.ok ? fingerprintOf(result.stdout) : null,
+        changed: decided.event?.kind === 'change',
+        fired: Boolean(decided.event),
+        seq: nextState.seq,
+      });
+      return { spec: stillSpec, state: nextState, event: decided.event, result };
+    });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
 }
 
 export function watchExtensionArgs() {

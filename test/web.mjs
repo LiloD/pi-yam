@@ -338,6 +338,123 @@ test('agents：prompt 起步拿快照时不拉 get_entries', async () => {
   }
 });
 
+test('agents：fork 后事件和退出都用新 key，进程退出会从 hub 移除', async () => {
+  const dir = tmp('yam-fork-key-');
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: (e) => events.push(e) });
+  const waitFor = async (fn, ms = 4000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error('waitFor timeout');
+  };
+  try {
+    const sessionFile = path.join(dir, 'session.jsonl');
+    fs.writeFileSync(
+      sessionFile,
+      [
+        { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: dir },
+        {
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: [{ type: 'text', text: '第一问' }], timestamp: 1001 },
+        },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const a = await hub.start({ ws: 'w', dir: HERE, session: sessionFile });
+    const forked = await hub.fork(a.key, 1001);
+    assert.notEqual(forked.key, a.key);
+    assert.equal(hub.agents.has(a.key), false, 'fork 后旧 key 要从 hub 移除');
+    assert.equal(hub.agents.has(forked.key), true);
+
+    events.length = 0;
+    await hub.prompt(forked.key, 'after fork');
+    await waitFor(() => events.some((e) => e.type === 'message_end' && e.message?.role === 'assistant'));
+    assert.ok(events.every((e) => e.key === forked.key), 'fork 后的事件必须带新 key');
+
+    events.length = 0;
+    hub.agents.get(forked.key).rpc.child.kill();
+    await waitFor(() => !hub.agents.has(forked.key));
+    const exitEvent = events.find((e) => e.type === 'agent_exit' || e.type === 'agent_stopped');
+    assert.ok(exitEvent, '进程退出要有退出事件');
+    assert.equal(exitEvent.key, forked.key, '退出事件也带新 key');
+  } finally {
+    await hub.stopAll().catch(() => {});
+    hub.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agents：并发 fresh 启动去重，先后两次仍然各自新建', async () => {
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  try {
+    const [a, b] = await Promise.all([
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true }),
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true }),
+    ]);
+    assert.equal(a.key, b.key, '同时到达的 fresh 启动要合到同一个作业');
+    assert.equal(hub.listByWs('w').length, 1, '只能起一个 pi');
+    const c = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
+    assert.notEqual(c.key, a.key, '上一次完成后的 fresh 仍然各自新建');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+test('agents：stop 进行中同一会话再 start 要等旧进程停完', async () => {
+  const dir = tmp('yam-stop-race-');
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
+  try {
+    const session = path.join(dir, 's.jsonl');
+    const a = await hub.start({ ws: 'w', dir: HERE, session });
+    const agentA = hub.agents.get(a.key);
+    let release = null;
+    let released = false;
+    const origStop = agentA.rpc.stop.bind(agentA.rpc);
+    agentA.rpc.stop = () =>
+      new Promise((resolve) => {
+        release = () => {
+          if (released) return;
+          released = true;
+          origStop().then(resolve, resolve);
+        };
+      });
+    let stopP = null;
+    let startP = null;
+    try {
+      stopP = hub.stop(a.key);
+      startP = hub.start({ ws: 'w', dir: HERE, session });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(hub.agents.get(a.key), agentA, 'stop 完成前旧 agent 还在 map 里');
+      assert.equal(agentA.stopping, true);
+      assert.equal(hub.findFor('w', session), null, '查找会话要跳过正在 stop 的 agent');
+      release();
+      await stopP;
+      const b = await startP;
+      assert.equal(b.key, a.key);
+      const bAgent = hub.agents.get(b.key);
+      assert.ok(bAgent);
+      assert.notEqual(bAgent.rpc, agentA.rpc, '必须等旧进程停完再起新的');
+      assert.equal(bAgent.stopping, false);
+    } finally {
+      if (release) release();
+      await Promise.allSettled([stopP, startP].filter(Boolean));
+    }
+  } finally {
+    await hub.stopAll().catch(() => {});
+    hub.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('web：/start 快照没变时带版本只回状态，不重传 messages', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({

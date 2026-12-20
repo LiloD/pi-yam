@@ -239,11 +239,16 @@ export default function yamSubagentExtension(pi) {
       );
       const entry = res.entry;
       const name = res.path || entry.path || entry.name;
-      return textResult(`message delivered to agent ${name}`, {
+      const disposition = res.disposition || null;
+      const text =
+        disposition === 'dropped'
+          ? `message dropped for agent ${name}（subagent 被中断，消息未投递）`
+          : `message delivered to agent ${name}`;
+      return textResult(text, {
         id: entry.id,
         agent: name,
         status: entry.status,
-        disposition: res.disposition || null,
+        disposition,
         ...(intent ? { intent } : {}),
       });
     },

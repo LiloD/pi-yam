@@ -49,13 +49,65 @@ export function daemonStatus(home) {
   return { running: false, pid: null, startedAt: null };
 }
 
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
+function reclaimStaleLock(file) {
+  const guard = `${file}.reap`;
+  let fd;
+  try {
+    fd = fs.openSync(guard, 'wx', 0o600);
+    try {
+      fs.writeSync(fd, `${process.pid}\n`);
+    } finally {
+      fs.closeSync(fd);
+      fd = undefined;
+    }
+  } catch {
+    try {
+      if (fd !== undefined) fs.closeSync(fd);
+    } catch {}
+    let gpid = null;
+    try {
+      gpid = Number.parseInt(fs.readFileSync(guard, 'utf8').trim(), 10);
+    } catch {}
+    if (!Number.isInteger(gpid) || !isAlive(gpid)) {
+      try {
+        const st = fs.statSync(guard);
+        if (Date.now() - st.mtimeMs > 250) fs.unlinkSync(guard);
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    const lock = readJson(file);
+    if (lock && Number.isInteger(lock.pid) && isAlive(lock.pid)) return false;
+    try {
+      fs.unlinkSync(file);
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    try {
+      fs.unlinkSync(guard);
+    } catch {}
+  }
+}
+
 export function acquireLock(home, { pid = process.pid, now = Date.now() } = {}) {
   const root = watchRoot(home);
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, LOCK_NAME);
   const payload = JSON.stringify({ pid, startedAt: now }) + '\n';
   const temp = path.join(root, `.${LOCK_NAME}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`);
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 40; i++) {
 
     fs.writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600 });
     let exists = false;
@@ -90,10 +142,7 @@ export function acquireLock(home, { pid = process.pid, now = Date.now() } = {}) 
     if (lock && Number.isInteger(lock.pid) && isAlive(lock.pid)) {
       throw new Error(`watch daemon 已在运行（pid ${lock.pid}）`);
     }
-
-    try {
-      fs.unlinkSync(file);
-    } catch {}
+    if (!reclaimStaleLock(file)) sleepSync(5 + Math.floor(Math.random() * 15));
   }
   throw new Error('抢不到 watch daemon 锁（重试多次都被占）');
 }

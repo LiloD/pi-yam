@@ -2029,7 +2029,10 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
     const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     await page.click(copyBtn.x, copyBtn.y);
-    await new Promise((r) => setTimeout(r, 120));
+    for (let i = 0; i < 40; i++) {
+      if (await page.evaluate(`window.__copied === '新问'`)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
 
     await clickFork(1);
@@ -2833,6 +2836,78 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
     assert.equal((await savedView())?.subagent, undefined);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整表覆盖（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '第一问' }], timestamp: 1000 },
+      { role: 'assistant', content: [{ type: 'text', text: '第一答' }], timestamp: 2000 },
+    ]);
+    const started = await post('/api/ws/w1/start', { session: sessionFile });
+    assert.ok(started.key);
+
+    page = await openBrowser({ tag: 'snapshot-merge', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      const token = ${JSON.stringify(srv.token)};
+      const key = ${JSON.stringify(started.key)};
+      window.fetch = async (url, opts) => {
+        const res = await orig(url, opts);
+        if (String(url).includes('/api/ws/w1/start') && opts && opts.method === 'POST') {
+          const text = await res.text();
+          await orig('/api/ws/w1/prompt', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-yam-token': token },
+            body: JSON.stringify({ key, message: 'MIDMSG' }),
+          });
+          await new Promise((r) => setTimeout(r, 300));
+          return new Response(text, { status: res.status, headers: res.headers });
+        }
+        return res;
+      };
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const t = document.getElementById('timeline')?.innerText || ''; return t.includes('echo: MIDMSG') && t.includes('第一答'); })()`,
+      ),
+      '快照 apply 之后，历史消息与期间 SSE 追加的 MIDMSG 及其回复都要在时间线里',
+    );
+    const text = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.match(text, /MIDMSG/);
+    assert.match(text, /第一答/);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

@@ -40,6 +40,7 @@ import {
   inboxRoot,
   sessionKey,
 } from '../src/inbox.mjs';
+import { prune } from '../src/watchd.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watch-'));
 
@@ -484,6 +485,72 @@ test('同一个 watch id 删除重登记后：instanceId 和事件 id 都不重�
     delete legacy.instanceId;
     const e3 = decideTick({ spec: { ...legacy, createdAt: 123 }, state: primed(), result: ok('b'), now: 3000 }).event;
     assert.match(e3.id, /^evt_reuse_123_1_[0-9a-f]{8}$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('inbox：inbox 文件被 prune 删掉后，残留 cursor 不能从新事件行中间切开丢事件', () => {
+  const root = tmp();
+  try {
+    const home = path.join(root, '.yam');
+    const sid = 'sess-recreate';
+    appendEvent(home, sid, { id: 'e1', watchId: 'w', kind: 'change', note: '', payload: { stdout: 'small' } });
+    const first = readUnread(home, sid);
+    assert.deepEqual(first.events.map((e) => e.id), ['e1']);
+    ackEvents(home, sid, { offset: first.offset, ids: ['e1'] });
+    const oldOffset = readCursor(home, sid).offset;
+    assert.ok(oldOffset > 0);
+    const file = inboxFile(home, sid);
+    const aged = new Date(Date.now() - 31 * 24 * 60 * 60_000);
+    fs.utimesSync(file, aged, aged);
+    prune(home, Date.now());
+    assert.equal(fs.existsSync(file), false, '超过保留期的 inbox 文件被 prune 删掉');
+    assert.equal(fs.existsSync(path.join(root, '.yam', 'inbox', `${sessionKey(sid)}.cursor.json`)), true, 'cursor 还在（原实现就是这么留的）');
+
+    appendEvent(home, sid, { id: 'e2', watchId: 'w', kind: 'change', note: '', payload: { stdout: 'x'.repeat(400) } });
+    assert.ok(fs.statSync(file).size > oldOffset, '新事件行要比旧 offset 更长，才能复现从行中间切开的 bug');
+    const again = readUnread(home, sid);
+    assert.deepEqual(again.events.map((e) => e.id), ['e2'], '新事件不能被旧 cursor 吞掉');
+    ackEvents(home, sid, { offset: again.offset, ids: ['e2'] });
+    assert.deepEqual(readUnread(home, sid).events, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('executeTick：pause+resume 会 bump state 版本，在途 tick 结果不能覆盖 resume 的状态', async () => {
+  const root = tmp();
+  try {
+    const home = path.join(root, '.yam');
+    const ws = makeWorkspace(root);
+    const script = path.join(ws, 'slow.mjs');
+    fs.writeFileSync(script, "setTimeout(() => process.stdout.write('done'), 120);", 'utf8');
+    const env = envFor('sess-pause');
+    const r = addWatch({
+      home,
+      id: 'pause-race',
+      check: { argv: [process.execPath, script], everyMs: 30_000, mode: 'once', notifyInitial: true },
+      cwd: ws,
+      env,
+    });
+    const tick = executeTick({ home, id: r.id });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      pauseWatch({ home, id: r.id });
+      const resumed = resumeWatch({ home, id: r.id, now: 12345 });
+      assert.equal(resumed.rev, 2, 'pause / resume 各推进一次版本');
+      const out = await tick;
+      assert.equal(out, null, '在途 tick 发现版本变了要丢弃结果');
+      const st = readState(home, r.id);
+      assert.equal(st.phase, 'active');
+      assert.equal(st.baseline, null);
+      assert.equal(st.fires, 0);
+      assert.equal(st.nextTickAt, 12345, 'resume 写的调度不能被旧 tick 覆盖');
+      assert.equal(readUnread(home, 'sess-pause').events.length, 0, '在途 tick 被丢弃时不发事件');
+    } finally {
+      await tick.catch(() => {});
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
