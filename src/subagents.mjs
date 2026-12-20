@@ -13,7 +13,7 @@ const nullMap = () => Object.create(null);
 export const DEFAULT_MAX_DEPTH = 1;
 export const DEFAULT_MAX_ACTIVE = 8;
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
-export const DEFAULT_IDLE_MS = 5 * 60_000;
+export const DEFAULT_IDLE_MS = 0;
 export const DEFAULT_MANAGER_IDLE_MS = 10 * 60_000;
 
 export function isSubagentName(name) {

@@ -254,14 +254,14 @@ export default function yamSubagentExtension(pi) {
       name: 'subagent_interrupt',
       label: 'Subagent Interrupt',
       description:
-        '中断一个正在运行的子 agent：清空队列并 abort 当前运行。可选 stop=true 同时停掉它的常驻 Pi 子进程（会话保留，下次 subagent_send 会恢复）。',
+        '中断一个正在运行的子 agent：清空队列并 abort 当前运行。每轮结算后子进程默认会被回收（会话保留）；可选 stop=true 立刻停掉当前常驻 Pi 子进程。',
       promptSnippet: '中断运行中的子 agent',
-      promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它；只想停掉常驻进程就加 stop=true。'],
+      promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它；只想立刻停掉常驻进程就加 stop=true（默认结算后也会回收，会话保留）。'],
       parameters: {
         type: 'object',
         properties: {
           agent: { type: 'string', description: '要中断的子 agent 名字或 id' },
-          stop: { type: 'boolean', description: '是否顺便停掉常驻 Pi 子进程（默认只中断当前运行，进程留用）' },
+          stop: { type: 'boolean', description: '是否顺便立刻停掉常驻 Pi 子进程（会话保留；结算后默认也会回收，下次 subagent_send 恢复）' },
         },
         required: ['agent'],
         additionalProperties: false,

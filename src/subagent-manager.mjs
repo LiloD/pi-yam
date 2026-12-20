@@ -32,6 +32,7 @@ const LOCK_NAME = 'daemon.lock';
 const INFO_NAME = 'daemon.json';
 const LOG_NAME = 'daemon.log';
 const MAX_CRASHES = 5;
+const IDLE_ZERO_FALLBACK_MS = 2000;
 const CRASH_WINDOW_MS = 60_000;
 
 function lockFile(home) {
@@ -940,7 +941,18 @@ export class SubagentManager {
         this.log(`wakeParent ${ws}/${id}: ${e && e.message ? e.message : e}`);
       }
     }
+    this.releaseRuntimeIfIdle(ws, id, runtime);
     return updated;
+  }
+
+  releaseRuntimeIfIdle(ws, id, runtime) {
+    if (this.closing || runtime.stopping || runtime.starting || runtime.runActive || runtime.streaming) return;
+    if (runtime.queue.length || !runtime.rpc || runtime.rpc.exited) return;
+    if (this.runtimes.get(this.key(ws, id)) !== runtime) return;
+    const idleMs = Number.isFinite(runtime.limits?.idleMs) ? runtime.limits.idleMs : this.defaultLimits.idleMs;
+    if (idleMs > 0) return;
+    this.log('settle stop ' + ws + '/' + id);
+    void this.shutdownRuntime(runtime, { abort: false });
   }
 
   async failEntry(ws, id, error, { droppedQueued = 0 } = {}) {
@@ -1097,11 +1109,21 @@ export class SubagentManager {
     this.touch();
     const limits = resolveSubagentLimits(payload.limits, this.env);
     const ws = payload.workspace;
-    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
-    const entry = resolved.entry;
-    const key = this.key(ws, entry.id);
     const rawMessage = payload.message;
     if (typeof rawMessage !== 'string' || !rawMessage.trim()) throw new Error('message 不能为空');
+    let entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
+    let key = this.key(ws, entry.id);
+    let runtime = this.runtimes.get(key);
+    let waits = 0;
+    while (runtime?.stopping) {
+      if (waits++ >= 2) throw new Error('subagent 正在停止，请稍后重试');
+      await (runtime.stopPromise || Promise.resolve()).catch(() => {});
+      if (this.closing) throw new Error('subagent manager 已停止');
+      if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
+      entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
+      key = this.key(ws, entry.id);
+      runtime = this.runtimes.get(key);
+    }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
     const sender = payload.from
       ? intent === 'question'
@@ -1112,7 +1134,6 @@ export class SubagentManager {
       : '';
     const baseMessage = sender + rawMessage;
     const mode = payload.mode === 'followUp' ? 'followUp' : 'steer';
-    const runtime = this.runtimes.get(key);
     const message =
       entry.runs === 0 &&
       !entry.sessionFile &&
@@ -1120,7 +1141,7 @@ export class SubagentManager {
       entry.status !== 'running'
         ? wrapSubagentPrompt(entry, baseMessage, { workspace: ws, limits })
         : baseMessage;
-    if (this.stoppingWorkspaces.has(ws) || runtime?.stopping) throw new Error('subagent 正在停止，请稍后重试');
+    if (this.stoppingWorkspaces.has(ws)) throw new Error('subagent 正在停止，请稍后重试');
     if (!runtime && (entry.status === 'starting' || entry.status === 'running')) {
       const others = listSubagents(this.home, ws, { tree: entry.tree }).filter(
         (e) => e.id !== entry.id && (e.status === 'starting' || e.status === 'running'),
@@ -1228,7 +1249,7 @@ export class SubagentManager {
         entry: getSubagent(this.home, ws, entry.id),
         path: entry.path,
         interrupted: entry.status === 'starting' || entry.status === 'running',
-        stopped: stop,
+        stopped: false,
       };
     }
 
@@ -1492,7 +1513,8 @@ export class SubagentManager {
       if (runtime.queue.length) continue;
       if (!runtime.rpc || runtime.rpc.exited) continue;
       const idleMs = Number.isFinite(runtime.limits?.idleMs) ? runtime.limits.idleMs : this.defaultLimits.idleMs;
-      if (idleMs <= 0 || now - runtime.lastActiveAt < idleMs) continue;
+      const idleAfter = idleMs > 0 ? idleMs : IDLE_ZERO_FALLBACK_MS;
+      if (now - runtime.lastActiveAt < idleAfter) continue;
       this.log('idle stop ' + runtime.workspace + '/' + runtime.id);
       void this.shutdownRuntime(runtime, { abort: false });
     }
