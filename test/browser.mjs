@@ -2071,10 +2071,16 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '发完就该退出编辑态');
 
     const texts = await page.evaluate(`[...document.querySelectorAll('.msg.user')].map((e) => (e.textContent || '').trim())`);
+    const sentShot = await page.evaluate(`(() => {
+      const u = [...document.querySelectorAll('.msg.user')][1];
+      if (!u) return false;
+      if (/shot.*\\.png/i.test(u.textContent || '')) return true;
+      return [...u.querySelectorAll('img')].some((img) => /shot.*\\.png/i.test((img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '')));
+    })()`);
     assert.equal(texts.length, 2);
     assert.equal(texts[0], '旧问');
     assert.match(texts[1], /^新问（改过）/, '发出去的是改过的那句');
-    assert.match(texts[1], /shot.*\.png/, '图片路径跟着发出去了');
+    assert.equal(sentShot, true, '图片路径跟着发出去了（渲染成图片卡片或文本路径）');
     assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '旧会话一个字都不动');
   } finally {
     if (page) await page.close();

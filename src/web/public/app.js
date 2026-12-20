@@ -804,7 +804,7 @@ async function refreshTranscriptIfIdle() {
 }
 
 async function catchUpAttach() {
-  if (S.view.kind !== 'ws' || S.agentKey || S.view.subagent) return;
+  if (S.view.kind !== 'ws' || S.agentKey || S.view.subagent || S.pendingConnect || S.streaming || S.live) return;
   const ws = S.view.id;
   const session = S.view.session;
   const sig = currentViewSig();
