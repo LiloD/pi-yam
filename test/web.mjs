@@ -2047,7 +2047,15 @@ test('web：压缩按钮那条路 —— 没连 agent 拒绝，连上了交给 p
   assert.equal((await post('/api/ws/w1/compact', { session: file })).status, 409);
 
   const started = await (await post('/api/ws/w1/start', { session: file })).json();
+  const agent = srv.hub.agents.get(started.key);
+  const request = agent.rpc.request.bind(agent.rpc);
+  let compactTimeout = null;
+  agent.rpc.request = (type, params, opts) => {
+    if (type === 'compact') compactTimeout = opts?.timeoutMs;
+    return request(type, params, opts);
+  };
   const res = await post('/api/ws/w1/compact', { key: started.key });
+  assert.ok(compactTimeout >= 60_000, `压缩要等摘要模型，不能套 15s 超时，实际 ${compactTimeout}ms`);
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.tokensBefore, 84000);
