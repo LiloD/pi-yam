@@ -61,18 +61,18 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 ## 工具（由 yam 注入的 `yam-subagent` 扩展提供）
 
-- `subagent({ prompt, name?, description?, role?, fork? })`：派一个动态子 agent。默认 fresh：全新上下文，看不到当前对话；`fork: true` 时用 Pi 的 `--fork <父会话文件> --session-dir <子会话目录>` 把父会话复制成子 agent 独立的新会话（复制 fork 时刻父会话已落盘的全部条目，可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，不包含之后才产生的结果；父会话原文件不动）。立刻返回 `started subagent <路径>`；子 agent 在独立 Pi 会话里运行，完成后结果作为一条 yam msg 消息送回直接创建者。`role` 省略时继承当前 workspace 的 role；`description` 省略时取 prompt 折叠空白后的前 80 字（单行，超出加 `…`）作为描述。fork 需要父会话文件（`PI_SESSION_FILE` 或 sessionManager 的 sessionFile），缺失或文件不存在时直接报错，不静默退回 fresh；后续续跑仍走子 agent 自己的 `--session`。
+- `subagent({ prompt, name?, description?, role?, fork?, cwd? })`：派一个动态子 agent。默认 fresh：全新上下文，看不到当前对话；`fork: true` 时用 Pi 的 `--fork <父会话文件> --session-dir <子会话目录>` 把父会话复制成子 agent 独立的新会话（复制 fork 时刻父会话已落盘的全部条目，可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，不包含之后才产生的结果；父会话原文件不动）。`cwd` 可指定子 agent 的 Pi 进程及其工具的工作目录：相对当前调用方的工作目录（根 agent 是 workspace 目录，子 agent 是自己的 cwd）或绝对路径，必须是已存在的目录；省略沿用调用方目录。立刻返回 `started subagent <路径>`（`details.messageId` 是首次输入的 id）；子 agent 在独立 Pi 会话里运行，完成后结果作为一条 yam msg 消息送回直接创建者。`role` 省略时继承当前 workspace 的 role；`description` 省略时取 prompt 折叠空白后的前 80 字（单行，超出加 `…`）作为描述。fork 需要父会话文件（`PI_SESSION_FILE` 或 sessionManager 的 sessionFile），缺失或文件不存在时直接报错，不静默退回 fresh；后续续跑仍走子 agent 自己的 `--session`。
 - `subagent_send({ agent, message, mode?, intent? })`：给同树成员发消息。目标是子 agent 时：
   - 已完成：如果进程还在（`YAM_SUBAGENT_IDLE_MS` 配了正数宽限窗口）就直接复用；默认已回收或已空闲回收就 spawn 新进程，用 `--session` 冷恢复同一会话；
   - 运行中：默认 `mode: "steer"` 立刻插话，`mode: "followUp"` 排队到当前轮之后；若目标正处在中断窗口里，消息不会静默丢弃，而是返回 `disposition: "dropped"` 并在工具结果里提示未投递；
   - 子进程还在启动时：消息先排队，启动完成后投递。
   目标是根 agent（`lead` 或 `main`）时投递到根会话的 mailbox，由主进程里的 yam-watch 以 `yam-msg` 卡片唤醒。
-  `intent: "question"` 表示需要对方用 `subagent_send` 回复（mailbox label / RPC prompt 会标出 asks/replyWith）；`intent: "note"` 表示通知无需回复；不传则保持普通消息。给已归档子 agent 发消息会自动取消归档并恢复会话。
+  `intent: "question"` 表示需要对方用 `subagent_send` 回复（mailbox label / RPC prompt 会标出 asks/replyWith）；`intent: "note"` 表示通知无需回复；不传则保持普通消息。给已归档子 agent 发消息会自动取消归档并恢复会话。工具结果的 `details.messageId` 是这次输入的 id：正常/失败结算时出现在 `data.inputs`，被丢弃（`disposition: "dropped"` 或队列被清空）时出现在 `data.droppedMessages`；极端并发下 steer 恰好在结算边界到达时可能归入下一轮的 `data.inputs` 或 `data.droppedMessages`。
 - `subagent_interrupt({ agent, stop? })`：清空队列并 `abort` 当前运行；结算后子进程默认也会被回收（会话保留）；`stop: true` 可立刻停掉当前常驻 Pi 子进程。中断/超时会让该次运行以 `error` 结束并通知父 agent。
 - `subagent_answer({ agent })`：只读查询该子 agent 最近一次**完成**的回答（`lastAnswer`）；如果它正在运行，会说明仍在工作、返回上一次回答，并附上当前轮最近一条有文本的中间输出（`progress`，明确标注不是最终回答；只存 manager 内存，不写 store）。不消费消息、不触发新运行。`details.answerPath` 总是带最近成功轮次的 artifact 路径（没有则 `null`）；回答超过 60KB 时正文截断并附上该路径。
 - `subagent_archive({ agent })`：停止当前工作并从默认列表隐藏，保留会话和最近回答；不会给父 agent 发失败通知。
 - `subagent_restore({ agent })`：只把归档成员放回列表，不自动启动；下次 send 时再恢复会话。
-- `subagent_list({ all? })`：列出当前树的成员、状态（`starting` / `running` / `done` / `error`）、是否 resident 和并发容量；默认隐藏已归档，`all: true` 一并列出并标 `(archived)`。`details.agents[]` 带上 `error`、`runs`、`model`、`usage`、`contextUsage`、`queued`、`finishedAt` 等存储字段；文本行保持简洁，只在 `error` 状态行尾附单行错误摘要。
+- `subagent_list({ all? })`：列出当前树的成员、状态（`starting` / `running` / `done` / `error`）、是否 resident 和并发容量；默认隐藏已归档，`all: true` 一并列出并标 `(archived)`。`details.agents[]` 带上 `error`、`failure`、`cwd`、`runs`、`model`、`usage`、`contextUsage`、`queued`、`finishedAt` 等存储字段；文本行保持简洁，只在 `error` 状态行尾附单行错误摘要。
 
 ### 工具按深度裁剪
 
@@ -94,7 +94,8 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 - **结算回收 / 可选常驻**：子 agent 每轮结算（`done`/`error`）且没有运行、排队或待处理输入后，默认立即停掉对应的 Pi 子进程，状态、回答、artifact 和 session 文件都保留；后续 `subagent_send` 会 spawn 新进程用 `--session` 冷恢复同一会话（回收进行中的 send 会等回收完再恢复，不报“正在停止”）。想保留热进程复用可把 `YAM_SUBAGENT_IDLE_MS` 设为正数（默认 0），保留空闲常驻最多这么久后再回收；常驻期间列表里显示 `(resident)`。
 - **归档/恢复**：`archive` 会停掉当前运行和常驻进程、标记 `archived`，但保留 session 文件与 `lastAnswer`；默认列表和 `yam subagent ls` 隐藏归档条目（`--all` 可看）。`restore` 或直接 `send` 会取消归档。
-- **队列清理**：运行超时、失败、被中断、归档、停止 workspace 或 manager 停止时，`queuedMessages` 会被清空，避免遗留的待发消息把状态卡住或在下一次运行时被意外消费。超时/失败/中断（包括启动失败）导致的结算通知会在正文和数据（`data.droppedQueued`）里说明被丢弃的 yam 侧排队消息条数；正常完成不报（若此前中断失败但队列已被清空，本轮正常结束时仍会补报一次）；归档 / 停止 workspace 沿用既有的不发结算通知行为。`droppedQueued` 统计 yam 自己保存的队列（starting 期间排队、store 里的 `queuedMessages`），以及中断窗口内并发 send 被清掉/未投递的消息；正常的运行中 steer/followUp 不计入。
+- **队列清理**：运行超时、失败、被中断、归档、停止 workspace 或 manager 停止时，`queuedMessages` 会被清空，避免遗留的待发消息把状态卡住或在下一次运行时被意外消费。超时/失败/中断（包括启动失败）导致的结算通知会在正文和数据（`data.droppedQueued`、`data.droppedMessages: [{ id, mode, preview }]`）里说明被丢弃的 yam 侧排队消息，正文逐条列出可辨认的摘要（最多 20 条），方便父 agent 决定是否重发；正常完成不报（若此前中断失败但队列已被清空，本轮正常结束时仍会补报一次）；归档 / 停止 workspace 沿用既有的不发结算通知行为。
+- **失败原因与输入归属**：每次失败把结构化原因写入 store 的 `failure: { reason, detail }`，`reason` 取值 `timeout` / `interrupted` / `aborted` / `crash` / `startup` / `rpc` / `restart` / `archived` / `workspace_stopped` / `manager_stopped`（旧 store entry 缺 `failure` 时通知里兜底为 `unknown`），结算通知的 `data.failure` 同步带出；`error` 字段保留原文本兼容展示（`failure.detail` 与 `error` 相同时只在 `error` 保留一份）。每次运行在 store 的 `runInputs` 里记录本轮覆盖的输入（`{ id, mode: start|steer|followUp, preview }`），结算通知的 `data.inputs` 带出这些输入（还没开始 run 就启动失败/被中断的，取 `pendingInput`），新的一轮重置；`mode` 是投递方式（`spawn` 的首轮为 `start`，`send` 即使触发新一轮也记 `steer`/`followUp`）。`send` / `spawn` 返回的 `details.messageId` 就是对应输入的 `id`。通知 `data` 会按 64KB 上限裁剪：依次裁 `inputs` / `droppedMessages` 尾部，仍超时则缩 `description`（500B）、丢 `failure`、缩 `error`（1KB）与 `id`/`path`，最后退回最小字段；控制字符不进入 preview。
 - **完成通知幂等**：每次结算通知按 `subagent id + runs + finishedAt + status` 生成稳定消息 id；重复投递会由 yam mailbox 的已读 id 集合去重，下一轮结算则是新的通知。
 - **manager 空闲退出**：没有常驻子进程、没有启动中的任务，空闲 `YAM_SUBAGENT_MANAGER_IDLE_MS`（默认 10 分钟）后退出；下次工具调用自动拉起。`yam subagent stop` 可手动停掉。
 - **超时**：`YAM_SUBAGENT_TIMEOUT_MS`（默认 30 分钟），超时后标记 `error`、停掉子进程并通知父 agent。
@@ -107,7 +108,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 运行时数据：
 
-- `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、depth、状态、session 文件、结果、`answerPath`、`forkParentSessionFile`、pending/current prompt、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。
+- `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、`cwd`、depth、状态、session 文件、结果、`answerPath`、`forkParentSessionFile`、pending/current prompt、pending/run inputs、`failure`、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。
 - `~/.yam/inbox/`：父会话 mailbox（`agent:<workspace>:<sessionId>`）和原有 watch 事件队列；yam-watch 同时监听两者。
 - `~/.yam/sessions/<workspace>/<subagent-id>/`：每个动态子 agent 独立会话目录，续跑复用同一 Pi 会话；每轮成功结算时完整最终回答另存为 `result-<runs>.md`（不覆盖旧轮次，归档/恢复不删，`yam rm` 随会话目录一起清理）。成功结算通知的 `data.answerPath` 带本轮 artifact 路径（写盘失败时省略），失败通知不含该字段；`subagent_answer` 的 `details.answerPath` 始终为最近成功轮次路径或 `null`；只有正文被截断时才在文本里附路径。
 - 调试：`yam subagent ls [<workspace>]`、`yam subagent stop`、`~/.yam/subagents/daemon.log`。
@@ -116,6 +117,6 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 - fork 复制的是父会话文件在 fork 时刻已落盘的全部条目，因此可能包含父当前 turn 已落盘的 user / assistant 工具调用消息（未闭合的 toolCall 由 Pi 侧补合成结果），不包含之后才产生的结果；fork 后父子会话各自独立演进，父会话原文件不被修改；fork 启动用 `--fork` + `--session-dir`，而 Pi 的 `--fork` 不能与 `--session` 组合，所以续跑/恢复已有子会话时改走 `--session <子会话文件>`。Web/主会话里的「fork」是主会话分支功能，不是 subagent fork。
 - manager 能保证“已写入 store 的待执行任务”和“重启/重试”不丢，但 Pi 会话恢复不是 Durable 那种事务级 checkpoint：崩溃重试时如果上一次运行已经写过用户消息或执行过带副作用的工具，重试可能重复发送 prompt/重复工具调用。
-- 每个动态子 agent 有自己的 Pi 子进程，但同一 workspace 共享文件系统环境；结算回收、`stop`、归档或停止都会终止进程，会话靠 Pi session 文件恢复。
+- 每个动态子 agent 有自己的 Pi 子进程，但同一 workspace 共享文件系统环境；`cwd` 只改变子 agent 进程及其工具的工作目录（会话目录仍按 workspace/subagent 归属；嵌套子 agent 的相对 `cwd` 按父 subagent 的 cwd 解析）：位于 workspace 内的子目录仍向上继承 workspace 的 `AGENTS.md`（Pi 从 cwd 向上加载）；放到 workspace 之外时，该目录及其祖先的 `AGENTS.md` 才会被 Pi 加载，workspace 的 `AGENTS.md` 不一定会带上，role 文本仍通过 `--append-system-prompt` 生效，`YAM_WORKSPACE`/工具仍识别原 workspace。结算回收、`stop`、归档或停止都会终止进程，会话靠 Pi session 文件恢复。
 - Web 会在主会话上方列出当前主会话派出的 subagent；chip 只显示名称和状态，点开后 banner 显示模型、token 明细、费用和 context，只读查看它的 transcript/状态/session 信息，不能从 Web 发消息或管理生命周期。侧栏仍然只列主 agent session，不把 subagent 当成独立会话混进去；归档的 subagent 默认隐藏，需要时用 subagents 条上的归档开关显示（仍只读）。刷新后会恢复上次看的 subagent 只读视图，但不会把别的 root session 的 subagent 恢复进来。
 - manager 只监听 `127.0.0.1` 的随机端口，用 `daemon.json` 里的 token 鉴权；同机其他进程能读 `~/.yam` 就能连。

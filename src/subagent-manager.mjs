@@ -25,6 +25,11 @@ import {
   notifyParentSettled,
   resolveSubagentLimits,
   wrapSubagentPrompt,
+  clipSingleLine,
+  failureOf,
+  archivePatch,
+  appendRunInput,
+  INPUT_PREVIEW_CHARS,
 } from './subagents.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'yam.mjs');
@@ -219,6 +224,31 @@ function crashKey(ws, id) {
   return `${ws}\u0000${id}`;
 }
 
+function inputFromItem(item) {
+  return {
+    id: item.id,
+    mode: item.mode === 'followUp' ? 'followUp' : item.mode === 'start' ? 'start' : 'steer',
+    preview:
+      typeof item.preview === 'string' && item.preview
+        ? item.preview
+        : clipSingleLine(item.message, INPUT_PREVIEW_CHARS),
+  };
+}
+
+function dedupeDropped(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (!raw) continue;
+    const input = inputFromItem(raw);
+    if (!input.id || !input.preview) continue;
+    if (seen.has(input.id)) continue;
+    seen.add(input.id);
+    out.push(input);
+  }
+  return out;
+}
+
 function answerArtifactPath(entry, runs = entry.runs) {
   if (!entry?.sessionDir) return null;
   return path.join(entry.sessionDir, `result-${runs || 0}.md`);
@@ -342,6 +372,57 @@ export class SubagentManager {
     } catch {}
   }
 
+  droppedQueueItems(ws, id, runtime) {
+    const stored = getSubagent(this.home, ws, id)?.queuedMessages || [];
+    const queued = runtime?.queue || [];
+    const dropped = runtime?.droppedMessages || [];
+    return dedupeDropped([...dropped, ...queued, ...stored]);
+  }
+
+  failWithDropped(ws, id, runtime, error, reason) {
+    const droppedMessages = this.droppedQueueItems(ws, id, runtime);
+    runtime.droppedMessages = [];
+    return this.failEntry(ws, id, error, { droppedMessages, reason }).catch(() => {});
+  }
+
+  recordRunInput(ws, id, runtime, input, runMark) {
+    let outcome = 'dropped';
+    try {
+      updateSubagent(this.home, ws, id, (e) => {
+        const runs = e.runs || 0;
+        const active = e.status === 'running' || e.status === 'starting';
+        if (runs === runMark && active) {
+          outcome = 'attached';
+          return {
+            ...e,
+            status: 'running',
+            finishedAt: null,
+            archived: false,
+            error: null,
+            failure: null,
+            runInputs: appendRunInput(e.runInputs, input),
+          };
+        }
+        if (runs !== runMark && active) {
+          outcome = 'attached';
+          return { ...e, runInputs: appendRunInput(e.runInputs, input) };
+        }
+        if (!active && !e.archived && !e.pendingInput) {
+          outcome = 'pending';
+          return { ...e, pendingInput: input };
+        }
+        outcome = 'dropped';
+        return e;
+      });
+    } catch {
+      outcome = 'dropped';
+    }
+    if (outcome === 'dropped') {
+      runtime.droppedMessages = dedupeDropped([...(runtime.droppedMessages || []), input]);
+    }
+    return outcome;
+  }
+
   clearRetry(ws, id) {
     const key = this.key(ws, id);
     const timer = this.retries.get(key);
@@ -437,6 +518,12 @@ export class SubagentManager {
         try {
           const before = getSubagent(this.home, runtime.workspace, runtime.id);
           if (before && (before.status === 'starting' || before.status === 'running')) {
+            const droppedMessages = this.droppedQueueItems(runtime.workspace, runtime.id, runtime);
+            const inputs = before.runInputs?.length
+              ? before.runInputs
+              : before.pendingInput && before.pendingPrompt
+                ? [before.pendingInput]
+                : [];
             const updated = updateSubagent(this.home, runtime.workspace, runtime.id, (e) => ({
               ...e,
               status: 'error',
@@ -444,12 +531,14 @@ export class SubagentManager {
               currentPrompt: null,
               pendingPrompt: null,
               pendingResume: false,
+              pendingInput: null,
+              runInputs: [],
               queuedMessages: [],
               result: null,
               error: 'subagent manager 已停止',
+              failure: failureOf('manager_stopped', 'subagent manager 已停止'),
             }));
-            const droppedQueued = Math.max(before.queuedMessages?.length || 0, runtime.queue?.length || 0);
-            notifyParentSettled(this.home, runtime.workspace, updated, { droppedQueued });
+            notifyParentSettled(this.home, runtime.workspace, updated, { droppedMessages, inputs });
           }
         } catch {}
       }
@@ -519,6 +608,7 @@ export class SubagentManager {
             currentPrompt: null,
             finishedAt: null,
             error: null,
+            failure: null,
           }));
         } catch {}
         this.log(`recover ${ws}/${entry.id} resume=${resume}`);
@@ -526,7 +616,7 @@ export class SubagentManager {
           this.log(`recover start failed ${ws}/${entry.id}: ${e && e.message ? e.message : e}`);
         });
       } else {
-        void this.failEntry(ws, entry.id, 'subagent manager 重启，未完成的运行已中断').catch(() => {});
+        void this.failEntry(ws, entry.id, 'subagent manager 重启，未完成的运行已中断', { reason: 'restart' }).catch(() => {});
       }
     }
   }
@@ -578,7 +668,7 @@ export class SubagentManager {
       stopping: false,
       exited: false,
       queue: [],
-      droppedQueued: 0,
+      droppedMessages: [],
       output: '',
       statsTimer: null,
       currentPrompt: null,
@@ -626,7 +716,7 @@ export class SubagentManager {
 
       rpc = new PiRpc({
         exe: pi,
-        cwd: path.join(this.home, 'workspaces', ws),
+        cwd: entry.cwd || path.join(this.home, 'workspaces', ws),
         args,
         env,
       }).start();
@@ -672,10 +762,7 @@ export class SubagentManager {
         await this.shutdownRuntime(runtime, { abort: false });
         return;
       }
-      const droppedQueued = Math.max(
-        (getSubagent(this.home, ws, id)?.queuedMessages || []).length,
-        runtime.queue.length,
-      );
+      const droppedMessages = this.droppedQueueItems(ws, id, runtime);
       await this.shutdownRuntime(runtime, { abort: false });
       await this.failEntry(
         ws,
@@ -685,7 +772,7 @@ export class SubagentManager {
           : 'pi 启动失败：' +
               err.message +
               (rpc?.getStderr() ? '\n' + rpc.getStderr().slice(-800) : ''),
-        { droppedQueued },
+        { droppedMessages, reason: 'startup' },
       ).catch(() => {});
       return;
     }
@@ -713,19 +800,20 @@ export class SubagentManager {
         typeof latest.pendingPrompt === 'string' &&
         latest.pendingPrompt
       ) {
-        await this.startRun(ws, id, runtime, latest.pendingPrompt, { limits: effective });
+        await this.startRun(ws, id, runtime, latest.pendingPrompt, {
+          limits: effective,
+          input: latest.pendingInput,
+          fresh: !(latest.runInputs && latest.runInputs.length > 0),
+        });
       }
       if (!runtime.stopping && !this.closing) await this.flushQueue(ws, id, runtime);
     } catch (err) {
       if (runtime.stopping || this.closing) return;
       const error = 'prompt 失败：' + err.message;
       this.log('run start error ' + ws + '/' + id + ': ' + err.message);
-      const droppedQueued = Math.max(
-        (getSubagent(this.home, ws, id)?.queuedMessages || []).length,
-        runtime.queue.length,
-      );
+      const droppedMessages = this.droppedQueueItems(ws, id, runtime);
       await this.shutdownRuntime(runtime, { abort: true });
-      await this.failEntry(ws, id, error, { droppedQueued }).catch(() => {});
+      await this.failEntry(ws, id, error, { droppedMessages, reason: 'rpc' }).catch(() => {});
     }
   }
 
@@ -744,11 +832,15 @@ export class SubagentManager {
     const key = this.key(ws, id);
     if (this.runtimes.get(key) !== runtime || !runtime.runActive) return;
     runtime.interruptRequested = false;
-    await this.finishRun(ws, id, runtime, { ok: false, error: 'subagent 超时（' + ms + 'ms）' });
+    await this.finishRun(ws, id, runtime, {
+      ok: false,
+      error: 'subagent 超时（' + ms + 'ms）',
+      reason: 'timeout',
+    });
     await this.shutdownRuntime(runtime, { abort: true });
   }
 
-  async startRun(ws, id, runtime, prompt, { limits = null } = {}) {
+  async startRun(ws, id, runtime, prompt, { limits = null, input = null, fresh = true } = {}) {
     this.touch();
     if (limits) runtime.limits = limits;
     runtime.runActive = true;
@@ -758,19 +850,27 @@ export class SubagentManager {
     runtime.currentPrompt = prompt;
     runtime.lastActiveAt = Date.now();
     const now = Date.now();
-    const updated = updateSubagent(this.home, ws, id, (e) => ({
-      ...e,
-      status: 'running',
-      startedAt: now,
-      finishedAt: null,
-      pendingPrompt: null,
-      pendingResume: false,
-      currentPrompt: prompt,
-      archived: false,
-      error: null,
-      result: null,
-      runs: (e.runs || 0) + 1,
-    }));
+    const updated = updateSubagent(this.home, ws, id, (e) => {
+      const kept = Array.isArray(e.runInputs) ? e.runInputs : [];
+      const runInputs =
+        fresh || kept.length === 0 ? (input ? [input] : []) : input ? appendRunInput(kept, input) : kept;
+      return {
+        ...e,
+        status: 'running',
+        startedAt: now,
+        finishedAt: null,
+        pendingPrompt: null,
+        pendingResume: false,
+        pendingInput: null,
+        runInputs,
+        currentPrompt: prompt,
+        archived: false,
+        error: null,
+        failure: null,
+        result: null,
+        runs: (e.runs || 0) + 1,
+      };
+    });
     runtime.entryStatus = updated.status;
     this.armTimeout(ws, id, runtime);
     let res;
@@ -801,8 +901,14 @@ export class SubagentManager {
       const starting = !runtime.runActive;
       try {
         if (starting) {
-          await this.startRun(ws, id, runtime, item.message, { limits: runtime.limits });
+          await this.startRun(ws, id, runtime, item.message, {
+            limits: runtime.limits,
+            input: inputFromItem(item),
+            fresh: true,
+          });
         } else {
+          const runMark = getSubagent(this.home, ws, id)?.runs || 0;
+          const input = inputFromItem(item);
           const res = await runtime.rpc.request(
             'prompt',
             { message: item.message, streamingBehavior: item.mode || 'steer' },
@@ -810,6 +916,7 @@ export class SubagentManager {
           );
           if (!res.success) throw new Error(res.error || 'prompt 失败');
           runtime.lastActiveAt = Date.now();
+          this.recordRunInput(ws, id, runtime, input, runMark);
         }
         if (item.id) this.removeQueuedMessage(ws, id, item.id);
       } catch (err) {
@@ -850,8 +957,11 @@ export class SubagentManager {
             finishedAt: null,
             pendingPrompt: null,
             pendingResume: false,
+            pendingInput: null,
+            runInputs: e.pendingInput ? [e.pendingInput] : [],
             currentPrompt: null,
             error: null,
+            failure: null,
             result: null,
             runs: (e.runs || 0) + 1,
           }));
@@ -875,9 +985,9 @@ export class SubagentManager {
       if (!runtime.runActive) return;
       const aborted = Boolean(rec.aborted);
       if (runtime.interruptRequested) {
-        void this.finishRun(ws, id, runtime, { ok: false, error: 'subagent 被中断' });
+        void this.finishRun(ws, id, runtime, { ok: false, error: 'subagent 被中断', reason: 'interrupted' });
       } else if (aborted) {
-        void this.finishRun(ws, id, runtime, { ok: false, error: 'subagent 已中止' });
+        void this.finishRun(ws, id, runtime, { ok: false, error: 'subagent 已中止', reason: 'aborted' });
       } else {
         void this.finishRun(ws, id, runtime, { ok: true, result: runtime.output });
       }
@@ -892,7 +1002,7 @@ export class SubagentManager {
     runtime.streaming = false;
     runtime.externalRun = false;
     runtime.interruptRequested = false;
-    const queueLength = runtime.queue.length;
+    const queueSnapshot = runtime.queue.slice();
     runtime.queue.length = 0;
     if (runtime.timeoutTimer) clearTimeout(runtime.timeoutTimer);
     runtime.timeoutTimer = null;
@@ -902,45 +1012,48 @@ export class SubagentManager {
     this.crashes.delete(this.key(ws, id));
     const before = getSubagent(this.home, ws, id);
     if (!before || before.archived || this.stoppingWorkspaces.has(ws)) {
-      runtime.droppedQueued = 0;
+      runtime.droppedMessages = [];
       return before || null;
     }
     const runNumber = before.runs || 0;
-    const queuedBefore = before.queuedMessages?.length || 0;
-    const droppedQueued = Math.max(
-      runtime.droppedQueued || 0,
-      outcome.ok ? 0 : queueLength,
-      outcome.ok ? 0 : queuedBefore,
-    );
-    runtime.droppedQueued = 0;
+    const inputs = before.runInputs || [];
+    const droppedMessages = dedupeDropped([
+      ...(runtime.droppedMessages || []),
+      ...(outcome.ok ? [] : [...queueSnapshot, ...(before.queuedMessages || [])]),
+    ]);
+    runtime.droppedMessages = [];
     await this.refreshStats(ws, id, runtime);
     if (this.closing || runtime.suppressFinish) {
-      runtime.droppedQueued = 0;
+      runtime.droppedMessages = [];
       return getSubagent(this.home, ws, id);
     }
     const latest = getSubagent(this.home, ws, id);
     if (!latest || latest.archived || this.stoppingWorkspaces.has(ws)) {
-      runtime.droppedQueued = 0;
+      runtime.droppedMessages = [];
       return latest || null;
     }
     const artifactPath = outcome.ok ? writeAnswerArtifact(latest, outcome.result ?? '', runNumber) : null;
+    const errorText = outcome.ok ? null : outcome.error || 'subagent 执行失败';
     const settledFields = {
       finishedAt: now,
       result: outcome.ok ? outcome.result ?? '' : null,
       lastAnswer: outcome.ok ? outcome.result ?? '' : latest.lastAnswer,
       answerPath: outcome.ok ? artifactPath : latest.answerPath,
-      error: outcome.ok ? null : outcome.error || 'subagent 执行失败',
+      error: errorText,
+      failure: outcome.ok ? null : failureOf(outcome.reason || 'error', errorText),
     };
     if ((latest.runs || 0) !== runNumber) {
       const settled = {
         ...latest,
         ...settledFields,
         status: outcome.ok ? 'done' : 'error',
+        runInputs: [],
+        pendingInput: null,
         runs: runNumber,
       };
       if (!this.closing) {
         try {
-          notifyParentSettled(this.home, ws, settled, { droppedQueued, preferEntry: true });
+          notifyParentSettled(this.home, ws, settled, { droppedMessages, inputs, preferEntry: true });
         } catch (e) {
           this.log(`notify ${ws}/${id}: ${e && e.message ? e.message : e}`);
         }
@@ -968,6 +1081,8 @@ export class SubagentManager {
           currentPrompt: null,
           pendingPrompt: null,
           pendingResume: false,
+          pendingInput: null,
+          runInputs: [],
           queuedMessages: [],
         };
       });
@@ -982,7 +1097,7 @@ export class SubagentManager {
     }
     if (!this.closing) {
       try {
-        notifyParentSettled(this.home, ws, updated, { droppedQueued });
+        notifyParentSettled(this.home, ws, updated, { droppedMessages, inputs });
       } catch (e) {
         this.log(`notify ${ws}/${id}: ${e && e.message ? e.message : e}`);
       }
@@ -1006,18 +1121,18 @@ export class SubagentManager {
     void this.shutdownRuntime(runtime, { abort: false });
   }
 
-  async failEntry(ws, id, error, { droppedQueued = 0 } = {}) {
+  async failEntry(ws, id, error, { droppedMessages = [], reason = 'unknown' } = {}) {
     this.touch();
     this.clearRetry(ws, id);
     const before = getSubagent(this.home, ws, id);
     if (!before || (before.status !== 'starting' && before.status !== 'running')) return before;
     const now = Date.now();
     let updated;
-    let storedQueued = 0;
+    let storedDropped = [];
     try {
       updated = updateSubagent(this.home, ws, id, (e) => {
         if (e.status !== 'starting' && e.status !== 'running') return e;
-        storedQueued = e.queuedMessages?.length || 0;
+        storedDropped = e.queuedMessages || [];
         return {
           ...e,
           status: 'error',
@@ -1025,9 +1140,12 @@ export class SubagentManager {
           currentPrompt: null,
           pendingPrompt: null,
           pendingResume: false,
+          pendingInput: null,
+          runInputs: [],
           queuedMessages: [],
           result: null,
           error,
+          failure: failureOf(reason, error),
         };
       });
     } catch (e) {
@@ -1037,7 +1155,12 @@ export class SubagentManager {
     if (!this.closing && (updated.status === 'error' || updated.status === 'done')) {
       try {
         notifyParentSettled(this.home, ws, updated, {
-          droppedQueued: Math.max(droppedQueued, storedQueued),
+          droppedMessages: dedupeDropped([...(droppedMessages || []), ...storedDropped]),
+          inputs: before.runInputs?.length
+            ? before.runInputs
+            : before.pendingInput && before.pendingPrompt
+              ? [before.pendingInput]
+              : [],
         });
       } catch {}
       try {
@@ -1090,18 +1213,17 @@ export class SubagentManager {
       this.clearRetry(ws, id);
       runtime.runActive = false;
       runtime.interruptRequested = false;
-      const droppedQueued = runtime.droppedQueued || 0;
-      runtime.droppedQueued = 0;
-      void this.failEntry(ws, id, 'subagent 被中断', { droppedQueued }).catch(() => {});
+      void this.failWithDropped(ws, id, runtime, 'subagent 被中断', 'interrupted');
       return;
     }
+    const crashError = `subagent 子进程异常退出（code ${info?.code ?? '?'}）`;
     if (runtime.externalRun || (runtime.runActive && !runtime.currentPrompt)) {
-      void this.failEntry(ws, id, `subagent 子进程异常退出（code ${info?.code ?? '?'}）`).catch(() => {});
+      void this.failWithDropped(ws, id, runtime, crashError, 'crash');
       return;
     }
     const prompt = runtime.runActive ? runtime.currentPrompt : latest?.pendingPrompt || null;
     if (!prompt) {
-      void this.failEntry(ws, id, `subagent 子进程异常退出（code ${info?.code ?? '?'}）`).catch(() => {});
+      void this.failWithDropped(ws, id, runtime, crashError, 'crash');
       return;
     }
     const now = Date.now();
@@ -1112,7 +1234,7 @@ export class SubagentManager {
     this.log(`child exited unexpectedly ${ws}/${id} code=${info?.code ?? '?'} crashes=${c.count}`);
     if (c.count > MAX_CRASHES) {
       this.crashes.delete(key);
-      void this.failEntry(ws, id, `subagent 子进程反复崩溃（${c.count} 次/分钟）`).catch(() => {});
+      void this.failWithDropped(ws, id, runtime, `subagent 子进程反复崩溃（${c.count} 次/分钟）`, 'crash');
       return;
     }
     try {
@@ -1123,6 +1245,7 @@ export class SubagentManager {
         pendingResume: Boolean(latest?.sessionFile),
         currentPrompt: null,
         error: null,
+        failure: null,
         finishedAt: null,
       }));
     } catch (e) {
@@ -1155,14 +1278,22 @@ export class SubagentManager {
       description: payload.description || '',
       pi: payload.pi || 'pi',
       fork: payload.fork === true,
+      cwd: payload.cwd ?? null,
       limits,
     });
+    const pendingInput = {
+      id: this.queueId(),
+      mode: 'start',
+      preview: clipSingleLine(payload.prompt, INPUT_PREVIEW_CHARS),
+    };
     const enriched = updateSubagent(this.home, payload.workspace, created.entry.id, (e) => ({
       ...e,
       pendingPrompt: wrapSubagentPrompt(created.entry, payload.prompt, { workspace: payload.workspace, limits }),
+      pendingInput,
+      failure: null,
     }));
     this.kickStart(payload.workspace, created.entry.id, limits).catch(() => {});
-    return { entry: enriched, path: created.path };
+    return { entry: enriched, path: created.path, messageId: pendingInput.id };
   }
 
   async send(payload) {
@@ -1201,6 +1332,13 @@ export class SubagentManager {
       entry.status !== 'running'
         ? wrapSubagentPrompt(entry, baseMessage, { workspace: ws, limits })
         : baseMessage;
+    const item = {
+      id: this.queueId(),
+      message,
+      mode,
+      preview: clipSingleLine(rawMessage, INPUT_PREVIEW_CHARS),
+    };
+    const input = inputFromItem(item);
     if (this.stoppingWorkspaces.has(ws)) throw new Error('subagent 正在停止，请稍后重试');
     if (!runtime && (entry.status === 'starting' || entry.status === 'running')) {
       const others = listSubagents(this.home, ws, { tree: entry.tree }).filter(
@@ -1209,11 +1347,11 @@ export class SubagentManager {
       if (others >= limits.maxActive) throw new Error(`subagent 并发已满（${others}/${limits.maxActive}）`);
       const updated = updateSubagent(this.home, ws, entry.id, (e) => ({
         ...e,
-        queuedMessages: [...(e.queuedMessages || []), { id: this.queueId(), message, mode }],
+        queuedMessages: [...(e.queuedMessages || []), item],
       }));
       this.clearRetry(ws, entry.id);
       this.kickStart(ws, entry.id, limits).catch(() => {});
-      return { entry: updated, path: entry.path, disposition: 'queued' };
+      return { entry: updated, path: entry.path, disposition: 'queued', messageId: item.id };
     }
     if (!(runtime && (runtime.starting || runtime.runActive))) {
       const others = listSubagents(this.home, ws, { tree: entry.tree }).filter(
@@ -1223,23 +1361,27 @@ export class SubagentManager {
     }
 
     if (runtime && runtime.starting) {
-      const item = { id: this.queueId(), message, mode };
       runtime.queue.push(item);
       const updated = updateSubagent(this.home, ws, entry.id, (e) => ({
         ...e,
         queuedMessages: [...(e.queuedMessages || []), item],
       }));
       runtime.lastActiveAt = Date.now();
-      return { entry: updated, path: entry.path, disposition: 'queued' };
+      return { entry: updated, path: entry.path, disposition: 'queued', messageId: item.id };
     }
     if (runtime && runtime.runActive) {
       if (runtime.interruptRequested || runtime.stopping || runtime.exited) {
-        runtime.droppedQueued = (runtime.droppedQueued || 0) + 1;
-        return { entry: getSubagent(this.home, ws, entry.id), path: entry.path, disposition: 'dropped' };
+        runtime.droppedMessages = dedupeDropped([...(runtime.droppedMessages || []), input]);
+        return {
+          entry: getSubagent(this.home, ws, entry.id),
+          path: entry.path,
+          disposition: 'dropped',
+          messageId: item.id,
+        };
       }
       runtime.lastActiveAt = Date.now();
       const interruptMark = runtime.interruptCount || 0;
-      const item = { id: this.queueId(), message, mode };
+      const runMark = getSubagent(this.home, ws, entry.id)?.runs || 0;
       updateSubagent(this.home, ws, entry.id, (e) => ({
         ...e,
         queuedMessages: [...(e.queuedMessages || []), item],
@@ -1264,30 +1406,33 @@ export class SubagentManager {
         this.closing;
       this.removeQueuedMessage(ws, entry.id, item.id);
       if (lost) {
-        runtime.droppedQueued = (runtime.droppedQueued || 0) + 1;
-        return { entry: getSubagent(this.home, ws, entry.id), path: entry.path, disposition: 'dropped' };
+        runtime.droppedMessages = dedupeDropped([...(runtime.droppedMessages || []), input]);
+        return {
+          entry: getSubagent(this.home, ws, entry.id),
+          path: entry.path,
+          disposition: 'dropped',
+          messageId: item.id,
+        };
       }
-      if (!runtime.runActive) {
-        return { entry: getSubagent(this.home, ws, entry.id), path: entry.path, disposition: res.data?.disposition || 'queued' };
-      }
-      const updated = updateSubagent(this.home, ws, entry.id, (e) => ({
-        ...e,
-        status: 'running',
-        finishedAt: null,
-        archived: false,
-        error: null,
-      }));
-      runtime.entryStatus = updated.status;
-      return { entry: updated, path: entry.path, disposition: res.data?.disposition || 'queued' };
+      this.recordRunInput(ws, entry.id, runtime, input, runMark);
+      return {
+        entry: getSubagent(this.home, ws, entry.id) || entry,
+        path: entry.path,
+        disposition: res.data?.disposition || 'queued',
+        messageId: item.id,
+      };
     }
     if (runtime) {
       try {
-        const updated = await this.startRun(ws, entry.id, runtime, message, { limits });
-        return { entry: updated, path: entry.path, disposition: 'started' };
+        const updated = await this.startRun(ws, entry.id, runtime, message, { limits, input, fresh: true });
+        return { entry: updated, path: entry.path, disposition: 'started', messageId: item.id };
       } catch (err) {
         if (!runtime.exited) {
+          const droppedMessages = this.droppedQueueItems(ws, entry.id, runtime);
           await this.shutdownRuntime(runtime, { abort: true });
-          await this.failEntry(ws, entry.id, 'prompt 失败：' + err.message).catch(() => {});
+          await this.failEntry(ws, entry.id, 'prompt 失败：' + err.message, { droppedMessages, reason: 'rpc' }).catch(
+            () => {},
+          );
         }
         throw err;
       }
@@ -1298,12 +1443,14 @@ export class SubagentManager {
       finishedAt: null,
       archived: false,
       error: null,
+      failure: null,
       pendingPrompt: message,
       pendingResume: Boolean(e.sessionFile),
+      pendingInput: input,
       currentPrompt: null,
     }));
     this.kickStart(ws, entry.id, limits).catch(() => {});
-    return { entry: updated, path: entry.path, disposition: 'started' };
+    return { entry: updated, path: entry.path, disposition: 'started', messageId: item.id };
   }
 
   async interrupt(payload) {
@@ -1318,7 +1465,7 @@ export class SubagentManager {
 
     if (!runtime) {
       if (entry.status === 'running' || entry.status === 'starting') {
-        await this.failEntry(ws, entry.id, 'subagent 被中断');
+        await this.failEntry(ws, entry.id, 'subagent 被中断', { reason: 'interrupted' });
       }
       return {
         entry: getSubagent(this.home, ws, entry.id),
@@ -1329,15 +1476,17 @@ export class SubagentManager {
     }
 
     if (runtime.starting) {
-      const droppedQueued = Math.max(entry.queuedMessages?.length || 0, runtime.queue.length);
+      const droppedMessages = this.droppedQueueItems(ws, entry.id, runtime);
       await this.shutdownRuntime(runtime, { abort: true });
-      const updated = await this.failEntry(ws, entry.id, 'subagent 被中断', { droppedQueued });
+      const updated = await this.failEntry(ws, entry.id, 'subagent 被中断', {
+        droppedMessages,
+        reason: 'interrupted',
+      });
       return { entry: updated || getSubagent(this.home, ws, entry.id), path: entry.path, interrupted: true, stopped: true };
     }
 
     if (runtime.runActive || runtime.streaming) {
-      const droppedQueued = Math.max(entry.queuedMessages?.length || 0, runtime.queue.length);
-      if (droppedQueued) runtime.droppedQueued = Math.max(runtime.droppedQueued || 0, droppedQueued);
+      runtime.droppedMessages = this.droppedQueueItems(ws, entry.id, runtime);
       runtime.interruptRequested = true;
       runtime.interruptCount = (runtime.interruptCount || 0) + 1;
       runtime.queue.length = 0;
@@ -1364,7 +1513,11 @@ export class SubagentManager {
       const deadline = Date.now() + 1000;
       while (runtime.runActive && Date.now() < deadline) await sleep(20);
       if (runtime.runActive) {
-        await this.finishRun(ws, entry.id, runtime, { ok: false, error: 'subagent 被中断' });
+        await this.finishRun(ws, entry.id, runtime, {
+          ok: false,
+          error: 'subagent 被中断',
+          reason: 'interrupted',
+        });
       }
       if (stop) {
         await this.shutdownRuntime(runtime, { abort: false });
@@ -1429,22 +1582,7 @@ export class SubagentManager {
       await job;
     }
     const wasActive = entry.status === 'starting' || entry.status === 'running';
-    const updated = updateSubagent(this.home, ws, entry.id, (e) => ({
-      ...e,
-      archived: true,
-      queuedMessages: [],
-      ...(wasActive || e.status === 'starting' || e.status === 'running'
-        ? {
-            status: 'error',
-            finishedAt: Date.now(),
-            currentPrompt: null,
-            pendingPrompt: null,
-            pendingResume: false,
-            result: null,
-            error: 'subagent 已归档',
-          }
-        : {}),
-    }));
+    const updated = updateSubagent(this.home, ws, entry.id, (e) => ({ ...e, ...archivePatch(e, { active: wasActive }) }));
     return { entry: updated, path: resolved.path, archived: true, stopped };
   }
   restore(payload) {
@@ -1523,14 +1661,17 @@ export class SubagentManager {
                   status: 'error',
                   childPid: null,
                   queuedMessages: [],
+                  pendingInput: null,
+                  runInputs: [],
                   finishedAt: Date.now(),
                   currentPrompt: null,
                   pendingPrompt: null,
                   pendingResume: false,
                   result: null,
                   error: 'workspace 已停止',
+                  failure: failureOf('workspace_stopped', 'workspace 已停止'),
                 }
-              : { ...e, queuedMessages: [] },
+              : { ...e, queuedMessages: [], pendingInput: null, runInputs: [] },
           );
         } catch {}
       }
