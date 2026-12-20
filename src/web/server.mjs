@@ -19,7 +19,7 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
-import { listSubagents, getSubagent } from '../subagents.mjs';
+import { listSubagents, getSubagent, subagentListRow } from '../subagents.mjs';
 import { stopWorkspaceSubagents } from '../subagent-manager.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeJsonAtomic } from '../fsutil.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
@@ -859,32 +859,7 @@ export async function serve({
   }
 
   function subagentRowOf(entry) {
-    return {
-      id: entry.id,
-      name: entry.name,
-      path: entry.path || entry.name,
-      parentId: entry.parentId || null,
-      parentAgent: entry.parentAgent || null,
-      parentSessionId: entry.parentSessionId || null,
-      rootSessionId: entry.rootSessionId || null,
-      tree: entry.tree || null,
-      role: entry.role || null,
-      depth: entry.depth,
-      description: entry.description || '',
-      status: entry.status,
-      archived: Boolean(entry.archived),
-      sessionId: entry.sessionId || null,
-      hasSession: Boolean(entry.sessionFile),
-      model: entry.model || null,
-      usage: entry.usage || null,
-      contextUsage: entry.contextUsage || null,
-      runs: entry.runs || 0,
-      error: entry.error || null,
-      createdAt: entry.createdAt || null,
-      updatedAt: entry.updatedAt || null,
-      startedAt: entry.startedAt || null,
-      finishedAt: entry.finishedAt || null,
-    };
+    return { ...subagentListRow(entry), hasSession: Boolean(entry.sessionFile) };
   }
 
   function subagentRowsOf(id) {

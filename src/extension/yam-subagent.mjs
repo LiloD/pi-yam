@@ -9,6 +9,8 @@ import {
   resolveSubagentLimits,
   resolveSubagent,
   updateSubagent,
+  subagentListRow,
+  subagentErrorSummary,
 } from '../subagents.mjs';
 import { managerRequest, managerStatus, terminatePid } from '../subagent-manager.mjs';
 import { truncateUtf8 } from '../message.mjs';
@@ -87,12 +89,12 @@ export default function yamSubagentExtension(pi) {
       name: 'subagent',
       label: 'Subagent',
       description:
-        '派一个全新上下文的动态子 agent 去做独立、自包含的任务。它在自己的常驻会话里运行，不共享当前对话上下文；默认继承你的 role，也可以用 role 换成另一个 role。' +
+        '派一个动态子 agent 去做独立、自包含的任务。默认全新上下文（看不到当前对话）；传 fork: true 会 fork 当前父会话的会话文件作为起点（复制 fork 时刻父会话已落盘的全部条目，可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，不包含之后才产生的结果）；默认继承你的 role，也可以用 role 换成另一个 role。' +
         '调用会立刻返回子 agent 的名字，不会同步等待；完成后结果会作为 yam msg 消息自动送回。' +
         '如果是在续做已有工作或让同一职责的 reviewer 复审，先用 subagent_list 查已有成员，优先用 subagent_send 复用而不是重复新建。',
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
       promptGuidelines: [
-        '需要并行处理相互独立的任务、隔离上下文，或需要独立复核时，用 subagent 派子 agent；prompt 要写成完整自包含的说明，因为它看不到当前对话。',
+        '需要并行处理相互独立的任务、隔离上下文，或需要独立复核时，用 subagent 派子 agent；默认 fresh，prompt 要写成完整自包含的说明，因为它看不到当前对话。需要子 agent 延续父会话已落盘的历史时传 fork: true（复制父会话文件在 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的部分）。',
         '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
         'subagent 是异步的：调用后继续自己的事，不要轮询或 sleep 等待；只剩等结果时直接结束本轮，结果会作为 yam msg 自动唤醒新的一轮。子 agent 默认继承当前 role，可用 role 指定其他 role；' + limitLine,
         '主 agent 和子 agent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
@@ -100,13 +102,17 @@ export default function yamSubagentExtension(pi) {
       parameters: {
         type: 'object',
         properties: {
-          prompt: { type: 'string', description: '完整的自包含任务说明；子 agent 看不到当前对话' },
-          description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示' },
+          prompt: { type: 'string', description: '完整的自包含任务说明；默认 fresh 子 agent 看不到当前对话（fork: true 会继承父会话已落盘的历史）' },
+          description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示；省略时取 prompt 摘要' },
           name: {
             type: 'string',
             description: '可选短名（小写字母开头，小写字母/数字/连字符，最多 32 字符，兄弟间唯一；不能叫 lead/main）',
           },
           role: { type: 'string', description: '可选 role 名；省略时继承当前 role' },
+          fork: {
+            type: 'boolean',
+            description: '可选：true 时 fork 当前父会话的会话文件作为起点（复制 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的 user/assistant 工具调用）；默认 false 为全新上下文',
+          },
         },
         required: ['prompt'],
         additionalProperties: false,
@@ -129,6 +135,7 @@ export default function yamSubagentExtension(pi) {
             name: params?.name,
             role: params?.role,
             description: params?.description,
+            fork: params?.fork === true,
           }),
         );
         const entry = res.entry;
@@ -138,6 +145,7 @@ export default function yamSubagentExtension(pi) {
           name,
           role: entry.role,
           status: entry.status,
+          fork: Boolean(entry.forkParentSessionFile),
         });
       },
     });
@@ -288,7 +296,8 @@ export default function yamSubagentExtension(pi) {
   pi.registerTool({
     name: 'subagent_answer',
     label: 'Subagent Answer',
-    description: '只读查询一个 subagent 最近一次完成的回答；如果它还在运行会说明仍在工作。不消费消息、不启动新一轮。',
+    description:
+      '只读查询一个 subagent 最近一次完成的回答；如果它还在运行，会说明仍在工作并附上当前轮的中间输出（progress，不是最终回答）。不消费消息、不启动新一轮。',
     promptSnippet: '读取子 agent 最近一次完成的回答',
     promptGuidelines: ['报告没收到、或想知道子 agent 上次回答是什么时，用 subagent_answer 只读查询，不会打扰它或触发运行。'],
     parameters: {
@@ -309,21 +318,37 @@ export default function yamSubagentExtension(pi) {
         const entry = resolved.entry;
         const busy = entry.status === 'starting' || entry.status === 'running';
         const answer = entry.lastAnswer ?? (entry.status === 'done' ? entry.result : null) ?? null;
-        res = { entry, path: resolved.path, answer, busy, archived: Boolean(entry.archived) };
+        res = { entry, path: resolved.path, answer, busy, archived: Boolean(entry.archived), progress: null };
       }
       const entry = res.entry;
       const name = res.path || entry?.path || targetRef;
       const rawAnswer = res.answer ?? null;
       const answerBytes = rawAnswer === null ? 0 : Buffer.byteLength(String(rawAnswer), 'utf8');
-      const answer = rawAnswer === null ? null : truncateUtf8(String(rawAnswer), 60 * 1024, '\n…（回答已截断，完整内容在 subagent session/store 里）');
+      const answerPath = entry?.answerPath || null;
+      const answerLimit = 60 * 1024;
+      const answer =
+        rawAnswer === null
+          ? null
+          : truncateUtf8(
+              String(rawAnswer),
+              answerLimit,
+              answerPath
+                ? `\n…（回答已截断，完整内容在 ${answerPath}）`
+                : '\n…（回答已截断，完整内容在 subagent session/store 里）',
+            );
       const busy = Boolean(res.busy);
+      const rawProgress = res.progress ?? null;
+      const progress = rawProgress ? truncateUtf8(String(rawProgress), 8 * 1024, '\n…（进展已截断）') : null;
+      const progressText = progress
+        ? `\n\nCurrent progress（当前轮中间输出，不是最终回答）:\n\n${progress}`
+        : '';
       const state = busy ? `${name} is still working.` : '';
       const text =
         answer === null || answer === undefined
-          ? `${name} has not answered yet.${state ? ` ${state}` : ''}`
+          ? `${name} has not answered yet.${state ? ` ${state}` : ''}${progressText}`
           : state
-            ? `${state} Its latest answer:\n\n${answer}`
-            : answer;
+            ? `${state} Its latest answer:\n\n${answer}${progressText}`
+            : `${answer}${progressText}`;
       return textResult(text, {
         id: entry?.id || null,
         agent: name,
@@ -333,6 +358,8 @@ export default function yamSubagentExtension(pi) {
         answer,
         answerBytes,
         answerTruncated: answerBytes > Buffer.byteLength(String(answer || ''), 'utf8'),
+        answerPath,
+        progress,
       });
     },
   });
@@ -459,7 +486,7 @@ export default function yamSubagentExtension(pi) {
       if (liveRows) {
         rows = liveRows;
       } else {
-        const allRows = listSubagents(c.home, c.workspace, { tree: c.tree });
+        const allRows = listSubagents(c.home, c.workspace, { tree: c.tree }).map((row) => subagentListRow(row));
         archivedCount = allRows.filter((row) => row.archived).length;
         rows = includeArchived ? allRows : allRows.filter((row) => !row.archived);
         const limits = resolveSubagentLimits(null, process.env);
@@ -473,7 +500,8 @@ export default function yamSubagentExtension(pi) {
         if (row.resident) tags.push('resident');
         if (row.archived) tags.push('archived');
         const tail = tags.length ? ` (${tags.join(', ')})` : '';
-        lines.push(`${row.path} [${row.status}] — ${row.description}${tail}`);
+        const failure = row.status === 'error' && row.error ? ` — ${subagentErrorSummary(row.error)}` : '';
+        lines.push(`${row.path} [${row.status}] — ${row.description}${tail}${failure}`);
       }
       if (!includeArchived && archivedCount > 0) {
         lines.push(`(${archivedCount} archived; pass all=true to include)`);
@@ -484,13 +512,22 @@ export default function yamSubagentExtension(pi) {
         archivedCount,
         agents: rows.map((row) => ({
           id: row.id,
-          name: row.path,
+          name: row.path || row.name,
           status: row.status,
           description: row.description,
           role: row.role,
           depth: row.depth,
+          fork: Boolean(row.fork),
           resident: Boolean(row.resident),
+          streaming: Boolean(row.streaming),
           archived: Boolean(row.archived),
+          queued: row.queued || 0,
+          runs: row.runs || 0,
+          model: row.model || null,
+          usage: row.usage || null,
+          contextUsage: row.contextUsage || null,
+          error: row.error || null,
+          finishedAt: row.finishedAt || null,
         })),
       });
     },

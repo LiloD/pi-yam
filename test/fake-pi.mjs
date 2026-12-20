@@ -60,8 +60,46 @@ function writeSessionHeader(file, id) {
 
 const sessionArg = argv.indexOf('--session');
 const sessionDirArg = argv.indexOf('--session-dir');
+const forkArg = argv.indexOf('--fork');
+const forkSource = forkArg >= 0 ? argv[forkArg + 1] : null;
 let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || null;
 let sessionId = sessionFile ? readSessionId(sessionFile) : null;
+if (!sessionFile && sessionArg < 0 && forkSource !== null) {
+  let entries = null;
+  try {
+    entries = fs
+      .readFileSync(forkSource, 'utf8')
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => JSON.parse(l));
+  } catch {}
+  const header = Array.isArray(entries) ? entries.find((e) => e?.type === 'session') : null;
+  if (!header) {
+    process.stderr.write(`Error: No session found matching '${forkSource}'\n`);
+    process.exit(1);
+  }
+  sessionId = `fake-fork-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const dir =
+    sessionDirArg >= 0
+      ? argv[sessionDirArg + 1]
+      : process.env.FAKE_PI_SESSION_DIR || process.env.PI_CODING_AGENT_SESSION_DIR || null;
+  sessionFile = dir
+    ? path.join(dir, `2026-01-01T00-00-00-000Z_${sessionId}.jsonl`)
+    : path.join(os.tmpdir(), `yam-fake-${sessionId}.jsonl`);
+  const lines = [
+    {
+      type: 'session',
+      version: 3,
+      id: sessionId,
+      timestamp: new Date().toISOString(),
+      cwd: process.cwd(),
+      parentSession: forkSource,
+    },
+    ...entries.filter((e) => e?.type !== 'session'),
+  ];
+  fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+  fs.writeFileSync(sessionFile, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+}
 if (!sessionFile) {
   sessionId = `fake-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   const dir =
@@ -525,6 +563,40 @@ function handle(cmd) {
       if (task === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
+        return;
+      }
+
+      const progressMatch = /^progress:(\d+):(.*)$/.exec(task);
+      if (progressMatch) {
+        streaming = true;
+        const ms = Math.max(1, Number(progressMatch[1]) || 1);
+        const midText = progressMatch[2] || 'working';
+        const startedAt = Date.now();
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        setTimeout(() => {
+          const mid = {
+            role: 'assistant',
+            content: [{ type: 'text', text: midText }],
+            stopReason: 'toolUse',
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_end', message: mid });
+          messages = messages.concat(mid);
+        }, 40);
+        setTimeout(() => {
+          streaming = false;
+          const final = {
+            role: 'assistant',
+            content: [{ type: 'text', text: `echo: ${task}` }],
+            stopReason: 'stop',
+            usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+            timestamp: startedAt,
+          };
+          out({ type: 'message_end', message: final });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(final);
+        }, ms);
         return;
       }
 

@@ -2978,6 +2978,19 @@ body,
   color: var(--dim);
   font-size: 11px;
 }
+.subagent-archived-toggle {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--line);
+  background: transparent;
+  color: var(--dim);
+}
+.subagent-archived-toggle:hover,
+.subagent-archived-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
 .subagent-banner {
   flex: none;
   display: flex;
