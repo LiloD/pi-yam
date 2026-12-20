@@ -14,6 +14,7 @@ import {
   subagentCapacity,
   createSubagent,
   updateSubagent,
+  subagentLimitsFromEnv,
   notifyParentSettled,
   wrapSubagentPrompt,
 } from '../src/subagents.mjs';
@@ -418,6 +419,178 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
   }
 });
 
+test('subagent：默认 idleMs=0（结算即回收），正数才是热常驻窗口', () => {
+  assert.equal(subagentLimitsFromEnv({}).idleMs, 0);
+  assert.equal(subagentLimitsFromEnv({ YAM_SUBAGENT_IDLE_MS: '60000' }).idleMs, 60000);
+});
+
+test('subagent：默认结算后立即回收子进程，subagent_send 冷恢复同一会话', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-reap';
+    const countFile = path.join(root, 'count.txt');
+    const argvFile = path.join(root, 'argv.jsonl');
+    const env = baseEnv(home, {
+      PI_SESSION_ID: sid,
+      YAM_SUBAGENT_IDLE_MS: '',
+      YAM_SUBAGENT_TIMEOUT_MS: '5000',
+      FAKE_PI_COUNT_FILE: countFile,
+      FAKE_PI_ARGV_FILE: argvFile,
+    });
+    const countOf = (cmd) =>
+      fs.existsSync(countFile)
+        ? fs
+            .readFileSync(countFile, 'utf8')
+            .split('\n')
+            .filter((l) => l.trim() === cmd).length
+        : 0;
+    await withEnv(env, async () => {
+      await tools.get('subagent').execute('c1', { prompt: 'hold:200', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.status === 'running' && e.childPid;
+      });
+      const during = await tools.get('subagent_list').execute('l0', {}, null, () => {}, parentCtx(sid));
+      assert.equal(during.details.agents[0]?.resident, true, '运行中的子进程不提前回收');
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+      await waitFor(async () => {
+        const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
+        return list.details.agents[0]?.resident === false;
+      });
+      const [afterFirst] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      assert.equal(afterFirst.childPid, null, '结算后立刻回收子进程');
+      assert.equal(afterFirst.result, 'echo: hold:200');
+      assert.equal(countOf('get_state'), 1);
+      const idleStop = await tools
+        .get('subagent_interrupt')
+        .execute('i0', { agent: 'worker', stop: true }, null, () => {}, parentCtx(sid));
+      assert.equal(idleStop.details.interrupted, false);
+      assert.equal(idleStop.details.stopped, false, '已回收的 agent 没有实际可停的进程');
+      assert.match(idleStop.content[0].text, /no active run for worker/);
+
+      const sent = await tools
+        .get('subagent_send')
+        .execute('s1', { agent: 'worker', message: 'second run' }, null, () => {}, parentCtx(sid));
+      assert.match(sent.content[0].text, /message delivered to agent worker/);
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.runs === 2 && e.status === 'done';
+      });
+      assert.equal(countOf('get_state'), 2, '回收后 send 应重新启动子进程');
+      assert.equal(countOf('prompt'), 2);
+      const argvs = fs
+        .readFileSync(argvFile, 'utf8')
+        .split('\n')
+        .filter((l) => l.trim())
+        .map((l) => JSON.parse(l));
+      assert.equal(argvs.length, 2);
+      assert.equal(argvs[1].includes('--session'), true);
+      const [afterSecond] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      assert.equal(argvs[1][argvs[1].indexOf('--session') + 1], afterSecond.sessionFile);
+      await waitFor(async () => {
+        const list = await tools.get('subagent_list').execute('l2', {}, null, () => {}, parentCtx(sid));
+        return list.details.agents[0]?.resident === false;
+      });
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：默认 error 结算后也立即回收子进程', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-reap-error';
+    const env = baseEnv(home, {
+      PI_SESSION_ID: sid,
+      YAM_SUBAGENT_IDLE_MS: '',
+      YAM_SUBAGENT_TIMEOUT_MS: '5000',
+    });
+    await withEnv(env, async () => {
+      await tools.get('subagent').execute('c1', { prompt: 'hold:5000', name: 'err-one' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.status === 'running' && e.childPid;
+      });
+      await tools.get('subagent_interrupt').execute('i1', { agent: 'err-one' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.status === 'error' && e.childPid === null;
+      });
+      const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
+      assert.equal(list.details.agents[0]?.resident, false, 'error 结算后子进程默认也被回收');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：回收进行中的 send 等停止完成后冷恢复', async () => {
+  const { root, home } = makeHome();
+  try {
+    const sid = 'sess-parent-reap-race';
+    const countFile = path.join(root, 'count.txt');
+    const argvFile = path.join(root, 'argv.jsonl');
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 60_000, managerIdleMs: 1000 };
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: null },
+      tree: `session:${sid}`,
+      prompt: 'first',
+      name: 'race-one',
+      role: 'dev',
+      pi: FAKE,
+      limits,
+    });
+    const env = {
+      ...process.env,
+      ...baseEnv(home, {
+        PI_SESSION_ID: sid,
+        YAM_SUBAGENT_IDLE_MS: '60000',
+        FAKE_PI_COUNT_FILE: countFile,
+        FAKE_PI_ARGV_FILE: argvFile,
+      }),
+    };
+    const manager = new SubagentManager({ home, env, log: () => {} });
+    await withEnv(env, async () => {
+      try {
+        await manager.kickStart('w1', created.entry.id, limits);
+        await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+        const runtime = manager.runtimes.get(manager.key('w1', created.entry.id));
+        assert.ok(runtime, '正数 idleMs 下完成后进程保留');
+        const stopping = manager.shutdownRuntime(runtime, { abort: false });
+        const res = await manager.send({
+          workspace: 'w1',
+          tree: `session:${sid}`,
+          targetRef: 'race-one',
+          message: 'second',
+          limits,
+        });
+        await stopping;
+        assert.equal(res.disposition, 'started');
+        await waitFor(() => {
+          const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+          return e?.runs === 2 && e.status === 'done';
+        });
+        const argvs = fs
+          .readFileSync(argvFile, 'utf8')
+          .split('\n')
+          .filter((l) => l.trim())
+          .map((l) => JSON.parse(l));
+        assert.equal(argvs.length, 2);
+        assert.equal(argvs[1].includes('--session'), true);
+      } finally {
+        await manager.close();
+      }
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
 test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复同一会话', async () => {
   const { root, home } = makeHome();
   try {
@@ -666,15 +839,21 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
     const tools = makeTools();
     const sid = 'sess-parent-6';
     const pidFile = path.join(root, 'pids.txt');
+    const readyFile = path.join(root, 'prompt-ready.txt');
     const env = baseEnv(home, {
       PI_SESSION_ID: sid,
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
       FAKE_PI_PID_FILE: pidFile,
+      FAKE_PI_PROMPT_READY_FILE: readyFile,
     });
     await withEnv(env, async () => {
       await tools.get('subagent').execute('c1', { prompt: 'hold:600', name: 'crash-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim().split('\n').length === 1);
+      await waitFor(() =>
+        fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim().split('\n').length === 1,
+      );
+      await sleep(100);
       const pid = Number(fs.readFileSync(pidFile, 'utf8').trim().split('\n')[0]);
       try {
         process.kill(pid, 'SIGKILL');
@@ -1127,6 +1306,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       const firstPath = path.join(first.sessionDir, 'result-1.md');
       assert.equal(first.answerPath, firstPath);
       assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer');
+      await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length >= 1);
       const firstNotice = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(firstNotice.text, 'echo: first answer', '小回答通知不附文件路径噪音');
       assert.equal(firstNotice.data.answerPath, firstPath);

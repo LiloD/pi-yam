@@ -14,6 +14,7 @@ const argv = process.argv.slice(2);
 
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
 const promptLogFile = process.env.FAKE_PI_PROMPT_FILE || null;
+const promptReadyFile = process.env.FAKE_PI_PROMPT_READY_FILE || null;
 if (process.env.FAKE_PI_PID_FILE) {
   try {
     fs.appendFileSync(process.env.FAKE_PI_PID_FILE, `${process.pid}\n`);
@@ -444,6 +445,11 @@ function handle(cmd) {
       }
 
       out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+      if (promptReadyFile) {
+        try {
+          fs.appendFileSync(promptReadyFile, `${process.pid}\n`);
+        } catch {}
+      }
 
       const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
       out({ type: 'agent_start' });
