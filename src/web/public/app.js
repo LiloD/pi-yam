@@ -3830,6 +3830,32 @@ function wireWorkspaceChrome() {
   paintCompactBtn();
 }
 
+function updateWorkspaceChromeInPlace() {
+  const d = S.detail;
+  const main = document.getElementById('main');
+  if (!d || !main || main.dataset.wsId !== d.id || !document.getElementById('pane-chat')) return false;
+  let tabs = visibleTabs();
+  if (!tabs.includes(S.pane.tab)) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+    tabs = visibleTabs();
+  }
+  const head = main.querySelector(':scope > .head');
+  const tabsEl = main.querySelector(':scope > .tabs');
+  if (!head || !tabsEl) return false;
+  head.outerHTML = shellHeadHtml();
+  tabsEl.outerHTML = shellTabsHtml(tabs);
+  tabsKey = tabs.join(',');
+  wireWorkspaceChrome();
+  updatePlaceholder();
+  paintSubagentChrome();
+  paintStatus();
+  paintExtWidgets();
+  paintHead();
+  syncTabs();
+  return true;
+}
+
 function updateWorkspaceShellInPlace() {
   const d = S.detail;
   const main = document.getElementById('main');
@@ -5799,7 +5825,7 @@ async function send() {
         refreshSidebarOnly(ws);
         return;
       }
-      renderWorkspaceShell(false);
+      if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
     } else {
       paintHead();
       paintTimeline();

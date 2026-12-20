@@ -61,15 +61,32 @@ async function cleanup(root, home) {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 }
 
-function makeTools() {
-  const tools = new Map();
-  const pi = {
-    registerTool(def) {
-      tools.set(def.name, def);
-    },
+function makeTools(env = null) {
+  const saved = {};
+  const apply = () => {
+    const tools = new Map();
+    const pi = {
+      registerTool(def) {
+        tools.set(def.name, def);
+      },
+    };
+    yamSubagentExtension(pi);
+    return tools;
   };
-  yamSubagentExtension(pi);
-  return tools;
+  if (!env) return apply();
+  for (const [k, v] of Object.entries(env)) {
+    saved[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = String(v);
+  }
+  try {
+    return apply();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 }
 
 function withEnv(env, fn) {
@@ -127,7 +144,8 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
     const tools = makeTools();
     const sid = 'sess-parent-1';
     const promptFile = path.join(root, 'prompts.jsonl');
-    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile }), async () => {
+    const envFile = path.join(root, 'env.jsonl');
+    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, FAKE_PI_ENV_FILE: envFile }), async () => {
       const started = await tools
         .get('subagent')
         .execute('c1', { prompt: 'hello child', name: 'reviewer', description: 'review diff' }, null, () => {}, parentCtx(sid));
@@ -158,7 +176,15 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
       assert.match(firstPrompt, /role=dev/);
       assert.match(firstPrompt, /最终回答会自动投递给父 agent/);
       assert.match(firstPrompt, /父 agent 看不到你的完整会话、工具输出和 reasoning/);
+      assert.match(firstPrompt, /当前 depth=1，最多 1 层委派，并发上限 8/);
+      assert.match(firstPrompt, /不能再创建 subagent/);
+      assert.match(firstPrompt, /不要发“收到\/谢谢”/);
+      assert.match(firstPrompt, /共享文件系统/);
       assert.ok(firstPrompt.endsWith('--- 任务 ---\n\nhello child'), '运行时信封只作为初始任务前缀');
+      const childEnvLog = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
+      assert.equal(childEnvLog.subagentDepth, '1');
+      assert.equal(childEnvLog.maxDepth, '1');
+      assert.equal(childEnvLog.maxActive, '8');
       assert.equal(entry.runs, 1);
       assert.equal(entry.depth, 1);
       assert.ok(entry.sessionFile && fs.existsSync(entry.sessionFile), '子 agent 会话应落盘');
@@ -294,9 +320,15 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
         .execute('s1', { agent: 'slow-one', message: 'hi' }, null, () => {}, parentCtx(sid));
       assert.match(steered.content[0].text, /message delivered to agent slow-one/);
       assert.equal(steered.details.disposition, 'queued');
+      const running = listSubagents(home, 'w1', { tree: `session:${sid}` })[0];
+      updateSubagent(home, 'w1', running.id, (e) => ({
+        ...e,
+        queuedMessages: [{ id: 'q-timeout', message: 'dropped later', mode: 'steer' }],
+      }));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'error', { timeout: 5000 });
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.match(entry.error, /超时/);
+      assert.equal(entry.queuedMessages.length, 0, '超时失败后队列要清掉，不能留着卡状态');
     });
   } finally {
     await cleanup(root, home);
@@ -528,9 +560,16 @@ test('subagent：archive 停止并隐藏但保留会话，restore 或 send 恢�
 
       const archivedKeep = await tools.get('subagent_archive').execute('ar1', { agent: 'keep-one' }, null, () => {}, parentCtx(sid));
       assert.match(archivedKeep.content[0].text, /archived subagent keep-one/);
+      const runningBeforeArchive = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'run-one');
+      updateSubagent(home, 'w1', runningBeforeArchive.id, (e) => ({
+        ...e,
+        queuedMessages: [{ id: 'q-archive', message: 'dropped archive', mode: 'steer' }],
+      }));
       const archivedRun = await tools.get('subagent_archive').execute('ar2', { agent: 'run-one' }, null, () => {}, parentCtx(sid));
       assert.equal(archivedRun.details.stopped, true);
       assert.equal(archivedRun.details.status, 'error');
+      const archivedStored = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'run-one');
+      assert.equal(archivedStored.queuedMessages.length, 0, '归档后队列要清掉');
 
       const hidden = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
       assert.equal(hidden.details.agents.length, 0, '默认列表隐藏归档成员');
@@ -656,12 +695,29 @@ test('subagent：长结果完成通知会截断并提示用 subagent_answer，�
     const entry = listSubagents(home, 'w1', { tree: 'session:sess-long' })[0];
     const ev = notifyParentSettled(home, 'w1', entry);
     assert.ok(ev);
+    const evAgain = notifyParentSettled(home, 'w1', entry);
+    assert.equal(evAgain.id, ev.id, '同一轮结算通知 id 稳定，重复投递由 mailbox 去重');
     const { events } = readUnread(home, agentMailboxId('w1', 'sess-long'));
-    assert.equal(events.length, 1, '超长结果也必须落到父会话 mailbox');
+    assert.equal(events.length, 1, '重复调用只读出一条；超长结果也必须落到父会话 mailbox');
     assert.ok(Buffer.byteLength(events[0].text, 'utf8') <= 64 * 1024, '通知正文不能超过消息上限');
     assert.match(events[0].text, /subagent_answer/);
     assert.equal(events[0].label, 'subagent done');
     assert.equal(events[0].data.kind, 'subagent-settled');
+
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({
+      ...e,
+      runs: (e.runs || 0) + 1,
+      finishedAt: (e.finishedAt || 0) + 1,
+      result: 'next answer',
+      lastAnswer: 'next answer',
+    }));
+    const nextEntry = listSubagents(home, 'w1', { tree: 'session:sess-long' })[0];
+    const evNext = notifyParentSettled(home, 'w1', nextEntry);
+    assert.notEqual(evNext.id, ev.id, '下一轮是新通知');
+    assert.equal(
+      readUnread(home, agentMailboxId('w1', 'sess-long'), { maxEvents: 10, maxBytes: 256 * 1024 }).events.length,
+      2,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -851,6 +907,50 @@ test('subagent：queuedMessages 的 id 经过 store 读取后保留', () => {
 });
 
 
+test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时环境', () => {
+  const { root, home } = makeHome();
+  try {
+    const all = ['subagent', 'subagent_answer', 'subagent_archive', 'subagent_interrupt', 'subagent_list', 'subagent_restore', 'subagent_send'];
+    const mainTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '2', YAM_SUBAGENT_MAX_ACTIVE: '3' }));
+    assert.deepEqual([...mainTools.keys()].sort(), all);
+    const spawnGuidelines = mainTools.get('subagent').promptGuidelines.join('\n');
+    assert.match(spawnGuidelines, /当前 depth=0，最多 2 层委派，并发上限 3/);
+    assert.match(spawnGuidelines, /不要轮询或 sleep/);
+    assert.match(spawnGuidelines, /只剩等结果时直接结束本轮/);
+    assert.match(spawnGuidelines, /共享同一个 workspace 文件系统/);
+    assert.match(spawnGuidelines, /检查最终 diff 并运行相关测试/);
+    assert.match(mainTools.get('subagent_send').description, /不要发“收到\/谢谢”/);
+    assert.match(mainTools.get('subagent_send').promptGuidelines.join('\n'), /不要回复 note/);
+    assert.match(mainTools.get('subagent_list').promptGuidelines.join('\n'), /不要反复轮询 subagent_list/);
+
+    const noDelegateTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '0' }));
+    assert.deepEqual([...noDelegateTools.keys()].sort(), ['subagent_answer', 'subagent_list', 'subagent_send']);
+
+    const maxChildTools = makeTools(
+      baseEnv(home, { YAM_SUBAGENT_ID: 'sub-child', YAM_SUBAGENT_DEPTH: '1', YAM_SUBAGENT_MAX_DEPTH: '1' }),
+    );
+    assert.deepEqual([...maxChildTools.keys()].sort(), ['subagent_answer', 'subagent_list', 'subagent_send']);
+    assert.match(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /给已有成员发消息前/);
+    assert.doesNotMatch(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /新建子 agent/);
+
+    const midChildTools = makeTools(
+      baseEnv(home, {
+        YAM_SUBAGENT_ID: 'sub-child',
+        YAM_SUBAGENT_DEPTH: '1',
+        YAM_SUBAGENT_MAX_DEPTH: '2',
+        YAM_SUBAGENT_MAX_ACTIVE: '4',
+      }),
+    );
+    assert.deepEqual([...midChildTools.keys()].sort(), all);
+    assert.match(
+      midChildTools.get('subagent').promptGuidelines.join('\n'),
+      /当前 depth=1，最多 2 层委派，并发上限 4/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信封', () => {
   const text = wrapSubagentPrompt(
     { id: 'sub-1', name: 'checker', path: 'worker/checker', parentAgent: 'worker', rootAgent: 'main', role: 'dev', depth: 2 },
@@ -867,5 +967,17 @@ test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信�
   assert.match(text, /最终回答会自动投递给父 agent/);
   assert.match(text, /父 agent 看不到你的完整会话、工具输出和 reasoning/);
   assert.match(text, /subagent_send/);
+  assert.match(text, /不要发“收到\/谢谢”/);
+  assert.match(text, /共享文件系统/);
+  assert.match(text, /当前 depth=2，最多 1 层委派，并发上限 8/);
+  assert.match(text, /不能再创建 subagent/);
   assert.ok(text.endsWith('--- 任务 ---\n\n看看 */\nexport function add() {}'));
+
+  const deeper = wrapSubagentPrompt(
+    { id: 'sub-2', name: 'worker', path: 'worker', parentAgent: 'main', rootAgent: 'main', role: 'dev', depth: 1 },
+    'task',
+    { workspace: 'w1', limits: { maxDepth: 2, maxActive: 3 } },
+  );
+  assert.match(deeper, /当前 depth=1，最多 2 层委派，并发上限 3/);
+  assert.match(deeper, /你还可以再委派 1 层/);
 });

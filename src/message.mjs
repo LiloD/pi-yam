@@ -65,6 +65,7 @@ export function createMessageEvent({
   replyTo = null,
   thread = null,
   data = null,
+  id = null,
   now = Date.now(),
 }) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('消息不能为空');
@@ -84,9 +85,13 @@ export function createMessageEvent({
   if (fromSessionId) from.sessionId = String(fromSessionId);
   if (fromSessionFile) from.sessionFile = String(fromSessionFile);
   const target = typeof to === 'string' && to ? to : toAgent || 'main';
+  const eventId =
+    typeof id === 'string' && id.trim()
+      ? id.trim()
+      : `m-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
   return {
     v: 1,
-    id: `m-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+    id: eventId,
     kind: 'message',
     task: typeof task === 'string' && task ? task : null,
     from,

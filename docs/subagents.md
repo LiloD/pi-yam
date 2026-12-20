@@ -8,9 +8,10 @@
 
 ### 给主 agent 的常见指令
 
-- **首次派活**：让主 agent 用 `subagent` 派子 agent，任务写成自包含 prompt（子 agent 看不到当前对话）。独立任务可以并行派发；派发后主 agent 继续干别的，结果会在子 agent 结束时作为 `yam-msg` 自动送回。
+- **首次派活**：让主 agent 用 `subagent` 派子 agent，任务写成自包含 prompt（子 agent 看不到当前对话）。独立任务可以并行派发；派发后主 agent 继续干别的，结果会在子 agent 结束时作为 `yam-msg` 自动送回。只剩等待结果时直接结束本轮，不要 `sleep` 或轮询，结果会自动唤醒新的一轮。
 - **修复后复审**：让主 agent **先 `subagent_list`，再用 `subagent_send` 给原 reviewer 发复审任务**，不要重新 `subagent` 新建 `review2-*`。`done` / 空闲目标会恢复原会话、保留上一轮上下文；运行中的目标默认 `steer` 立刻插话，`followUp` 排在当前轮之后。
-- **提问 / 同步**：`subagent_send` 的 `intent: "question"` 表示需要对方回复，`intent: "note"` 表示无需回复的通知。
+- **提问 / 同步**：`subagent_send` 的 `intent: "question"` 表示需要对方回复，`intent: "note"` 表示无需回复的通知。消息只在会改变对方下一步行动时发；不要发“收到/谢谢”之类确认，不要回复 `note`。
+- **协作纪律**：主 agent 和 subagent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。
 - **控制**：`subagent_interrupt` 清队列并中断当前运行（`stop: true` 同时停常驻进程但保留会话）；`subagent_answer` 只读查最近回答；`subagent_archive` / `subagent_restore` 清理或恢复。
 - **固化流程**：把可重复的流程写进 role 的 `prompts/`，例如 `/review-round`（示例见 `examples/roles/yam/prompts/review-round.md`）。
 
@@ -69,17 +70,28 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 - `subagent_restore({ agent })`：只把归档成员放回列表，不自动启动；下次 send 时再恢复会话。
 - `subagent_list({ all? })`：列出当前树的成员、状态（`starting` / `running` / `done` / `error`）、是否 resident 和并发容量；默认隐藏已归档，`all: true` 一并列出并标 `(archived)`。
 
+### 工具按深度裁剪
+
+工具注册时会根据当前进程的 `YAM_SUBAGENT_ID` / `YAM_SUBAGENT_DEPTH` 和实际限制裁剪可见工具：
+
+- 根 agent（`depth=0`）看到全部 7 个工具；如果 `maxDepth=0` 则不暴露委派/管理工具。
+- 子 agent 达到 `maxDepth`（默认 `depth=1`、`maxDepth=1`）时只看到 `subagent_send` / `subagent_answer` / `subagent_list`，不会看到 `subagent` / `subagent_interrupt` / `subagent_archive` / `subagent_restore`。
+- 如果调大 `YAM_SUBAGENT_MAX_DEPTH`，深度未到上限的子 agent 仍可看到委派和管理工具，工具描述里的当前 depth/上限/并发提示也会按实际环境动态生成。
+- manager 把生效的 `maxDepth` / `maxActive` 写进子进程环境（`YAM_SUBAGENT_MAX_DEPTH` / `YAM_SUBAGENT_MAX_ACTIVE`），所以子 agent 进程里的工具描述、信封和实际能力一致。
+
 ## Prompt 约定与多轮复审
 
 - 工具定义（`src/extension/yam-subagent.mjs`）里的 `description`、`promptSnippet`、`promptGuidelines` 就是 Pi 最终呈现给模型的工具说明；规则会写明 `subagent` / `subagent_send` / `subagent_list` 的复用与状态语义。
 - 续做或复审同一职责的工作时，先用 `subagent_list` 查已有成员，再用 `subagent_send` 给已有 subagent 发新一轮任务；done/空闲目标会恢复原会话并保留上一轮上下文，不要习惯性地重复 `subagent` 新建 `review2-*` 之类的新成员。只有需要全新独立视角或新的并行范围时才 fresh spawn。
-- manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth，以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `Agent <name> ...` 开头，可用 `subagent_send` 提问或同步进展。信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。
+- manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth，以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `Agent <name> ...` 开头，可用 `subagent_send` 提问或同步进展；同时写明当前 depth/最多委派层数/并发上限和剩余委派空间（到达上限时明确说明不能再创建 subagent）、共享 workspace 写范围/整合测试纪律、消息去噪规范。信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。
 - 示例 role 的 `prompts/review-round.md`（见 `examples/roles/yam/prompts/review-round.md`）提供一个可复用的 `/review-round` 流程模板：首轮建 reviewer，修复后优先用 `subagent_send` 让同一批 reviewer 复审，并规定只读约束与 findings 输出格式。prompt template / skill 属于 role 资源，不写进 yam 核心。
 
 ## 生命周期与恢复
 
 - **常驻 / 空闲回收**：子 agent 完成后对应 Pi 子进程保留（列表里显示 `(resident)`），后续 `subagent_send` 直接复用；空闲 `YAM_SUBAGENT_IDLE_MS`（默认 5 分钟）没有运行/排队后停掉子进程，状态仍是 `done`。
 - **归档/恢复**：`archive` 会停掉当前运行和常驻进程、标记 `archived`，但保留 session 文件与 `lastAnswer`；默认列表和 `yam subagent ls` 隐藏归档条目（`--all` 可看）。`restore` 或直接 `send` 会取消归档。
+- **队列清理**：运行超时、失败、被中断、归档、停止 workspace 或 manager 停止时，`queuedMessages` 会被清空，避免遗留的待发消息把状态卡住或在下一次运行时被意外消费。
+- **完成通知幂等**：每次结算通知按 `subagent id + runs + finishedAt + status` 生成稳定消息 id；重复投递会由 yam mailbox 的已读 id 集合去重，下一轮结算则是新的通知。
 - **manager 空闲退出**：没有常驻子进程、没有启动中的任务，空闲 `YAM_SUBAGENT_MANAGER_IDLE_MS`（默认 10 分钟）后退出；下次工具调用自动拉起。`yam subagent stop` 可手动停掉。
 - **超时**：`YAM_SUBAGENT_TIMEOUT_MS`（默认 30 分钟），超时后标记 `error`、停掉子进程并通知父 agent。
 - **子进程崩溃**：运行中子 Pi 进程异常退出时，manager 把当前 prompt 重新排进 store，用 `--session` 重启并重试（同一子 agent 每分钟最多 5 次，超过就标记 `error` 并通知父 agent）。启动阶段失败会缓存成 `error`，不会无限重启。
@@ -87,7 +99,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 - **嵌套树**：子 agent 完成先按 `parentSessionId` 写父会话 mailbox；如果父本身也是 manager 管理的动态子 agent 且进程已被空闲回收，manager 会把父的会话重新拉起来，让父进程里的 yam-watch 读到消息并唤醒它。
 - **空闲后的外部事件**：子 agent 被空闲回收后，如果它的会话 inbox（watch 或 agent mailbox）出现未读事件，manager 会重新拉起它的会话，让 yam-watch 消费并唤醒它。
 - **删除 workspace**：`yam rm` 和 Web 删除 workspace 会先通过 manager 停掉该 workspace 的运行中/常驻子 agent，再删除 store、workspace 目录和 `~/.yam/sessions/<workspace>/`。
-- **限制**：`YAM_SUBAGENT_MAX_DEPTH=1`（子 agent 默认不能再派子 agent）、`YAM_SUBAGENT_MAX_ACTIVE=8`（同一棵树并发上限）。
+- **限制**：`YAM_SUBAGENT_MAX_DEPTH=1`（子 agent 默认不能再派子 agent）、`YAM_SUBAGENT_MAX_ACTIVE=8`（同一棵树并发上限）。生效值会传入子进程，工具按当前 depth 裁剪，工具描述和 runtime 信封里的限制也来自实际环境。
 
 运行时数据：
 
@@ -98,7 +110,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 ## 当前边界
 
-- 只有 fresh spawn，没有 fork 父历史。
+- 只有 fresh spawn，没有继承父对话的 subagent fork（Web/主会话里的「fork」是主会话分支功能，不是 subagent fork）。
 - manager 能保证“已写入 store 的待执行任务”和“重启/重试”不丢，但 Pi 会话恢复不是 Durable 那种事务级 checkpoint：崩溃重试时如果上一次运行已经写过用户消息或执行过带副作用的工具，重试可能重复发送 prompt/重复工具调用。
 - 每个动态子 agent 有自己的 Pi 子进程，但同一 workspace 共享文件系统环境；`stop`/空闲回收会终止进程，会话靠 Pi session 文件恢复。
 - Web 会在主会话上方列出当前主会话派出的 subagent；chip 只显示名称和状态，点开后 banner 显示模型、token 明细、费用和 context，只读查看它的 transcript/状态/session 信息，不能从 Web 发消息或管理生命周期。侧栏仍然只列主 agent session，不把 subagent 当成独立会话混进去；归档的 subagent 默认隐藏。
