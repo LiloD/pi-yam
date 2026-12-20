@@ -180,6 +180,7 @@ const S = {
   agentKey: null,
   pendingConnect: false,
   subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
+  subagentShowArchived: false,
   subTranscriptVersion: null,
   subTranscriptSeq: 0,
   subTranscriptPending: false,
@@ -748,12 +749,12 @@ async function restoreLastView() {
     renderEmpty();
     return;
   }
-  await selectWorkspace(target.ws, target.session);
+  await selectWorkspace(target.ws, target.session, target.subagent);
 }
 
-function rememberView() {
+function rememberView(subagent = S.view.subagent || null) {
   if (S.view.kind !== 'ws') return;
-  writeLastView({ ws: S.view.id, session: S.view.session || null });
+  writeLastView({ ws: S.view.id, session: S.view.session || null, subagent: subagent || null });
 }
 
 async function refreshSidebarOnly(onlyWs) {
@@ -1311,18 +1312,19 @@ function renderEmpty() {
     </div>`;
 }
 
-async function selectWorkspace(id, session) {
+async function selectWorkspace(id, session, subagent = null) {
   endEditQuietly();
   saveDraftNow();
   S.view = { kind: 'ws', id, session: session || null, fresh: !session, subagent: null };
   const sig = currentViewSig();
-  rememberView();
+  rememberView(subagent);
   S.detail = null;
   S.messages = [];
   S.transcriptVersion = null;
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  S.subagentShowArchived = false;
   resetViewFlags();
   S.windowFrom = null;
   S.pendingPrepend = null;
@@ -1361,6 +1363,16 @@ async function selectWorkspace(id, session) {
     S.cost = sumCost(S.messages);
     await loadSubagents({ quiet: true });
     if (currentViewSig() !== sig) return;
+    if (subagent) {
+      const row = subagentById(subagent);
+      const rootId = currentMainSessionId();
+      if (row && rootId && row.rootSessionId === rootId) {
+        if (session) markSessionSeen(session);
+        await selectSubagent(subagent);
+        return;
+      }
+      rememberView(null);
+    }
   } catch (err) {
     if (currentViewSig() !== sig) return;
     showError(err);
@@ -1442,6 +1454,7 @@ async function selectSession(file) {
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: wsId, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  S.subagentShowArchived = false;
   resetViewFlags();
   S.agentKey = null;
   S.windowFrom = null;
@@ -1563,7 +1576,9 @@ function currentSubagentRows() {
   const rootId = currentMainSessionId();
   if (!rootId) return [];
   return (S.subagents?.rows || []).filter(
-    (r) => r.rootSessionId === rootId && (!r.archived || r.id === S.view.subagent),
+    (r) =>
+      r.rootSessionId === rootId &&
+      (!r.archived || S.subagentShowArchived || r.id === S.view.subagent),
   );
 }
 
@@ -1574,17 +1589,23 @@ function paintSubagentChrome() {
   const active = S.view.kind === 'ws' && Boolean(S.view.session);
   const rows = active ? currentSubagentRows() : [];
   const error = active && S.subagents.error ? String(S.subagents.error) : '';
+  const rootId = active ? currentMainSessionId() : null;
+  const archivedCount = rootId
+    ? (S.subagents?.rows || []).filter((r) => r.rootSessionId === rootId && r.archived).length
+    : 0;
+  const showArchived = Boolean(S.subagentShowArchived);
   if (bar) {
     const sig = active
-      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}`
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${showArchived ? '1' : '0'}\u0003${archivedCount}`
       : '';
     if (bar._sig !== sig) {
       const focusedId =
         document.activeElement && bar.contains(document.activeElement)
           ? document.activeElement.dataset.subagentId || null
           : null;
+      const toggleFocused = document.activeElement?.id === 'btn-subagent-archived';
       bar.innerHTML = active
-        ? `${subagentBarHtml(rows, { currentId: S.view.subagent || null })}${
+        ? `${subagentBarHtml(rows, { currentId: S.view.subagent || null, showArchived, archivedCount })}${
             error ? `<span class="subagent-bar-error" title="${esc(error)}">${esc(error)}</span>` : ''
           }`
         : '';
@@ -1592,18 +1613,26 @@ function paintSubagentChrome() {
       for (const el of bar.querySelectorAll('[data-subagent-id]')) {
         el.onclick = () => selectSubagent(el.dataset.subagentId);
       }
+      const toggle = bar.querySelector('#btn-subagent-archived');
+      if (toggle) {
+        toggle.onclick = () => {
+          S.subagentShowArchived = !S.subagentShowArchived;
+          paintSubagentChrome();
+        };
+      }
+      if (toggleFocused && toggle) toggle.focus();
       if (focusedId) {
         for (const el of bar.querySelectorAll('[data-subagent-id]')) {
           if (el.dataset.subagentId === focusedId) el.focus();
         }
       }
     }
-    bar.hidden = !(rows.length || error);
+    bar.hidden = !(rows.length || error || archivedCount);
   }
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       const backFocused = document.activeElement?.id === 'btn-subagent-back' && banner.contains(document.activeElement);
@@ -1722,6 +1751,7 @@ async function selectSubagent(id) {
   saveDraftNow();
   S.view.subagent = id;
   S.view.fresh = false;
+  rememberView();
   S.pane.tab = 'chat';
   S.messages = [];
   S.live = null;
@@ -1760,6 +1790,7 @@ async function leaveSubagent() {
   const session = S.view.session;
   S.view.subagent = null;
   S.view.fresh = false;
+  rememberView();
   const sig = currentViewSig();
   S.subTranscriptSeq++;
   resetViewFlags({ preserveMain: true });
@@ -1899,6 +1930,7 @@ function newSession() {
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: S.view.id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
+  S.subagentShowArchived = false;
   resetViewFlags();
   rememberView();
   restoreDraft();

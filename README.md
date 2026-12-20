@@ -120,14 +120,14 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 
 ### 怎么用
 
-- **派单**：让主 agent 用 `subagent({ prompt, name?, description?, role? })` 新建子 agent。子 agent 是独立 Pi 会话，看不到当前对话，所以任务 prompt 要自包含；调用立刻返回，完成后结果作为 `yam-msg` 自动送回并唤醒父会话。只剩等待结果时直接结束本轮，不要 `sleep` 或轮询。
+- **派单**：让主 agent 用 `subagent({ prompt, name?, description?, role?, fork? })` 新建子 agent。默认 fresh：独立 Pi 会话，看不到当前对话，所以任务 prompt 要自包含；传 `fork: true` 时用 Pi 的 `--fork` 把父会话已落盘的会话文件复制成子 agent 的新会话起点（可能包含父当前 turn 已落盘的 user/assistant 工具调用，不含之后才产生的结果；父会话原文件不动）。调用立刻返回，完成后结果作为 `yam-msg` 自动送回并唤醒父会话。只剩等待结果时直接结束本轮，不要 `sleep` 或轮询。
 - **复用/复审**：先用 `subagent_list` 查当前树的成员、状态和容量；续做、补充任务或修复后让原 reviewer 复审，用 `subagent_send({ agent, message, mode?, intent? })`。目标 `done`/空闲时会恢复原会话开始新一轮（保留上下文，不会重复新建）；运行中默认 `steer`，也可 `followUp` 排队。只有需要全新独立视角或新的并行范围时才新建 subagent。消息只在会改变对方下一步行动时发：不要发“收到/谢谢”确认，不要回复 `note`，只有 `question` 需要回复。
-- **中途控制**：`subagent_interrupt({ agent, stop? })` 清队列并中断当前运行；`stop: true` 会停常驻进程但保留会话。`subagent_answer({ agent })` 只读查询最近一次完成的回答，不消费消息也不启动运行。
-- **清理**：`subagent_archive` 停止并隐藏但保留会话和回答；`subagent_restore` 或直接 `subagent_send` 可恢复。归档默认不显示在 Web 和 `yam subagent ls` 里。超时、失败、中断、归档或停 workspace 时会清空待发队列，完成通知按每轮结算生成稳定消息 id 去重。
+- **中途控制**：`subagent_interrupt({ agent, stop? })` 清队列并中断当前运行；`stop: true` 会停常驻进程但保留会话。`subagent_answer({ agent })` 只读查询最近一次完成的回答（运行中会附当前轮最近进展，标注为中间输出），不消费消息也不启动运行。每轮成功结算的完整回答另存在它的会话目录 `result-<runs>.md`；成功结算通知的 `data.answerPath` 带本轮路径（写盘失败时省略），失败通知不含该字段，`subagent_answer` 的 `details.answerPath` 始终为最近成功轮次路径或 `null`，正文只在被截断时附路径。
+- **清理**：`subagent_archive` 停止并隐藏但保留会话和回答；`subagent_restore` 或直接 `subagent_send` 可恢复。归档默认不显示在 Web 和 `yam subagent ls` 里。超时、失败、中断、归档或停 workspace 时会清空待发队列（超时/失败/中断包括启动失败的结算通知会告知被丢弃的 yam 侧排队消息条数，归档/停 workspace 不发结算通知），完成通知按每轮结算生成稳定消息 id 去重。
 - **协作与限制**：主 agent 和 subagent 共享 workspace 文件系统；并发写文件前先明确写入范围，整合方检查最终 diff 并运行测试。工具会按实际深度/上限动态裁剪：默认子 agent 只能看到 `subagent_send` / `subagent_answer` / `subagent_list`，根 agent 看到全部 7 个；工具描述和运行时信封里的 depth、`YAM_SUBAGENT_MAX_DEPTH`、`YAM_SUBAGENT_MAX_ACTIVE` 都来自实际环境。
 - **固定多轮流程**：把 review/fix/复审流程放进 role 的 `prompts/`，例如 `/review-round`（`examples/roles/yam/prompts/review-round.md`）。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
-- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称和状态；点开是只读视图，banner 显示模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent，时间线展示子 agent 会话。侧栏仍只列主 agent session。
-- **CLI**：`yam subagent ls [<workspace>] [--all]` 看树和状态（运行中的 manager 会带 resident 标记），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
+- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称和状态（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
+- **CLI**：`yam subagent ls [<workspace>] [--all] [--json]` 看树和状态（运行中的 manager 会带 resident 标记，error 行带错误摘要，`--json` 输出结构化的 rows/capacity），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
 ### 运行时
 
@@ -161,7 +161,7 @@ yam ls                              列出 workspace
 yam rm <id>                         删 workspace（停掉它的 subagent 进程并清理状态/会话）
 yam web [--port 7777] [--idle 60]   起控制台
 yam watch <子命令>                  等外部状态变化，变了叫醒当前会话
-yam subagent ls [<workspace>] [--all]
+yam subagent ls [<workspace>] [--all] [--json]
                                     列出动态 subagent
   yam subagent stop                 停掉这个 yam home 的 subagent manager
 ```

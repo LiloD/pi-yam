@@ -18,6 +18,7 @@ import {
   wrapSubagentPrompt,
 } from '../src/subagents.mjs';
 import {
+  SubagentManager,
   managerStatus,
   stopSubagentManager,
   stopWorkspaceSubagents,
@@ -203,6 +204,7 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
       assert.equal(notice.task, null);
       assert.equal(notice.data.kind, 'subagent-settled');
       assert.equal(notice.data.path, 'reviewer');
+      assert.equal(notice.data.droppedQueued, undefined, '正常完成不带丢弃队列提示');
 
       const list = await tools.get('subagent_list').execute('c2', {}, null, () => {}, parentCtx(sid));
       assert.match(list.content[0].text, /Subagent capacity: running=0, limit=8/);
@@ -329,6 +331,11 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.match(entry.error, /超时/);
       assert.equal(entry.queuedMessages.length, 0, '超时失败后队列要清掉，不能留着卡状态');
+      await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
+      const notice = readUnread(home, agentMailboxId('w1', sid)).events[0];
+      assert.equal(notice.label, 'subagent failed');
+      assert.equal(notice.data.droppedQueued, 1, '超时结算通知要告知排队消息被丢弃');
+      assert.match(notice.text, /排队中的 1 条消息未执行，已丢弃/);
     });
   } finally {
     await cleanup(root, home);
@@ -359,6 +366,11 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
       await waitFor(() =>
         listSubagents(home, 'w1', { tree: `session:${sid}` }).some((e) => e.name === 'long-one' && e.status === 'running'),
       );
+      const longEntry = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'long-one');
+      updateSubagent(home, 'w1', longEntry.id, (e) => ({
+        ...e,
+        queuedMessages: [{ id: 'q-interrupt', message: 'queued before interrupt', mode: 'steer' }],
+      }));
       const interrupted = await tools
         .get('subagent_interrupt')
         .execute('i1', { agent: 'long-one' }, null, () => {}, parentCtx(sid));
@@ -368,6 +380,16 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
         const e = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((r) => r.name === 'long-one');
         return e?.status === 'error' && /中断/.test(e.error || '');
       });
+      await waitFor(() =>
+        readUnread(home, agentMailboxId('w1', sid), { maxEvents: 50 }).events.some(
+          (ev) => ev.from.agent === 'long-one' && ev.label === 'subagent failed',
+        ),
+      );
+      const interruptNotice = readUnread(home, agentMailboxId('w1', sid), { maxEvents: 50 }).events.find(
+        (ev) => ev.from.agent === 'long-one' && ev.label === 'subagent failed',
+      );
+      assert.equal(interruptNotice.data.droppedQueued, 1);
+      assert.match(interruptNotice.text, /排队中的 1 条消息未执行，已丢弃/);
 
       const resumed = await tools
         .get('subagent_send')
@@ -880,6 +902,611 @@ test('subagent：CLI ls 从运行中的 manager 读取 resident 状态', async (
   }
 });
 
+test('subagent：未传 description 时用 prompt 折叠摘要，显式 description 保持原样', () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const longPrompt = `  第一行\n\n第二行\t带制表符  ${'字'.repeat(100)}  `;
+    const auto = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'sess-desc', sessionFile: null },
+      tree: 'session:sess-desc',
+      prompt: longPrompt,
+      name: 'auto-desc',
+      role: 'dev',
+      limits,
+    });
+    assert.equal(auto.entry.description.includes('\n'), false, '摘要必须单行');
+    assert.match(auto.entry.description, /^第一行 第二行 带制表符 字+/);
+    assert.ok([...auto.entry.description].length <= 81);
+    assert.ok(auto.entry.description.endsWith('…'));
+
+    const explicit = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'sess-desc', sessionFile: null },
+      tree: 'session:sess-desc',
+      prompt: 'do the thing',
+      name: 'explicit-desc',
+      description: '显式说明',
+      role: 'dev',
+      limits,
+    });
+    assert.equal(explicit.entry.description, '显式说明');
+
+    const short = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'sess-desc', sessionFile: null },
+      tree: 'session:sess-desc',
+      prompt: 'short prompt',
+      name: 'short-desc',
+      role: 'dev',
+      limits,
+    });
+    assert.equal(short.entry.description, 'short prompt');
+    assert.equal(short.path, 'short-desc', 'name/path 生成逻辑不受影响');
+    const rows = listSubagents(home, 'w1', { tree: 'session:sess-desc' });
+    assert.equal(rows.find((r) => r.name === 'auto-desc').description, auto.entry.description);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：subagent_list 返回 error/用量等字段，错误行附单行摘要', async () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const parent = { agent: 'main', sessionId: 'sess-list-fields', sessionFile: null };
+    const good = createSubagent({
+      home,
+      workspace: 'w1',
+      parent,
+      tree: 'session:sess-list-fields',
+      prompt: 'good task',
+      name: 'good-one',
+      role: 'dev',
+      limits,
+    });
+    updateSubagent(home, 'w1', good.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      runs: 2,
+      finishedAt: 1700000000000,
+      model: 'fake/fake-1',
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, cost: 0.0001 },
+      contextUsage: { tokens: 15, contextWindow: 1000, percent: 1.5 },
+    }));
+    const bad = createSubagent({
+      home,
+      workspace: 'w1',
+      parent,
+      tree: 'session:sess-list-fields',
+      prompt: 'bad task',
+      name: 'bad-one',
+      role: 'dev',
+      limits,
+    });
+    updateSubagent(home, 'w1', bad.entry.id, (e) => ({
+      ...e,
+      status: 'error',
+      runs: 1,
+      finishedAt: 1700000001000,
+      error: '子进程异常退出\n    详细原因在这里',
+      queuedMessages: [{ id: 'q-1', message: 'later', mode: 'steer' }],
+    }));
+    const tools = makeTools();
+    await withEnv(baseEnv(home, { PI_SESSION_ID: 'sess-list-fields' }), async () => {
+      const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx('sess-list-fields'));
+      const text = list.content[0].text;
+      assert.match(text, /good-one \[done\] — good task/);
+      assert.match(text, /bad-one \[error\] — bad task — 子进程异常退出 详细原因在这里/);
+      const goodAgent = list.details.agents.find((a) => a.name === 'good-one');
+      assert.equal(goodAgent.runs, 2);
+      assert.equal(goodAgent.model, 'fake/fake-1');
+      assert.equal(goodAgent.usage.total, 15);
+      assert.equal(goodAgent.contextUsage.percent, 1.5);
+      assert.equal(goodAgent.finishedAt, 1700000000000);
+      assert.equal(goodAgent.queued, 0);
+      const badAgent = list.details.agents.find((a) => a.name === 'bad-one');
+      assert.match(badAgent.error, /子进程异常退出/);
+      assert.equal(badAgent.queued, 1);
+      assert.equal(badAgent.finishedAt, 1700000001000);
+      assert.equal(badAgent.model, null);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：CLI ls --json 输出结构化 rows/capacity，错误行显示摘要', () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const parent = { agent: 'main', sessionId: 'sess-cli-json', sessionFile: null };
+    const bad = createSubagent({
+      home,
+      workspace: 'w1',
+      parent,
+      tree: 'session:sess-cli-json',
+      prompt: 'bad task',
+      name: 'bad-one',
+      role: 'dev',
+      limits,
+    });
+    updateSubagent(home, 'w1', bad.entry.id, (e) => ({
+      ...e,
+      status: 'error',
+      error: 'boom\nstack',
+      queuedMessages: [{ id: 'q-1', message: 'later', mode: 'steer' }],
+    }));
+    const archived = createSubagent({
+      home,
+      workspace: 'w1',
+      parent,
+      tree: 'session:sess-cli-json',
+      prompt: 'old task',
+      name: 'old-one',
+      role: 'dev',
+      limits,
+    });
+    updateSubagent(home, 'w1', archived.entry.id, (e) => ({ ...e, status: 'done', archived: true }));
+    const run = (args) =>
+      execFileSync(process.execPath, [path.join(HERE, '..', 'bin', 'yam.mjs'), '--home', home, 'subagent', 'ls', ...args], {
+        encoding: 'utf8',
+        env: { ...process.env, ...baseEnv(home), NODE_OPTIONS: '' },
+      });
+
+    const data = JSON.parse(run(['w1', '--json']));
+    assert.equal(data.workspace, 'w1');
+    assert.deepEqual(data.capacity, { running: 0, limit: 8 });
+    assert.equal(data.archivedCount, 1);
+    assert.equal(data.rows.length, 1);
+    assert.equal(data.rows[0].name, 'bad-one');
+    assert.equal(data.rows[0].status, 'error');
+    assert.match(data.rows[0].error, /boom/);
+    assert.equal(data.rows[0].queued, 1);
+    assert.equal(data.rows[0].sessionFile, undefined, '不返回内部会话路径');
+    assert.equal(data.rows[0].childPid, undefined);
+
+    const all = JSON.parse(run(['w1', '--all', '--json']));
+    assert.equal(all.rows.length, 2);
+    assert.equal(all.rows.some((r) => r.archived === true), true);
+
+    const text = run(['w1']);
+    assert.match(text, /bad-one\s+\[error\].*error: boom stack/);
+    assert.match(text, /\(1 archived/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：notifyParentSettled 在传入 droppedQueued 时提示并保留截断', () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'sess-drop', sessionFile: null },
+      tree: 'session:sess-drop',
+      prompt: 'x',
+      name: 'drop-one',
+      role: 'dev',
+      limits,
+    });
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({
+      ...e,
+      status: 'error',
+      result: null,
+      error: '出错了',
+    }));
+    const entry = listSubagents(home, 'w1', { tree: 'session:sess-drop' })[0];
+    const ev = notifyParentSettled(home, 'w1', entry, { droppedQueued: 2 });
+    assert.equal(ev.data.droppedQueued, 2);
+    assert.match(ev.text, /出错了/);
+    assert.match(ev.text, /排队中的 2 条消息未执行，已丢弃/);
+    const plain = notifyParentSettled(home, 'w1', entry);
+    assert.equal(plain.data.droppedQueued, undefined);
+    assert.doesNotMatch(plain.text, /排队中的/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与 subagent_answer 带路径', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-artifact';
+    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
+      await tools.get('subagent').execute('c1', { prompt: 'first answer', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+      const [first] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      const firstPath = path.join(first.sessionDir, 'result-1.md');
+      assert.equal(first.answerPath, firstPath);
+      assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer');
+      const firstNotice = readUnread(home, agentMailboxId('w1', sid)).events[0];
+      assert.equal(firstNotice.text, 'echo: first answer', '小回答通知不附文件路径噪音');
+      assert.equal(firstNotice.data.answerPath, firstPath);
+
+      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'second answer' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.runs === 2 && e.status === 'done';
+      });
+      const [second] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      const secondPath = path.join(second.sessionDir, 'result-2.md');
+      assert.equal(second.answerPath, secondPath);
+      assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer', '上一轮 artifact 不被覆盖');
+      assert.match(fs.readFileSync(secondPath, 'utf8'), /second answer/);
+
+      const small = await tools.get('subagent_answer').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      assert.equal(small.details.answerTruncated, false);
+      assert.equal(small.details.answerPath, secondPath);
+      assert.doesNotMatch(small.content[0].text, /result-2\.md/);
+
+      const huge = 'A'.repeat(70 * 1024);
+      await tools.get('subagent').execute('c2', { prompt: huge, name: 'big-one' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'big-one')?.status === 'done');
+      const big = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'big-one');
+      const bigPath = path.join(big.sessionDir, 'result-1.md');
+      assert.equal(big.answerPath, bigPath);
+      const bigFile = fs.readFileSync(bigPath, 'utf8');
+      assert.equal(bigFile, big.result, 'artifact 是完整回答的副本');
+      assert.ok(bigFile.length > 70 * 1024);
+
+      await waitFor(() =>
+        readUnread(home, agentMailboxId('w1', sid), { maxEvents: 20, maxBytes: 512 * 1024 }).events.some(
+          (ev) => ev.from.agent === 'big-one' && ev.label === 'subagent done',
+        ),
+      );
+      const bigNotice = readUnread(home, agentMailboxId('w1', sid), { maxEvents: 20, maxBytes: 512 * 1024 }).events.find(
+        (ev) => ev.from.agent === 'big-one' && ev.label === 'subagent done',
+      );
+      assert.equal(bigNotice.data.answerPath, bigPath);
+      assert.ok(Buffer.byteLength(bigNotice.text, 'utf8') <= 64 * 1024);
+      assert.ok(bigNotice.text.includes(bigPath), '截断通知要给出完整回答的文件路径');
+
+      const bigAnswer = await tools.get('subagent_answer').execute('a2', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
+      assert.equal(bigAnswer.details.answerTruncated, true);
+      assert.equal(bigAnswer.details.answerPath, bigPath);
+      assert.ok(bigAnswer.content[0].text.includes(bigPath), 'subagent_answer 截断时也要给出路径');
+
+      const archived = await tools.get('subagent_archive').execute('ar1', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
+      assert.equal(archived.details.archived, true);
+      assert.equal(fs.existsSync(bigPath), true, '归档不删 artifact');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：失败结算通知不指向上一轮成功的 artifact', () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'sess-fail-artifact', sessionFile: null },
+      tree: 'session:sess-fail-artifact',
+      prompt: 'x',
+      name: 'fail-one',
+      role: 'dev',
+      limits,
+    });
+    const oldArtifact = path.join(root, 'result-1.md');
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({
+      ...e,
+      status: 'error',
+      result: null,
+      lastAnswer: '上一轮的回答',
+      answerPath: oldArtifact,
+      error: '错'.repeat(30000),
+    }));
+    const entry = listSubagents(home, 'w1', { tree: 'session:sess-fail-artifact' })[0];
+    const ev = notifyParentSettled(home, 'w1', entry);
+    assert.equal(ev.data.answerPath, undefined, '失败通知 data 不带旧 artifact');
+    assert.equal(ev.text.includes(oldArtifact), false, '失败通知正文不指向旧 artifact');
+    assert.match(ev.text, /输出过大/);
+    assert.match(ev.text, /subagent_answer/);
+
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({ ...e, error: '小错误', finishedAt: (e.finishedAt || 0) + 1 }));
+    const smallEntry = listSubagents(home, 'w1', { tree: 'session:sess-fail-artifact' })[0];
+    const ev2 = notifyParentSettled(home, 'w1', smallEntry);
+    assert.equal(ev2.data.answerPath, undefined);
+    assert.equal(ev2.text, '小错误');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：运行中 subagent_answer 返回当前进展并标注不是最终回答', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-progress';
+    const midText = `正在检查生命周期 ${'P'.repeat(9000)}`;
+    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
+      await tools
+        .get('subagent')
+        .execute('c1', { prompt: `progress:600:${midText}`, name: 'worker' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
+      let during = null;
+      await waitFor(async () => {
+        during = await tools.get('subagent_answer').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+        return Boolean(during.details.progress);
+      });
+      assert.equal(during.details.busy, true);
+      assert.match(during.details.progress, /正在检查生命周期/);
+      assert.ok(Buffer.byteLength(during.details.progress, 'utf8') <= 8 * 1024, 'progress 要截断到 8KB');
+      assert.match(during.details.progress, /进展已截断/);
+      assert.match(during.content[0].text, /still working/);
+      assert.match(during.content[0].text, /不是最终回答/);
+      assert.equal(during.details.answer, null, '未完成轮次不算最终回答');
+
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.status === 'done';
+      });
+      const after = await tools.get('subagent_answer').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      assert.equal(after.details.busy, false);
+      assert.equal(after.details.progress, null);
+      assert.match(after.details.answer, /echo: progress:600:正在检查生命周期/);
+      assert.doesNotMatch(after.content[0].text, /不是最终回答/);
+      const rawStore = JSON.parse(fs.readFileSync(path.join(home, 'subagents', 'w1.json'), 'utf8'));
+      const stored = Object.values(rawStore.entries)[0];
+      assert.equal('progress' in stored, false, '临时进展只存内存，不写 store');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：fork 继承父会话已落盘内容（含当前 turn 半截工具调用），续跑走自己的 --session', async () => {
+  const { root, home, repo } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-fork';
+    const parentFile = path.join(root, 'parent-session.jsonl');
+    const parentContent =
+      [
+        { type: 'session', version: 3, id: sid, timestamp: '2026-01-01T00:00:00.000Z', cwd: repo },
+        {
+          type: 'message',
+          id: 'p1',
+          parentId: null,
+          timestamp: '2026-01-01T00:00:01.000Z',
+          message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '父已完成的问题' }] },
+        },
+        {
+          type: 'message',
+          id: 'p2',
+          parentId: 'p1',
+          timestamp: '2026-01-01T00:00:02.000Z',
+          message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '父已完成的回答' }] },
+        },
+        {
+          type: 'message',
+          id: 'p3',
+          parentId: 'p2',
+          timestamp: '2026-01-01T00:00:03.000Z',
+          message: {
+            role: 'assistant',
+            timestamp: 3,
+            stopReason: 'toolUse',
+            content: [
+              { type: 'text', text: '父当前 turn 的半截回复' },
+              { type: 'toolCall', id: 'call-x', name: 'subagent', arguments: { prompt: 'x' } },
+            ],
+          },
+        },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n';
+    fs.writeFileSync(parentFile, parentContent, 'utf8');
+    const argvFile = path.join(root, 'argv.jsonl');
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const env = baseEnv(home, {
+      PI_SESSION_ID: sid,
+      PI_SESSION_FILE: parentFile,
+      YAM_SUBAGENT_IDLE_MS: '200',
+      YAM_SUBAGENT_TIMEOUT_MS: '5000',
+      FAKE_PI_ARGV_FILE: argvFile,
+      FAKE_PI_PROMPT_FILE: promptFile,
+    });
+    const argvs = () =>
+      fs.existsSync(argvFile)
+        ? fs
+            .readFileSync(argvFile, 'utf8')
+            .split('\n')
+            .filter((l) => l.trim())
+            .map((l) => JSON.parse(l))
+        : [];
+    await withEnv(env, async () => {
+      const started = await tools
+        .get('subagent')
+        .execute('c1', { prompt: '继续分析', name: 'fork-one', fork: true }, null, () => {}, parentCtx(sid, parentFile));
+      assert.equal(started.details.fork, true);
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+      const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      assert.equal(entry.forkParentSessionFile, parentFile);
+      assert.equal(entry.result, 'echo: 继续分析');
+      assert.ok(entry.sessionFile.startsWith(path.join(home, 'sessions', 'w1', entry.id)), 'fork 出的新会话落在子 agent session 目录');
+      assert.notEqual(entry.sessionFile, parentFile);
+      assert.equal(fs.readFileSync(parentFile, 'utf8'), parentContent, '父会话原文件不被修改');
+      const childContent = fs.readFileSync(entry.sessionFile, 'utf8');
+      assert.match(childContent, /父已完成的问题/);
+      assert.match(childContent, /父已完成的回答/);
+      assert.match(childContent, /父当前 turn 的半截回复/, '父当前 turn 已落盘的部分也被复制');
+      assert.match(childContent, /toolCall/);
+      assert.match(childContent, /parentSession/);
+
+      const firstArgv = argvs()[0];
+      const forkAt = firstArgv.indexOf('--fork');
+      assert.ok(forkAt >= 0, 'fork 启动应带 --fork');
+      assert.equal(firstArgv[forkAt + 1], parentFile);
+      assert.equal(firstArgv.includes('--session'), false, '--fork 不能与 --session 同时出现');
+      const dirAt = firstArgv.indexOf('--session-dir');
+      assert.ok(dirAt >= 0);
+      assert.equal(firstArgv[dirAt + 1], entry.sessionDir);
+
+      const firstPrompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
+      assert.match(firstPrompt, /fork=/);
+      assert.match(firstPrompt, /fork 自父 agent 的会话文件/);
+      assert.match(firstPrompt, /已落盘的全部条目/);
+      assert.match(firstPrompt, /可能包含父当前 turn 已落盘的 user \/ assistant 工具调用消息/);
+      assert.doesNotMatch(firstPrompt, /已完成的历史/);
+      assert.doesNotMatch(firstPrompt, /in-flight turn/);
+      assert.doesNotMatch(firstPrompt, /你看不到当前对话/);
+      assert.doesNotMatch(firstPrompt, /父 agent 看不到你的完整会话/);
+      assert.match(firstPrompt, /父 agent 看不到你本轮新增的完整会话/);
+
+      const listed = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid, parentFile));
+      assert.equal(listed.details.agents[0].fork, true);
+
+      await waitFor(
+        async () => {
+          const l = await tools.get('subagent_list').execute('l2', {}, null, () => {}, parentCtx(sid, parentFile));
+          return l.details.agents[0]?.resident === false;
+        },
+        { timeout: 4000 },
+      );
+
+      await tools.get('subagent_send').execute('s1', { agent: 'fork-one', message: '第二轮' }, null, () => {}, parentCtx(sid, parentFile));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+        return e?.runs === 2 && e.status === 'done';
+      });
+      const allArgvs = argvs();
+      assert.equal(allArgvs.length, 2);
+      const resumed = allArgvs[1];
+      const sessionAt = resumed.indexOf('--session');
+      assert.ok(sessionAt >= 0, '续跑已有子会话走 --session');
+      assert.equal(resumed[sessionAt + 1], entry.sessionFile);
+      assert.equal(resumed.includes('--fork'), false, '续跑不再 --fork');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：fork 缺少父会话文件时报错，不静默退回 fresh', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-fork-err';
+    const missing = path.join(root, 'nope.jsonl');
+    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent')
+            .execute('c1', { prompt: 'x', name: 'bad-fork', fork: true }, null, () => {}, parentCtx(sid, missing)),
+        /找不到父会话文件/,
+      );
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent')
+            .execute('c2', { prompt: 'x', name: 'bad-fork2', fork: true }, null, () => {}, parentCtx(sid, null)),
+        /fork 需要父会话文件/,
+      );
+      assert.equal(listSubagents(home, 'w1', { tree: `session:${sid}` }).length, 0, 'fork 失败不留下 entry');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：fork 启动前父会话文件被删时直接报错，不静默变成 fresh', async () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const sid = 'sess-fork-missing-start';
+    const parentFile = path.join(root, 'parent.jsonl');
+    fs.writeFileSync(
+      parentFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: sid, timestamp: '2026-01-01T00:00:00.000Z', cwd: root })}\n`,
+      'utf8',
+    );
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: parentFile },
+      tree: `session:${sid}`,
+      prompt: 'task',
+      name: 'gone-fork',
+      role: 'dev',
+      fork: true,
+      pi: FAKE,
+      limits,
+    });
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({
+      ...e,
+      queuedMessages: [{ id: 'q-start', message: 'queued while starting', mode: 'steer' }],
+    }));
+    fs.rmSync(parentFile, { force: true });
+    const manager = new SubagentManager({ home, env: { ...process.env, ...baseEnv(home) }, log: () => {} });
+    await manager.kickStart('w1', created.entry.id, limits);
+    const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+    assert.equal(entry.status, 'error');
+    assert.match(entry.error, /fork 失败：找不到父会话文件/);
+    assert.equal(fs.existsSync(path.join(entry.sessionDir, 'result-1.md')), false, '失败轮次不产生 artifact');
+    const { events } = readUnread(home, agentMailboxId('w1', sid));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].label, 'subagent failed');
+    assert.match(events[0].text, /fork 失败：找不到父会话文件/);
+    assert.match(events[0].text, /排队中的 1 条消息未执行，已丢弃/);
+    assert.equal(events[0].data.droppedQueued, 1, '启动失败也要提示被丢弃的排队消息');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：嵌套 fork 优先取父 subagent 自己的 sessionFile 作为来源', () => {
+  const { root, home } = makeHome();
+  try {
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
+    const sid = 'sess-nested-fork';
+    const tree = `session:${sid}`;
+    const parent = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: null },
+      tree,
+      prompt: 'parent task',
+      name: 'parent-sub',
+      role: 'dev',
+      limits,
+    }).entry;
+    const parentSubFile = path.join(root, 'parent-sub.jsonl');
+    fs.writeFileSync(
+      parentSubFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: 'sub-parent', timestamp: '2026-01-01T00:00:00.000Z', cwd: root })}\n`,
+      'utf8',
+    );
+    updateSubagent(home, 'w1', parent.id, (e) => ({ ...e, status: 'done', sessionFile: parentSubFile }));
+    const child = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: null, subagentId: parent.id },
+      tree,
+      prompt: 'child task',
+      name: 'child-fork',
+      role: 'dev',
+      fork: true,
+      limits,
+    }).entry;
+    assert.equal(child.forkParentSessionFile, parentSubFile);
+    assert.equal(child.parentId, parent.id);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('subagent：queuedMessages 的 id 经过 store 读取后保留', () => {
   const { root, home } = makeHome();
   try {
@@ -980,4 +1607,26 @@ test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信�
   );
   assert.match(deeper, /当前 depth=1，最多 2 层委派，并发上限 3/);
   assert.match(deeper, /你还可以再委派 1 层/);
+
+  const forked = wrapSubagentPrompt(
+    {
+      id: 'sub-3',
+      name: 'forker',
+      path: 'forker',
+      parentAgent: 'main',
+      rootAgent: 'main',
+      role: 'dev',
+      depth: 1,
+      forkParentSessionFile: '/p/s.jsonl',
+    },
+    'task',
+    { workspace: 'w1' },
+  );
+  assert.match(forked, /fork=\/p\/s\.jsonl/);
+  assert.match(forked, /fork 自父 agent 的会话文件/);
+  assert.match(forked, /已落盘的全部条目/);
+  assert.match(forked, /可能包含父当前 turn 已落盘的 user \/ assistant 工具调用消息/);
+  assert.doesNotMatch(forked, /不包含父 agent 当前正在进行的 in-flight turn/);
+  assert.doesNotMatch(forked, /父 agent 看不到你的完整会话/);
+  assert.match(forked, /父 agent 看不到你本轮新增的完整会话/);
 });

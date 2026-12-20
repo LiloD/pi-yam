@@ -115,6 +115,8 @@ function sanitizeEntry(raw) {
     parentAgent: typeof raw.parentAgent === 'string' ? raw.parentAgent : null,
     parentSessionId: typeof raw.parentSessionId === 'string' ? raw.parentSessionId : null,
     parentSessionFile: typeof raw.parentSessionFile === 'string' ? raw.parentSessionFile : null,
+    forkParentSessionFile:
+      typeof raw.forkParentSessionFile === 'string' && raw.forkParentSessionFile ? raw.forkParentSessionFile : null,
     rootSessionId: typeof raw.rootSessionId === 'string' ? raw.rootSessionId : null,
     tree: typeof raw.tree === 'string' && raw.tree ? raw.tree : null,
     rootAgent: typeof raw.rootAgent === 'string' ? raw.rootAgent : DEFAULT_AGENT_NAME,
@@ -151,6 +153,7 @@ function sanitizeEntry(raw) {
     runs: Number.isInteger(raw.runs) && raw.runs >= 0 ? raw.runs : 0,
     result: typeof raw.result === 'string' ? raw.result : null,
     lastAnswer: typeof raw.lastAnswer === 'string' ? raw.lastAnswer : null,
+    answerPath: typeof raw.answerPath === 'string' ? raw.answerPath : null,
     error: typeof raw.error === 'string' ? raw.error : null,
   };
 }
@@ -263,6 +266,56 @@ function withPath(store, entry) {
   return entry ? { ...entry, path: entryPath(store, entry) } : null;
 }
 
+const DESCRIPTION_SUMMARY_CHARS = 80;
+
+function clipSingleLine(text, maxChars) {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!value) return '';
+  const chars = [...value];
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : value;
+}
+
+function summarizePrompt(prompt) {
+  return clipSingleLine(prompt, DESCRIPTION_SUMMARY_CHARS);
+}
+
+export function subagentErrorSummary(error, max = 120) {
+  return clipSingleLine(error, max);
+}
+
+export function subagentListRow(entry, { resident = false, streaming = false, queued = null } = {}) {
+  return {
+    id: entry.id,
+    name: entry.name,
+    path: entry.path || entry.name,
+    parentId: entry.parentId || null,
+    parentAgent: entry.parentAgent || null,
+    parentSessionId: entry.parentSessionId || null,
+    rootSessionId: entry.rootSessionId || null,
+    tree: entry.tree || null,
+    rootAgent: entry.rootAgent || DEFAULT_AGENT_NAME,
+    role: entry.role || null,
+    depth: entry.depth,
+    description: String(entry.description || '').slice(0, 2000),
+    status: entry.status,
+    archived: Boolean(entry.archived),
+    sessionId: entry.sessionId || null,
+    runs: entry.runs || 0,
+    model: entry.model || null,
+    usage: entry.usage || null,
+    contextUsage: entry.contextUsage || null,
+    error: entry.error ? String(entry.error).slice(0, 1000) : null,
+    createdAt: entry.createdAt || null,
+    updatedAt: entry.updatedAt || null,
+    startedAt: entry.startedAt || null,
+    finishedAt: entry.finishedAt || null,
+    fork: Boolean(entry.forkParentSessionFile),
+    resident: Boolean(resident),
+    streaming: Boolean(streaming),
+    queued: Number.isInteger(queued) ? queued : entry.queuedMessages?.length || 0,
+  };
+}
+
 function siblingsOf(store, parent) {
   const list = Object.values(store.entries);
   if (parent.subagentId) return list.filter((e) => e.parentId === parent.subagentId);
@@ -332,6 +385,7 @@ export function createSubagent({
   role = null,
   description = '',
   pi = 'pi',
+  fork = false,
   limits = null,
 }) {
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt 不能为空');
@@ -382,6 +436,13 @@ export function createSubagent({
       id = `sub-${randomSuffix(8)}`;
       if (!store.entries[id]) break;
     }
+    const forkSource = fork ? parentEntry?.sessionFile || parent.sessionFile || null : null;
+    if (fork) {
+      if (!forkSource) {
+        throw new Error('fork 需要父会话文件，但当前环境拿不到父会话路径（缺少 PI_SESSION_FILE）');
+      }
+      if (!fs.existsSync(forkSource)) throw new Error(`fork 失败：找不到父会话文件: ${forkSource}`);
+    }
     const sessionDir = path.join(path.resolve(home), 'sessions', workspace, id);
     fs.mkdirSync(sessionDir, { recursive: true });
     const now = Date.now();
@@ -392,12 +453,13 @@ export function createSubagent({
       parentAgent: parentPath || parent.agent || DEFAULT_AGENT_NAME,
       parentSessionId: parent.sessionId || null,
       parentSessionFile: parent.sessionFile || null,
+      forkParentSessionFile: forkSource,
       rootSessionId,
       tree,
       rootAgent: parentEntry?.rootAgent || DEFAULT_AGENT_NAME,
       role: finalRole,
       depth,
-      description: String(description || '').trim() || finalName,
+      description: String(description || '').trim() || summarizePrompt(prompt) || finalName,
       status: 'starting',
       createdAt: now,
       updatedAt: now,
@@ -419,6 +481,7 @@ export function createSubagent({
       runs: 0,
       result: null,
       lastAnswer: null,
+      answerPath: null,
       error: null,
     };
     store.entries[id] = entry;
@@ -453,14 +516,24 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = n
     ...(workspace ? [`workspace=${workspace}`] : []),
     ...(entry.role ? [`role=${entry.role}`] : []),
     `depth=${depth}`,
+    ...(entry.forkParentSessionFile ? [`fork=${entry.forkParentSessionFile}`] : []),
   ].join(' · ');
   const remaining = lim.maxDepth - depth;
+  const forkSource = entry.forkParentSessionFile || null;
+  const replyRule = forkSource
+    ? '- 你的最终回答会自动投递给父 agent。父 agent 看不到你本轮新增的完整会话、工具输出和 reasoning（它只看得到 fork 前已落盘的历史），所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。'
+    : '- 你的最终回答会自动投递给父 agent。父 agent 看不到你的完整会话、工具输出和 reasoning，所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。';
   const lines = [
     '[yam subagent runtime]',
     `你是由父 agent 派生的 subagent（${meta}）。`,
+    ...(forkSource
+      ? [
+          '你的会话 fork 自父 agent 的会话文件：复制了 fork 时刻父会话已落盘的全部条目（可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，但不包含之后才产生的结果）。',
+        ]
+      : []),
     '',
     '返回与通信：',
-    '- 你的最终回答会自动投递给父 agent。父 agent 看不到你的完整会话、工具输出和 reasoning，所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。',
+    replyRule,
     '- 收到其他 agent 的消息会以 "Agent <name> ..." 开头。需要提问或同步进展时可以用 subagent_send（intent: "question" 需要回复；"note" 无需回复）。',
     '- 消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，不要回复 note；只有 question 才需要回复。',
     '- 同一 workspace 共享文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
@@ -508,7 +581,7 @@ export function deliverAgentMessage({
   return event;
 }
 
-export function notifyParentSettled(home, workspace, entry) {
+export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0 } = {}) {
   const store = readSubagentStore(home, workspace);
   const current = store.entries[entry.id] || entry;
   const fullPath = entryPath(store, current);
@@ -517,12 +590,17 @@ export function notifyParentSettled(home, workspace, entry) {
   const picked = String(current.result || current.error || '');
   const rawText = picked.trim() ? picked : '(没有输出)';
   const rawBytes = Buffer.byteLength(rawText, 'utf8');
-  let text = rawText;
-  if (rawBytes > MESSAGE_TEXT_MAX) {
-    const note = `\n\n[输出过大（${rawBytes} 字节），已截断；完整内容用 subagent_answer 查看]`;
-    const noteBytes = Buffer.byteLength(note, 'utf8');
-    const body = truncateUtf8(rawText, Math.max(0, MESSAGE_TEXT_MAX - noteBytes), '');
-    text = truncateUtf8(`${body}${note}`, MESSAGE_TEXT_MAX, '');
+  const artifact = current.status === 'done' && current.answerPath ? current.answerPath : null;
+  const dropped = Number.isInteger(droppedQueued) && droppedQueued > 0 ? droppedQueued : 0;
+  const droppedNote = dropped ? `\n\n[排队中的 ${dropped} 条消息未执行，已丢弃]` : '';
+  let text = rawText + droppedNote;
+  if (Buffer.byteLength(text, 'utf8') > MESSAGE_TEXT_MAX) {
+    const where = artifact
+      ? `完整内容在 ${artifact}（也可用 subagent_answer 查看）`
+      : '完整内容用 subagent_answer 查看';
+    const suffix = `\n\n[输出过大（${rawBytes} 字节），已截断；${where}]${droppedNote}`;
+    const body = truncateUtf8(rawText, Math.max(0, MESSAGE_TEXT_MAX - Buffer.byteLength(suffix, 'utf8')), '');
+    text = truncateUtf8(`${body}${suffix}`, MESSAGE_TEXT_MAX, '');
   }
   const description = truncateUtf8(current.description || '', 2000);
   const error = current.error ? truncateUtf8(current.error, 4000) : null;
@@ -545,6 +623,8 @@ export function notifyParentSettled(home, workspace, entry) {
       status: current.status,
       description,
       error,
+      ...(artifact ? { answerPath: artifact } : {}),
+      ...(dropped ? { droppedQueued: dropped } : {}),
     },
   });
 }

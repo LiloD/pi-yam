@@ -276,9 +276,10 @@ function subagentBannerStatsHtml(row) {
   return `<div class="subagent-banner-stats">${parts.map((x) => `<span>${esc(x)}</span>`).join('')}</div>`;
 }
 
-export function subagentBarHtml(rows = [], { currentId = null } = {}) {
+export function subagentBarHtml(rows = [], { currentId = null, showArchived = false, archivedCount = 0 } = {}) {
   const list = Array.isArray(rows) ? rows : [];
-  if (!list.length) return '';
+  const showToggle = archivedCount > 0 || showArchived;
+  if (!list.length && !showToggle) return '';
   const chips = list
     .map((row) => {
       const on = currentId && row.id === currentId;
@@ -292,7 +293,11 @@ export function subagentBarHtml(rows = [], { currentId = null } = {}) {
       </button>`;
     })
     .join('');
-  return `<span class="subagent-bar-label">subagents</span>${chips}`;
+  const toggle =
+    showToggle
+      ? `<button type="button" class="subagent-archived-toggle" id="btn-subagent-archived" aria-pressed="${showArchived ? 'true' : 'false'}">${showArchived ? '隐藏归档' : `显示归档 (${Number(archivedCount) || 0})`}</button>`
+      : '';
+  return `${list.length ? '<span class="subagent-bar-label">subagents</span>' : ''}${chips}${toggle}`;
 }
 
 export function subagentBannerHtml(row) {
@@ -300,6 +305,7 @@ export function subagentBannerHtml(row) {
   const path = row.path || row.name || row.id || '';
   const meta = [];
   if (row.role) meta.push(`role=${row.role}`);
+  if (row.fork) meta.push('fork');
   if (row.id) meta.push(`id=${row.id}`);
   meta.push(row.sessionId ? `session=${row.sessionId}` : 'session 尚未创建');
   if (row.runs) meta.push(`runs=${row.runs}`);

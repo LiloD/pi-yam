@@ -1239,11 +1239,30 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.equal(subagentBarHtml([], { currentId: null }), '');
   assert.equal(subagentBarHtml(null), '');
 
+  const withToggle = subagentBarHtml(rows, { currentId: 'sub-2', archivedCount: 2 });
+  assert.match(withToggle, /id="btn-subagent-archived"/);
+  assert.match(withToggle, /aria-pressed="false"/);
+  assert.match(withToggle, /显示归档 \(2\)/);
+  assert.match(withToggle, /class="subagent-chip on" data-subagent-id="sub-2"/, '归档开关不影响 chip 渲染');
+  assert.equal(withToggle.includes('subagent-chip-stats'), false, 'chip 加了归档开关后仍不显示统计');
+
+  const archivedRow = { id: 'sub-9', path: 'old-one', status: 'done', archived: true };
+  const shown = subagentBarHtml([...rows, archivedRow], { currentId: null, showArchived: true, archivedCount: 1 });
+  assert.match(shown, /aria-pressed="true"/);
+  assert.match(shown, /隐藏归档/);
+  assert.match(shown, /data-subagent-id="sub-9"/);
+  assert.match(
+    subagentBarHtml([], { showArchived: false, archivedCount: 1 }),
+    /id="btn-subagent-archived"/,
+    '只剩归档成员时也要留开关入口',
+  );
+
   const banner = subagentBannerHtml({
     id: 'sub-1',
     path: 'worker/checker',
     status: 'error',
     role: 'dev',
+    fork: true,
     sessionId: 'sess-1',
     runs: 2,
     description: '检查 <b>改动</b>',
@@ -1256,6 +1275,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(banner, /返回主会话/);
   assert.match(banner, /worker\/checker/);
   assert.match(banner, /role=dev/);
+  assert.match(banner, /fork/);
   assert.match(banner, /id=sub-1/);
   assert.match(banner, /session=sess-1/);
   assert.match(banner, /runs=2/);
