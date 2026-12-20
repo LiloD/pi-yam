@@ -2029,7 +2029,10 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
     const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     await page.click(copyBtn.x, copyBtn.y);
-    await new Promise((r) => setTimeout(r, 120));
+    for (let i = 0; i < 40; i++) {
+      if (await page.evaluate(`window.__copied === '新问'`)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
 
     await clickFork(1);
@@ -2897,8 +2900,10 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     })()`);
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
     assert.ok(
-      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: MIDMSG') || false`),
-      '快照 apply 之后，期间 SSE 追加的 MIDMSG 及其回复仍然要在时间线里',
+      await page.waitFor(
+        `(() => { const t = document.getElementById('timeline')?.innerText || ''; return t.includes('echo: MIDMSG') && t.includes('第一答'); })()`,
+      ),
+      '快照 apply 之后，历史消息与期间 SSE 追加的 MIDMSG 及其回复都要在时间线里',
     );
     const text = await page.evaluate(`document.getElementById('timeline').innerText`);
     assert.match(text, /MIDMSG/);
