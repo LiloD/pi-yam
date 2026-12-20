@@ -1670,7 +1670,7 @@ export async function ensureSubagentManager(home, { waitMs = 5000, env = process
     const child = spawn(process.execPath, [BIN, 'subagentd', '--home', root], {
       detached: true,
       stdio: ['ignore', fd, fd],
-      cwd: root,
+      cwd: path.dirname(BIN),
       env: cleanEnv(root, env),
       windowsHide: true,
     });

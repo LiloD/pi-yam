@@ -187,14 +187,17 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
 
-    await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [], 'stale-key');
 
     page = await openBrowser({ tag: 'key-stale', width: 1000, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
 
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '清单下面也有输入框');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '会话里要有输入框');
 
     const say = async (text) => {
       await page.evaluate(
@@ -205,21 +208,23 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     };
 
     await say('第一句');
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现在时间流里');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`), '第一句要出现在时间流里');
 
     const oldKey = srv.hub.listByWs('w1')[0]?.key;
-    assert.match(String(oldKey), /^w1::new-/, '新会话的 key 是实例号');
+    assert.match(String(oldKey), /^w1::/, '已经连到这条真实会话');
 
     const broadcast = srv.hub.onEvent;
     srv.hub.onEvent = () => {};
     await srv.hub.stop(oldKey);
     srv.hub.onEvent = broadcast;
 
-    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: '/fake/session.jsonl' });
+    const again = await post('/api/ws/w1/prompt', { message: '第二句', session: sessionFile, fresh: true });
+    assert.equal(again.sessionFile, sessionFile);
     assert.notEqual(again.key, oldKey, '服务端换了一个实例，key 不一样了');
+    assert.match(String(again.key), /^w1::new-/, '新实例用 new-* key，但复用同一条会话文件');
 
     assert.ok(
-      await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`),
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第二句') || false`),
       '同一个会话换了实例，时间流照样要跟上（key 过期不该等于丢消息）',
     );
 
