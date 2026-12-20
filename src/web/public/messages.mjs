@@ -1,5 +1,5 @@
 export function isVisibleCustomMessage(m) {
-  return Boolean(m) && m.display !== false && m.customType === 'yam-watch';
+  return Boolean(m) && m.display !== false && (m.customType === 'yam-watch' || m.customType === 'yam-msg');
 }
 
 export function inTimelineMessage(m) {

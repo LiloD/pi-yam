@@ -17,6 +17,8 @@ import {
   overviewHtml,
   watchesHtml,
   marksHtml,
+  subagentBarHtml,
+  subagentBannerHtml,
   quoteOf,
   quotePrefix,
   unquoteQuote,
@@ -410,6 +412,34 @@ test('render：watch 触发单独成段，不和普通工具调用混在一起',
   assert.match(errHtml, /class="watch-event err"/);
   assert.match(errHtml, /mr 已停止/);
   assert.match(errHtml, /boom/);
+});
+
+test('render：yam-msg 作为 MSG 卡片单独成段', () => {
+  const t0 = Date.now();
+  const msg = {
+    role: 'custom',
+    customType: 'yam-msg',
+    timestamp: t0 + 200,
+    details: {
+      msgId: 'm-1',
+      from: { agent: 'worker' },
+      label: 'subagent done',
+      messages: [{ id: 'm-1', from: { agent: 'worker' }, label: 'subagent done', text: 'done', data: { kind: 'subagent-settled' } }],
+    },
+    content: '[yam msg] 来自 worker · subagent done（消息 id: m-1）\n\ndone\n',
+  };
+  const msgs = [
+    userMsg('派个子任务', t0),
+    msg,
+    assistantMsg([{ type: 'text', text: '收到结果' }], { timestamp: t0 + 300, durationMs: 5 }),
+  ];
+  const segs = buildTurns(msgs, null, false, md);
+  assert.equal(segs.length, 3, '用户消息、MSG 分界、之后的一轮');
+  assert.match(segs[1].html, /class="watch-event agent-msg"/);
+  assert.match(segs[1].html, /class="watch-badge">MSG</);
+  assert.match(segs[1].html, /来自 worker · subagent done/);
+  assert.match(segs[1].html, /done/);
+  assert.match(segs[2].html, /收到结果/);
 });
 
 test('render：一轮里的工具调用收进折叠组，出结果后不重复一行', () => {
@@ -1179,4 +1209,82 @@ test('render：图片块能定位成按需取的 URL（带 token，缺 session �
   assert.equal(p.searchParams.get('call'), 'call1');
   assert.equal(p.searchParams.get('t'), null, 'fetch 走请求头，不用把 token 拼进 URL');
   assert.equal(sessionTextPath({ ws: 'w1', session: null, message: msg, block: 0 }), null);
+});
+
+test('render：subagent 条列出路径/状态，banner 显示只读和会话信息', () => {
+  const rows = [
+    {
+      id: 'sub-1',
+      path: 'worker',
+      status: 'running',
+      description: '做点事 <script>',
+      model: 'fake/fake-1',
+      usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
+      contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
+    },
+    { id: 'sub-2', path: 'worker/checker', status: 'done', description: '' },
+    { id: 'sub-3', path: 'bad', status: 'error' },
+    { id: 'sub-4', path: 'new', status: 'starting' },
+  ];
+  const html = subagentBarHtml(rows, { currentId: 'sub-2' });
+  assert.match(html, /data-subagent-id="sub-1"/);
+  assert.match(html, /<span class="dot running"><\/span>/);
+  assert.match(html, /class="subagent-chip on" data-subagent-id="sub-2"/, '当前选中的子 agent 要有选中态');
+  assert.match(html, /<span class="dot on"><\/span>/);
+  assert.match(html, /<span class="dot err"><\/span>/);
+  assert.ok(html.includes('做点事 &lt;script&gt;'), '描述里的标签必须转义');
+  assert.match(html, /worker\/checker/);
+  assert.equal(html.includes('subagent-chip-stats'), false, 'chip 不显示 token/context 统计');
+  assert.equal(html.includes('context 3.6k/128.0k'), false, 'chip tooltip 也不重复统计信息');
+  assert.equal(subagentBarHtml([], { currentId: null }), '');
+  assert.equal(subagentBarHtml(null), '');
+
+  const banner = subagentBannerHtml({
+    id: 'sub-1',
+    path: 'worker/checker',
+    status: 'error',
+    role: 'dev',
+    sessionId: 'sess-1',
+    runs: 2,
+    description: '检查 <b>改动</b>',
+    error: 'boom <tag>',
+    model: 'fake/fake-1',
+    usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
+    contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
+  });
+  assert.match(banner, /id="btn-subagent-back"/);
+  assert.match(banner, /返回主会话/);
+  assert.match(banner, /worker\/checker/);
+  assert.match(banner, /role=dev/);
+  assert.match(banner, /id=sub-1/);
+  assert.match(banner, /session=sess-1/);
+  assert.match(banner, /runs=2/);
+  assert.match(banner, /class="subagent-readonly">只读/);
+  assert.match(banner, /检查 &lt;b&gt;改动&lt;\/b&gt;/);
+  assert.match(banner, /boom &lt;tag&gt;/);
+  assert.match(banner, /class="subagent-banner-stats"/);
+  assert.match(banner, /model fake\/fake-1/);
+  assert.match(banner, /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
+  assert.match(banner, /cost \$0\.0123/);
+  assert.match(banner, /context 3\.6k\/128\.0k \(2\.8%\)/);
+  assert.equal(subagentBannerHtml(null), '');
+
+  const noSession = subagentBannerHtml({ id: 'sub-2', path: 'new', status: 'starting' });
+  assert.match(noSession, /session 尚未创建/);
+  assert.equal(noSession.includes('subagent-banner-stats'), false, '没有统计时不摆空 stats 行');
+});
+
+test('render：subagent transcript 的懒取地址用 subagent 参数，不带 session', () => {
+  const msg = { role: 'toolResult', toolCallId: 'c1', timestamp: 1700000000000 };
+  const p = new URL(sessionTextPath({ ws: 'w1', subagent: 'sub-1', message: msg, block: 0 }), 'http://127.0.0.1:1');
+  assert.equal(p.pathname, '/api/ws/w1/session-text');
+  assert.equal(p.searchParams.get('subagent'), 'sub-1');
+  assert.equal(p.searchParams.get('session'), null);
+  const img = new URL(
+    sessionImageUrl({ ws: 'w1', subagent: 'sub-1', message: msg, block: 1 }),
+    'http://127.0.0.1:1',
+  );
+  assert.equal(img.searchParams.get('subagent'), 'sub-1');
+  assert.equal(img.searchParams.get('session'), null);
+  assert.equal(sessionTextPath({ ws: 'w1', subagent: null, session: null, message: msg, block: 0 }), null);
 });

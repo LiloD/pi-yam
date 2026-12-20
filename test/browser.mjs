@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { addWatch } from '../src/watch.mjs';
+import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2551,6 +2552,128 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     assert.equal(during.refColor, after.refColor, '组合期间和提交后引用文字颜色要一致');
     assert.equal(during.refBg, after.refBg, '组合期间和提交后引用高亮背景要一致');
     assert.ok(after.mirrorText.includes('你好'), '镜像层要跟上提交后的文字');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列主 session（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: '主会话的问题' }] },
+      { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '主会话的回答' }] },
+    ]);
+
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '做点小事',
+      pi: FAKE,
+      limits,
+    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    fs.writeFileSync(
+      subFile,
+      [
+        { type: 'session', version: 3, id: 'sub-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '子 agent 收到的任务' }] } },
+        { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '子 agent 的结论' }] } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n',
+    );
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      sessionId: 'sub-s1',
+      sessionFile: subFile,
+      model: 'fake/fake-1',
+      usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
+      contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
+      result: '子 agent 的结论',
+      lastAnswer: '子 agent 的结论',
+      startedAt: 10,
+      finishedAt: 20,
+    }));
+
+    page = await openBrowser({ tag: 'subagent-view', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有主会话');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, '侧栏只列主 agent session，不把 subagent 混进去');
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话要渲染出来');
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id]')`), '主会话里能看到它生成的 subagent 入口');
+    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
+
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '点了 subagent 要看到它的会话');
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /session=sub-s1/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /context 3\.6k\/128\.0k \(2\.8%\)/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /cost \$0\.0123/);
+    assert.match(await page.evaluate(`document.getElementById('session-name').innerText`), /worker/);
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !el || el.hidden || el.offsetParent === null; })()`), true, 'subagent 只读，不显示输入框');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length`), 1, 'subagent 视图只留对话 tab');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1, '侧栏还是只有主会话');
+    assert.equal(await page.evaluate(`document.querySelector('[data-sess-file]').classList.contains('on')`), true, '侧栏主会话保持选中');
+
+    // 轮询时内容没变就不重绘 bar/banner，焦点和节点都要保留
+    await page.evaluate(`(() => { const b = document.getElementById('btn-subagent-back'); b.focus(); window.__backNode = b; return true; })()`);
+    await new Promise((r) => setTimeout(r, 2300));
+    assert.deepEqual(
+      await page.evaluate(`(() => ({
+        same: document.getElementById('btn-subagent-back') === window.__backNode,
+        focused: document.activeElement === window.__backNode,
+      }))()`),
+      { same: true, focused: true },
+      '轮询不应该每 2 秒重建 DOM、丢掉焦点',
+    );
+
+    await page.evaluate(`document.getElementById('btn-subagent-back').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '返回后主会话内容还在');
+    assert.equal(await page.evaluate(`!!document.getElementById('subagent-banner') && !document.getElementById('subagent-banner').hidden`), false, '返回后 banner 收起');
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '返回后输入框恢复');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length >= 2`), true, '返回后其余 tab 恢复');
+
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '点侧栏主会话也要退出 subagent 视图');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

@@ -39,11 +39,21 @@ export function clearLastView(storage = defaultStorage()) {
   } catch {}
 }
 
+function sameSessionPath(a, b) {
+  if (!a || !b) return false;
+  const x = String(a);
+  const y = String(b);
+  if (/^[A-Za-z]:[\\/]/.test(x) || x.includes('\\') || /^[A-Za-z]:[\\/]/.test(y) || y.includes('\\')) {
+    return x.toLowerCase() === y.toLowerCase();
+  }
+  return x === y;
+}
+
 export function resolveLastView(view, workspaces) {
   if (!view || typeof view.ws !== 'string') return null;
   const ws = (workspaces || []).find((w) => w?.id === view.ws);
   if (!ws) return null;
   if (!view.session) return { ws: ws.id, session: null };
-  const alive = (ws.sessions?.items || []).some((s) => s?.file === view.session);
+  const alive = (ws.sessions?.items || []).some((s) => sameSessionPath(s?.file, view.session));
   return { ws: ws.id, session: alive ? view.session : null };
 }

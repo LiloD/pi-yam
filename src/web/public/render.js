@@ -202,6 +202,121 @@ function watchEventHtml(m, mi = -1) {
   </details>`;
 }
 
+function agentMessageSummaryOf(m) {
+  const d = m.details || {};
+  const first = Array.isArray(d.messages) && d.messages.length ? d.messages[0] : {};
+  const from = first.from?.agent ?? d.from?.agent ?? '用户';
+  const label = first.label ?? d.label ?? '';
+  const text = textOf(m.content);
+  return { title: `来自 ${from}${label ? ` · ${label}` : ''}`, text };
+}
+
+function agentMessageHtml(m, mi = -1) {
+  const text = textOf(m.content);
+  const { title } = agentMessageSummaryOf(m);
+  const key = mi >= 0 ? `agent-msg:${mi}` : `agent-msg:${m.timestamp || 0}`;
+  return `<details class="watch-event agent-msg" data-k="${esc(key)}">
+    <summary><span class="watch-badge">MSG</span><span class="watch-title">${esc(title)}</span></summary>
+    <pre class="watch-body">${esc(text)}</pre>
+  </details>`;
+}
+
+function subagentDotClass(status) {
+  if (status === 'starting' || status === 'running') return 'running';
+  if (status === 'done') return 'on';
+  if (status === 'error') return 'err';
+  return '';
+}
+
+function tokenText(n) {
+  return fmtTokens(n) || '0';
+}
+
+function costText(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '$0';
+  return v < 0.0001 ? `$${v.toFixed(6)}` : `$${v.toFixed(4)}`;
+}
+
+function subagentUsageOf(row) {
+  const u = row?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const input = Number.isFinite(Number(u.input)) ? Number(u.input) : 0;
+  const output = Number.isFinite(Number(u.output)) ? Number(u.output) : 0;
+  const cacheRead = Number.isFinite(Number(u.cacheRead)) ? Number(u.cacheRead) : 0;
+  const cacheWrite = Number.isFinite(Number(u.cacheWrite)) ? Number(u.cacheWrite) : 0;
+  const total = Number.isFinite(Number(u.total)) ? Number(u.total) : input + output + cacheRead + cacheWrite;
+  const cost = Number.isFinite(Number(u.cost)) ? Number(u.cost) : 0;
+  return { input, output, cacheRead, cacheWrite, total, cost };
+}
+
+function subagentCtxOf(row) {
+  const c = row?.contextUsage;
+  if (!c || typeof c !== 'object') return null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return { tokens: num(c.tokens), contextWindow: num(c.contextWindow), percent: num(c.percent) };
+}
+
+function subagentBannerStatsHtml(row) {
+  const parts = [];
+  if (row?.model) parts.push(`model ${row.model}`);
+  const usage = subagentUsageOf(row);
+  if (usage) {
+    parts.push(`tokens ${tokenText(usage.total)} (↑${tokenText(usage.input)} ↓${tokenText(usage.output)} · cache R ${tokenText(usage.cacheRead)} W ${tokenText(usage.cacheWrite)})`);
+    parts.push(`cost ${costText(usage.cost)}`);
+  }
+  const ctx = subagentCtxOf(row);
+  if (ctx) {
+    const a = ctx.tokens === null ? '?' : tokenText(ctx.tokens);
+    const b = ctx.contextWindow === null ? '?' : tokenText(ctx.contextWindow);
+    const p = ctx.percent === null ? '' : ` (${ctx.percent.toFixed(1)}%)`;
+    parts.push(`context ${a}/${b}${p}`);
+  }
+  if (!parts.length) return '';
+  return `<div class="subagent-banner-stats">${parts.map((x) => `<span>${esc(x)}</span>`).join('')}</div>`;
+}
+
+export function subagentBarHtml(rows = [], { currentId = null } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return '';
+  const chips = list
+    .map((row) => {
+      const on = currentId && row.id === currentId;
+      const path = row.path || row.name || row.id || '';
+      const desc = String(row.description || '').replace(/\s+/g, ' ').trim();
+      const title = desc ? `${path} · ${desc}` : path;
+      return `<button type="button" class="subagent-chip${on ? ' on' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
+        <span class="dot ${subagentDotClass(row.status)}"></span>
+        <span class="subagent-chip-name">${esc(path)}</span>
+        <span class="subagent-chip-status">${esc(row.status || '')}</span>
+      </button>`;
+    })
+    .join('');
+  return `<span class="subagent-bar-label">subagents</span>${chips}`;
+}
+
+export function subagentBannerHtml(row) {
+  if (!row) return '';
+  const path = row.path || row.name || row.id || '';
+  const meta = [];
+  if (row.role) meta.push(`role=${row.role}`);
+  if (row.id) meta.push(`id=${row.id}`);
+  meta.push(row.sessionId ? `session=${row.sessionId}` : 'session 尚未创建');
+  if (row.runs) meta.push(`runs=${row.runs}`);
+  const desc = String(row.description || '').trim();
+  const error = String(row.error || '').trim();
+  return `<div class="subagent-banner-main">
+      <button type="button" id="btn-subagent-back">← 返回主会话</button>
+      <span class="subagent-banner-path">${esc(path)}</span>
+      <span class="watch-phase ${esc(row.status || '')}">${esc(row.status || '')}</span>
+      <span class="subagent-banner-meta">${meta.map((x) => esc(x)).join(' · ')}</span>
+      <span class="subagent-readonly">只读</span>
+    </div>
+    ${subagentBannerStatsHtml(row)}
+    ${desc ? `<div class="subagent-banner-desc">${esc(desc)}</div>` : ''}
+    ${error ? `<div class="subagent-banner-error">${esc(error)}</div>` : ''}`;
+}
+
 export function lastTextOf(msg) {
   const blocks = Array.isArray(msg?.content) ? msg.content : [{ type: 'text', text: textOf(msg?.content) }];
   for (let i = blocks.length - 1; i >= 0; i--) {
@@ -270,10 +385,18 @@ function extendSegCache(c, messages) {
 
     if (!m || m.role === 'system') continue;
     if (m.role === 'custom') {
-      if (m.customType !== 'yam-watch') continue;
-      c.userAt = m.timestamp || Date.now();
-      c.turn = null;
-      c.segs.push({ kind: 'watch', msg: m });
+      if (m.customType === 'yam-watch') {
+        c.userAt = m.timestamp || Date.now();
+        c.turn = null;
+        c.segs.push({ kind: 'watch', msg: m });
+        continue;
+      }
+      if (m.customType === 'yam-msg') {
+        c.userAt = m.timestamp || Date.now();
+        c.turn = null;
+        c.segs.push({ kind: 'agentMsg', msg: m });
+        continue;
+      }
       continue;
     }
     if (m.role === 'compactionSummary') {
@@ -325,6 +448,7 @@ function splitTurnSegments(messages, live, running) {
 
     } else if (live.role === 'custom') {
       if (live.customType === 'yam-watch') segs = segs.concat([{ kind: 'watch', msg: live }]);
+      else if (live.customType === 'yam-msg') segs = segs.concat([{ kind: 'agentMsg', msg: live }]);
     } else if (live.role === 'compactionSummary') {
       segs = segs.concat([{ kind: 'compact', msg: live, si: base.sep }]);
     } else if (live.role === 'user') {
@@ -386,6 +510,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     }
 
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
+    if (s.kind === 'agentMsg') return { html: agentMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
     return turnHtml(s, ctx, live, md, msgIndex);
   });
@@ -844,25 +969,26 @@ export function imageBlockIndexes(message) {
   return out;
 }
 
-function locQuery({ session, message, block }) {
+function locQuery({ session, subagent, message, block }) {
   const q = new URLSearchParams({
-    session,
     role: String(message?.role || ''),
     ts: String(message?.timestamp ?? ''),
     block: String(block ?? 0),
   });
+  if (subagent) q.set('subagent', subagent);
+  else q.set('session', session);
   if (message?.toolCallId) q.set('call', message.toolCallId);
   return q;
 }
 
-export function sessionImageUrl({ ws, session, message, block }) {
-  if (!ws || !session) return null;
-  return withToken(`/api/ws/${encodeURIComponent(ws)}/session-image?${locQuery({ session, message, block })}`);
+export function sessionImageUrl({ ws, session, subagent, message, block }) {
+  if (!ws || (!session && !subagent)) return null;
+  return withToken(`/api/ws/${encodeURIComponent(ws)}/session-image?${locQuery({ session, subagent, message, block })}`);
 }
 
-export function sessionTextPath({ ws, session, message, block }) {
-  if (!ws || !session) return null;
-  return `/api/ws/${encodeURIComponent(ws)}/session-text?${locQuery({ session, message, block })}`;
+export function sessionTextPath({ ws, session, subagent, message, block }) {
+  if (!ws || (!session && !subagent)) return null;
+  return `/api/ws/${encodeURIComponent(ws)}/session-text?${locQuery({ session, subagent, message, block })}`;
 }
 
 const CODE_LINK = /^(?:https?:\/\/|www\.)[^\s<>"']+$/i;
@@ -1065,8 +1191,18 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
   return out;
 }
 
+function sameSessionPath(a, b) {
+  if (!a || !b) return false;
+  const x = String(a);
+  const y = String(b);
+  if (/^[A-Za-z]:[\\/]/.test(x) || x.includes('\\') || /^[A-Za-z]:[\\/]/.test(y) || y.includes('\\')) {
+    return x.toLowerCase() === y.toLowerCase();
+  }
+  return x === y;
+}
+
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
-  const keep = (s) => !onlyAttached || s.attached || (current != null && s.file === current);
+  const keep = (s) => !onlyAttached || s.attached || (current != null && sameSessionPath(s.file, current));
   return items.filter(keep).slice(0, limit);
 }
 

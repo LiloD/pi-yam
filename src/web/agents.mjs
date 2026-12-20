@@ -5,7 +5,44 @@ import { PiRpc } from './pi-rpc.mjs';
 import { foldEntries, stripImageData, withoutImageData, slimTranscript, slimMessage } from './timeline.mjs';
 import { yamExtensionArgs } from '../extensions.mjs';
 import { homeFrom } from '../home.mjs';
+import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from '../runtime.mjs';
 import { applyDeltaToMessage, inTimelineMessage } from './public/messages.mjs';
+
+function canonicalPath(file) {
+  if (!file) return null;
+  try {
+    return fs.realpathSync.native(path.resolve(file));
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  return fold(canonicalPath(a)) === fold(canonicalPath(b));
+}
+
+function contentDigest(value) {
+  let text;
+  if (Array.isArray(value)) {
+    text = value
+      .map((b) => {
+        if (!b || typeof b !== 'object') return String(b ?? '');
+        if (b.type === 'toolCall') return 'tc:' + (b.id || '') + ':' + (b.name || '');
+        if (b.type === 'image') return 'img:' + (b.mimeType || '') + ':' + (b.bytes || 0);
+        if (b.type === 'text') return 't:' + String(b.text ?? '');
+        if (b.type === 'thinking') return 'h:' + String(b.thinking ?? b.text ?? '');
+        return JSON.stringify(b);
+      })
+      .join('\u0001');
+  } else {
+    text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  }
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (Math.imul(h, 31) + text.charCodeAt(i)) | 0;
+  return text.length + ':' + h;
+}
 
 function invalidateSnapshot(a) {
   a.snapshotMessages = null;
@@ -72,7 +109,7 @@ function setSnapshotCache(a, messages) {
 
 function snapshotMessageKey(m) {
   const blocks = Array.isArray(m?.content) ? m.content.length : 0;
-  return `${m?.role || ''}\u0000${m?.timestamp ?? ''}\u0000${m?.toolCallId || ''}\u0000${m?.customType || ''}\u0000${blocks}`;
+  return `${m?.role || ''}\u0000${m?.timestamp ?? ''}\u0000${m?.toolCallId || ''}\u0000${m?.customType || ''}\u0000${blocks}\u0000${m?.id || ''}\u0000${contentDigest(m?.content)}`;
 }
 
 function mergeQueuedSnapshotMessages(messages, queued) {
@@ -152,7 +189,7 @@ export class AgentHub {
 
   findBySession(ws, file) {
     if (!file) return null;
-    return this.listByWs(ws).find((a) => a.sessionFile === file) || null;
+    return this.listByWs(ws).find((a) => samePath(a.sessionFile, file)) || null;
   }
 
   findLatest(ws) {
@@ -184,8 +221,7 @@ export class AgentHub {
     return this.listByWs(ws).map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false, roleAgents = null, snapshot = true }) {
-
+  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true }) {
     if (!fresh) {
       const existing = this.findFor(ws, session);
       if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
@@ -196,15 +232,18 @@ export class AgentHub {
       ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
       : `${ws}::${session || 'latest'}`;
     if (this.starting.has(key)) return this.starting.get(key);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, snapshot }).finally(() => this.starting.delete(key));
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot }).finally(() => this.starting.delete(key));
     this.starting.set(key, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh, roleAgents, snapshot = true }) {
+  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true }) {
+    if (this.agents.has(key)) await this.stop(key);
     const args = ['--mode', 'rpc'];
 
     if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
+    const runtime = role ? roleRuntimeArgs({ home: this.home, role }) : [];
+    if (runtime.length) args.unshift(...runtime);
     const ext = yamExtensionArgs();
     if (ext.length) args.unshift(...ext);
     if (session) args.push('--session', session);
@@ -214,7 +253,7 @@ export class AgentHub {
       exe: this.pi,
       cwd: dir,
       args,
-      env: { YAM_HOME: path.resolve(this.home) },
+      env: agentEnv({ home: this.home, workspace: ws, agent: DEFAULT_AGENT_NAME, pi: this.pi }),
     }).start();
     const agent = {
       key,

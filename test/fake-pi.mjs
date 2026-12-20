@@ -1,17 +1,77 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 let buf = '';
 let messages = [];
 let streaming = false;
 let steering = [];
+let holdTimer = null;
 const uiPending = new Map();
 
 const argv = process.argv.slice(2);
 
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
+const promptLogFile = process.env.FAKE_PI_PROMPT_FILE || null;
+if (process.env.FAKE_PI_PID_FILE) {
+  try {
+    fs.appendFileSync(process.env.FAKE_PI_PID_FILE, `${process.pid}\n`);
+  } catch {}
+}
+if (process.env.FAKE_PI_ENV_FILE) {
+  fs.appendFileSync(
+    process.env.FAKE_PI_ENV_FILE,
+    `${JSON.stringify({
+      agent: process.env.YAM_AGENT ?? null,
+      workspaceId: process.env.YAM_WORKSPACE_ID ?? null,
+      workspace: process.env.YAM_WORKSPACE ?? null,
+      task: process.env.YAM_TASK ?? null,
+      sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null,
+    })}\n`,
+  );
+}
+
+function readSessionId(file) {
+  try {
+    const first = fs.readFileSync(file, 'utf8').split('\n')[0];
+    const parsed = JSON.parse(first);
+    if (parsed?.type === 'session' && typeof parsed.id === 'string' && parsed.id) return parsed.id;
+  } catch {}
+  return null;
+}
+
+function writeSessionHeader(file, id) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(
+        file,
+        `${JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`,
+        'utf8',
+      );
+    }
+  } catch {}
+}
+
 const sessionArg = argv.indexOf('--session');
-let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || '/fake/session.jsonl';
+const sessionDirArg = argv.indexOf('--session-dir');
+let sessionFile = sessionArg >= 0 ? argv[sessionArg + 1] : process.env.FAKE_PI_SESSION || null;
+let sessionId = sessionFile ? readSessionId(sessionFile) : null;
+if (!sessionFile) {
+  sessionId = `fake-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const dir =
+    sessionDirArg >= 0
+      ? argv[sessionDirArg + 1]
+      : process.env.FAKE_PI_SESSION_DIR || process.env.PI_CODING_AGENT_SESSION_DIR || null;
+  sessionFile = dir
+    ? path.join(dir, `2026-01-01T00-00-00-000Z_${sessionId}.jsonl`)
+    : path.join(os.tmpdir(), `yam-fake-${sessionId}.jsonl`);
+  writeSessionHeader(sessionFile, sessionId);
+} else if (!sessionId) {
+  sessionId = path.basename(sessionFile, '.jsonl').replace(/^.*_/, '') || 'fake-session';
+  writeSessionHeader(sessionFile, sessionId);
+}
 
 function loadHistory(file) {
   try {
@@ -38,6 +98,12 @@ messages = loadHistory(sessionFile);
 const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 const countFile = process.env.FAKE_PI_COUNT_FILE;
+function taskText(message) {
+  const marker = '\n--- 任务 ---\n\n';
+  const at = String(message).lastIndexOf(marker);
+  return at >= 0 ? String(message).slice(at + marker.length) : String(message);
+}
+
 function handle(cmd) {
 
   if (countFile) {
@@ -72,7 +138,7 @@ function handle(cmd) {
           steeringMode: 'all',
           followUpMode: 'all',
           sessionFile,
-          sessionId: 'fake-session',
+          sessionId,
           autoCompactionEnabled: true,
           messageCount: messages.length,
           pendingMessageCount: 0,
@@ -126,8 +192,9 @@ function handle(cmd) {
       const text = (messages[idx].content || []).map((c) => c.text || '').join('');
       const kept = messages.slice(0, idx);
       const next = sessionFile.replace(/\.jsonl$/, '') + '-fork.jsonl';
+      sessionId = `fake-fork-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
       const lines = [
-        { type: 'session', version: 3, id: 'fake-fork', cwd: process.cwd(), timestamp: new Date().toISOString() },
+        { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() },
         ...kept.map((m, i) => ({
           type: 'message',
           id: `e${i + 1}`,
@@ -184,7 +251,7 @@ function handle(cmd) {
         success: true,
         data: {
           sessionFile,
-          sessionId: 'fake-session',
+          sessionId,
           userMessages: 1,
           assistantMessages: 1,
           toolCalls: 0,
@@ -197,6 +264,12 @@ function handle(cmd) {
       });
 
     case 'prompt': {
+      const task = taskText(cmd.message);
+      if (promptLogFile) {
+        try {
+          fs.appendFileSync(promptLogFile, `${JSON.stringify(cmd.message)}\n`);
+        } catch {}
+      }
 
       if (streaming && !cmd.streamingBehavior) {
         return out({
@@ -215,14 +288,19 @@ function handle(cmd) {
         return;
       }
 
-      const extKind = /^ext-([a-z]+)$/.exec(cmd.message)?.[1];
+      if (task === 'handled') {
+        out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } });
+        return;
+      }
+
+      const extKind = /^ext-([a-z]+)$/.exec(task)?.[1];
       if (extKind) {
         out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
         const finish = (reply = '') => {
           const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
           const assistant = {
             role: 'assistant',
-            content: [{ type: 'text', text: reply || `echo: ${cmd.message}` }],
+            content: [{ type: 'text', text: reply || `echo: ${task}` }],
             stopReason: 'stop',
             usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
             timestamp: Date.now(),
@@ -331,7 +409,7 @@ function handle(cmd) {
       out({ type: 'message_end', message: user });
       messages = messages.concat(user);
 
-      if (cmd.message === 'image') {
+      if (task === 'image') {
         const call = {
           role: 'assistant',
           content: [{ type: 'toolCall', id: 'call1', name: 'read', arguments: { path: 'a.png' } }],
@@ -358,7 +436,7 @@ function handle(cmd) {
         return;
       }
 
-      if (cmd.message === 'thinktool') {
+      if (task === 'thinktool') {
         streaming = true;
         const startedAt = Date.now();
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
@@ -401,7 +479,7 @@ function handle(cmd) {
         return;
       }
 
-      const toolStreamMatch = /^toolstream:(\d+)$/.exec(cmd.message);
+      const toolStreamMatch = /^toolstream:(\d+)$/.exec(task);
       if (toolStreamMatch) {
         streaming = true;
         const ms = Math.max(1, Number(toolStreamMatch[1]) || 1);
@@ -440,13 +518,39 @@ function handle(cmd) {
         return;
       }
 
-      if (cmd.message === 'slow') {
+      if (task === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
         return;
       }
 
-      const streamMatch = /^stream:(\d+)$/.exec(cmd.message);
+      const holdMatch = /(?:^|\n\n)hold:(\d+)$/.exec(task);
+      if (holdMatch) {
+        streaming = true;
+        const ms = Math.max(1, Number(holdMatch[1]) || 1);
+        const startedAt = Date.now();
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          streaming = false;
+          const extra = steering.length ? ` | steer: ${steering.join(' ; ')}` : '';
+          steering = [];
+          const assistant = {
+            role: 'assistant',
+            content: [{ type: 'text', text: `echo: ${task}${extra}` }],
+            stopReason: 'stop',
+            usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+            timestamp: startedAt,
+          };
+          out({ type: 'message_end', message: assistant });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(assistant);
+        }, ms);
+        return;
+      }
+
+      const streamMatch = /^stream:(\d+)$/.exec(task);
       if (streamMatch) {
         streaming = true;
         const chunks = Math.max(1, Number(streamMatch[1]) || 1);
@@ -493,14 +597,14 @@ function handle(cmd) {
 
       const assistant = {
         role: 'assistant',
-        content: [{ type: 'text', text: `echo: ${cmd.message}` }],
+        content: [{ type: 'text', text: `echo: ${task}` }],
         stopReason: 'stop',
         usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
         timestamp: Date.now(),
       };
       out({ type: 'message_start', message: { ...assistant, content: [] } });
       out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'echo: ' } });
-      out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: cmd.message } });
+      out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: task } });
       out({ type: 'message_end', message: assistant });
       out({ type: 'agent_end', messages, willRetry: false });
       out({ type: 'agent_settled', aborted: false });
@@ -518,6 +622,10 @@ function handle(cmd) {
     }
 
     case 'abort': {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
       if (!streaming) return out({ id: cmd.id, type: 'response', command: 'abort', success: true });
 
       const assistant = {

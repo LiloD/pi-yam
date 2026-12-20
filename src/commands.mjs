@@ -7,6 +7,7 @@ import { yamExtensionArgs } from './extensions.mjs';
 import { readJson, realpathOr } from './fsutil.mjs';
 import { isSafePathName, randomSuffix } from './ids.mjs';
 import { spawnSpec } from './spawn.mjs';
+import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from './runtime.mjs';
 
 export const META = '.yam.json';
 
@@ -15,7 +16,10 @@ export function paths(home) {
   return {
     roles: path.join(base, 'roles'),
     workspaces: path.join(base, 'workspaces'),
-    workspace: (id) => path.join(base, 'workspaces', id),
+    workspace: (id) => {
+      if (!isSafePathName(id)) throw new Error(`workspace id 不合法: ${JSON.stringify(id)}`);
+      return path.join(base, 'workspaces', id);
+    },
 
     attachments: path.join(base, 'attachments'),
   };
@@ -32,6 +36,22 @@ export function roleFileOf(home, role) {
 
 export function roleAgentsOf(home, role) {
   return path.join(path.dirname(roleFileOf(home, role)), 'AGENTS.md');
+}
+
+export function ensureRoleAgents(home, role) {
+  const profile = loadRoleStrict(home, role);
+  writeRoleAgents(home, role, profile, { strict: true });
+  return roleAgentsOf(home, role);
+}
+
+function loadRoleStrict(home, role) {
+  const roleFile = roleFileOf(home, role);
+  if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
+  const profile = loadProfile(roleFile);
+  for (const r of profile.resources) {
+    if (!fs.existsSync(r.root)) throw new Error(`资源不存在: ${r.id} -> ${r.root}`);
+  }
+  return profile;
 }
 
 export function roleMemoryOf(home, role) {
@@ -115,15 +135,17 @@ export function list({ home }) {
 }
 
 export function remove({ home, instance }) {
-  const wsDir = paths(home).workspace(instance);
+  const p = paths(home);
+  const wsDir = p.workspace(instance);
   const meta = readJson(path.join(wsDir, META));
   if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
 
+  const subagentsFile = path.join(path.resolve(home), 'subagents', `${instance}.json`);
+  fs.rmSync(subagentsFile, { force: true });
+  fs.rmSync(`${subagentsFile}.lock`, { force: true });
   fs.rmSync(wsDir, { recursive: true, force: true });
-
-  if (isSafePathName(instance)) {
-    fs.rmSync(path.join(paths(home).attachments, instance), { recursive: true, force: true });
-  }
+  fs.rmSync(path.join(p.attachments, instance), { recursive: true, force: true });
+  fs.rmSync(path.join(path.resolve(home), 'sessions', instance), { recursive: true, force: true });
   return { instance, workspace: wsDir };
 }
 
@@ -143,12 +165,12 @@ export function up({ home, instance, pi: piCmd, piArgs, fresh }) {
   const exe = piCmd || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
 
-  const args = buildPiArgs({ roleAgents, piArgs, fresh });
+  const agentArgs = roleRuntimeArgs({ home, role: meta.role });
+  const args = buildPiArgs({ roleAgents, piArgs, fresh, agentArgs });
   return launch(exe, args, {
     cwd: wsDir,
     stdio: 'inherit',
-
-    env: { ...process.env, YAM_HOME: path.resolve(home) },
+    env: agentEnv({ home, workspace: instance, agent: DEFAULT_AGENT_NAME, pi: exe }),
   });
 }
 
@@ -168,12 +190,13 @@ export function wantsNonInteractive(piArgs = []) {
   return piArgs.some((a) => NON_INTERACTIVE_FLAGS.includes(a) || a.startsWith('--mode='));
 }
 
-export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false } = {}) {
+export function buildPiArgs({ roleAgents = null, piArgs = [], fresh = false, agentArgs = [] } = {}) {
   const args = [...piArgs];
   const picked = args.some((a) => SESSION_FLAGS.some((f) => a === f || a.startsWith(`${f}=`)));
 
   if (!fresh && !picked) args.unshift('-c');
 
+  if (agentArgs.length) args.unshift(...agentArgs);
   const ext = yamExtensionArgs();
   if (ext.length) args.unshift(...ext);
   if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);

@@ -4,6 +4,16 @@ import { parseArgs } from 'node:util';
 import { init, list, remove, up } from '../src/commands.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { watchCommand, watchdCommand } from '../src/watch-cli.mjs';
+import { findWorkspaceDir, workspaceNameOfEnv } from '../src/runtime.mjs';
+import { listSubagents } from '../src/subagents.mjs';
+import { isSafePathName } from '../src/ids.mjs';
+import {
+  runSubagentDaemon,
+  stopSubagentManager,
+  stopWorkspaceSubagents,
+  managerRequest,
+  managerStatus,
+} from '../src/subagent-manager.mjs';
 
 const USAGE = `yam — Pi 之上的角色与资源层
 
@@ -17,6 +27,9 @@ const USAGE = `yam — Pi 之上的角色与资源层
                                         启动只打印 URL，自己不跳浏览器
   yam watch <子命令>                    等外部状态变化（MR 评论、部署状态…），变了叫醒当前会话
   yam watch help                        看 watch 的完整用法（add / test / ls / log / rm / status …）
+  yam subagent ls [<workspace>] [--all]
+                                        列出动态 subagent 树和状态（默认隐藏已归档）
+  yam subagent stop                     停掉这个 yam home 的 subagent manager
 
 up 的选项:
   --new             不接上次的会话，开一个新的
@@ -38,6 +51,7 @@ async function main(argv) {
     const homeVal = argv[0] === '--home' || argv[0] === '-H' ? argv[1] : argv[0].slice('--home='.length);
     const rest = argv[0] === '--home' || argv[0] === '-H' ? argv.slice(2) : argv.slice(1);
     if (homeVal && rest[0] === 'watchd') argv = ['watchd', '--home', homeVal, ...rest.slice(1)];
+    else if (homeVal && rest[0] === 'subagentd') argv = ['subagentd', '--home', homeVal, ...rest.slice(1)];
     else if (homeVal && rest[0] === 'watch' && rest.length >= 2) argv = ['watch', rest[1], '--home', homeVal, ...rest.slice(2)];
   }
 
@@ -53,6 +67,20 @@ async function main(argv) {
   if (argv[0] === 'watchd') {
     try {
       await watchdCommand(argv.slice(1));
+    } catch (e) {
+      console.error(`yam: ${e.message}`);
+      process.exit(1);
+    }
+    return;
+  }
+  if (argv[0] === 'subagentd') {
+    try {
+      const { values } = parseArgs({
+        args: argv.slice(1),
+        options: { home: { type: 'string', short: 'H' } },
+      });
+      const daemonHome = path.resolve(values.home ?? process.env.YAM_HOME ?? defaultHome());
+      await runSubagentDaemon({ home: daemonHome, env: process.env });
     } catch (e) {
       console.error(`yam: ${e.message}`);
       process.exit(1);
@@ -93,9 +121,10 @@ async function main(argv) {
 
       case 'rm': {
         if (!arg) throw new Error('用法: yam rm <id>');
+        await stopWorkspaceSubagents(home, arg);
         remove({ home, instance: arg });
         console.log(`已删除 ${arg}`);
-        console.log('（pi 的会话没动，还在 ~/.pi 里）');
+        console.log('（主 agent 的 pi 会话没动，还在 ~/.pi 里）');
 
         console.log('（目录里的 worktree 如果建过，跑一下 `git worktree prune` 清掉主仓库的记录）');
         return;
@@ -116,6 +145,54 @@ async function main(argv) {
           process.exit(1);
         });
         child.on('exit', (code) => process.exit(code ?? 0));
+        return;
+      }
+
+      case 'subagent': {
+        if (arg === 'stop') {
+          const r = await stopSubagentManager(home);
+          console.log(r.stopped ? `已停止 subagent manager（pid ${r.pid}）` : 'subagent manager 本来就没在跑');
+          return;
+        }
+        if (arg !== 'ls') throw new Error('用法: yam subagent ls [<workspace>] [--all] | yam subagent stop');
+        let id = rest[0] || values.ws || workspaceNameOfEnv(process.env) || null;
+        if (!id) {
+          const dir = findWorkspaceDir();
+          if (!dir) throw new Error('当前目录不在 yam workspace 里；用 yam subagent ls <workspace>');
+          id = path.basename(dir);
+        }
+        if (!isSafePathName(id)) throw new Error(`非法 workspace id: ${id}`);
+        let allRows = null;
+        if (managerStatus(home).running) {
+          try {
+            const res = await managerRequest(
+              home,
+              'list',
+              { workspace: id, tree: null, includeArchived: true },
+              { ensure: false },
+            );
+            allRows = res.rows || [];
+          } catch (err) {
+            if (managerStatus(home).running) throw err;
+          }
+        }
+        if (!allRows) allRows = listSubagents(home, id);
+        const archivedCount = allRows.filter((row) => row.archived).length;
+        const rows = values.all ? allRows : allRows.filter((row) => !row.archived);
+        if (!rows.length) {
+          console.log(archivedCount ? `(没有活跃 subagent，${archivedCount} 个已归档；加 --all 查看)` : '(没有 subagent)');
+          return;
+        }
+        for (const row of rows) {
+          const tags = [];
+          if (row.resident) tags.push('resident');
+          if (row.streaming) tags.push('streaming');
+          if (row.queued) tags.push(`queued=${row.queued}`);
+          if (row.archived) tags.push('archived');
+          const tail = tags.length ? `  (${tags.join(', ')})` : '';
+          console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}  ${row.description || ''}${tail}`.trimEnd());
+        }
+        if (!values.all && archivedCount) console.log(`(${archivedCount} archived; 加 --all 查看)`);
         return;
       }
 
@@ -151,6 +228,8 @@ function parseCli(argv) {
         new: { type: 'boolean' },
         port: { type: 'string', short: 'p' },
         idle: { type: 'string' },
+        ws: { type: 'string' },
+        all: { type: 'boolean' },
 
         force: { type: 'boolean', short: 'f' },
         help: { type: 'boolean', short: 'h' },

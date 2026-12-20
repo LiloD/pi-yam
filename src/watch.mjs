@@ -359,14 +359,30 @@ export function runCheck({ home, spec, onSpawn = null }) {
     const check = spec.check;
     const start = Date.now();
     const [cmd, ...args] = check.argv;
-    const env = {
-      ...process.env,
+    const env = { ...process.env };
+    for (const key of [
+      'YAM_AGENT',
+      'YAM_TASK',
+      'YAM_WORKSPACE_ID',
+      'YAM_SUBAGENT_ID',
+      'YAM_SUBAGENT_TREE',
+      'YAM_SUBAGENT_NAME',
+      'YAM_SUBAGENT_DEPTH',
+      'YAM_SUBAGENT_ROOT_SESSION',
+      'PI_SESSION_ID',
+      'PI_SESSION_FILE',
+      'PI_CODING_AGENT_SESSION_DIR',
+      'PI_CODING_AGENT',
+    ]) {
+      delete env[key];
+    }
+    Object.assign(env, {
       YAM_HOME: path.resolve(home),
       YAM_WATCH_ID: spec.id,
       YAM_WORKSPACE: spec.owner.workspaceDir,
       YAM_SESSION_ID: spec.owner.sessionId,
       ...(check.env || {}),
-    };
+    });
 
     let child;
     try {

@@ -19,6 +19,8 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
+import { listSubagents, getSubagent } from '../subagents.mjs';
+import { stopWorkspaceSubagents } from '../subagent-manager.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeJsonAtomic } from '../fsutil.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
@@ -810,6 +812,15 @@ export async function serve({
   }
 
   async function startAgent(id, { session, fresh = false, snapshot = true } = {}) {
+    if (session) {
+      try {
+        sessionPathOf(wsDir(id), session);
+      } catch (err) {
+        const e = new Error(err.message || '会话文件不存在');
+        e.status = 400;
+        throw e;
+      }
+    }
     if (session && isArchived(id, session)) {
       const err = new Error('这个会话已归档');
       err.status = 409;
@@ -821,11 +832,11 @@ export async function serve({
     const existing = fresh ? null : hub.findFor(id, session || null);
     if (existing) return snapshot ? hub.snapshotOf(existing.key) : hub.status(existing);
 
-    const { roleAgents } = prepareWorkspace(root, real);
+    const { roleAgents, meta } = prepareWorkspace(root, real);
 
     const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
     const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, snapshot });
+    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot });
   }
 
   function agentKey(id, session) {
@@ -845,6 +856,121 @@ export async function serve({
     }
     if (!fold(real).startsWith(fold(sdirReal) + path.sep)) throw new Error('不是这个 workspace 的会话文件');
     return real;
+  }
+
+  function subagentRowOf(entry) {
+    return {
+      id: entry.id,
+      name: entry.name,
+      path: entry.path || entry.name,
+      parentId: entry.parentId || null,
+      parentAgent: entry.parentAgent || null,
+      parentSessionId: entry.parentSessionId || null,
+      rootSessionId: entry.rootSessionId || null,
+      tree: entry.tree || null,
+      role: entry.role || null,
+      depth: entry.depth,
+      description: entry.description || '',
+      status: entry.status,
+      archived: Boolean(entry.archived),
+      sessionId: entry.sessionId || null,
+      hasSession: Boolean(entry.sessionFile),
+      model: entry.model || null,
+      usage: entry.usage || null,
+      contextUsage: entry.contextUsage || null,
+      runs: entry.runs || 0,
+      error: entry.error || null,
+      createdAt: entry.createdAt || null,
+      updatedAt: entry.updatedAt || null,
+      startedAt: entry.startedAt || null,
+      finishedAt: entry.finishedAt || null,
+    };
+  }
+
+  function subagentRowsOf(id) {
+    if (!fs.existsSync(wsDir(id))) return [];
+    try {
+      return listSubagents(root, id).map(subagentRowOf);
+    } catch {
+      return [];
+    }
+  }
+
+  function subagentOf(id, agentId) {
+    if (typeof agentId !== 'string' || !agentId) {
+      const err = new Error('缺少 subagent 参数');
+      err.status = 400;
+      throw err;
+    }
+    if (!isSafePathName(agentId)) {
+      const err = new Error('找不到这个 subagent');
+      err.status = 404;
+      throw err;
+    }
+    const entry = getSubagent(root, id, agentId);
+    if (!entry) {
+      const err = new Error('找不到这个 subagent');
+      err.status = 404;
+      throw err;
+    }
+    return entry;
+  }
+
+  function subagentPathError() {
+    const err = new Error('不是这个 workspace 的 subagent 会话文件');
+    err.status = 403;
+    return err;
+  }
+
+  function subagentSessionPathOf(id, agentId) {
+    const entry = subagentOf(id, agentId);
+    if (!entry.sessionFile) return { entry, file: null, pending: true };
+    if (!path.isAbsolute(entry.sessionFile) || path.extname(entry.sessionFile).toLowerCase() !== '.jsonl') {
+      throw subagentPathError();
+    }
+    let entryDirReal;
+    try {
+      const sessionsReal = fs.realpathSync.native(path.join(root, 'sessions'));
+      const expectedWorkspaceDir = path.join(sessionsReal, id);
+      const workspaceDirReal = fs.realpathSync.native(path.join(root, 'sessions', id));
+      if (fold(workspaceDirReal) !== fold(expectedWorkspaceDir)) throw subagentPathError();
+      if (typeof entry.sessionDir !== 'string' || !path.isAbsolute(entry.sessionDir)) throw subagentPathError();
+      entryDirReal = fs.realpathSync.native(entry.sessionDir);
+      const expectedEntryDir = path.join(workspaceDirReal, entry.id);
+      if (fold(entryDirReal) !== fold(expectedEntryDir)) throw subagentPathError();
+    } catch (err) {
+      if (err.status) throw err;
+      throw subagentPathError();
+    }
+    let file;
+    try {
+      file = fs.realpathSync.native(path.resolve(entry.sessionFile));
+    } catch (err) {
+      if (err.code === 'ENOENT') return { entry, file: null, pending: true };
+      throw subagentPathError();
+    }
+    if (fold(path.dirname(file)) !== fold(entryDirReal)) throw subagentPathError();
+    return { entry, file, pending: false };
+  }
+
+  function sourceFileOf(id, url) {
+    const subagentId = url.searchParams.get('subagent');
+    if (subagentId) {
+      const src = subagentSessionPathOf(id, subagentId);
+      if (!src.file) {
+        const err = new Error('这个 subagent 还没有会话文件');
+        err.status = 404;
+        throw err;
+      }
+      return src.file;
+    }
+    const file = url.searchParams.get('session');
+    if (!file) {
+      const err = new Error('缺少 session 参数');
+      err.status = 400;
+      throw err;
+    }
+    return sessionPathOf(wsDir(id), file);
   }
 
   const MESSAGE_INDEX_MAX = 16;
@@ -946,9 +1072,8 @@ export async function serve({
     return rec;
   }
 
-  function transcriptOf(dir, file, { v = '' } = {}) {
+  function transcriptOfReal(real, { v = '' } = {}) {
     const started = onMetric ? performance.now() : 0;
-    const real = sessionPathOf(dir, file);
     let st;
     try {
       st = fs.statSync(real);
@@ -1026,6 +1151,10 @@ export async function serve({
     });
     if (v && v === version) return { file: real, version, unchanged: true };
     return json;
+  }
+
+  function transcriptOf(dir, file, opts = {}) {
+    return transcriptOfReal(sessionPathOf(dir, file), opts);
   }
 
   function messageBlockOf(file, { role, ts, block, call, kind }) {
@@ -1260,8 +1389,11 @@ export async function serve({
         if (req.method === 'DELETE' && parts[2]) {
           const id = decodeURIComponent(parts[2]);
           await hub.stopWs(id);
+          await stopWorkspaceSubagents(root, id);
 
           forgetDir(sessionDir(wsDir(id)));
+          const subPrefix = realish(path.join(root, 'sessions', id)) + path.sep;
+          dropCachedSessions((key) => fold(realish(key)).startsWith(fold(subPrefix)));
           forgetArchivedWorkspace(id);
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
@@ -1275,6 +1407,11 @@ export async function serve({
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
+        if (req.method === 'GET' && action === 'subagents') {
+          const all = url.searchParams.get('all') === '1';
+          const agents = subagentRowsOf(id).filter((a) => all || !a.archived);
+          return json(200, { ws: id, agents });
+        }
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
 
@@ -1293,15 +1430,30 @@ export async function serve({
           return json(200, { role: read(files.role), workspace: read(files.workspace) });
         }
         if (req.method === 'GET' && action === 'transcript') {
+          const subagentId = url.searchParams.get('subagent');
+          if (subagentId) {
+            const src = subagentSessionPathOf(id, subagentId);
+            if (src.pending) return json(200, { file: null, messages: [], total: 0, version: '', pending: true });
+            const out = transcriptOfReal(src.file, { v: url.searchParams.get('v') || '' });
+            const stripFile = (payload) => {
+              if (typeof payload === 'string') {
+                const obj = JSON.parse(payload);
+                delete obj.file;
+                return obj;
+              }
+              const obj = { ...payload };
+              delete obj.file;
+              return obj;
+            };
+            return json(200, stripFile(out));
+          }
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
           return json(200, transcriptOf(wsDir(id), file, { v: url.searchParams.get('v') || '' }));
         }
 
         if (req.method === 'GET' && action === 'session-text') {
-          const file = url.searchParams.get('session');
-          if (!file) return json(400, { error: '缺少 session 参数' });
-          const real = sessionPathOf(wsDir(id), file);
+          const real = sourceFileOf(id, url);
           const b = textBlockOf(real, locFromQuery(url));
           if (!b) return json(404, { error: '这段内容找不到了（会话被压缩或改写过？）' });
           const text = b.type === 'thinking' ? b.thinking ?? b.text ?? '' : b.text ?? '';
@@ -1309,9 +1461,7 @@ export async function serve({
         }
 
         if (req.method === 'GET' && action === 'session-image') {
-          const file = url.searchParams.get('session');
-          if (!file) return json(400, { error: '缺少 session 参数' });
-          const real = sessionPathOf(wsDir(id), file);
+          const real = sourceFileOf(id, url);
           const b = imageBlockOf(real, locFromQuery(url));
           if (!b) return json(404, { error: '这张图找不到了（会话被压缩或改写过？）' });
           const buf = Buffer.from(b.data, 'base64');
@@ -1364,7 +1514,9 @@ export async function serve({
             await hub.stopWs(id);
             return json(200, { stopped: true });
           }
-          const a = body.key ? hub.agents.get(body.key) : hub.findFor(id, body.session || null);
+          const byKey = body.key ? hub.agents.get(body.key) : null;
+          if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          const a = byKey || (!body.key ? hub.findFor(id, body.session || null) : null);
           if (!a) return json(200, { stopped: false });
           await hub.stop(a.key);
           return json(200, { stopped: true });
@@ -1372,7 +1524,9 @@ export async function serve({
 
         if (req.method === 'GET' && action === 'stats') {
           const key = url.searchParams.get('key') || '';
-          const a = key ? hub.agents.get(key) : hub.findFor(id, url.searchParams.get('session') || null);
+          const byKey = key ? hub.agents.get(key) : null;
+          if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          const a = byKey || (!key ? hub.findFor(id, url.searchParams.get('session') || null) : null);
           if (!a) return json(200, { connected: false });
           try {
             return json(200, { connected: true, ...(await hub.stats(a.key)) });
@@ -1440,6 +1594,7 @@ export async function serve({
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
 
           const existing = body.key ? hub.agents.get(body.key) : null;
+          if (existing && existing.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
 
           const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), snapshot: false }));
 
@@ -1469,7 +1624,9 @@ export async function serve({
         if (req.method === 'POST' && action === 'compact') {
           const body = await readRequestBody(req).catch(() => ({}));
 
-          const a = (body.key && hub.agents.get(body.key)) || hub.findFor(id, body.session || null);
+          const byKey = body.key ? hub.agents.get(body.key) : null;
+          if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          const a = byKey || hub.findFor(id, body.session || null);
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
 
@@ -1480,7 +1637,17 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'abort') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const key = body.key || agentKey(id, body.session);
+          let key = body.key || null;
+          if (key) {
+            const byKey = hub.agents.get(key);
+            if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+            if (!byKey) key = null;
+          }
+          if (!key) {
+            const a = hub.findFor(id, body.session || null);
+            if (!a) return json(200, { steering: [], followUp: [], interrupted: false });
+            key = a.key;
+          }
           return json(200, await hub.abort(key));
         }
 

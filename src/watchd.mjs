@@ -446,11 +446,29 @@ export async function ensureDaemon(home, { waitMs = 3000 } = {}) {
 
   const fd = fs.openSync(logPath, 'a');
   try {
+    const env = { ...process.env, YAM_HOME: root };
+    for (const key of [
+      'YAM_AGENT',
+      'YAM_TASK',
+      'YAM_WORKSPACE',
+      'YAM_WORKSPACE_ID',
+      'YAM_SUBAGENT_ID',
+      'YAM_SUBAGENT_TREE',
+      'YAM_SUBAGENT_NAME',
+      'YAM_SUBAGENT_DEPTH',
+      'YAM_SUBAGENT_ROOT_SESSION',
+      'PI_SESSION_ID',
+      'PI_SESSION_FILE',
+      'PI_CODING_AGENT_SESSION_DIR',
+      'PI_CODING_AGENT',
+    ]) {
+      delete env[key];
+    }
     const child = spawn(process.execPath, [bin, 'watchd', '--home', root], {
       detached: true,
       stdio: ['ignore', fd, fd],
       cwd: root,
-      env: { ...process.env, YAM_HOME: root },
+      env,
       windowsHide: true,
     });
     child.unref();

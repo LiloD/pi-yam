@@ -1,11 +1,25 @@
-
 import fs from 'node:fs';
 import path from 'node:path';
 import { inboxFile, readUnread, ackEvents, formatEventsMessage } from '../inbox.mjs';
+import { agentMailboxId, formatAgentMessages } from '../message.mjs';
 import { homeFrom } from '../home.mjs';
+import { workspaceNameOfEnv } from '../runtime.mjs';
 
 function homeOf() {
   return homeFrom({}, process.env);
+}
+
+function messageDetails(events) {
+  const first = events[0];
+  return {
+    eventIds: events.map((e) => e.id),
+    msgId: first.id,
+    from: first.from,
+    label: first.label ?? null,
+    attention: events.some((e) => e.attention),
+    data: first.data ?? null,
+    messages: events,
+  };
 }
 
 export default function yamWatchExtension(pi) {
@@ -18,8 +32,11 @@ export default function yamWatchExtension(pi) {
     if (!sessionId) return;
 
     const home = homeOf();
-    const file = inboxFile(home, sessionId);
-    const dir = path.dirname(file);
+    const workspace = workspaceNameOfEnv(process.env);
+    const streams = [{ id: sessionId, mode: 'watch' }];
+    if (workspace) streams.push({ id: agentMailboxId(workspace, sessionId), mode: 'message' });
+    const basenames = new Set(streams.map((s) => path.basename(inboxFile(home, s.id))));
+    const dir = path.dirname(inboxFile(home, sessionId));
     try {
       fs.mkdirSync(dir, { recursive: true });
     } catch {}
@@ -31,6 +48,43 @@ export default function yamWatchExtension(pi) {
     let busy = false;
     let again = false;
 
+    const deliverStream = (stream) => {
+      const res = readUnread(home, stream.id);
+      if (!res.events.length) {
+        if (res.offset !== res.prevOffset) ackEvents(home, stream.id, { offset: res.offset, ids: [] });
+        return false;
+      }
+      const ids = res.events.map((e) => e.id);
+      try {
+        if (stream.mode === 'watch') {
+          const watchIds = [...new Set(res.events.map((e) => e.watchId))];
+          pi.sendMessage(
+            {
+              customType: 'yam-watch',
+              content: formatEventsMessage(res.events),
+              display: true,
+              details: { eventIds: ids, watchIds },
+            },
+            { deliverAs: 'followUp', triggerTurn: true },
+          );
+        } else {
+          pi.sendMessage(
+            {
+              customType: 'yam-msg',
+              content: formatAgentMessages(res.events),
+              display: true,
+              details: messageDetails(res.events),
+            },
+            { deliverAs: 'followUp', triggerTurn: true },
+          );
+        }
+      } catch {
+        return false;
+      }
+      ackEvents(home, stream.id, { offset: res.offset, ids });
+      return res.hasMore;
+    };
+
     const deliver = async () => {
       if (stopped) return;
       if (busy) {
@@ -41,33 +95,11 @@ export default function yamWatchExtension(pi) {
       try {
         do {
           again = false;
-          const res = readUnread(home, sessionId);
-          if (!res.events.length) {
-
-            if (res.offset !== res.prevOffset) ackEvents(home, sessionId, { offset: res.offset, ids: [] });
-            break;
+          for (const stream of streams) {
+            if (deliverStream(stream)) again = true;
           }
-          const ids = res.events.map((e) => e.id);
-          const watchIds = [...new Set(res.events.map((e) => e.watchId))];
-          const content = formatEventsMessage(res.events);
-          try {
-            pi.sendMessage(
-              {
-                customType: 'yam-watch',
-                content,
-                display: true,
-                details: { eventIds: ids, watchIds },
-              },
-              { deliverAs: 'followUp', triggerTurn: true },
-            );
-          } catch {
-            break;
-          }
-          ackEvents(home, sessionId, { offset: res.offset, ids });
-          if (res.hasMore) again = true;
         } while (again && !stopped);
       } catch {
-
       } finally {
         busy = false;
       }
@@ -84,9 +116,11 @@ export default function yamWatchExtension(pi) {
 
     try {
       watcher = fs.watch(dir, (_evt, name) => {
-        if (!name || name === path.basename(file)) schedule();
+        if (!name) return;
+        if (basenames.has(String(name))) schedule();
       });
       watcher.on('error', () => {});
+      watcher.unref?.();
     } catch {
       watcher = null;
     }
