@@ -1480,13 +1480,13 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
     await page.evaluate(
-      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'toolstream:3000';
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'toolstream:6000';
                 el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
     );
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
     await page.evaluate(`window.__liveActions = document.querySelector('#timeline details.actions')`);
-    assert.ok(await page.waitFor(`document.getElementById('live-total')?.textContent.includes('1 秒')`, { tries: 60 }), '运行中的用时每秒往前走');
+    assert.ok(await page.waitFor(`document.getElementById('live-total')?.textContent.includes('2 秒')`, { tries: 60 }), '运行中的用时每秒往前走');
     assert.equal(
       await page.evaluate(`document.querySelector('#timeline details.actions') === window.__liveActions`),
       true,
