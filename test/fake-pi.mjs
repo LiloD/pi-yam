@@ -28,6 +28,10 @@ if (process.env.FAKE_PI_ENV_FILE) {
       workspace: process.env.YAM_WORKSPACE ?? null,
       task: process.env.YAM_TASK ?? null,
       sessionDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null,
+      subagentId: process.env.YAM_SUBAGENT_ID ?? null,
+      subagentDepth: process.env.YAM_SUBAGENT_DEPTH ?? null,
+      maxDepth: process.env.YAM_SUBAGENT_MAX_DEPTH ?? null,
+      maxActive: process.env.YAM_SUBAGENT_MAX_ACTIVE ?? null,
     })}\n`,
   );
 }

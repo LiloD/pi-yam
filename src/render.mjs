@@ -11,6 +11,7 @@ const WORKSPACE_LINES = [
   '- 临时脚本、草稿、一次性文件放在这里的 `tmp/` 下，不要写进副本。也别用 `/tmp`：那在 git bash 里映射到别处，换成 node、python 跑会直接 ENOENT。',
   '- 用完就清：不再需要的副本、`tmp/` 里的临时文件、以及其它中间产物，别堆着。',
   '- 需要隔离上下文做独立子任务时，可以调用 `subagent` 工具派一个动态子 agent（结果会自动作为 yam msg 消息送回）；新建前先用 `subagent_list` 查看当前树，同一职责的续做或复审（例如修复后让原 reviewer 复核）优先用 `subagent_send` 复用已有子 agent，只有需要全新独立视角或新的并行任务时才新建；用 `subagent_interrupt` 中断它，用 `subagent_answer` 查最近回答，用 `subagent_archive` / `subagent_restore` 归档或恢复。',
+  '- 主 agent 和 subagent 共享同一个 workspace 文件系统：并发写文件前先明确写入范围；负责整合的一方检查最终 diff 并运行相关测试。只剩等子 agent 结果时直接结束本轮，不要 sleep 或轮询，结果会作为 yam msg 唤醒新的一轮。',
   '- 这里的 `AGENTS.md` 和 `.yam.json` 是 yam 的，别改也别删，每次启动会被重写。',
 ];
 

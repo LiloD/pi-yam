@@ -425,6 +425,7 @@ export class SubagentManager {
               currentPrompt: null,
               pendingPrompt: null,
               pendingResume: false,
+              queuedMessages: [],
               result: null,
               error: 'subagent manager 已停止',
             }));
@@ -592,6 +593,8 @@ export class SubagentManager {
       env.YAM_SUBAGENT_DEPTH = String(entry.depth);
       env.YAM_SUBAGENT_NAME = entry.path || entry.name;
       env.YAM_SUBAGENT_ROOT_SESSION = entry.rootSessionId || '';
+      env.YAM_SUBAGENT_MAX_DEPTH = String(effective.maxDepth);
+      env.YAM_SUBAGENT_MAX_ACTIVE = String(effective.maxActive);
 
       rpc = new PiRpc({
         exe: pi,
@@ -1032,7 +1035,7 @@ export class SubagentManager {
     });
     const enriched = updateSubagent(this.home, payload.workspace, created.entry.id, (e) => ({
       ...e,
-      pendingPrompt: wrapSubagentPrompt(created.entry, payload.prompt, { workspace: payload.workspace }),
+      pendingPrompt: wrapSubagentPrompt(created.entry, payload.prompt, { workspace: payload.workspace, limits }),
     }));
     this.kickStart(payload.workspace, created.entry.id, limits).catch(() => {});
     return { entry: enriched, path: created.path };
@@ -1063,7 +1066,7 @@ export class SubagentManager {
       !entry.sessionFile &&
       entry.status !== 'starting' &&
       entry.status !== 'running'
-        ? wrapSubagentPrompt(entry, baseMessage, { workspace: ws })
+        ? wrapSubagentPrompt(entry, baseMessage, { workspace: ws, limits })
         : baseMessage;
     if (this.stoppingWorkspaces.has(ws) || runtime?.stopping) throw new Error('subagent 正在停止，请稍后重试');
     if (!runtime && (entry.status === 'starting' || entry.status === 'running')) {

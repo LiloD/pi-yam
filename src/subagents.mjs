@@ -440,18 +440,21 @@ export function updateSubagent(home, workspace, id, fn) {
   });
 }
 
-export function wrapSubagentPrompt(entry, prompt, { workspace = null } = {}) {
+export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = null, env = process.env } = {}) {
   const name = entry.path || entry.name || entry.id || 'subagent';
   const parent = entry.parentAgent || DEFAULT_AGENT_NAME;
   const rootAgent = entry.rootAgent || DEFAULT_AGENT_NAME;
+  const depth = Number.isInteger(entry.depth) && entry.depth >= 0 ? entry.depth : 1;
+  const lim = resolveSubagentLimits(limits, env);
   const meta = [
     `name=${name} (id=${entry.id})`,
     `parent=${parent}`,
     `root=${rootAgent}`,
     ...(workspace ? [`workspace=${workspace}`] : []),
     ...(entry.role ? [`role=${entry.role}`] : []),
-    ...(Number.isInteger(entry.depth) ? [`depth=${entry.depth}`] : []),
+    `depth=${depth}`,
   ].join(' · ');
+  const remaining = lim.maxDepth - depth;
   const lines = [
     '[yam subagent runtime]',
     `你是由父 agent 派生的 subagent（${meta}）。`,
@@ -459,7 +462,15 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null } = {}) {
     '返回与通信：',
     '- 你的最终回答会自动投递给父 agent。父 agent 看不到你的完整会话、工具输出和 reasoning，所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。',
     '- 收到其他 agent 的消息会以 "Agent <name> ..." 开头。需要提问或同步进展时可以用 subagent_send（intent: "question" 需要回复；"note" 无需回复）。',
+    '- 消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，不要回复 note；只有 question 才需要回复。',
+    '- 同一 workspace 共享文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
     '- 不需要再手动把最终回答重复发给父 agent；本轮结束时会自动回传。',
+    '',
+    '协作边界：',
+    `- 当前 depth=${depth}，最多 ${lim.maxDepth} 层委派，并发上限 ${lim.maxActive}。`,
+    ...(remaining > 0
+      ? [`- 你还可以再委派 ${remaining} 层；只剩等待子 agent 结果时直接结束本轮，不要 sleep 或轮询。`]
+      : ['- 你所在深度不能再创建 subagent；需要更多帮助时把任务拆清楚或向父 agent 说明。']),
     '',
     '--- 任务 ---',
   ];
@@ -478,6 +489,7 @@ export function deliverAgentMessage({
   label = null,
   attention = false,
   data = null,
+  id = null,
 }) {
   if (!toSessionId) throw new Error('缺少目标会话 id，无法投递消息');
   const event = createMessageEvent({
@@ -490,6 +502,7 @@ export function deliverAgentMessage({
     label,
     attention,
     data,
+    id,
   });
   appendEvent(home, agentMailboxId(workspace, toSessionId), event);
   return event;
@@ -497,10 +510,11 @@ export function deliverAgentMessage({
 
 export function notifyParentSettled(home, workspace, entry) {
   const store = readSubagentStore(home, workspace);
-  const fullPath = entryPath(store, store.entries[entry.id] || entry);
-  if (!entry.parentSessionId) return null;
-  const status = entry.status === 'done' ? 'done' : 'failed';
-  const picked = String(entry.result || entry.error || '');
+  const current = store.entries[entry.id] || entry;
+  const fullPath = entryPath(store, current);
+  if (!current.parentSessionId) return null;
+  const status = current.status === 'done' ? 'done' : 'failed';
+  const picked = String(current.result || current.error || '');
   const rawText = picked.trim() ? picked : '(没有输出)';
   const rawBytes = Buffer.byteLength(rawText, 'utf8');
   let text = rawText;
@@ -510,23 +524,25 @@ export function notifyParentSettled(home, workspace, entry) {
     const body = truncateUtf8(rawText, Math.max(0, MESSAGE_TEXT_MAX - noteBytes), '');
     text = truncateUtf8(`${body}${note}`, MESSAGE_TEXT_MAX, '');
   }
-  const description = truncateUtf8(entry.description || '', 2000);
-  const error = entry.error ? truncateUtf8(entry.error, 4000) : null;
+  const description = truncateUtf8(current.description || '', 2000);
+  const error = current.error ? truncateUtf8(current.error, 4000) : null;
+  const noticeId = `subagent-settled-${current.id}-${current.runs || 0}-${current.finishedAt || 0}-${current.status || 'error'}`;
   return deliverAgentMessage({
     home,
     workspace,
-    toSessionId: entry.parentSessionId,
-    toAgent: entry.parentAgent || DEFAULT_AGENT_NAME,
+    toSessionId: current.parentSessionId,
+    toAgent: current.parentAgent || DEFAULT_AGENT_NAME,
     fromAgent: fullPath,
-    fromSessionId: entry.sessionId,
-    fromSessionFile: entry.sessionFile,
+    fromSessionId: current.sessionId,
+    fromSessionFile: current.sessionFile,
     text,
     label: `subagent ${status}`,
+    id: noticeId,
     data: {
       kind: 'subagent-settled',
-      id: entry.id,
+      id: current.id,
       path: fullPath,
-      status: entry.status,
+      status: current.status,
       description,
       error,
     },
