@@ -839,15 +839,21 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
     const tools = makeTools();
     const sid = 'sess-parent-6';
     const pidFile = path.join(root, 'pids.txt');
+    const readyFile = path.join(root, 'prompt-ready.txt');
     const env = baseEnv(home, {
       PI_SESSION_ID: sid,
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
       FAKE_PI_PID_FILE: pidFile,
+      FAKE_PI_PROMPT_READY_FILE: readyFile,
     });
     await withEnv(env, async () => {
       await tools.get('subagent').execute('c1', { prompt: 'hold:600', name: 'crash-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim().split('\n').length === 1);
+      await waitFor(() =>
+        fs.existsSync(readyFile) && fs.readFileSync(readyFile, 'utf8').trim().split('\n').length === 1,
+      );
+      await sleep(100);
       const pid = Number(fs.readFileSync(pidFile, 'utf8').trim().split('\n')[0]);
       try {
         process.kill(pid, 'SIGKILL');
@@ -1300,6 +1306,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       const firstPath = path.join(first.sessionDir, 'result-1.md');
       assert.equal(first.answerPath, firstPath);
       assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer');
+      await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length >= 1);
       const firstNotice = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(firstNotice.text, 'echo: first answer', '小回答通知不附文件路径噪音');
       assert.equal(firstNotice.data.answerPath, firstPath);
