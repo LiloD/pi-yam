@@ -716,6 +716,7 @@ test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 sta
   assert.equal(first.state.phase, 'active');
   assert.equal(first.state.fires, 0);
   assert.equal(first.state.summary, null);
+  assert.equal(first.state.baseline, null, '还没建基线时如实给 null');
 
   writeState(home, a.id, {
     ...readState(home, a.id),

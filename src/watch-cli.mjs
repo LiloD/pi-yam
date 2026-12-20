@@ -12,13 +12,17 @@ import {
   readState,
   watchDir,
   runCheck,
+  executeTick,
   fingerprintOf,
   summarize,
+  capText,
   formatDuration,
   parseDurationMs,
   generatedWatchId,
   assertWatchId,
   validateCliEvery,
+  MAX_STDOUT_BYTES,
+  MAX_STDERR_BYTES,
 } from './watch.mjs';
 import { ensureDaemon, daemonStatus, stopDaemon, runDaemon, notifyDaemon } from './watchd.mjs';
 import { pendingCount } from './inbox.mjs';
@@ -52,6 +56,9 @@ add 的选项:
   --timeout <时长>     单次检查超时，默认 30s
   --ttl <时长>         watch 最长活多久，默认 24h，过期自动停
   --once               触发一次后就停（默认：每次变化都触发，直到 rm / ttl）
+  --notify-initial     首轮成功检查的输出也当一次事件投递（默认：首轮只建基线，不触发）
+                       适合「现在开始盯，当前就已经坏了 / 已经满足条件也要叫我」；
+                       配 --once 时首轮就触发并结束
   --note <text>        叫醒时贴给 agent 的备注：触发后它该做什么、什么时候不用再等
   --cwd <dir>          检查命令的执行目录，默认 workspace 根；相对路径按 workspace 根解析
   --file <path>        把脚本拷进 watch 目录并用 node/bash 执行它
@@ -63,18 +70,23 @@ add 的选项:
   --json               输出机器可读的 JSON
 
 检查脚本的契约:
-  - exit 0 时 stdout 整个就是「当前状态的指纹」：第一次成功只记基线、不触发；
+  - exit 0 时 stdout 整个就是「当前状态的指纹」：默认第一次成功只记基线、不触发；
     之后 stdout 有任何变化就触发。只打印判定所需且稳定的内容——打印了什么，
     什么就会成为触发条件。不要放时间戳、随机顺序、与本次判断无关但易变的字段；
     列表先排序，JSON 保证字段顺序稳定，或者自己算 digest 输出。
+  - add 登记后会同步跑一次首轮检查（通常很快，最多等到 --timeout），把退出码、摘要
+    和 stdout/stderr 直接打印出来：当前状态是什么、有没有已经失败，登记时就能看到；
+    首轮成功输出会记为基线，首轮检查失败不会被当成基线（状态显示「未建基线」，
+    daemon 按退避重试）。
+  - 当前状态已经异常 / 已经满足触发条件、又不希望它被静默当成新基线时，加
+    --notify-initial：首轮成功输出直接作为 change 事件投递（once 则触发后结束）。
   - exit 非 0 / 超时算检查失败，不触发；指数退避重试，连续失败到上限后标 broken
     并发一条 error 事件。
   - 脚本的 cwd 默认是 workspace 根；--file 会把脚本拷进 watch 目录再执行，
     所以脚本里找 workspace 文件请用相对路径、process.cwd() 或 $YAM_WORKSPACE；
     import.meta.url / __dirname / bash 的 $0 指向 watch 目录，别用它们定位 workspace 文件。
   - -- 后面的命令不经过 shell；管道、重定向、循环写成脚本用 --file。
-  - add 登记后会自动跑一次验证并输出结果；也可以随时 yam watch test <id> 只看输出，
-    不改状态、不发事件。
+  - 随时可以 yam watch test <id> 复跑检查、只看输出（不改状态、不发事件）。
 
 怎么选:
   - 等一次结果（部署 / 构建 / 镜像更新）：加 --once，通常再配 --ttl 30m~2h；
@@ -90,7 +102,9 @@ add 的选项:
     yam watch rm <id> 停掉。
   - 还要继续等后续变化：如果你刚才的操作改了被检查的外部状态（回复评论、push、resolve、
     改配置），处理完后先 yam watch rm <id> 再重新 add 一次，把基线更新到当前状态，
-    避免自己刚做的改动立刻又触发；如果没改外部状态，不用重新登记。
+    避免自己刚做的改动立刻又触发；如果没改外部状态，不用重新登记。重新 add 后先看它
+    打印的首轮检查结果：如果当前已经是失败态 / 已经满足条件，别让它变成基线，加
+    --notify-initial 或直接先处理。
   - --once 触发后 watch 已经 done，不需要再 rm；想清理记录可以 rm。
 
 owner 自动取自 pi 的会话环境（PI_SESSION_ID / PI_SESSION_FILE）和当前目录往上的 .yam.json，
@@ -218,6 +232,7 @@ async function watchAdd(args, { cwd, env, out }) {
       timeout: { type: 'string' },
       ttl: { type: 'string' },
       once: { type: 'boolean' },
+      'notify-initial': { type: 'boolean' },
       note: { type: 'string' },
       cwd: { type: 'string' },
       file: { type: 'string' },
@@ -273,19 +288,34 @@ async function watchAdd(args, { cwd, env, out }) {
       timeoutMs,
       ttlMs,
       mode: values.once ? 'once' : 'each',
+      notifyInitial: Boolean(values['notify-initial']),
     },
     note: values.note ?? '',
     checkScript,
     cwd,
     env,
+    deferFirstTick: true,
   });
 
+  const initial = await executeTick({ home, id: r.id, now: Date.now() });
+  const state = initial?.state || readState(home, r.id) || r.state;
+
   let daemon;
-  try {
-    daemon = await ensureDaemon(home);
-  } catch (e) {
-    throw new Error(`watch ${r.id} 已登记，但 daemon 没起来：${e.message}`);
+  if (state.phase === 'active') {
+    try {
+      daemon = await ensureDaemon(home);
+    } catch (e) {
+      throw new Error(`watch ${r.id} 已登记，但 daemon 没起来：${e.message}`);
+    }
+  } else {
+    daemon = daemonStatus(home);
   }
+
+  const result = initial?.result || null;
+  const stdout = result ? capText(result.stdout, MAX_STDOUT_BYTES) : null;
+  const stderr = result ? capText(result.stderr, MAX_STDERR_BYTES) : null;
+  const fp = result?.ok ? fingerprintOf(result.stdout) : null;
+  const summary = result?.ok ? summarize(result.stdout) : null;
 
   if (values.json) {
     out(
@@ -295,12 +325,29 @@ async function watchAdd(args, { cwd, env, out }) {
           dir: r.dir,
           everyMs: r.spec.check.everyMs,
           mode: r.spec.check.mode,
+          notifyInitial: r.spec.check.notifyInitial,
           timeoutMs: r.spec.check.timeoutMs,
           ttlMs: r.spec.check.ttlMs,
           argv: r.spec.check.argv,
           cwd: r.spec.check.cwd || r.spec.owner.workspaceDir,
           owner: r.spec.owner,
           note: r.spec.note,
+          initial: result
+            ? {
+                ok: result.ok,
+                exit: result.exit,
+                ms: result.ms,
+                error: result.error,
+                summary,
+                fingerprint: fp,
+                stdout: stdout.text,
+                stderr: stderr.text,
+                truncated: stdout.truncated || stderr.truncated,
+                baseline: state.baseline,
+                fired: Boolean(initial?.event),
+                eventId: initial?.event?.id ?? null,
+              }
+            : null,
           daemon,
         },
         null,
@@ -317,13 +364,41 @@ async function watchAdd(args, { cwd, env, out }) {
   out(`  argv     ${r.spec.check.argv.join(' ')}`);
   out(`  cwd      ${runCwd}`);
   if (r.spec.note) out(`  note     ${r.spec.note}`);
-  out(`  daemon   running (pid ${daemon.pid})`);
+  if (result) {
+    if (result.ok) {
+      out(`  首轮检查  成功（exit 0，${result.ms}ms）`);
+      out(`    summary     ${summary}`);
+      out(`    fingerprint ${fp.slice(0, 26)}…`);
+      if (state.baseline == null) {
+        out(`    检查完成时 watch 已${state.phase === 'expired' ? '过期' : '结束'}，未建基线`);
+      } else if (initial?.event) {
+        out(`    已按 --notify-initial 把首轮输出作为事件投递${state.phase === 'done' ? '（once 触发，watch 已结束）' : ''}`);
+      } else {
+        out('    已记为基线：之后 stdout 有变化才触发');
+      }
+    } else {
+      out(`  首轮检查  失败：${result.error}（exit ${result.exit ?? '-'}，${result.ms}ms）`);
+      out('    还没建基线：这次输出不会被当成正常基线；daemon 会按退避重试，连续失败到上限发 error 事件');
+    }
+    if (stdout?.text) printText(out, 'stdout', stdout.text);
+    if (stderr?.text) printText(out, 'stderr', stderr.text);
+  }
+  if (state.phase === 'active') out(`  daemon   running (pid ${daemon.pid})`);
+  else out(`  daemon   ${daemon.running ? `running (pid ${daemon.pid})` : `未启动（watch 是 ${state.phase}，不需要后台）`}`);
   if (checkScript) {
     out(
       `  hint     执行时 cwd 是 ${runCwd}（脚本副本在 watch 目录，import.meta.url / __dirname 指向那里）；workspace 文件用相对路径、process.cwd() 或 $YAM_WORKSPACE`,
     );
   }
-  out(`  验证一次：yam watch test ${r.id}（立刻跑检查、不改状态）`);
+  out(`  复跑检查：yam watch test ${r.id}（立刻跑检查、不改状态）`);
+}
+
+function printText(out, label, text) {
+  if (!text) return;
+  const max = 4000;
+  const shown = text.length > max ? text.slice(0, max) + '\n…（截断）' : text;
+  out(`    ${label}`);
+  for (const line of shown.replace(/\n$/, '').split('\n')) out(`      ${line}`);
 }
 
 async function watchTest(args, { env, out }) {
@@ -346,8 +421,10 @@ async function watchTest(args, { env, out }) {
   const fp = result.ok ? fingerprintOf(result.stdout) : null;
   let compare;
   if (!result.ok) compare = '检查失败：不算事件，daemon 会退避重试';
-  else if (!state || state.baseline == null) compare = '第一次成功检查只记基线，不触发';
-  else if (fp === state.fingerprint) compare = '和上次指纹相同：不触发';
+  else if (!state || state.baseline == null) {
+    if (state && state.phase !== 'active') compare = `watch 现在是 ${state.phase}，不会再自动检查`;
+    else compare = spec.check.notifyInitial ? '首轮成功检查会直接作为事件投递' : '第一次成功检查只记基线，不触发';
+  } else if (fp === state.fingerprint) compare = '和上次指纹相同：不触发';
   else compare = '和上次指纹不同：daemon 下一次检查会触发事件';
 
   if (values.json) {
@@ -378,14 +455,8 @@ async function watchTest(args, { env, out }) {
     out(`  fingerprint ${fp.slice(0, 26)}…`);
   }
   out(`  compare    ${compare}`);
-  const show = (label, text) => {
-    if (!text) return;
-    const capped = text.length > 4000 ? text.slice(0, 4000) + '\n…（截断）' : text;
-    out(`  ${label}`);
-    for (const line of capped.replace(/\n$/, '').split('\n')) out(`    ${line}`);
-  };
-  show('stdout', result.stdout);
-  show('stderr', result.stderr);
+  printText(out, 'stdout', result.stdout);
+  printText(out, 'stderr', result.stderr);
 }
 
 function watchLs(args, { env, out }) {
@@ -437,7 +508,12 @@ function watchLs(args, { env, out }) {
         : state.phase === 'paused'
           ? 'paused'
           : state.phase;
-    const summary = state.summary ?? '-';
+    const summary =
+      state.baseline == null
+        ? state.lastError
+          ? `未建基线（检查失败：${state.lastError}）`
+          : '未建基线'
+        : state.summary ?? '-';
     const note = spec.note ? `  — ${spec.note.split('\n')[0].slice(0, 60)}` : '';
     out(
       `${spec.id.padEnd(w1)}  ${state.phase.padEnd(7)}  ${formatDuration(spec.check.everyMs).padEnd(4)}  fires ${String(state.fires).padEnd(3)}  ${next.padEnd(10)}  ${summary}${note}`,

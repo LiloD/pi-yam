@@ -304,7 +304,7 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
         note: '已经结束的',
         owner: { sessionId: 'sess-done-123456' },
         check: { everyMs: 30_000, mode: 'once', ttlMs: 3_600_000 },
-        state: { phase: 'done', summary: 'done', fires: 1, seq: 1, lastTickAt: now - 120_000, lastMs: 50, lastExit: 0 },
+        state: { phase: 'done', summary: 'done', baseline: 'sha256:done', fires: 1, seq: 1, lastTickAt: now - 120_000, lastMs: 50, lastExit: 0 },
       },
       {
         id: 'mr-96',
@@ -315,6 +315,7 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
         state: {
           phase: 'active',
           summary: 'status=open threads=0 <b>x</b>',
+          baseline: 'sha256:open',
           fires: 2,
           seq: 2,
           lastTickAt: now - 10_000,
@@ -329,7 +330,7 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
         createdAt: now - 30_000,
         note: '',
         check: { everyMs: 60_000, mode: 'each', ttlMs: 60_000 },
-        state: { phase: 'broken', summary: 'old', fires: 0, consecutiveFailures: 8, lastError: 'exit 2' },
+        state: { phase: 'broken', summary: 'old', baseline: 'sha256:old', fires: 0, consecutiveFailures: 8, lastError: 'exit 2' },
       },
     ],
   };
@@ -354,6 +355,31 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
   assert.match(empty, /watchd 未运行/);
   assert.match(empty, /这个 workspace 还没有 watch/);
   assert.equal(empty.includes('class="watch-card'), false);
+
+  const pending = watchesHtml(
+    {
+      daemon: { running: true, pid: 1 },
+      watches: [
+        {
+          id: 'pending-one',
+          createdAt: now,
+          owner: {},
+          check: { everyMs: 60_000, mode: 'each', ttlMs: 3_600_000 },
+          state: { phase: 'active', baseline: null, summary: null, fires: 0 },
+        },
+        {
+          id: 'failed-first',
+          createdAt: now,
+          owner: {},
+          check: { everyMs: 60_000, mode: 'each', ttlMs: 3_600_000 },
+          state: { phase: 'active', baseline: null, summary: null, fires: 0, lastError: 'exit 1' },
+        },
+      ],
+    },
+    now,
+  );
+  assert.match(pending, /尚未建基线/);
+  assert.match(pending, /未建基线（检查失败：exit 1）/);
 });
 
 test('render：watch 触发单独成段，不和普通工具调用混在一起', () => {

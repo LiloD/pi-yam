@@ -220,6 +220,7 @@ export function addWatch({
   now = Date.now(),
   cwd = process.cwd(),
   env = process.env,
+  deferFirstTick = false,
 }) {
   const root = watchRoot(home);
   fs.mkdirSync(root, { recursive: true });
@@ -270,6 +271,7 @@ export function addWatch({
       everyMs,
       timeoutMs,
       mode: check.mode === 'once' ? 'once' : 'each',
+      notifyInitial: Boolean(check.notifyInitial),
       ttlMs,
       maxFailures,
       env: check.env && typeof check.env === 'object' ? check.env : {},
@@ -277,6 +279,7 @@ export function addWatch({
     note: String(note ?? ''),
   };
   const state = initialState(now);
+  if (deferFirstTick) state.nextTickAt = now + everyMs + timeoutMs;
 
   try {
     fs.mkdirSync(dir);
@@ -557,7 +560,32 @@ export function decideTick({ spec, state, result, now = Date.now() }) {
   const next = { ...base, consecutiveFailures: 0, lastError: null };
 
   if (state.baseline == null) {
-
+    if (check.notifyInitial) {
+      const seq = (state.seq || 0) + 1;
+      const fireNumber = (state.fires || 0) + 1;
+      const out = capText(result.stdout, MAX_STDOUT_BYTES);
+      const err = capText(result.stderr, MAX_STDERR_BYTES);
+      const event = makeEvent({
+        spec,
+        seq,
+        kind: 'change',
+        now,
+        fireNumber,
+        prevSummary: null,
+        initial: true,
+        payload: {
+          exit: result.exit ?? 0,
+          stdout: out.text,
+          stderr: err.text,
+          truncated: out.truncated || err.truncated,
+        },
+      });
+      const fired = { ...next, baseline: fp, fingerprint: fp, summary, seq, fires: fireNumber, lastFireAt: now };
+      if (check.mode === 'once') {
+        return { state: { ...fired, phase: 'done', finishedAt: now, nextTickAt: null }, event };
+      }
+      return { state: { ...fired, nextTickAt: now + check.everyMs }, event };
+    }
     return {
       state: { ...next, baseline: fp, fingerprint: fp, summary, nextTickAt: now + check.everyMs },
       event: null,
@@ -615,7 +643,7 @@ function eventPayloadTag({ kind, error, payload }) {
   return h.digest('hex').slice(0, 8);
 }
 
-function makeEvent({ spec, seq, kind, now, fireNumber, prevSummary, payload, error = null }) {
+function makeEvent({ spec, seq, kind, now, fireNumber, prevSummary, payload, error = null, initial = false }) {
 
   const inst = spec.instanceId || String(spec.createdAt ?? 0);
   const tag = eventPayloadTag({ kind, error, payload });
@@ -626,6 +654,7 @@ function makeEvent({ spec, seq, kind, now, fireNumber, prevSummary, payload, err
     kind,
     at: now,
     fireNumber,
+    ...(initial ? { initial: true } : {}),
     owner: { workspaceId: spec.owner.workspaceId },
     note: spec.note || '',
     prevSummary,
