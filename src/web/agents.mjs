@@ -59,6 +59,8 @@ function snapshotVersionOf(a) {
 }
 
 const UI_DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
+// 压缩要同步等一次摘要模型调用，长会话可能跑好几分钟，不能套 15s 的普通 RPC 超时
+const COMPACT_TIMEOUT_MS = 10 * 60_000;
 
 function uiRequestOf(rec) {
   const out = { type: 'extension_ui_request', id: rec.id, method: rec.method };
@@ -463,7 +465,7 @@ export class AgentHub {
     if (!a) throw new Error('这个会话还没连上 agent');
     a.lastAt = Date.now();
     const params = customInstructions ? { customInstructions } : {};
-    const res = await a.rpc.request('compact', params);
+    const res = await a.rpc.request('compact', params, { timeoutMs: COMPACT_TIMEOUT_MS });
     if (!res.success) throw new Error(res.error || '压缩失败');
     return res.data;
   }
