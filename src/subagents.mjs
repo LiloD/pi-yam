@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJsonAtomic } from './fsutil.mjs';
 import { appendEvent } from './inbox.mjs';
-import { createMessageEvent, agentMailboxId, MESSAGE_TEXT_MAX, truncateUtf8 } from './message.mjs';
+import { createMessageEvent, agentMailboxId, MESSAGE_TEXT_MAX, MESSAGE_DATA_MAX, truncateUtf8 } from './message.mjs';
 import { isSafePathName, randomSuffix } from './ids.mjs';
 import { DEFAULT_AGENT_NAME } from './runtime.mjs';
 
@@ -15,6 +15,10 @@ export const DEFAULT_MAX_ACTIVE = 8;
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 export const DEFAULT_IDLE_MS = 0;
 export const DEFAULT_MANAGER_IDLE_MS = 10 * 60_000;
+export const INPUT_PREVIEW_CHARS = 160;
+export const RUN_INPUTS_LIMIT = 50;
+const DROPPED_NOTICE_MAX = 20;
+const INPUT_MODES = new Set(['start', 'steer', 'followUp']);
 
 export function isSubagentName(name) {
   return typeof name === 'string' && NAME_RE.test(name) && !RESERVED_NAMES.has(name);
@@ -105,11 +109,71 @@ function sanitizeContextUsage(raw) {
   };
 }
 
+export function failureOf(reason, detail) {
+  return {
+    reason: String(reason || 'unknown').slice(0, 60),
+    ...(detail ? { detail: String(detail) } : {}),
+  };
+}
+
+function sanitizeFailure(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.reason !== 'string' || !raw.reason.trim()) return null;
+  return failureOf(raw.reason, typeof raw.detail === 'string' ? raw.detail : '');
+}
+
+function sanitizeInput(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id) return null;
+  return {
+    id: raw.id,
+    mode: INPUT_MODES.has(raw.mode) ? raw.mode : 'steer',
+    preview: clipSingleLine(raw.preview, INPUT_PREVIEW_CHARS),
+  };
+}
+
+function sanitizeInputList(raw, limit = RUN_INPUTS_LIMIT) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(sanitizeInput)
+    .filter(Boolean)
+    .slice(-limit);
+}
+
+export function appendRunInput(inputs, input) {
+  const kept = Array.isArray(inputs) ? inputs : [];
+  if (!input || !input.id || kept.some((each) => each.id === input.id)) return kept;
+  return [...kept, input].slice(-RUN_INPUTS_LIMIT);
+}
+
+export function archivePatch(entry, { active = false } = {}) {
+  const wasActive = active || entry.status === 'starting' || entry.status === 'running';
+  return {
+    archived: true,
+    queuedMessages: [],
+    pendingInput: null,
+    runInputs: [],
+    ...(wasActive
+      ? {
+          status: 'error',
+          finishedAt: Date.now(),
+          currentPrompt: null,
+          pendingPrompt: null,
+          pendingResume: false,
+          result: null,
+          error: 'subagent 已归档',
+          failure: failureOf('archived', 'subagent 已归档'),
+        }
+      : {}),
+  };
+}
+
 function sanitizeEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id || typeof raw.name !== 'string' || !raw.name) return null;
   return {
     id: raw.id,
+    cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : null,
     name: raw.name,
     parentId: typeof raw.parentId === 'string' && raw.parentId ? raw.parentId : null,
     parentAgent: typeof raw.parentAgent === 'string' ? raw.parentAgent : null,
@@ -134,6 +198,8 @@ function sanitizeEntry(raw) {
     sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : null,
     pendingPrompt: typeof raw.pendingPrompt === 'string' ? raw.pendingPrompt : null,
     pendingResume: raw.pendingResume === true,
+    pendingInput: sanitizeInput(raw.pendingInput),
+    runInputs: sanitizeInputList(raw.runInputs),
     queuedMessages: Array.isArray(raw.queuedMessages)
       ? raw.queuedMessages
           .filter((x) => x && typeof x.message === 'string' && x.message.trim())
@@ -142,6 +208,10 @@ function sanitizeEntry(raw) {
             id: typeof x.id === 'string' && x.id ? x.id : 'q-' + randomSuffix(8),
             message: x.message,
             mode: x.mode === 'followUp' ? 'followUp' : 'steer',
+            preview: clipSingleLine(
+              typeof x.preview === 'string' && x.preview ? x.preview : x.message,
+              INPUT_PREVIEW_CHARS,
+            ),
           }))
       : [],
     currentPrompt: typeof raw.currentPrompt === 'string' ? raw.currentPrompt : null,
@@ -155,6 +225,7 @@ function sanitizeEntry(raw) {
     lastAnswer: typeof raw.lastAnswer === 'string' ? raw.lastAnswer : null,
     answerPath: typeof raw.answerPath === 'string' ? raw.answerPath : null,
     error: typeof raw.error === 'string' ? raw.error : null,
+    failure: sanitizeFailure(raw.failure),
   };
 }
 
@@ -268,8 +339,11 @@ function withPath(store, entry) {
 
 const DESCRIPTION_SUMMARY_CHARS = 80;
 
-function clipSingleLine(text, maxChars) {
-  const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+export function clipSingleLine(text, maxChars) {
+  const value = String(text ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!value) return '';
   const chars = [...value];
   return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : value;
@@ -295,9 +369,11 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     tree: entry.tree || null,
     rootAgent: entry.rootAgent || DEFAULT_AGENT_NAME,
     role: entry.role || null,
+    cwd: entry.cwd || null,
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
     status: entry.status,
+    failure: entry.failure ? sanitizeFailure(entry.failure) : null,
     archived: Boolean(entry.archived),
     sessionId: entry.sessionId || null,
     runs: entry.runs || 0,
@@ -375,6 +451,24 @@ export function resolveSubagent(home, workspace, tree, ref) {
   throw new Error(`找不到 subagent "${ref}"`);
 }
 
+function resolveSubagentCwd(home, workspace, cwd, baseDir = null) {
+  if (cwd === null || cwd === undefined) return null;
+  if (typeof cwd !== 'string') throw new Error('cwd 必须是字符串');
+  const raw = cwd.trim();
+  if (!raw) return null;
+  if (raw.includes('\0')) throw new Error('cwd 不合法');
+  const base = baseDir || path.join(path.resolve(home), 'workspaces', workspace);
+  const resolved = path.resolve(base, raw);
+  let stat = null;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new Error(`cwd 不存在: ${raw}`);
+  }
+  if (!stat.isDirectory()) throw new Error(`cwd 不是目录: ${raw}`);
+  return resolved;
+}
+
 export function createSubagent({
   home,
   workspace,
@@ -386,6 +480,7 @@ export function createSubagent({
   description = '',
   pi = 'pi',
   fork = false,
+  cwd = null,
   limits = null,
 }) {
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt 不能为空');
@@ -400,6 +495,7 @@ export function createSubagent({
     const rootSessionId = parentEntry?.rootSessionId || parent.rootSessionId || parent.sessionId || null;
     if (!tree) tree = rootSessionId ? `session:${rootSessionId}` : `session:${parent.sessionId || 'unknown'}`;
     if (parentEntry && parentEntry.tree !== tree) throw new Error('subagent 不属于当前树');
+    const resolvedCwd = resolveSubagentCwd(home, workspace, cwd, parentEntry?.cwd || null);
 
     const depth = parentEntry ? parentEntry.depth + 1 : 1;
     if (depth > lim.maxDepth) {
@@ -458,6 +554,7 @@ export function createSubagent({
       tree,
       rootAgent: parentEntry?.rootAgent || DEFAULT_AGENT_NAME,
       role: finalRole,
+      cwd: resolvedCwd,
       depth,
       description: String(description || '').trim() || summarizePrompt(prompt) || finalName,
       status: 'starting',
@@ -471,6 +568,8 @@ export function createSubagent({
       sessionId: null,
       pendingPrompt: prompt,
       pendingResume: false,
+      pendingInput: null,
+      runInputs: [],
       queuedMessages: [],
       currentPrompt: null,
       pi: typeof pi === 'string' && pi ? pi : 'pi',
@@ -483,6 +582,7 @@ export function createSubagent({
       lastAnswer: null,
       answerPath: null,
       error: null,
+      failure: null,
     };
     store.entries[id] = entry;
     writeSubagentStore(home, workspace, store);
@@ -514,6 +614,7 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = n
     `parent=${parent}`,
     `root=${rootAgent}`,
     ...(workspace ? [`workspace=${workspace}`] : []),
+    ...(entry.cwd ? [`cwd=${entry.cwd}`] : []),
     ...(entry.role ? [`role=${entry.role}`] : []),
     `depth=${depth}`,
     ...(entry.forkParentSessionFile ? [`fork=${entry.forkParentSessionFile}`] : []),
@@ -541,6 +642,9 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = n
     '',
     '协作边界：',
     `- 当前 depth=${depth}，最多 ${lim.maxDepth} 层委派，并发上限 ${lim.maxActive}。`,
+    ...(entry.cwd
+      ? [`- 当前工作目录是 ${entry.cwd}（工具与文件操作默认相对这里；workspace 文件系统仍与父 agent 共享）。`]
+      : []),
     ...(remaining > 0
       ? [`- 你还可以再委派 ${remaining} 层；只剩等待子 agent 结果时直接结束本轮，不要 sleep 或轮询。`]
       : ['- 你所在深度不能再创建 subagent；需要更多帮助时把任务拆清楚或向父 agent 说明。']),
@@ -581,7 +685,60 @@ export function deliverAgentMessage({
   return event;
 }
 
-export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0, preferEntry = false } = {}) {
+function sanitizeDroppedMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const preview = clipSingleLine(raw.preview ?? raw.message ?? '', INPUT_PREVIEW_CHARS);
+  if (!preview) return null;
+  return {
+    ...(typeof raw.id === 'string' && raw.id ? { id: raw.id } : {}),
+    mode: INPUT_MODES.has(raw.mode) ? raw.mode : 'steer',
+    preview,
+  };
+}
+
+function fitNoticeData(data) {
+  const size = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (size(data) <= MESSAGE_DATA_MAX) return data;
+  const next = { ...data };
+  for (const key of ['inputs', 'droppedMessages']) {
+    if (!Array.isArray(next[key])) continue;
+    let list = next[key];
+    while (list.length > 0 && size(next) > MESSAGE_DATA_MAX) {
+      list = list.slice(0, -1);
+      next[key] = list;
+    }
+    if (list.length === 0) delete next[key];
+  }
+  if (size(next) > MESSAGE_DATA_MAX && typeof next.description === 'string') {
+    next.description = truncateUtf8(next.description, 500);
+  }
+  if (size(next) > MESSAGE_DATA_MAX) {
+    delete next.description;
+    delete next.failure;
+    if (typeof next.error === 'string') next.error = truncateUtf8(next.error, 1000);
+  }
+  if (size(next) > MESSAGE_DATA_MAX) {
+    if (typeof next.id === 'string') next.id = truncateUtf8(next.id, 120);
+    if (typeof next.path === 'string') next.path = truncateUtf8(next.path, 300);
+    if (typeof next.answerPath === 'string') next.answerPath = truncateUtf8(next.answerPath, 300);
+  }
+  if (size(next) > MESSAGE_DATA_MAX) {
+    return {
+      kind: next.kind,
+      id: truncateUtf8(String(next.id ?? ''), 120),
+      path: truncateUtf8(String(next.path ?? ''), 300),
+      status: next.status,
+    };
+  }
+  return next;
+}
+
+export function notifyParentSettled(
+  home,
+  workspace,
+  entry,
+  { droppedQueued = 0, droppedMessages = [], inputs = null, preferEntry = false } = {},
+) {
   const store = readSubagentStore(home, workspace);
   const current = preferEntry ? entry : store.entries[entry.id] || entry;
   const fullPath = entryPath(store, current);
@@ -591,8 +748,19 @@ export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0,
   const rawText = picked.trim() ? picked : '(没有输出)';
   const rawBytes = Buffer.byteLength(rawText, 'utf8');
   const artifact = current.status === 'done' && current.answerPath ? current.answerPath : null;
-  const dropped = Number.isInteger(droppedQueued) && droppedQueued > 0 ? droppedQueued : 0;
-  const droppedNote = dropped ? `\n\n[排队中的 ${dropped} 条消息未执行，已丢弃]` : '';
+  const droppedList = (Array.isArray(droppedMessages) ? droppedMessages : [])
+    .map(sanitizeDroppedMessage)
+    .filter(Boolean);
+  const listed = droppedList.slice(0, DROPPED_NOTICE_MAX);
+  const dropped = Math.max(
+    Number.isInteger(droppedQueued) && droppedQueued > 0 ? droppedQueued : 0,
+    droppedList.length,
+  );
+  const more = listed.length > 0 && dropped > listed.length ? `\n- …另有 ${dropped - listed.length} 条` : '';
+  const droppedLines = listed
+    .map((m) => `\n- ${m.id ? `[${m.id}] ` : ''}${m.preview}（${m.mode}）`)
+    .join('');
+  const droppedNote = dropped ? `\n\n[排队中的 ${dropped} 条消息未执行，已丢弃]${droppedLines}${more}` : '';
   let text = rawText + droppedNote;
   if (Buffer.byteLength(text, 'utf8') > MESSAGE_TEXT_MAX) {
     const where = artifact
@@ -604,7 +772,31 @@ export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0,
   }
   const description = truncateUtf8(current.description || '', 2000);
   const error = current.error ? truncateUtf8(current.error, 4000) : null;
+  const failure =
+    status === 'failed'
+      ? sanitizeFailure(current.failure) || (current.error ? failureOf('unknown', error) : null)
+      : null;
+  const settledInputs = sanitizeInputList(inputs === null || inputs === undefined ? current.runInputs : inputs);
   const noticeId = `subagent-settled-${current.id}-${current.runs || 0}-${current.finishedAt || 0}-${current.status || 'error'}`;
+  const sameDetail = failure && failure.detail && current.error === failure.detail;
+  const failureData = failure
+    ? {
+        reason: failure.reason,
+        ...(failure.detail && !sameDetail ? { detail: truncateUtf8(failure.detail, 4000) } : {}),
+      }
+    : null;
+  const data = fitNoticeData({
+    kind: 'subagent-settled',
+    id: current.id,
+    path: fullPath,
+    status: current.status,
+    description,
+    error,
+    ...(failureData ? { failure: failureData } : {}),
+    ...(artifact ? { answerPath: artifact } : {}),
+    ...(settledInputs.length ? { inputs: settledInputs } : {}),
+    ...(dropped ? { droppedQueued: dropped, ...(listed.length ? { droppedMessages: listed } : {}) } : {}),
+  });
   return deliverAgentMessage({
     home,
     workspace,
@@ -616,15 +808,6 @@ export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0,
     text,
     label: `subagent ${status}`,
     id: noticeId,
-    data: {
-      kind: 'subagent-settled',
-      id: current.id,
-      path: fullPath,
-      status: current.status,
-      description,
-      error,
-      ...(artifact ? { answerPath: artifact } : {}),
-      ...(dropped ? { droppedQueued: dropped } : {}),
-    },
+    data,
   });
 }

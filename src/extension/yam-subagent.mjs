@@ -11,6 +11,7 @@ import {
   updateSubagent,
   subagentListRow,
   subagentErrorSummary,
+  archivePatch,
 } from '../subagents.mjs';
 import { managerRequest, managerStatus, terminatePid } from '../subagent-manager.mjs';
 import { truncateUtf8 } from '../message.mjs';
@@ -97,6 +98,7 @@ export default function yamSubagentExtension(pi) {
         '需要并行处理相互独立的任务、隔离上下文，或需要独立复核时，用 subagent 派子 agent；默认 fresh，prompt 要写成完整自包含的说明，因为它看不到当前对话。需要子 agent 延续父会话已落盘的历史时传 fork: true（复制父会话文件在 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的部分）。',
         '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
         'subagent 是异步的：调用后继续自己的事，不要轮询或 sleep 等待；只剩等结果时直接结束本轮，结果会作为 yam msg 自动唤醒新的一轮。子 agent 默认继承当前 role，可用 role 指定其他 role；' + limitLine,
+        '需要子 agent 只专注某个子目录或独立目录时，用 cwd 指定工作目录（相对当前调用方的工作目录，主 agent 是 workspace 目录、子 agent 是自己的 cwd；也可用绝对路径；必须是已存在的目录，省略则沿用调用方目录）。',
         '主 agent 和子 agent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
       ],
       parameters: {
@@ -112,6 +114,10 @@ export default function yamSubagentExtension(pi) {
           fork: {
             type: 'boolean',
             description: '可选：true 时 fork 当前父会话的会话文件作为起点（复制 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的 user/assistant 工具调用）；默认 false 为全新上下文',
+          },
+          cwd: {
+            type: 'string',
+            description: '可选工作目录：子 agent 的 Pi 进程及其工具在这个目录下运行（相对当前调用方的工作目录，或绝对路径；必须是已存在的目录）；省略时沿用调用方目录',
           },
         },
         required: ['prompt'],
@@ -136,6 +142,7 @@ export default function yamSubagentExtension(pi) {
             role: params?.role,
             description: params?.description,
             fork: params?.fork === true,
+            cwd: params?.cwd,
           }),
         );
         const entry = res.entry;
@@ -144,8 +151,10 @@ export default function yamSubagentExtension(pi) {
           id: entry.id,
           name,
           role: entry.role,
+          cwd: entry.cwd || null,
           status: entry.status,
           fork: Boolean(entry.forkParentSessionFile),
+          messageId: res.messageId || null,
         });
       },
     });
@@ -249,6 +258,7 @@ export default function yamSubagentExtension(pi) {
         agent: name,
         status: entry.status,
         disposition,
+        messageId: res.messageId || null,
         ...(intent ? { intent } : {}),
       });
     },
@@ -394,20 +404,8 @@ export default function yamSubagentExtension(pi) {
           if (resolved.entry.childPid) await terminatePid(resolved.entry.childPid);
           const updated = updateSubagent(c.home, c.workspace, resolved.entry.id, (e) => ({
             ...e,
-            archived: true,
+            ...archivePatch(e),
             childPid: null,
-            queuedMessages: [],
-            ...(e.status === 'starting' || e.status === 'running'
-              ? {
-                  status: 'error',
-                  finishedAt: Date.now(),
-                  currentPrompt: null,
-                  pendingPrompt: null,
-                  pendingResume: false,
-                  result: null,
-                  error: 'subagent 已归档',
-                }
-              : {}),
           }));
           res = { entry: updated, path: resolved.path, archived: true, stopped: false };
         }
@@ -506,7 +504,8 @@ export default function yamSubagentExtension(pi) {
         if (row.archived) tags.push('archived');
         const tail = tags.length ? ` (${tags.join(', ')})` : '';
         const failure = row.status === 'error' && row.error ? ` — ${subagentErrorSummary(row.error)}` : '';
-        lines.push(`${row.path} [${row.status}] — ${row.description}${tail}${failure}`);
+        const cwd = row.cwd ? ` · cwd=${row.cwd}` : '';
+        lines.push(`${row.path} [${row.status}] — ${row.description}${cwd}${tail}${failure}`);
       }
       if (!includeArchived && archivedCount > 0) {
         lines.push(`(${archivedCount} archived; pass all=true to include)`);
@@ -522,6 +521,7 @@ export default function yamSubagentExtension(pi) {
           description: row.description,
           role: row.role,
           depth: row.depth,
+          cwd: row.cwd || null,
           fork: Boolean(row.fork),
           resident: Boolean(row.resident),
           streaming: Boolean(row.streaming),
@@ -532,6 +532,7 @@ export default function yamSubagentExtension(pi) {
           usage: row.usage || null,
           contextUsage: row.contextUsage || null,
           error: row.error || null,
+          failure: row.failure || null,
           finishedAt: row.finishedAt || null,
         })),
       });

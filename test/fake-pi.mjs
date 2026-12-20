@@ -34,6 +34,7 @@ if (process.env.FAKE_PI_ENV_FILE) {
       subagentDepth: process.env.YAM_SUBAGENT_DEPTH ?? null,
       maxDepth: process.env.YAM_SUBAGENT_MAX_DEPTH ?? null,
       maxActive: process.env.YAM_SUBAGENT_MAX_ACTIVE ?? null,
+      cwd: process.cwd(),
     })}\n`,
   );
 }
