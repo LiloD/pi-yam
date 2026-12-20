@@ -386,6 +386,26 @@ test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁�
   }
 });
 
+test('daemon：死锁回收有 reap 栅栏，别的活进程正在回收时不能重复 unlink 抢锁', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-reap-'));
+  const home = path.join(root, '.yam');
+  try {
+    fs.mkdirSync(path.join(home, 'watches'), { recursive: true });
+    const lock = path.join(home, 'watches', 'daemon.lock');
+    fs.writeFileSync(lock, JSON.stringify({ pid: 2147483647, startedAt: 1 }) + '\n');
+    fs.writeFileSync(`${lock}.reap`, `${process.pid}\n`);
+    assert.throws(() => acquireLock(home), /抢不到/, '别人拿着 reap 栅栏时不能抢死锁');
+    assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, 2147483647, '死锁没被第二个回收者删掉');
+    fs.rmSync(`${lock}.reap`);
+    const got = acquireLock(home);
+    assert.equal(got.pid, process.pid);
+    assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid);
+    releaseLock(home, { pid: process.pid });
+  } finally {
+    await rmTree(root);
+  }
+});
+
 test('daemon：没有 active watch 时空闲自动退出并清锁', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-idle-'));
   const home = path.join(root, '.yam');

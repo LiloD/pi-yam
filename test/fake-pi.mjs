@@ -8,6 +8,7 @@ let messages = [];
 let streaming = false;
 let steering = [];
 let holdTimer = null;
+let crashOnAbort = false;
 const uiPending = new Map();
 
 const argv = process.argv.slice(2);
@@ -606,6 +607,14 @@ function handle(cmd) {
         return;
       }
 
+      const crashHold = /(?:^|\n\n)crash-abort:(\d+)$/.exec(task);
+      if (crashHold) {
+        streaming = true;
+        crashOnAbort = true;
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
+        return;
+      }
+
       const holdMatch = /(?:^|\n\n)hold:(\d+)$/.exec(task);
       if (holdMatch) {
         streaming = true;
@@ -704,6 +713,7 @@ function handle(cmd) {
     }
 
     case 'abort': {
+      if (crashOnAbort) process.exit(1);
       if (holdTimer) {
         clearTimeout(holdTimer);
         holdTimer = null;

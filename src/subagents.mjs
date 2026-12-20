@@ -581,9 +581,9 @@ export function deliverAgentMessage({
   return event;
 }
 
-export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0 } = {}) {
+export function notifyParentSettled(home, workspace, entry, { droppedQueued = 0, preferEntry = false } = {}) {
   const store = readSubagentStore(home, workspace);
-  const current = store.entries[entry.id] || entry;
+  const current = preferEntry ? entry : store.entries[entry.id] || entry;
   const fullPath = entryPath(store, current);
   if (!current.parentSessionId) return null;
   const status = current.status === 'done' ? 'done' : 'failed';

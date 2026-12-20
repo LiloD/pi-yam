@@ -64,7 +64,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 - `subagent({ prompt, name?, description?, role?, fork? })`：派一个动态子 agent。默认 fresh：全新上下文，看不到当前对话；`fork: true` 时用 Pi 的 `--fork <父会话文件> --session-dir <子会话目录>` 把父会话复制成子 agent 独立的新会话（复制 fork 时刻父会话已落盘的全部条目，可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，不包含之后才产生的结果；父会话原文件不动）。立刻返回 `started subagent <路径>`；子 agent 在独立 Pi 会话里运行，完成后结果作为一条 yam msg 消息送回直接创建者。`role` 省略时继承当前 workspace 的 role；`description` 省略时取 prompt 折叠空白后的前 80 字（单行，超出加 `…`）作为描述。fork 需要父会话文件（`PI_SESSION_FILE` 或 sessionManager 的 sessionFile），缺失或文件不存在时直接报错，不静默退回 fresh；后续续跑仍走子 agent 自己的 `--session`。
 - `subagent_send({ agent, message, mode?, intent? })`：给同树成员发消息。目标是子 agent 时：
   - 已完成：如果进程还在（`YAM_SUBAGENT_IDLE_MS` 配了正数宽限窗口）就直接复用；默认已回收或已空闲回收就 spawn 新进程，用 `--session` 冷恢复同一会话；
-  - 运行中：默认 `mode: "steer"` 立刻插话，`mode: "followUp"` 排队到当前轮之后；
+  - 运行中：默认 `mode: "steer"` 立刻插话，`mode: "followUp"` 排队到当前轮之后；若目标正处在中断窗口里，消息不会静默丢弃，而是返回 `disposition: "dropped"` 并在工具结果里提示未投递；
   - 子进程还在启动时：消息先排队，启动完成后投递。
   目标是根 agent（`lead` 或 `main`）时投递到根会话的 mailbox，由主进程里的 yam-watch 以 `yam-msg` 卡片唤醒。
   `intent: "question"` 表示需要对方用 `subagent_send` 回复（mailbox label / RPC prompt 会标出 asks/replyWith）；`intent: "note"` 表示通知无需回复；不传则保持普通消息。给已归档子 agent 发消息会自动取消归档并恢复会话。
@@ -94,7 +94,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 - **结算回收 / 可选常驻**：子 agent 每轮结算（`done`/`error`）且没有运行、排队或待处理输入后，默认立即停掉对应的 Pi 子进程，状态、回答、artifact 和 session 文件都保留；后续 `subagent_send` 会 spawn 新进程用 `--session` 冷恢复同一会话（回收进行中的 send 会等回收完再恢复，不报“正在停止”）。想保留热进程复用可把 `YAM_SUBAGENT_IDLE_MS` 设为正数（默认 0），保留空闲常驻最多这么久后再回收；常驻期间列表里显示 `(resident)`。
 - **归档/恢复**：`archive` 会停掉当前运行和常驻进程、标记 `archived`，但保留 session 文件与 `lastAnswer`；默认列表和 `yam subagent ls` 隐藏归档条目（`--all` 可看）。`restore` 或直接 `send` 会取消归档。
-- **队列清理**：运行超时、失败、被中断、归档、停止 workspace 或 manager 停止时，`queuedMessages` 会被清空，避免遗留的待发消息把状态卡住或在下一次运行时被意外消费。超时/失败/中断（包括启动失败）导致的结算通知会在正文和数据（`data.droppedQueued`）里说明被丢弃的 yam 侧排队消息条数；正常完成不报（若此前中断失败但队列已被清空，本轮正常结束时仍会补报一次）；归档 / 停止 workspace 沿用既有的不发结算通知行为。`droppedQueued` 只统计 yam 自己保存的队列（starting 期间排队、store 里的 `queuedMessages`），已经递给 Pi 内部并发的 steer/followUp 不计入。
+- **队列清理**：运行超时、失败、被中断、归档、停止 workspace 或 manager 停止时，`queuedMessages` 会被清空，避免遗留的待发消息把状态卡住或在下一次运行时被意外消费。超时/失败/中断（包括启动失败）导致的结算通知会在正文和数据（`data.droppedQueued`）里说明被丢弃的 yam 侧排队消息条数；正常完成不报（若此前中断失败但队列已被清空，本轮正常结束时仍会补报一次）；归档 / 停止 workspace 沿用既有的不发结算通知行为。`droppedQueued` 统计 yam 自己保存的队列（starting 期间排队、store 里的 `queuedMessages`），以及中断窗口内并发 send 被清掉/未投递的消息；正常的运行中 steer/followUp 不计入。
 - **完成通知幂等**：每次结算通知按 `subagent id + runs + finishedAt + status` 生成稳定消息 id；重复投递会由 yam mailbox 的已读 id 集合去重，下一轮结算则是新的通知。
 - **manager 空闲退出**：没有常驻子进程、没有启动中的任务，空闲 `YAM_SUBAGENT_MANAGER_IDLE_MS`（默认 10 分钟）后退出；下次工具调用自动拉起。`yam subagent stop` 可手动停掉。
 - **超时**：`YAM_SUBAGENT_TIMEOUT_MS`（默认 30 分钟），超时后标记 `error`、停掉子进程并通知父 agent。

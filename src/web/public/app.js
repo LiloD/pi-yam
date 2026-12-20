@@ -112,6 +112,8 @@ const S = {
   view: { kind: 'empty' },
   detail: null,
   messages: [],
+  messageSeq: 0,
+  messageAdds: [],
 
   transcriptVersion: null,
 
@@ -1397,11 +1399,65 @@ function pickLive(mine, theirs) {
   return liveWeight(mine) >= liveWeight(theirs) ? mine : theirs;
 }
 
+function noteMessageAdd(msg, replace = null) {
+  if (!msg) return;
+  const seq = ++S.messageSeq;
+  if (replace) {
+    const item = S.messageAdds.find((x) => x.msg === replace);
+    if (item) {
+      item.seq = seq;
+      item.msg = msg;
+      return;
+    }
+  }
+  S.messageAdds.push({ seq, msg });
+  if (S.messageAdds.length > 200) S.messageAdds.splice(0, S.messageAdds.length - 200);
+}
+
+function forgetMessageAdd(msg) {
+  const i = S.messageAdds.findIndex((x) => x.msg === msg);
+  if (i >= 0) S.messageAdds.splice(i, 1);
+}
+
+function sameMergeMessage(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.role !== b.role) return false;
+  if (a.toolCallId || b.toolCallId) return Boolean(a.toolCallId) && a.toolCallId === b.toolCallId;
+  if (a.id || b.id) return Boolean(a.id) && a.id === b.id;
+  if (a.customType || b.customType) return a.customType === b.customType && a.timestamp === b.timestamp;
+  if (a.timestamp === undefined || b.timestamp === undefined || a.timestamp !== b.timestamp) return false;
+  if (a.role === 'compactionSummary') {
+    return String(a.summary ?? '') === String(b.summary ?? '') && Number(a.tokensBefore ?? 0) === Number(b.tokensBefore ?? 0);
+  }
+  return JSON.stringify(a.content ?? null) === JSON.stringify(b.content ?? null);
+}
+
+function mergeIncomingMessages(base, added) {
+  if (!added.length) return base;
+  const out = base.slice();
+  for (const m of added) {
+    let exists = false;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (sameMergeMessage(out[i], m)) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) out.push(m);
+  }
+  return out;
+}
+
+function incomingMessagesSince(seq) {
+  return S.messageAdds.filter((x) => x.seq > seq).map((x) => x.msg);
+}
+
 async function attachSnapshot(file) {
   const cacheKey = cacheKeyFor(S.snapshotCache, file);
   const cached = S.snapshotCache.get(cacheKey);
   const ws = S.view.id;
   const sig = currentViewSig();
+  const startSeq = S.messageSeq;
   const body = { session: file };
 
   if (cached?.version) body.v = cached.version;
@@ -1411,13 +1467,14 @@ async function attachSnapshot(file) {
   });
   if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.session !== file || S.view.subagent) return;
   const unchanged = Boolean(snap.unchanged && cached?.messages);
-  S.messages = unchanged ? cached.messages : snap.messages || [];
+  const base = unchanged ? cached.messages : snap.messages || [];
+  S.messages = mergeIncomingMessages(base, incomingMessagesSince(startSeq));
   if (snap.version && snap.key) {
     cachePut(S.snapshotCache, file, { version: snap.version, key: snap.key, messages: S.messages });
   }
   S.transcriptVersion = null;
 
-  S.echoed = null;
+  S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
   S.live = pickLive(S.live, snap.live || null);
   S.agentKey = snap.key;
   rememberAgentStart(snap.key, snap.startedAt);
@@ -1849,11 +1906,13 @@ function tickSubagents() {
 }
 
 async function connectAgent() {
+  if (S.pendingConnect) return;
   const connId = ++S.connectSeq;
   S.pendingConnect = true;
   resetCommands();
   const ws = S.view.id;
   const sig = currentViewSig();
+  const startSeq = S.messageSeq;
   try {
     S.banner = null;
     const a = await api(`/api/ws/${encodeURIComponent(ws)}/start`, {
@@ -1868,7 +1927,7 @@ async function connectAgent() {
       S.view.fresh = false;
       rememberView();
     }
-    S.messages = a.messages || S.messages;
+    S.messages = mergeIncomingMessages(a.messages || S.messages, incomingMessagesSince(startSeq));
     if (a.version && S.view.session && a.key) {
       cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
     }
@@ -5666,11 +5725,16 @@ function onEvent(ev) {
       const msg = ev.message;
       if (!msg || msg.role === 'system') break;
 
-      if (msg.role === 'user' && S.echoed && S.messages[S.messages.length - 1] === S.echoed) {
-        S.messages[S.messages.length - 1] = msg;
-        S.echoed = null;
-        schedulePaint();
-        break;
+      if (msg.role === 'user' && S.echoed) {
+        const idx = S.messages.indexOf(S.echoed);
+        if (idx >= 0) {
+          const echoed = S.echoed;
+          S.messages[idx] = msg;
+          S.echoed = null;
+          noteMessageAdd(msg, echoed);
+          schedulePaint();
+          break;
+        }
       }
       S.echoed = null;
       if (S.live && msg.role === 'assistant') {
@@ -5680,6 +5744,7 @@ function onEvent(ev) {
       } else {
         S.messages.push(msg);
       }
+      noteMessageAdd(msg);
       if (msg.role === 'assistant') S.cost += msg.usage?.cost?.total || 0;
       schedulePaint();
       paintStatus();
@@ -5701,12 +5766,14 @@ function onEvent(ev) {
       paintCompactBtn();
 
       if (!ev.aborted && ev.result) {
-        S.messages.push({
+        const msg = {
           role: 'compactionSummary',
           summary: ev.result.summary || '',
           tokensBefore: ev.result.tokensBefore || 0,
           timestamp: Date.now(),
-        });
+        };
+        S.messages.push(msg);
+        noteMessageAdd(msg);
         schedulePaint();
       }
       refreshStatsSoon();
@@ -5766,6 +5833,7 @@ function applyDelta(e) {
 function echoPrompt(message) {
   const msg = { role: 'user', content: [{ type: 'text', text: message }], timestamp: Date.now() };
   S.messages.push(msg);
+  noteMessageAdd(msg);
   S.echoed = msg;
   schedulePaint();
   return msg;
@@ -5773,6 +5841,7 @@ function echoPrompt(message) {
 
 function dropEcho(msg) {
   if (S.echoed === msg) S.echoed = null;
+  forgetMessageAdd(msg);
   const i = S.messages.indexOf(msg);
   if (i < 0) return;
   S.messages.splice(i, 1);
@@ -6242,6 +6311,7 @@ async function restartAgent() {
   const ws = S.view.id;
   const session = S.view.session || null;
   const sig = currentViewSig();
+  const startSeq = S.messageSeq;
   try {
     S.banner = null;
     S.live = null;
@@ -6253,7 +6323,7 @@ async function restartAgent() {
     if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
     S.agentKey = a.key;
     rememberAgentStart(a.key, a.startedAt);
-    S.messages = a.messages || [];
+    S.messages = mergeIncomingMessages(a.messages || [], incomingMessagesSince(startSeq));
     if (a.version && S.view.session) cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
     S.echoed = null;
     S.live = a.live || null;

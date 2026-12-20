@@ -4,7 +4,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { loadProfile } from './profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from './render.mjs';
 import { yamExtensionArgs } from './extensions.mjs';
-import { readJson, realpathOr } from './fsutil.mjs';
+import { readJson, realpathOr, writeFileAtomic } from './fsutil.mjs';
 import { isSafePathName, randomSuffix } from './ids.mjs';
 import { spawnSpec } from './spawn.mjs';
 import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from './runtime.mjs';
@@ -227,7 +227,7 @@ export function prepareWorkspace(home, wsDir) {
 }
 
 function writeWorkspaceAgents(wsDir) {
-  fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), renderWorkspaceRules(), 'utf8');
+  writeFileAtomic(path.join(wsDir, 'AGENTS.md'), renderWorkspaceRules(), { encoding: 'utf8' });
   return path.join(wsDir, 'AGENTS.md');
 }
 
@@ -242,7 +242,7 @@ function writeRoleAgents(home, role, profile, { strict = false } = {}) {
     memory,
   });
   try {
-    fs.writeFileSync(file, md, 'utf8');
+    writeFileAtomic(file, md, { encoding: 'utf8' });
     ensureRoleMemory(home, role);
   } catch (e) {
     if (strict) throw new Error(`写不了 role 渲染结果（${file}）：${e.message}`);
@@ -254,10 +254,10 @@ function writeRoleAgents(home, role, profile, { strict = false } = {}) {
 }
 
 function writeMeta(wsDir, data) {
-  fs.writeFileSync(
+  writeFileAtomic(
     path.join(wsDir, META),
     JSON.stringify({ ...data, createdAt: new Date().toISOString() }, null, 2) + '\n',
-    'utf8',
+    { encoding: 'utf8' },
   );
 }
 

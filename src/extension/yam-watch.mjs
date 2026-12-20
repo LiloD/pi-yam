@@ -51,7 +51,7 @@ export default function yamWatchExtension(pi) {
     const deliverStream = (stream) => {
       const res = readUnread(home, stream.id);
       if (!res.events.length) {
-        if (res.offset !== res.prevOffset) ackEvents(home, stream.id, { offset: res.offset, ids: [] });
+        if (res.offset !== res.prevOffset) ackEvents(home, stream.id, { offset: res.offset, ids: [], identity: res.identity });
         return false;
       }
       const ids = res.events.map((e) => e.id);
@@ -81,7 +81,7 @@ export default function yamWatchExtension(pi) {
       } catch {
         return false;
       }
-      ackEvents(home, stream.id, { offset: res.offset, ids });
+      ackEvents(home, stream.id, { offset: res.offset, ids, identity: res.identity });
       return res.hasMore;
     };
 

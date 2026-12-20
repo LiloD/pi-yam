@@ -21,7 +21,7 @@ import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
 import { listSubagents, getSubagent, subagentListRow } from '../subagents.mjs';
 import { stopWorkspaceSubagents } from '../subagent-manager.mjs';
-import { readFileRange, readJson as readJsonFile, realpathOr, writeJsonAtomic } from '../fsutil.mjs';
+import { readFileRange, readJson as readJsonFile, realpathOr, writeFileAtomic, writeJsonAtomic } from '../fsutil.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1272,7 +1272,7 @@ export async function serve({
           const body = await readRequestBody(req);
           const file = path.join(paths(root).roles, parts[2], 'profile.yaml');
           normalizeProfile(parseYaml(body.yaml || ''), file);
-          fs.writeFileSync(file, body.yaml, 'utf8');
+          writeFileAtomic(file, body.yaml, { encoding: 'utf8' });
           profileCache.delete(file);
 
           const affected = [];
@@ -1502,7 +1502,7 @@ export async function serve({
           const key = url.searchParams.get('key') || '';
           const byKey = key ? hub.agents.get(key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-          const a = byKey || (!key ? hub.findFor(id, url.searchParams.get('session') || null) : null);
+          const a = (byKey && !byKey.stopping ? byKey : null) || (!key ? hub.findFor(id, url.searchParams.get('session') || null) : null);
           if (!a) return json(200, { connected: false });
           try {
             return json(200, { connected: true, ...(await hub.stats(a.key)) });
@@ -1514,7 +1514,8 @@ export async function serve({
         if (req.method === 'GET' && action === 'commands') {
           const key = url.searchParams.get('key') || '';
           const session = url.searchParams.get('session') || null;
-          const a = (key && hub.agents.get(key)) || (session ? hub.findFor(id, session) : null);
+          const byKey = key ? hub.agents.get(key) : null;
+          const a = (byKey && !byKey.stopping ? byKey : null) || (session ? hub.findFor(id, session) : null);
           if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
           try {
             return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
@@ -1528,7 +1529,7 @@ export async function serve({
           const key = typeof body.key === 'string' ? body.key : '';
           const uiId = typeof body.id === 'string' ? body.id : '';
           const a = key ? hub.agents.get(key) : null;
-          if (!a || a.ws !== id) return json(404, { error: '这个会话还没连上 agent' });
+          if (!a || a.stopping || a.ws !== id) return json(404, { error: '这个会话还没连上 agent' });
           if (!uiId) return json(400, { error: '缺少请求 id' });
           let response;
           if (body.cancelled === true) response = { cancelled: true };
@@ -1547,7 +1548,7 @@ export async function serve({
           const dir = dirFor(root, id, url.searchParams.get('session'), url.searchParams.get('draft'));
           fs.mkdirSync(dir, { recursive: true });
           const file = path.join(dir, storedName(url.searchParams.get('name') || 'file'));
-          fs.writeFileSync(file, buf);
+          writeFileAtomic(file, buf);
           return json(200, {
             path: file,
             name: safeName(url.searchParams.get('name') || 'file'),
@@ -1569,8 +1570,9 @@ export async function serve({
           const body = await readRequestBody(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
 
-          const existing = body.key ? hub.agents.get(body.key) : null;
-          if (existing && existing.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          const existing0 = body.key ? hub.agents.get(body.key) : null;
+          if (existing0 && existing0.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          const existing = existing0 && !existing0.stopping ? existing0 : null;
 
           const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), snapshot: false }));
 
@@ -1602,7 +1604,7 @@ export async function serve({
 
           const byKey = body.key ? hub.agents.get(body.key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-          const a = byKey || hub.findFor(id, body.session || null);
+          const a = (byKey && !byKey.stopping ? byKey : null) || hub.findFor(id, body.session || null);
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
 
@@ -1617,7 +1619,7 @@ export async function serve({
           if (key) {
             const byKey = hub.agents.get(key);
             if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-            if (!byKey) key = null;
+            if (!byKey || byKey.stopping) key = null;
           }
           if (!key) {
             const a = hub.findFor(id, body.session || null);
@@ -1633,7 +1635,7 @@ export async function serve({
           const real = sessionPathOf(wsDir(id), body.session);
 
           const name = normalizeSessionName(body.name);
-          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
+          const agent = hub.listByWs(id).find((a) => !a.stopping && sameFile(a.sessionFile, real));
           if (agent?.rpc) {
             const result = await setSessionNameViaRpc(agent, name);
             if (!result.ok) return json(500, { error: result.error });

@@ -172,6 +172,7 @@ export class AgentHub {
     this.home = home || homeFrom();
     this.agents = new Map();
     this.starting = new Map();
+    this.stopping = new Map();
     this.sweeping = false;
     if (idleMs > 0) {
 
@@ -191,11 +192,11 @@ export class AgentHub {
 
   findBySession(ws, file) {
     if (!file) return null;
-    return this.listByWs(ws).find((a) => samePath(a.sessionFile, file)) || null;
+    return this.listByWs(ws).find((a) => !a.stopping && samePath(a.sessionFile, file)) || null;
   }
 
   findLatest(ws) {
-    return this.listByWs(ws).find((a) => a.kind === 'latest') || null;
+    return this.listByWs(ws).find((a) => !a.stopping && a.kind === 'latest') || null;
   }
 
   findFor(ws, session) {
@@ -220,7 +221,9 @@ export class AgentHub {
   }
 
   wsAgents(ws) {
-    return this.listByWs(ws).map((a) => this.status(a));
+    return this.listByWs(ws)
+      .filter((a) => !a.stopping)
+      .map((a) => this.status(a));
   }
 
   async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true }) {
@@ -233,9 +236,20 @@ export class AgentHub {
     const key = fresh
       ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
       : `${ws}::${session || 'latest'}`;
-    if (this.starting.has(key)) return this.starting.get(key);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot }).finally(() => this.starting.delete(key));
-    this.starting.set(key, job);
+    const slot = fresh ? `${ws}::new` : key;
+    const pendingStop = this.stopping.get(key);
+    if (pendingStop) {
+      await pendingStop.catch(() => {});
+      if (!fresh) {
+        const existing = this.findFor(ws, session);
+        if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
+      }
+    }
+    if (this.starting.has(slot)) return this.starting.get(slot);
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot }).finally(() => {
+      if (this.starting.get(slot) === job) this.starting.delete(slot);
+    });
+    this.starting.set(slot, job);
     return job;
   }
 
@@ -286,14 +300,15 @@ export class AgentHub {
     this.agents.set(key, agent);
 
     rpc.onExit((info) => {
-      if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
+      const liveKey = agent.key;
+      if (this.agents.get(liveKey)?.rpc === rpc) this.agents.delete(liveKey);
       for (const timer of agent.uiTimers.values()) clearTimeout(timer);
       agent.uiTimers.clear();
       agent.live = null;
 
       this.onEvent({
         ws,
-        key,
+        key: liveKey,
         type: agent.stopping ? 'agent_stopped' : 'agent_exit',
         code: info.code,
         signal: info.signal,
@@ -348,9 +363,10 @@ export class AgentHub {
       }
 
       if ((rec.type === 'message_start' || rec.type === 'message_end') && rec.message?.role === 'system') return;
-      if (rec.type === 'agent_end') return this.onEvent({ ws, key, ...meta, type: 'agent_end', willRetry: rec.willRetry });
-      if (rec.type === 'turn_end') return this.onEvent({ ws, key, ...meta, type: 'turn_end' });
-      this.onEvent({ ws, key, ...meta, ...rec });
+      const liveKey = agent.key;
+      if (rec.type === 'agent_end') return this.onEvent({ ws, key: liveKey, ...meta, type: 'agent_end', willRetry: rec.willRetry });
+      if (rec.type === 'turn_end') return this.onEvent({ ws, key: liveKey, ...meta, type: 'turn_end' });
+      this.onEvent({ ws, key: liveKey, ...meta, ...rec });
     });
 
     try {
@@ -363,7 +379,7 @@ export class AgentHub {
       return snapshot ? this.snapshotOf(key) : this.status(agent);
     } catch (err) {
       agent.stopping = true;
-      this.agents.delete(key);
+      if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
       await rpc.stop().catch(() => {});
       throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
     }
@@ -531,15 +547,37 @@ export class AgentHub {
 
   async stop(key) {
     const a = this.agents.get(key);
-    if (!a) return { stopped: false };
+    const pending = this.stopping.get(key);
+    if (!a) {
+      if (pending) {
+        await pending.catch(() => {});
+        return { stopped: true };
+      }
+      return { stopped: false };
+    }
+    if (a.stopping && pending) {
+      await pending.catch(() => {});
+      return { stopped: true };
+    }
     a.stopping = true;
-    this.agents.delete(key);
-    await a.rpc.stop();
+    const job = Promise.resolve()
+      .then(() => a.rpc.stop())
+      .catch(() => {})
+      .finally(() => {
+        if (this.agents.get(key) === a) this.agents.delete(key);
+        if (this.stopping.get(key) === job) this.stopping.delete(key);
+      });
+    this.stopping.set(key, job);
+    await job;
     return { stopped: true };
   }
 
   async stopWs(ws) {
     for (const a of this.listByWs(ws)) await this.stop(a.key);
+    const pending = [...this.stopping.entries()]
+      .filter(([key]) => key.startsWith(`${ws}::`))
+      .map(([, job]) => job);
+    if (pending.length) await Promise.allSettled(pending);
   }
 
   async stopAll() {
@@ -552,7 +590,7 @@ export class AgentHub {
     try {
       const now = Date.now();
       for (const [key, a] of [...this.agents]) {
-        if (a.streaming || now - a.lastAt < this.idleMs) continue;
+        if (a.stopping || a.streaming || now - a.lastAt < this.idleMs) continue;
         await this.stop(key);
         this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
       }
