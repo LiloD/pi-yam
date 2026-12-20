@@ -797,7 +797,14 @@ export function watchesHtml(data, now = Date.now()) {
       const dot = st.phase === 'active' ? 'on' : st.phase === 'paused' ? 'paused' : st.phase === 'broken' ? 'err' : '';
       const every = watchSpan(check.everyMs);
       const mode = check.mode === 'once' ? '触发一次就停' : '每次变化触发';
-      const summary = st.summary == null || st.summary === '' ? '-' : String(st.summary);
+      const summary =
+        st.baseline == null
+          ? st.lastError
+            ? `未建基线（检查失败：${st.lastError}）`
+            : '尚未建基线'
+          : st.summary == null || st.summary === ''
+            ? '-'
+            : String(st.summary);
       const note = String(w?.note || '').trim();
       const fires = Number(st.fires) || 0;
       const seq = Number(st.seq) || 0;

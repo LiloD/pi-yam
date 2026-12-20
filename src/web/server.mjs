@@ -657,6 +657,7 @@ export async function serve({
         state: {
           phase: state.phase,
           summary: state.summary ?? null,
+          baseline: state.baseline ?? null,
           seq: state.seq ?? 0,
           fires: state.fires ?? 0,
           lastTickAt: state.lastTickAt ?? null,

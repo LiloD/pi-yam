@@ -68,6 +68,9 @@ test('watch --help 是给 agent 的使用手册：触发语义、停止规则、
   assert.match(out, /先 yam watch rm <id> 再重新 add 一次/);
   assert.match(out, /import\.meta\.url \/ __dirname \/ bash 的 \$0 指向 watch 目录/);
   assert.match(out, /--once/);
+  assert.match(out, /--notify-initial/);
+  assert.match(out, /add 登记后会同步跑一次首轮检查/);
+  assert.match(out, /首轮检查失败不会被当成基线/);
   assert.match(out, /--ttl/);
   assert.match(out, /yam watch add --id deploy-pre/);
   assert.match(out, /MR 合并或通过后直接 yam watch rm/);
@@ -184,6 +187,133 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     await rmTree(root);
   }
   t.diagnostic('ok');
+});
+
+test('CLI：add 同步跑首轮检查，异常态/失败态不当成正常基线；--notify-initial 首轮就投递', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-initial-'));
+  const home = path.join(root, '.yam');
+  const ws = makeWorkspace(root);
+  const sid = 'sess-initial';
+  const runEnv = { ...cliEnv(sid), YAM_HOME: home };
+  const abnormal = JSON.stringify({ ok: false, checkFailures: ['test (windows-latest, 24)'] });
+  try {
+    fs.writeFileSync(path.join(ws, 'status.mjs'), `process.stdout.write(${JSON.stringify(abnormal)});`, 'utf8');
+
+    const text = yam(['watch', 'add', '--home', home, '--id', 'pr-52', '--every', '30s', '--file', 'status.mjs'], {
+      cwd: ws,
+      env: runEnv,
+    });
+    assert.match(text, /首轮检查\s+成功/, 'add 要打印首轮结果');
+    assert.match(text, /checkFailures/, '当前已经失败的状态要当场可见，不能被静默吞掉');
+    assert.match(text, /已记为基线/);
+    assert.equal(readUnread(home, sid).events.length, 0, '默认首轮只建基线、不出声');
+    const st1 = readState(home, 'pr-52');
+    assert.equal(st1.baseline, fingerprintOf(abnormal));
+    assert.equal(st1.summary, abnormal);
+
+    yam(['watch', 'rm', 'pr-52', '--home', home], { cwd: ws });
+    yam(['watch', 'stop', '--home', home], { cwd: ws });
+    assert.equal(daemonStatus(home).running, false);
+
+    const added = JSON.parse(
+      yam(
+        [
+          'watch',
+          'add',
+          '--home',
+          home,
+          '--id',
+          'pr-52-notify',
+          '--every',
+          '30s',
+          '--once',
+          '--notify-initial',
+          '--json',
+          '--',
+          process.execPath,
+          'status.mjs',
+        ],
+        { cwd: ws, env: runEnv },
+      ),
+    );
+    assert.equal(added.notifyInitial, true);
+    assert.equal(added.initial.ok, true);
+    assert.equal(added.initial.fired, true, '--notify-initial 首轮就触发');
+    assert.ok(added.initial.eventId);
+    assert.equal(added.initial.summary, abnormal);
+    const unread = readUnread(home, sid);
+    assert.equal(unread.events.length, 1, '首轮输出作为事件进 inbox');
+    assert.equal(unread.events[0].watchId, 'pr-52-notify');
+    assert.equal(unread.events[0].initial, true, '首轮事件带 initial 标记');
+    assert.equal(unread.events[0].payload.stdout, abnormal);
+    assert.equal(readState(home, 'pr-52-notify').phase, 'done', '--once 首轮触发后结束');
+    assert.equal(daemonStatus(home).running, false, '首轮就结束的 watch 不需要拉 daemon');
+
+    const addedEach = JSON.parse(
+      yam(
+        [
+          'watch',
+          'add',
+          '--home',
+          home,
+          '--id',
+          'pr-52-notify-each',
+          '--every',
+          '30s',
+          '--notify-initial',
+          '--json',
+          '--',
+          process.execPath,
+          'status.mjs',
+        ],
+        { cwd: ws, env: runEnv },
+      ),
+    );
+    assert.equal(addedEach.initial.fired, true);
+    assert.equal(readState(home, 'pr-52-notify-each').phase, 'active', '非 once 首轮投递后继续 watch');
+    assert.equal(readState(home, 'pr-52-notify-each').fires, 1);
+    assert.equal(daemonStatus(home).running, true);
+    assert.equal(readUnread(home, sid).events.length, 2);
+    yam(['watch', 'rm', 'pr-52-notify-each', '--home', home], { cwd: ws });
+    yam(['watch', 'stop', '--home', home], { cwd: ws });
+
+    fs.writeFileSync(path.join(ws, 'slow.mjs'), "setTimeout(() => process.stdout.write('late'), 1200);", 'utf8');
+    const expiredOut = yam(
+      ['watch', 'add', '--home', home, '--id', 'ttl-short', '--every', '30s', '--ttl', '1s', '--timeout', '5s', '--file', 'slow.mjs'],
+      { cwd: ws, env: runEnv },
+    );
+    assert.match(expiredOut, /过期/);
+    assert.match(expiredOut, /未建基线/);
+    assert.doesNotMatch(expiredOut, /已记为基线/, '过期时不能误报已建基线');
+    const stExpired = readState(home, 'ttl-short');
+    assert.equal(stExpired.phase, 'expired');
+    assert.equal(stExpired.baseline, null);
+    yam(['watch', 'rm', 'ttl-short', '--home', home], { cwd: ws });
+
+    fs.writeFileSync(path.join(ws, 'fail.mjs'), "console.error('boom'); process.exit(1);", 'utf8');
+    const failOut = yam(['watch', 'add', '--home', home, '--id', 'broken-check', '--every', '30s', '--file', 'fail.mjs'], {
+      cwd: ws,
+      env: runEnv,
+    });
+    assert.match(failOut, /首轮检查\s+失败/);
+    assert.match(failOut, /还没建基线/);
+    assert.match(failOut, /boom/);
+    const stFail = readState(home, 'broken-check');
+    assert.equal(stFail.baseline, null, '检查失败不能写成基线');
+    assert.equal(stFail.consecutiveFailures, 1);
+    assert.equal(stFail.lastError, 'exit 1');
+    assert.match(yam(['watch', 'ls', '--home', home], { cwd: ws }), /未建基线/);
+    const row = JSON.parse(yam(['watch', 'ls', '--home', home, '--json'], { cwd: ws })).find(
+      (w) => w.id === 'broken-check',
+    );
+    assert.equal(row.baseline, null);
+    assert.equal(row.lastError, 'exit 1');
+  } finally {
+    try {
+      await stopDaemon(home);
+    } catch {}
+    await rmTree(root);
+  }
 });
 
 test('CLI：缺会话信息 / --every 太小 / 没有命令都直接报错', async () => {

@@ -223,6 +223,27 @@ test('addWatch：cwd 默认 workspace 根，显式相对路径也按 workspace �
   }
 });
 
+test('addWatch：deferFirstTick 把首轮排在 every + timeout 之后，避免 daemon 和 add 抢着跑首轮', () => {
+  const root = tmp();
+  try {
+    const home = path.join(root, '.yam');
+    const ws = makeWorkspace(root);
+    const r = addWatch({
+      home,
+      id: 'deferred',
+      check: { argv: ['node', '-e', '0'], everyMs: 30_000, timeoutMs: 60_000 },
+      cwd: ws,
+      env: envFor('sess-defer'),
+      now: 1000,
+      deferFirstTick: true,
+    });
+    assert.equal(r.state.nextTickAt, 1000 + 30_000 + 60_000);
+    assert.equal(r.state.baseline, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('decideTick：第一次只建基线，之后变了才触发；once 触发后 done', () => {
   const spec = baseSpec();
   const start = initialState(1000);
@@ -258,6 +279,40 @@ test('decideTick：第一次只建基线，之后变了才触发；once 触发�
   assert.equal(done.state.phase, 'done');
   assert.equal(done.state.nextTickAt, null);
   assert.ok(done.event);
+});
+
+test('decideTick：--notify-initial 首轮成功输出直接作为事件投递（once 立即 done）', () => {
+  const spec = baseSpec({ check: { ...baseSpec().check, notifyInitial: true } });
+  const start = initialState(1000);
+  const ok = (stdout) => ({ ok: true, exit: 0, signal: null, stdout, stderr: '', ms: 5, error: null });
+  const failing = '{"ok":false,"failures":["test (windows-latest, 24)"]}\n';
+
+  const first = decideTick({ spec, state: start, result: ok(failing), now: 2000 });
+  assert.ok(first.event, '首轮就要出声');
+  assert.equal(first.event.kind, 'change');
+  assert.equal(first.event.initial, true, '首轮事件要带标记，和真正变化区分开');
+  assert.equal(first.event.fireNumber, 1);
+  assert.equal(first.event.prevSummary, null);
+  assert.match(formatEventsMessage([first.event]), /\[yam watch t1 触发 · 首轮\]/);
+  assert.equal(first.event.payload.stdout, failing);
+  assert.equal(first.state.baseline, fingerprintOf(failing));
+  assert.equal(first.state.fingerprint, fingerprintOf(failing));
+  assert.equal(first.state.summary, JSON.stringify({ ok: false, failures: ['test (windows-latest, 24)'] }));
+  assert.equal(first.state.fires, 1);
+  assert.equal(first.state.seq, 1);
+  assert.equal(first.state.phase, 'active');
+  assert.equal(first.state.nextTickAt, 2000 + 60_000);
+
+  const same = decideTick({ spec, state: first.state, result: ok(failing), now: 62_000 });
+  assert.equal(same.event, null, '后续输出没变就不再触发');
+  assert.equal(same.state.fires, 1);
+  const onceSpec = baseSpec({ check: { ...spec.check, mode: 'once' } });
+  const done = decideTick({ spec: onceSpec, state: start, result: ok(failing), now: 2000 });
+  assert.ok(done.event, 'once 也已满足条件时首轮直接触发');
+  assert.equal(done.state.phase, 'done');
+  assert.equal(done.state.nextTickAt, null);
+  assert.equal(done.state.baseline, fingerprintOf(failing));
+  assert.equal(done.state.fires, 1);
 });
 
 test('decideTick：检查失败不触发，退避重试；连续失败到上限发一条 error 事件', () => {
