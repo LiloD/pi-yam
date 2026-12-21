@@ -474,13 +474,13 @@ export async function serve({
 
   const sortAtOf = (s) => Math.max(s.headerAt || 0, s.lastPromptAt || 0);
 
-  function listSessions(id, limit = 30) {
+  function listSessions(id, limit = 30, { activity = false } = {}) {
     const sdir = sessionDir(wsDir(id));
     let names;
     try {
       names = fs.readdirSync(sdir);
     } catch {
-      return { total: 0, items: [] };
+      return { total: 0, items: [], ...(activity ? { activity: [] } : {}) };
     }
     const files = names.filter((n) => n.endsWith('.jsonl') && !isArchived(id, n));
 
@@ -495,7 +495,12 @@ export async function serve({
     }
 
     items.sort((a, b) => sortAtOf(b.scan) - sortAtOf(a.scan) || (a.file < b.file ? 1 : -1));
-    return { total: items.length, items: items.slice(0, limit).map((it) => listItem(it.file, it.scan)) };
+    const shown = limit > 0 ? items.slice(0, limit) : items;
+    const out = { total: items.length, items: shown.map((it) => listItem(it.file, it.scan)) };
+    if (activity) {
+      out.activity = items.map((it) => ({ file: it.file, mtime: Number(it.scan?.mtime) || 0 }));
+    }
+    return out;
   }
 
   function profileInfo(file) {
@@ -563,10 +568,10 @@ export async function serve({
     return hub.wsAgents(id).filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
   }
 
-  function workspaceRow(row, sessionLimit = 12) {
+  function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true } = {}) {
     const meta = readMeta(row.workspace);
     const resources = resourcesOf(meta);
-    const sessions = listSessions(row.instance, sessionLimit);
+    const sessions = listSessions(row.instance, sessionLimit, { activity: withActivity });
     const agents = visibleAgents(row.instance);
 
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
@@ -585,23 +590,34 @@ export async function serve({
         streaming: Boolean(a.streaming),
       });
     }
+
+    const activity = withActivity
+      ? (sessions.activity || [])
+          .filter((s) => !known.has(fold(s.file)))
+          .map((s) => ({
+            ...s,
+            streaming: Boolean(agentOf.get(fold(s.file))?.streaming),
+          }))
+      : null;
+
     return {
       id: row.instance,
       role: row.role,
       dir: row.workspace,
       resources,
-      sessions: { count: sessions.total, items },
+      sessions: { count: sessions.total, items, ...(activity ? { activity } : {}) },
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       error: meta ? null : `${row.workspace} 里没有 ${META}`,
     };
   }
 
-  function state(onlyWs = null) {
+  function state(onlyWs = null, allSessions = false, fullWs = null) {
     let rows = [];
     try {
       rows = list({ home: root });
     } catch {}
     if (onlyWs) rows = rows.filter((r) => r.instance === onlyWs);
+    const fullId = onlyWs ? (allSessions ? onlyWs : null) : fullWs;
     return {
       home: root,
       pi: exe,
@@ -609,7 +625,7 @@ export async function serve({
       maxAttachmentBytes: MAX_BYTES,
       roles: roleList(),
 
-      workspaces: rows.map((row) => workspaceRow(row)),
+      workspaces: rows.map((row) => workspaceRow(row, fullId && row.instance === fullId ? 0 : undefined)),
     };
   }
 
@@ -617,7 +633,7 @@ export async function serve({
     const dir = wsDir(id);
     if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
     const meta = readMeta(dir);
-    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
+    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30, { activity: false });
     const agents = visibleAgents(id);
     const memory = roleMemoryRoot(meta);
     const prompts = rolePromptsRoot(meta);
@@ -1284,7 +1300,10 @@ export async function serve({
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
-      if (req.method === 'GET' && parts[1] === 'state') return json(200, state(url.searchParams.get('ws') || null));
+      if (req.method === 'GET' && parts[1] === 'state') {
+        const ws = url.searchParams.get('ws') || null;
+        return json(200, state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
+      }
 
       if (req.method === 'GET' && parts[1] === 'events') {
         req.on('close', () => clients.delete(res));
