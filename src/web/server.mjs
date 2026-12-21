@@ -288,10 +288,31 @@ export async function serve({
     if (client.connected) return;
     if (connectPromise) return connectPromise;
     connectPromise = (async () => {
-      await ensureAgentd(root, { pi: exe, idleMs });
-      await client.connect();
-      await client.subscribe();
-      await client.request('set_idle', { idleMs }).catch(() => {});
+      let lastErr = null;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        if (shuttingDown) throw new Error('web 正在关闭');
+        try {
+          await ensureAgentd(root, { pi: exe, idleMs });
+          await client.connect();
+          await client.subscribe();
+          await client.request('set_idle', { idleMs }).catch(() => {});
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = String(err?.message || '');
+          const retryable =
+            err?.code === 'ECONNREFUSED' ||
+            err?.code === 'ECONNRESET' ||
+            /agentd 没在运行|连接已断开|已退出|closed/i.test(msg);
+          try {
+            client.close();
+          } catch {}
+          if (!retryable) throw err;
+          // 旧 agentd 可能正在空闲退出：等它彻底退出后再重新 ensure / connect
+          await new Promise((r) => setTimeout(r, attempt < 10 ? 25 : 100));
+        }
+      }
+      throw lastErr || new Error('连不上 agentd');
     })().finally(() => {
       connectPromise = null;
     });

@@ -131,7 +131,13 @@ export async function ensureAgentd(home, { pi = null, idleMs = null, waitMs = 40
 export async function stopAgentd(home, { waitMs = 2500 } = {}) {
   const root = path.resolve(home);
   const st = daemonStatus(root);
-  if (!st.running) {
+  let pid = st.running ? st.pid : null;
+  if (!pid) {
+    // info 可能已先被移走（agentd 正在退出）：再看 lock 里的 pid
+    const lock = readJson(agentdLockFile(root));
+    if (lock && Number.isInteger(lock.pid) && isAlive(lock.pid)) pid = lock.pid;
+  }
+  if (!pid) {
     try {
       fs.unlinkSync(agentdInfoFile(root));
     } catch {}
@@ -141,23 +147,24 @@ export async function stopAgentd(home, { waitMs = 2500 } = {}) {
     return { stopped: false, pid: null };
   }
   try {
-    process.kill(st.pid, 'SIGTERM');
+    process.kill(pid, 'SIGTERM');
   } catch {}
   const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline && isAlive(st.pid)) await sleep(50);
-  if (isAlive(st.pid)) {
+  while (Date.now() < deadline && isAlive(pid)) await sleep(50);
+  if (isAlive(pid)) {
     try {
-      process.kill(st.pid, 'SIGKILL');
+      process.kill(pid, 'SIGKILL');
     } catch {}
     await sleep(100);
   }
+  if (process.platform === 'win32') await sleep(120);
   try {
     fs.unlinkSync(agentdInfoFile(root));
   } catch {}
   try {
     fs.unlinkSync(agentdLockFile(root));
   } catch {}
-  return { stopped: true, pid: st.pid };
+  return { stopped: true, pid };
 }
 
 export async function acquireAgentdLock(home, { pid = process.pid, now = Date.now() } = {}) {

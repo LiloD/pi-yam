@@ -56,6 +56,16 @@ export async function runAgentd({
 } = {}) {
   const root = path.resolve(home);
   acquireAgentdLock(root, { pid: process.pid });
+  const cleanupFiles = () => {
+    try {
+      const info = readJson(agentdInfoFile(root));
+      if (info && info.pid === process.pid) fs.unlinkSync(agentdInfoFile(root));
+    } catch {}
+    try {
+      releaseAgentdLock(root, { pid: process.pid });
+    } catch {}
+  };
+  process.once('exit', cleanupFiles);
   const token = newAgentdToken();
   const startedAt = Date.now();
 
@@ -367,11 +377,6 @@ export async function runAgentd({
     } catch {}
     hub.dispose();
     await hub.stopAll().catch(() => {});
-    try {
-      const info = readJson(agentdInfoFile(root));
-      if (info && info.pid === process.pid) fs.unlinkSync(agentdInfoFile(root));
-    } catch {}
-    releaseAgentdLock(root, { pid: process.pid });
     log(`[agentd] stopped pid=${process.pid}`);
   }
 }

@@ -322,7 +322,7 @@ test('agents：快照按 agent 缓存，新消息增量补入，不重复拉 get
     delete process.env.FAKE_PI_COUNT_FILE;
     await hub.stopAll();
     hub.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -342,7 +342,7 @@ test('agents：prompt 起步拿快照时不拉 get_entries', async () => {
     delete process.env.FAKE_PI_COUNT_FILE;
     await hub.stopAll();
     hub.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -396,7 +396,7 @@ test('agents：fork 后事件和退出都用新 key，进程退出会从 hub 移
   } finally {
     await hub.stopAll().catch(() => {});
     hub.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -459,7 +459,7 @@ test('agents：stop 进行中同一会话再 start 要等旧进程停完', async
   } finally {
     await hub.stopAll().catch(() => {});
     hub.dispose();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -575,7 +575,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     assert.notEqual(e.token, d.token);
     assert.equal(fs.readFileSync(path.join(other.home, '.token'), 'utf8').trim(), e.token);
     await stop(e);
-    fs.rmSync(other.base, { recursive: true, force: true });
+    fs.rmSync(other.base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 
     fs.rmSync(file, { force: true });
     fs.mkdirSync(file);
@@ -589,7 +589,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
       '临时文件要收干净',
     );
     await stop(f);
-    fs.rmSync(file, { recursive: true, force: true });
+    fs.rmSync(file, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 
     fs.rmSync(file, { force: true });
     const logs = [];
@@ -607,7 +607,7 @@ test('web token：存在 <home>/.token，重启复用，删掉才换', async () 
     );
     await stop(g);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -743,7 +743,7 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
   t.after(async () => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const created = await (
@@ -804,7 +804,7 @@ test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 sta
   t.after(async () => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
@@ -1201,7 +1201,7 @@ test('web：会话归档只是隐藏，停掉连接，重启后仍然不显示',
   };
   t.after(async () => {
     await stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
@@ -1481,7 +1481,7 @@ test('web：附件原样落盘、能预览能删，且只碰 attachments 目录'
     try {
       fs.unlinkSync(link);
     } catch {
-      fs.rmSync(link, { recursive: true, force: true });
+      fs.rmSync(link, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
     }
   }
 
@@ -2435,7 +2435,7 @@ test('web：/tree 的截断标记只算真条目（.git 不算，超过 400 才�
   } finally {
     await srv.hub.stopAll();
     await new Promise((res) => srv.server.close(res));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2477,7 +2477,7 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
     ac.abort();
     await srv.hub.stopAll();
     await new Promise((res) => srv.server.close(res));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2560,7 +2560,7 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
   } finally {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2583,7 +2583,7 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   t.after(async () => {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();

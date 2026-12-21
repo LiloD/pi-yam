@@ -168,7 +168,7 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -262,7 +262,7 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -339,7 +339,7 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -407,7 +407,7 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -980,7 +980,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1129,7 +1129,7 @@ test('web：高亮跨标签页同步、原文变了要标出来（真浏览器�
     if (page2) await page2.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1312,7 +1312,7 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1429,7 +1429,7 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1500,7 +1500,7 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1581,7 +1581,7 @@ test('web：被截断的工具输出和思考展开时才取全文（真浏览�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1637,7 +1637,7 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1694,7 +1694,7 @@ test('web：展开着的运行中动作组，thinking / toolcall / toolResult �
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1758,7 +1758,7 @@ test('web：长会话首屏只画尾部，加载更早后视野不跳（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1863,7 +1863,7 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -1952,7 +1952,7 @@ test('web：历史改写后按消息时间戳找回高亮（真浏览器）', as
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2011,7 +2011,7 @@ test('web：消息里的原始 HTML 不能伪造 data-hl / data-k（真浏览器
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2082,7 +2082,7 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2221,7 +2221,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2305,7 +2305,7 @@ test('web：点 fork 时时间线不跳，编辑器留在原地（真浏览器�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2361,7 +2361,7 @@ test('web：分叉成功但没发出去，切到新分支 + 文字回输入框�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2421,7 +2421,7 @@ test('web：回复下面那行 —— 时间 + 复制最后那段正文（真浏
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2517,7 +2517,7 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2603,7 +2603,7 @@ test('web：扩展的对话框、通知、状态、组件和预填文本都能�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2702,7 +2702,7 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -2752,7 +2752,7 @@ test('web：输入框选中文字时选区不能盖住文字（真浏览器）',
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -3054,7 +3054,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -3126,7 +3126,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
 
@@ -3359,6 +3359,6 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 });
