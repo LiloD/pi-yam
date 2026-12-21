@@ -60,6 +60,8 @@ async function launch(tag) {
     exe,
     [
       '--headless=new',
+      '--window-position=-32000,-32000',
+      '--disable-features=msWindowTabManagerPublic',
       `--user-data-dir=${profile}`,
       '--remote-debugging-port=0',
       '--no-first-run',
@@ -144,14 +146,36 @@ async function ensureBrowser(tag) {
   return launching;
 }
 
+function waitForExit(proc, timeout) {
+  if (proc.exitCode !== null || proc.signalCode) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      proc.removeListener('exit', onExit);
+      resolve(value);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeout);
+    proc.once('exit', onExit);
+  });
+}
+
 export async function closeBrowser() {
   const b = shared;
   shared = null;
   launching = null;
   if (!b) return;
-  try { b.ws.close(); } catch {}
-  try { b.proc.kill(); } catch {}
-  await sleep(200);
+  try {
+    b.ws.send(JSON.stringify({ id: 0, method: 'Browser.close', params: {} }));
+  } catch {}
+  if (!(await waitForExit(b.proc, 3000))) {
+    try { b.ws.close(); } catch {}
+    try { b.proc.kill(); } catch {}
+    await waitForExit(b.proc, 1500);
+  }
   try { removeDirSync(b.profile, { timeout: 5000 }); } catch {}
 }
 
