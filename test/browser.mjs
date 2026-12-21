@@ -420,6 +420,15 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   const presetDir = path.join(home, 'roles', 'dev', 'subagents');
   fs.mkdirSync(presetDir, { recursive: true });
   fs.writeFileSync(path.join(presetDir, 'code-review.yaml'), 'name: code-review\nprompt: |\n  review only\n', 'utf8');
+  const sharedPresetDir = path.join(home, 'presets', 'subagents');
+  fs.mkdirSync(sharedPresetDir, { recursive: true });
+  fs.writeFileSync(path.join(sharedPresetDir, 'shared-review.yaml'), 'name: shared-review\nprompt: |\n  shared review\n', 'utf8');
+  const promptDir = path.join(home, 'roles', 'dev', 'prompts');
+  fs.mkdirSync(promptDir, { recursive: true });
+  fs.writeFileSync(path.join(promptDir, 'role-flow.md'), '---\ndescription: role flow\n---\nrole flow\n', 'utf8');
+  const sharedPromptDir = path.join(home, 'prompts');
+  fs.mkdirSync(sharedPromptDir, { recursive: true });
+  fs.writeFileSync(path.join(sharedPromptDir, 'review-workflow.md'), '---\ndescription: review workflow\n---\nworkflow\n', 'utf8');
 
   fs.writeFileSync(
     path.join(repo, 'shot.png'),
@@ -564,7 +573,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].map((b) => b.textContent)`),
-      ['workspace', 'memory', 'subagents', 'repo'],
+      ['workspace', 'memory', 'prompts', 'shared-prompts', 'subagents', 'shared-subagents', 'repo'],
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
@@ -591,10 +600,25 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.evaluate(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'notes/')`),
       'memory 目录里该看到 notes/',
     );
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'prompts').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'role-flow.md')`),
+      'role 的 prompts 目录里该看到 workflow 模板',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'shared-prompts').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'review-workflow.md')`),
+      '共享 prompts 目录里该看到 workflow 模板',
+    );
     await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'subagents').click(), true`);
     assert.ok(
       await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'code-review.yaml')`),
       'role 的 subagents 目录里该看到 preset yaml',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'shared-subagents').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'shared-review.yaml')`),
+      '共享 subagents 目录里该看到 shared preset yaml',
     );
     await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'workspace').click(), true`);
     assert.ok(

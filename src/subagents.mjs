@@ -176,6 +176,7 @@ function sanitizeEntry(raw) {
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : null,
     preset: typeof raw.preset === 'string' && raw.preset ? raw.preset : null,
     presetRole: typeof raw.presetRole === 'string' && raw.presetRole ? raw.presetRole : null,
+    presetSource: raw.presetSource === 'shared' || raw.presetSource === 'role' ? raw.presetSource : null,
     excludeTools: Array.isArray(raw.excludeTools)
       ? raw.excludeTools
           .filter((x) => typeof x === 'string' && x.trim())
@@ -380,6 +381,7 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     cwd: entry.cwd || null,
     preset: entry.preset || null,
     presetRole: entry.presetRole || null,
+    presetSource: entry.presetSource || null,
     excludeTools: [...(entry.excludeTools || [])],
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
@@ -463,10 +465,10 @@ export function resolveSubagent(home, workspace, tree, ref) {
 }
 
 function resolveSubagentCwd(home, workspace, cwd, baseDir = null) {
-  if (cwd === null || cwd === undefined) return null;
+  if (cwd === null || cwd === undefined) return baseDir || null;
   if (typeof cwd !== 'string') throw new Error('cwd 必须是字符串');
   const raw = cwd.trim();
-  if (!raw) return null;
+  if (!raw) return baseDir || null;
   if (raw.includes('\0')) throw new Error('cwd 不合法');
   const base = baseDir || path.join(path.resolve(home), 'workspaces', workspace);
   const resolved = path.resolve(base, raw);
@@ -494,6 +496,7 @@ export function createSubagent({
   cwd = null,
   preset = null,
   presetRole = null,
+  presetSource = null,
   excludeTools = [],
   limits = null,
 }) {
@@ -571,6 +574,7 @@ export function createSubagent({
       cwd: resolvedCwd,
       preset: typeof preset === 'string' && preset ? preset : null,
       presetRole: typeof presetRole === 'string' && presetRole ? presetRole : null,
+      presetSource: presetSource === 'shared' || presetSource === 'role' ? presetSource : null,
       excludeTools: Array.isArray(excludeTools)
         ? [...new Set(excludeTools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],

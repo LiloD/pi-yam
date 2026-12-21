@@ -39,9 +39,32 @@ function isDirectory(p) {
   }
 }
 
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function hasPromptTemplates(dir) {
+  if (!isDirectory(dir)) return false;
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .some((entry) => entry.name.endsWith('.md') && (entry.isFile() || (entry.isSymbolicLink() && isFile(path.join(dir, entry.name)))));
+  } catch {
+    return false;
+  }
+}
+
 function roleDirOf(home, role) {
   if (!isSafePathName(role)) throw new Error(`role 名不合法: ${JSON.stringify(role)}`);
   return path.join(path.resolve(home), 'roles', role);
+}
+
+export function sharedPromptDirOf(home) {
+  return path.join(path.resolve(home), 'prompts');
 }
 
 export function rolePromptDirOf(home, role) {
@@ -54,8 +77,10 @@ export function roleSkillsDirOf(home, role) {
 
 export function roleRuntimeArgs({ home, role, sessionDir = null }) {
   const args = [];
-  const prompts = rolePromptDirOf(home, role);
-  if (isDirectory(prompts)) args.push('--prompt-template', prompts);
+  const rolePrompts = rolePromptDirOf(home, role);
+  if (hasPromptTemplates(rolePrompts)) args.push('--prompt-template', rolePrompts);
+  const sharedPrompts = sharedPromptDirOf(home);
+  if (hasPromptTemplates(sharedPrompts)) args.push('--prompt-template', sharedPrompts);
   const skills = roleSkillsDirOf(home, role);
   if (isDirectory(skills)) args.push('--skill', skills);
   if (sessionDir) args.push('--session-dir', sessionDir);

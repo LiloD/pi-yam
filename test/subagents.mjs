@@ -26,7 +26,7 @@ import {
   isAlive,
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension from '../src/extension/yam-subagent.mjs';
-import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset } from '../src/subagent-presets.mjs';
+import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset, resolvePresetForRole } from '../src/subagent-presets.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -66,6 +66,12 @@ async function cleanup(root, home) {
 
 function writePreset(home, role, name, content) {
   const dir = path.join(home, 'roles', role, 'subagents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${name}.yaml`), content, 'utf8');
+}
+
+function writeSharedPreset(home, name, content) {
+  const dir = path.join(home, 'presets', 'subagents');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${name}.yaml`), content, 'utf8');
 }
@@ -2102,6 +2108,19 @@ test('subagent：spawn 可指定 cwd，子进程在指定目录运行', async ()
     });
     assert.equal(nested.entry.cwd, inner, '嵌套子 agent 的相对 cwd 按父 subagent 的 cwd 解析');
     updateSubagent(home, 'w1', nested.entry.id, (e) => ({ ...e, status: 'done' }));
+    const inherited = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'r1', sessionId: sid, sessionFile: null, subagentId: relative.entry.id },
+      tree,
+      prompt: 't',
+      name: 'r6',
+      role: 'dev',
+      pi: FAKE,
+      limits: { ...limits, maxDepth: 2 },
+    });
+    assert.equal(inherited.entry.cwd, sub, '嵌套子 agent 省略 cwd 时继承父 subagent 的 cwd');
+    updateSubagent(home, 'w1', inherited.entry.id, (e) => ({ ...e, status: 'done' }));
     assert.throws(
       () => createSubagent({ home, workspace: 'w1', parent, tree, prompt: 't', name: 'r3', role: 'dev', cwd: 'missing', pi: FAKE, limits }),
       /cwd 不存在/,
@@ -2649,7 +2668,6 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       for (const [params, pattern] of [
         [{ preset: 'code-review', args: { scope: 'x' }, prompt: 'hi' }, /不能同时传 prompt/],
         [{ preset: 'code-review', args: { scope: 'x' }, role: 'dev' }, /不能同时传 role/],
-        [{ preset: 'code-review', args: { scope: 'x' }, cwd: focus }, /不能同时传 cwd/],
         [{ preset: 'code-review', args: { scope: 'x' }, fork: true }, /不能同时传 fork/],
         [{ preset: 'code-review', args: {} }, /缺少必填参数: scope/],
         [{ preset: 'code-review', args: { scope: 'x', nope: 'y' } }, /不支持参数: nope/],
@@ -2692,6 +2710,144 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
   }
 });
 
+
+test('subagent：共享 preset 对所有 role 生效，同名 role preset 覆盖共享 preset', () => {
+  const { root, home } = makeHome();
+  try {
+    writeSharedPreset(
+      home,
+      'shared-only',
+      'name: shared-only\ndescription: 共享\nargs:\n  a:\n    default: x\nprompt: |\n  GLOBAL={{a}}\n',
+    );
+    writeSharedPreset(home, 'both', 'name: both\ndescription: 共享版\nprompt: |\n  SHARED\n');
+    writePreset(home, 'dev', 'both', 'name: both\ndescription: role 版\nprompt: |\n  ROLE\n');
+
+    assert.deepEqual(
+      listSubagentPresets(home, 'dev').map((p) => [p.name, p.description]),
+      [
+        ['both', 'role 版'],
+        ['shared-only', '共享'],
+      ],
+    );
+    assert.deepEqual(
+      listSubagentPresets(home, 'review').map((p) => [p.name, p.description]),
+      [
+        ['both', '共享版'],
+        ['shared-only', '共享'],
+      ],
+    );
+
+    const shared = resolveCallerPreset(home, 'w1', {}, 'shared-only', { a: 'y' });
+    assert.equal(shared.prompt.trim(), 'GLOBAL=y');
+    assert.equal(shared.source, 'shared');
+    assert.equal(shared.sourceRole, null);
+
+    const role = resolveCallerPreset(home, 'w1', {}, 'both', {});
+    assert.equal(role.prompt.trim(), 'ROLE');
+    assert.equal(role.source, 'role');
+    assert.equal(role.sourceRole, 'dev');
+
+    const inherited = resolvePresetForRole(home, 'review', 'both', {});
+    assert.equal(inherited.prompt.trim(), 'SHARED');
+    assert.equal(inherited.source, 'shared');
+
+    writePreset(home, 'dev', 'broken', 'name: broken\nunknown: 1\nprompt: x\n');
+    writeSharedPreset(home, 'broken', 'name: broken\nprompt: |\n  SHARED\n');
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'broken', {}), /未知字段: unknown/);
+    assert.equal(resolvePresetForRole(home, 'review', 'broken', {}).prompt.trim(), 'SHARED');
+
+    assert.throws(
+      () => resolveCallerPreset(home, 'w1', {}, 'missing', {}),
+      /找不到 subagent preset "missing".*可用 preset: both, shared-only/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent：共享 preset 创建后按共享来源续发，不受之后 role 同名覆盖影响', async () => {
+  const { root, home } = makeHome();
+  try {
+    const sharedFile = path.join(home, 'presets', 'subagents', 'code-review.yaml');
+    writeSharedPreset(
+      home,
+      'code-review',
+      'name: code-review\nargs:\n  a:\n    required: true\nprompt: |\n  SHARED={{a}}\n',
+    );
+    const tools = makeTools();
+    const sid = 'sess-preset-shared-source';
+    const tree = `session:${sid}`;
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, YAM_SUBAGENT_IDLE_MS: '60000' });
+    await withEnv(env, async () => {
+      await tools.get('subagent').execute('c1', { preset: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+      const [created] = listSubagents(home, 'w1', { tree });
+      assert.equal(created.presetSource, 'shared');
+      assert.equal(created.presetRole, null);
+
+      writePreset(home, 'dev', 'code-review', 'name: code-review\nargs:\n  a:\n    required: true\nprompt: |\n  ROLE={{a}}\n');
+      await tools.get('subagent_send').execute('s1', { agent: 'p1', preset: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 2;
+      });
+      let prompts = fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.match(prompts[1], /SHARED=two/);
+      assert.doesNotMatch(prompts[1], /ROLE=two/);
+
+      await tools.get('subagent').execute('c2', { preset: 'code-review', args: { a: 'three' }, name: 'p2' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p2')?.status === 'done');
+      const p2 = listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p2');
+      assert.equal(p2.presetSource, 'role');
+      assert.equal(p2.presetRole, 'dev');
+      prompts = fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.match(prompts.at(-1), /ROLE=three/);
+
+      fs.rmSync(sharedFile);
+      await assert.rejects(
+        () => tools.get('subagent_send').execute('s2', { agent: 'p1', preset: 'code-review', args: { a: 'four' } }, null, () => {}, parentCtx(sid)),
+        /找不到共享 subagent preset "code-review"/,
+      );
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：显式 cwd 覆盖 preset 的默认 cwd，未传时仍用 preset cwd', async () => {
+  const { root, home, wsDir } = makeHome();
+  try {
+    const presetCwd = path.join(wsDir, 'preset-dir');
+    const overrideCwd = path.join(wsDir, 'override-dir');
+    fs.mkdirSync(presetCwd, { recursive: true });
+    fs.mkdirSync(overrideCwd, { recursive: true });
+    writePreset(home, 'dev', 'with-cwd', 'name: with-cwd\ncwd: preset-dir\nprompt: |\n  hello {{a}}\nargs:\n  a:\n    default: x\n');
+    const tools = makeTools();
+    const sid = 'sess-preset-cwd';
+    const tree = `session:${sid}`;
+    const envFile = path.join(root, 'env.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_ENV_FILE: envFile, YAM_SUBAGENT_IDLE_MS: '0' });
+    await withEnv(env, async () => {
+      await tools
+        .get('subagent')
+        .execute('c1', { preset: 'with-cwd', args: {}, name: 'p-override', cwd: overrideCwd }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-override')?.status === 'done');
+      assert.equal(listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-override').cwd, overrideCwd);
+
+      await tools.get('subagent').execute('c2', { preset: 'with-cwd', args: {}, name: 'p-default' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-default')?.status === 'done');
+      assert.equal(listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-default').cwd, presetCwd);
+
+      const envs = fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      const real = (p) => fs.realpathSync.native(p).toLowerCase();
+      assert.equal(real(envs[0].cwd), real(overrideCwd), '显式 cwd 覆盖 preset cwd');
+      assert.equal(real(envs[1].cwd), real(presetCwd), '未传 cwd 时仍用 preset cwd');
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
 
 test('subagent：preset 字段校验、非法文件不列出、渲染大小限制', () => {
   const { root, home } = makeHome();
@@ -2749,6 +2905,7 @@ test('subagent：presetRole 记录创建来源，send 按创建来源解析同�
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
       const [created] = listSubagents(home, 'w1', { tree });
       assert.equal(created.presetRole, 'dev');
+      assert.equal(created.presetSource, 'role');
       // 模拟调用方 role 改了 / 另一个 role 下也有同名 preset：send 仍应使用创建时的来源 role
       const metaFile = path.join(home, 'workspaces', 'w1', '.yam.json');
       const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));

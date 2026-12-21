@@ -12,7 +12,7 @@ import { yamExtensionArgs } from './extensions.mjs';
 import { isSafePathName } from './ids.mjs';
 import { readUnread } from './inbox.mjs';
 import { agentMailboxId } from './message.mjs';
-import { resolveCallerPreset, resolvePresetForRole } from './subagent-presets.mjs';
+import { resolveCallerPreset, resolvePresetForRole, resolveSharedPreset } from './subagent-presets.mjs';
 import {
   subagentsRoot,
   readSubagentStore,
@@ -1284,6 +1284,7 @@ export class SubagentManager {
     let presetDescription = '';
     let excludeTools = [];
     let presetRole = null;
+    let presetSource = null;
     if (!presetName && hasPresetArgs(payload.args)) throw new Error('使用 args 需要同时传 preset');
     if (presetName) {
       if (payload.prompt !== undefined && payload.prompt !== null && String(payload.prompt).trim()) {
@@ -1292,17 +1293,15 @@ export class SubagentManager {
       if (payload.role !== undefined && payload.role !== null && String(payload.role).trim()) {
         throw new Error('使用 preset 时不能同时传 role');
       }
-      if (payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim()) {
-        throw new Error('使用 preset 时不能同时传 cwd');
-      }
       if (payload.fork === true) throw new Error('使用 preset 时不能同时传 fork');
       const resolved = resolveCallerPreset(this.home, payload.workspace, payload.parent || {}, presetName, payload.args);
       prompt = resolved.prompt;
       role = resolved.role;
-      cwd = resolved.cwd;
+      cwd = payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim() ? payload.cwd : resolved.cwd;
       excludeTools = resolved.excludeTools;
       presetDescription = resolved.description;
-      presetRole = resolved.callerRole || null;
+      presetRole = resolved.sourceRole || null;
+      presetSource = resolved.source || null;
     }
     const created = createSubagent({
       home: this.home,
@@ -1318,6 +1317,7 @@ export class SubagentManager {
       cwd,
       preset: presetName,
       presetRole,
+      presetSource,
       excludeTools,
       limits,
     });
@@ -1369,9 +1369,12 @@ export class SubagentManager {
           `subagent "${entry.path || entry.name}" 不是用 preset "${presetName}" 创建的（当前 preset: ${entry.preset || '无'}）`,
         );
       }
-      const resolved = entry.presetRole
-        ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args)
-        : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args);
+      const resolved =
+        entry.presetSource === 'shared'
+          ? resolveSharedPreset(this.home, presetName, payload.args)
+          : entry.presetRole
+            ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args, { sharedFallback: false })
+            : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args);
       rawMessage = resolved.prompt;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
