@@ -1249,6 +1249,10 @@ body.row-dragging {
 .composer .editor::placeholder {
   color: var(--dim);
 }
+.composer .editor::selection {
+  background: rgba(122, 162, 247, 0.35);
+  color: transparent;
+}
 .composer .editor-mirror .ref-att {
   background-color: rgba(122, 162, 247, 0.22);
   color: #cfdcff;

@@ -166,6 +166,87 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
   }
 });
 
+test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不受影响（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看链接' }] },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: [
+              '已启动：http://127.0.0.1:7780/?t=abc（原有）然后呢',
+              '看 https://example.com/path，后面',
+              '看 https://example.com/path,中文',
+              '看 https://example.com/a😀后面',
+              '看 https://example.com/b…',
+              '编码地址 https://example.com/%E4%B8%AD 保留',
+              '显式 [链接](https://example.com/中文) 和 ![图](https://example.com/中文.png)',
+            ].join('\n\n'),
+          },
+        ],
+      },
+    ]);
+
+    page = await openBrowser({ tag: 'autolink-cjk', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .md a').length >= 3`));
+
+    const links = await page.evaluate(`[...document.querySelectorAll('#timeline .md a:not(.code-link)')].map((a) => ({
+      text: a.textContent,
+      href: a.getAttribute('href'),
+      after: a.nextSibling?.data || '',
+    }))`);
+    assert.deepEqual(
+      links.map((l) => [l.text, l.href]),
+      [
+        ['http://127.0.0.1:7780/?t=abc', 'http://127.0.0.1:7780/?t=abc'],
+        ['https://example.com/path', 'https://example.com/path'],
+        ['https://example.com/path', 'https://example.com/path'],
+        ['https://example.com/a', 'https://example.com/a'],
+        ['https://example.com/b', 'https://example.com/b'],
+        ['https://example.com/%E4%B8%AD', 'https://example.com/%E4%B8%AD'],
+        ['链接', 'https://example.com/%E4%B8%AD%E6%96%87'],
+      ],
+      '裸网址不能把后面的中文标点、中文或其他非 ASCII 字符带进去，显式链接的地址要保持完整',
+    );
+    assert.equal(links[0].after, '（原有）然后呢', '中文标点要留在链接外面');
+    assert.equal(links[2].after, ',中文', '网址后面的逗号和中文不能吞进链接');
+    assert.equal(links[3].after, '😀后面', '网址后面的 emoji 和文字不能吞进链接');
+    assert.equal(links[4].after, '…', '网址后面的省略号不能吞进链接');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#timeline .md img')?.getAttribute('src')`),
+      'https://example.com/中文.png',
+      '图片地址不能被截断',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('web：页面记的 agent key 过期了，同一个会话的事件也不能丢（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -2566,6 +2647,56 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     assert.equal(during.refColor, after.refColor, '组合期间和提交后引用文字颜色要一致');
     assert.equal(during.refBg, after.refBg, '组合期间和提交后引用高亮背景要一致');
     assert.ok(after.mirrorText.includes('你好'), '镜像层要跟上提交后的文字');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('web：输入框选中文字时选区不能盖住文字（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '试一下选中' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'editor-selection', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+
+    const sel = await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '先选中这一段文字';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.setSelectionRange(2, 6);
+      const s = getComputedStyle(el, '::selection');
+      return { bg: s.backgroundColor, color: s.color, mirror: document.getElementById('input-mirror').innerText };
+    })()`);
+    const alpha = Number(sel.bg.match(/^rgba\(.+, ([\d.]+)\)$/)?.[1]);
+    assert.ok(alpha > 0 && alpha < 1, `选区背景要半透明，底下镜像层文字才能透出来（现在是 ${sel.bg}）`);
+    assert.equal(sel.color, 'rgba(0, 0, 0, 0)', '选中时 textarea 自己不能再画一层文字');
+    assert.ok(sel.mirror.includes('先选中这一段文字'), '镜像层要有完整文字');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
