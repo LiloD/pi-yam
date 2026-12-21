@@ -74,7 +74,7 @@ function watching(file) {
 function trackSeen() {
   const items = [];
   for (const w of S.state?.workspaces || []) {
-    for (const s of w.sessions?.items || []) items.push(s);
+    for (const s of [...(w.sessions?.items || []), ...(w.sessions?.activity || [])]) items.push(s);
   }
   let dirty = advanceSeen(S.seen, items, watching, S.watched);
   if (pruneSeen(S.seen, items)) dirty = true;
@@ -146,6 +146,9 @@ const S = {
   expandedReady: false,
 
   sideMode: 'workspaces',
+  prevSideMode: 'workspaces',
+  sideWs: null,
+  wsMenuOpen: false,
 
   rolesOpen: false,
 
@@ -496,6 +499,48 @@ function init() {
 
   setImageToken(S.token);
 
+  document.addEventListener('pointerdown', (e) => {
+    if (!S.wsMenuOpen) return;
+    if (e.target instanceof Element && e.target.closest('.ws-picker')) return;
+    closeWsMenuDom();
+  });
+  document.addEventListener('focusin', (e) => {
+    if (!S.wsMenuOpen) return;
+    if (e.target instanceof Element && e.target.closest('.ws-picker')) return;
+    closeWsMenuDom();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!S.wsMenuOpen) return;
+    if (e.key === 'Escape') {
+      closeWsMenuDom();
+      focusWsPickerBtn();
+      return;
+    }
+    const menu = document.getElementById('ws-menu');
+    if (!menu || !(e.target instanceof Element)) return;
+    const option = e.target.closest('.ws-opt');
+    if (!option || !menu.contains(option)) return;
+    const options = [...menu.querySelectorAll('.ws-opt')];
+    const i = options.indexOf(option);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      options[(i + 1) % options.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      options[(i - 1 + options.length) % options.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      options[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      options[options.length - 1]?.focus();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (S.wsMenuOpen) fitWsMenu();
+  });
+
   document.addEventListener(
     'toggle',
     (e) => {
@@ -534,6 +579,8 @@ function init() {
   );
 
   S.sideMode = readSideMode();
+  S.prevSideMode = S.sideMode === 'active' ? 'workspaces' : S.sideMode;
+  S.sideWs = readSideWs();
   build();
   restoreSideWidth();
   wireResizer();
@@ -575,7 +622,8 @@ function init() {
   refresh();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
-    refreshSidebarOnly(S.view.kind === 'ws' ? S.view.id : undefined);
+    const onlyWs = S.view.kind === 'ws' ? S.view.id : S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
+    refreshSidebarOnly(onlyWs);
   }, 15_000);
   setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
@@ -740,11 +788,13 @@ function applyState(next) {
 }
 
 let sidebarRefreshSeq = 0;
+let focusSidebarSeq = 0;
 
 async function refresh() {
   const seq = ++sidebarRefreshSeq;
   try {
-    const next = await api('/api/state');
+    const focusHint = S.sideMode === 'focus' ? S.sideWs || null : null;
+    const next = await api(`/api/state${focusHint ? `?full=${encodeURIComponent(focusHint)}` : ''}`);
     if (seq !== sidebarRefreshSeq) return;
     applyState(next);
 
@@ -752,6 +802,11 @@ async function refresh() {
     if (wsIds.length) pruneMarks(wsIds);
     renderSidebar();
     if (S.view.kind === 'empty') await restoreLastView();
+    if (S.sideMode === 'focus' && S.view.kind !== 'ws') {
+      const id = focusWsOf(S.state?.workspaces || []);
+      const w = (S.state?.workspaces || []).find((x) => x.id === id);
+      if (id && w && (w.sessions?.items || []).length < (w.sessions?.count || 0)) await refreshSidebarOnly(id);
+    }
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
@@ -773,28 +828,46 @@ function rememberView(subagent = S.view.subagent || null) {
   writeLastView({ ws: S.view.id, session: S.view.session || null, subagent: subagent || null });
 }
 
+function mergeStateRows(next) {
+  if (!S.state) return applyState(next);
+  const ws = (S.state.workspaces || []).slice();
+  for (const row of next.workspaces || []) {
+    const i = ws.findIndex((w) => w.id === row.id);
+    if (i >= 0) ws[i] = row;
+    else ws.push(row);
+  }
+  applyState({ ...S.state, ...next, roles: next.roles || S.state.roles, workspaces: ws });
+}
+
 async function refreshSidebarOnly(onlyWs) {
   const seq = ++sidebarRefreshSeq;
   try {
-    const next = await api(`/api/state${onlyWs ? `?ws=${encodeURIComponent(onlyWs)}` : ''}`);
+    const focusId = S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : null;
+    if (!onlyWs && focusId) onlyWs = focusId;
+    const full = Boolean(onlyWs && focusId && onlyWs === focusId);
+    const query = onlyWs ? `?ws=${encodeURIComponent(onlyWs)}${full ? '&all=1' : ''}` : '';
+    const next = await api(`/api/state${query}`);
     if (seq !== sidebarRefreshSeq) return;
-    if (onlyWs && S.state) {
-
-      const ws = (S.state.workspaces || []).slice();
-      for (const row of next.workspaces || []) {
-        const i = ws.findIndex((w) => w.id === row.id);
-        if (i >= 0) ws[i] = row;
-        else ws.push(row);
-      }
-      applyState({ ...S.state, ...next, roles: next.roles || S.state.roles, workspaces: ws });
-    } else {
-      applyState(next);
-    }
+    if (onlyWs) mergeStateRows(next);
+    else applyState(next);
     renderSidebar();
     await catchUpAttach();
     await refreshTranscriptIfIdle();
 
     if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
+  } catch {}
+}
+
+async function ensureFocusSidebar(id) {
+  if (S.sideMode !== 'focus') return;
+  const w = (S.state?.workspaces || []).find((x) => x.id === id);
+  if (!w || (w.sessions?.items || []).length >= (w.sessions?.count || 0)) return;
+  const seq = ++focusSidebarSeq;
+  try {
+    const next = await api(`/api/state?ws=${encodeURIComponent(id)}&all=1`);
+    if (seq !== focusSidebarSeq) return;
+    mergeStateRows(next);
+    renderSidebar();
   } catch {}
 }
 
@@ -909,6 +982,7 @@ const stripDelay = (html) => html.replace(/animation-delay:[^;"]*/g, 'animation-
 
 function sideNodeKey(el) {
   if (!el || el.nodeType !== 1) return '';
+  if (el.dataset.morph) return `morph:${el.dataset.morph}${el.dataset.wsPick != null ? `:${el.dataset.wsPick}` : ''}`;
   if (el.dataset.block) return `block:${el.dataset.block}`;
   if (el.dataset.sessFile) return `sess:${el.dataset.sessFile}`;
   if (el.dataset.ws) return `ws:${el.dataset.ws}`;
@@ -920,6 +994,15 @@ function sideNodeKey(el) {
   if (el.classList.contains('item')) return `item:${el.dataset.ws || el.dataset.sideMode || el.textContent}`;
   if (el.classList.contains('more')) return `more:${el.textContent}`;
   return '';
+}
+
+function syncMorphAttrs(oldEl, nextEl) {
+  for (const { name, value } of [...nextEl.attributes]) {
+    if (oldEl.getAttribute(name) !== value) oldEl.setAttribute(name, value);
+  }
+  for (const { name } of [...oldEl.attributes]) {
+    if (!nextEl.hasAttribute(name)) oldEl.removeAttribute(name);
+  }
 }
 
 function morphSideChildren(parent, nextParent) {
@@ -938,8 +1021,14 @@ function morphSideChildren(parent, nextParent) {
     if (old && used.has(old)) old = null;
     let chosen = null;
     if (old && old.tagName === next.tagName) {
-      if (old.dataset.block && next.dataset.block && old.dataset.block === next.dataset.block) {
-
+      const sameBlock = old.dataset.block && next.dataset.block && old.dataset.block === next.dataset.block;
+      const sameMorph =
+        old.dataset.morph &&
+        next.dataset.morph &&
+        old.dataset.morph === next.dataset.morph &&
+        (old.dataset.wsPick || '') === (next.dataset.wsPick || '');
+      if (sameBlock || sameMorph) {
+        if (sameMorph) syncMorphAttrs(old, next);
         morphSideChildren(old, next);
         chosen = old;
       } else if (stripDelay(old.outerHTML) === stripDelay(next.outerHTML)) {
@@ -967,21 +1056,179 @@ function setSideHtml(key, id, html) {
 }
 
 const SIDE_MODE_KEY = 'yam-side-mode';
+const SIDE_WS_KEY = 'yam-side-ws';
 
 function readSideMode() {
   try {
-    return localStorage.getItem(SIDE_MODE_KEY) === 'active' ? 'active' : 'workspaces';
+    const mode = localStorage.getItem(SIDE_MODE_KEY);
+    return mode === 'active' || mode === 'focus' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
   }
 }
 
-function setSideMode(mode) {
-  S.sideMode = mode === 'active' ? 'active' : 'workspaces';
+function readSideWs() {
   try {
-    localStorage.setItem(SIDE_MODE_KEY, S.sideMode);
+    return localStorage.getItem(SIDE_WS_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSideWs(id) {
+  S.sideWs = id || null;
+  try {
+    if (S.sideWs) localStorage.setItem(SIDE_WS_KEY, S.sideWs);
+    else localStorage.removeItem(SIDE_WS_KEY);
   } catch {}
+}
+
+function saveSideMode(mode) {
+  try {
+    localStorage.setItem(SIDE_MODE_KEY, mode);
+  } catch {}
+}
+
+function setSideMode(mode) {
+  const next = mode === 'active' ? 'active' : mode === 'focus' ? 'focus' : 'workspaces';
+  if (next === 'active' && S.sideMode !== 'active') S.prevSideMode = S.sideMode;
+  else if (next !== 'active') S.prevSideMode = next;
+  if (next === 'active') S.wsMenuOpen = false;
+  S.sideMode = next;
+  saveSideMode(next);
   renderSidebar();
+}
+
+function focusWsOf(ws = []) {
+  if (!ws.length) return null;
+  if (S.sideWs && ws.some((w) => w.id === S.sideWs)) return S.sideWs;
+  if (S.view.kind === 'ws' && ws.some((w) => w.id === S.view.id)) return S.view.id;
+  return ws[0].id;
+}
+
+async function switchSideWorkspace(id) {
+  if (!id) return setSideMode('workspaces');
+  S.wsMenuOpen = false;
+  saveSideWs(id);
+  S.sideMode = 'focus';
+  S.prevSideMode = 'focus';
+  saveSideMode('focus');
+  renderSidebar();
+  await selectWorkspace(id);
+  if (S.wsMenuOpen) return;
+  if (!(S.view.kind === 'ws' && S.view.id === id)) return;
+  const active = document.activeElement;
+  const nearPicker = active instanceof Element && active.closest('.ws-picker');
+  if (!active || active === document.body || nearPicker) focusWsPickerBtn();
+}
+
+function closeWsMenuDom() {
+  S.wsMenuOpen = false;
+  S.sideHtml.ws = '';
+  document.getElementById('ws-menu')?.remove();
+  const btn = document.getElementById('ws-picker-btn');
+  if (!btn) return;
+  btn.classList.remove('open');
+  btn.setAttribute('aria-expanded', 'false');
+}
+
+function focusWsPickerBtn() {
+  document.getElementById('ws-picker-btn')?.focus();
+}
+
+function focusWsMenuOption() {
+  const menu = document.getElementById('ws-menu');
+  if (!menu) return;
+  (menu.querySelector('.ws-opt.active') || menu.querySelector('.ws-opt'))?.focus();
+}
+
+function fitWsMenu() {
+  const btn = document.getElementById('ws-picker-btn');
+  const list = document.getElementById('ws-list');
+  if (!btn || !list) return;
+  const avail = list.getBoundingClientRect().bottom - btn.getBoundingClientRect().bottom - 16;
+  document.documentElement.style.setProperty('--ws-menu-max', `${Math.max(96, Math.min(360, Math.floor(avail)))}px`);
+}
+
+function statsOfWorkspace(w) {
+  const rows = [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])];
+  let unread = 0;
+  let running = 0;
+  for (const s of rows) {
+    if (isUnread(S.seen, s)) unread++;
+    if (s.streaming) running++;
+  }
+  return { unread, running };
+}
+
+function wsBadgesHtml(stats) {
+  const { unread = 0, running = 0 } = stats || {};
+  if (!unread && !running) return '';
+  return `<span class="ws-badges">${
+    running
+      ? `<span class="ws-badge run" title="${running} 个会话正在运行"><span class="dot running"></span>${running}</span>`
+      : ''
+  }${
+    unread
+      ? `<span class="ws-badge unread" title="${unread} 条会话有新回复未读"><span class="dot"></span>${unread}</span>`
+      : ''
+  }</span>`;
+}
+
+function wsSignalsHtml(stats) {
+  const { unread = 0, running = 0 } = stats || {};
+  if (!unread && !running) return '';
+  return `<span class="ws-picker-signals">${
+    running
+      ? `<span class="dot running" title="${running} 个会话正在运行"></span>`
+      : ''
+  }${
+    unread
+      ? `<span class="ws-picker-unread" title="${unread} 条会话有新回复未读"><span class="dot"></span></span>`
+      : ''
+  }</span>`;
+}
+
+function wsSwitcherHtml(ws, focusId, wsStats) {
+  const total = { unread: 0, running: 0 };
+  for (const st of wsStats.values()) {
+    total.unread += st.unread;
+    total.running += st.running;
+  }
+  const current = focusId ? ws.find((w) => w.id === focusId) : null;
+  const currentStats = focusId ? wsStats.get(focusId) : total;
+  const opt = (id, name, stats) => {
+    const selected = (id || '') === (focusId || '');
+    return `<button type="button" class="ws-opt${selected ? ' active' : ''}" role="menuitemradio"
+      aria-checked="${selected}" data-morph="ws-opt" data-ws-pick="${esc(id)}">
+      <span class="ws-opt-name">${esc(name)}</span>
+      ${wsBadgesHtml(stats)}
+    </button>`;
+  };
+  const menu = S.wsMenuOpen
+    ? `<div class="ws-menu" id="ws-menu" role="menu" aria-label="切换 workspace" data-morph="ws-menu">
+        ${
+          focusId
+            ? `${opt('', '全部 workspace', total)}${ws.length ? '<div class="ws-menu-sep" role="separator"></div>' : ''}`
+            : ''
+        }
+        ${ws.map((w) => opt(w.id, w.id, wsStats.get(w.id))).join('')}
+      </div>`
+    : '';
+  const hint = currentStats
+    ? [currentStats.unread ? `${currentStats.unread} 条未读` : '', currentStats.running ? `${currentStats.running} 个运行中` : '']
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+  return `<div class="ws-picker" data-morph="ws-picker">
+    <button type="button" class="ws-picker-btn${S.wsMenuOpen ? ' open' : ''}" id="ws-picker-btn" data-morph="ws-picker-btn"
+      aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="${hint ? `${hint} · ` : ''}切换 workspace">
+      <span class="ws-picker-label">${esc(current ? current.id : '全部')}</span>
+      ${wsSignalsHtml(currentStats)}
+      <span class="caret"></span>
+    </button>
+    ${menu}
+  </div>`;
 }
 
 function sessHtml(wsId, s, { current, busy, flat = false }) {
@@ -1004,11 +1251,13 @@ function renderSidebar() {
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
   const activeMode = S.sideMode === 'active';
+  const focusMode = S.sideMode === 'focus';
   const activeList = activeSessions(ws);
   const activeCount = activeList.length;
+  const prevMode = S.prevSideMode || 'workspaces';
 
   const modeBtn = `<button class="mini chip-active${activeMode ? ' cur' : ''}" id="btn-side-mode"
-    title="${activeMode ? '回到全部 workspace' : `只看连着 agent 的会话（${activeCount} 个）`}"
+    title="${activeMode ? (prevMode === 'focus' ? '回到 workspace 会话' : '回到全部 workspace') : `只看连着 agent 的会话（${activeCount} 个）`}"
     aria-pressed="${activeMode}"><span class="dot${activeCount ? ' on' : ''}"></span>${activeCount}</button>`;
 
   if (!S.expandedReady && ws.length > 0) {
@@ -1017,6 +1266,8 @@ function renderSidebar() {
   }
 
   const allFolded = S.allFolded && ws.length > 0;
+  const focusId = focusMode ? focusWsOf(ws) : null;
+  const wsStats = new Map(ws.map((w) => [w.id, statsOfWorkspace(w)]));
 
   if (activeMode) {
 
@@ -1038,15 +1289,49 @@ function renderSidebar() {
         <div class="item" data-side-mode="workspaces"><span class="id">全部 workspace</span></div>`
       }
     `);
+  } else if (focusMode) {
+    const w = ws.find((x) => x.id === focusId);
+    const onWs = S.view.kind === 'ws' && S.view.id === focusId;
+    const current = onWs ? S.view.session : null;
+
+    const source = w?.sessions?.items || [];
+    const all = withUnread(source);
+    const rows = all
+      .map((s) => {
+        const here = current && current === s.file;
+        const busy = s.streaming || (here && S.streaming);
+        return sessHtml(focusId, s, { current, busy, flat: true });
+      })
+      .join('');
+    const hidden = Math.max(0, (w?.sessions?.count || 0) - all.length);
+
+    wsChanged = setSideHtml('ws', 'ws-list', `
+      <div class="side-title ws-head" data-morph="ws-head">
+        ${wsSwitcherHtml(ws, focusId, wsStats)}
+        <span class="title-actions">
+          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="打开 workspace 概览">⌂</button>` : ''}
+          ${modeBtn}
+          <button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>
+        </span>
+      </div>
+      ${
+        rows
+          ? rows + (hidden > 0 ? `<div class="sess more">还有 ${hidden} 条更早的会话…</div>` : '')
+          : `<div class="item"><span class="sub">${w ? '这个 workspace 还没有会话' : '（空）'}</span></div>`
+      }
+    `);
   } else {
     wsChanged = setSideHtml('ws', 'ws-list', `
-      <div class="side-title"><span>workspaces</span><span class="title-actions">${modeBtn}${
-        ws.length > 0
-          ? `<button class="mini icon" id="btn-expand-all" title="${
-              allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
-            }">${allFolded ? '⇊' : '⇈'}</button>`
-          : ''
-      }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span></div>
+      <div class="side-title ws-head" data-morph="ws-head">
+        ${wsSwitcherHtml(ws, null, wsStats)}
+        <span class="title-actions">${modeBtn}${
+          ws.length > 0
+            ? `<button class="mini icon" id="btn-expand-all" title="${
+                allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
+              }">${allFolded ? '⇊' : '⇈'}</button>`
+            : ''
+        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span>
+      </div>
       ${ws
         .map((w) => {
           const onWs = S.view.kind === 'ws' && S.view.id === w.id;
@@ -1115,7 +1400,45 @@ function renderSidebar() {
   if (modeBtnEl && wsChanged)
     modeBtnEl.onclick = (e) => {
       e.stopPropagation();
-      setSideMode(activeMode ? 'workspaces' : 'active');
+      setSideMode(activeMode ? prevMode : 'active');
+    };
+  const pickerBtnEl = document.getElementById('ws-picker-btn');
+  if (pickerBtnEl && wsChanged)
+    pickerBtnEl.onclick = (e) => {
+      e.stopPropagation();
+      const open = !S.wsMenuOpen;
+      S.wsMenuOpen = open;
+      renderSidebar();
+      if (open) {
+        fitWsMenu();
+        focusWsMenuOption();
+      } else focusWsPickerBtn();
+    };
+  if (wsChanged)
+    for (const el of document.querySelectorAll('[data-ws-pick]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        const id = el.dataset.wsPick || '';
+        S.wsMenuOpen = false;
+        if (!id) {
+          setSideMode('workspaces');
+          focusWsPickerBtn();
+          return;
+        }
+        if (focusMode && focusId === id) {
+          renderSidebar();
+          focusWsPickerBtn();
+          return;
+        }
+        switchSideWorkspace(id);
+      };
+    }
+  const wsHome = document.getElementById('btn-ws-home');
+  if (wsHome && wsChanged)
+    wsHome.onclick = (e) => {
+      e.stopPropagation();
+      const id = focusWsOf(ws);
+      if (id) selectWorkspace(id);
     };
   if (wsChanged)
     for (const el of document.querySelectorAll('[data-side-mode]')) {
@@ -1356,6 +1679,8 @@ async function selectWorkspace(id, session, subagent = null) {
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
+  if (S.sideWs !== id) saveSideWs(id);
+  if (S.sideMode === 'focus') ensureFocusSidebar(id);
 
   resetPane(id, session || null);
   renderSidebar();
@@ -2514,6 +2839,9 @@ async function deleteWorkspace() {
   }
   S.view = { kind: 'empty' };
   clearLastView();
+  if (S.sideWs === id) {
+    saveSideWs((S.state?.workspaces || []).find((w) => w.id !== id)?.id || null);
+  }
   forgetPaneMemo(id);
 
   removeDraftsOf(id);

@@ -2715,3 +2715,84 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   assert.notEqual(outside.status, 200, '不能借 subagent 的 sessionFile 读任意路径');
   assert.match((await outside.json()).error, /不是这个 workspace 的 subagent 会话文件/);
 });
+
+test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；窗口 + activity 覆盖全部会话', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) =>
+    fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  for (let i = 0; i < 15; i++) {
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { type: 'session', version: 3, id: `s${i}`, timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+        {
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+          message: { role: 'user', content: [{ type: 'text', text: `会话 ${i}` }] },
+        },
+      ],
+      `s${String(i).padStart(2, '0')}`,
+    );
+  }
+  const created2 = await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json();
+  writeSession(
+    sessionsRoot,
+    created2.workspace,
+    [
+      { type: 'session', version: 3, id: 't0', timestamp: '2026-01-01T00:00:00.000Z', cwd: created2.workspace },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'w2' }] } },
+    ],
+    't00',
+  );
+
+  const wsOf = (payload, id) => payload.workspaces.find((w) => w.id === id);
+  const full = await (await get('/api/state')).json();
+  const row = wsOf(full, 'w1');
+  assert.equal(row.sessions.count, 15);
+  assert.equal(row.sessions.items.length, 12, '默认只返回 12 条展示窗口');
+  assert.equal(row.sessions.activity.length, 3, 'activity 只补窗口外的 3 条，不重复窗口内会话');
+  assert.equal(row.sessions.items.length + row.sessions.activity.length, 15, '窗口 + activity 覆盖全部会话');
+  assert.ok(row.sessions.activity.every((s) => s.file && s.mtime > 0));
+  assert.equal(wsOf(full, 'w2').sessions.items.length, 1);
+
+  const one = wsOf(await (await get('/api/state?ws=w1')).json(), 'w1');
+  assert.equal(one.sessions.items.length, 12, '?ws= 单独刷新仍按窗口返回');
+  assert.equal(one.sessions.activity.length, 3);
+
+  const all = wsOf(await (await get('/api/state?ws=w1&all=1')).json(), 'w1');
+  assert.equal(all.sessions.items.length, 15, 'all=1 才返回该 workspace 的全部会话');
+  assert.equal(all.sessions.activity.length, 0, '全量时没有需要补的窗口外会话');
+
+  const allNoWs = wsOf(await (await get('/api/state?all=1')).json(), 'w1');
+  assert.equal(allNoWs.sessions.items.length, 12, '没指定 ws 时 all=1 不放宽窗口');
+
+  const hinted = await (await get('/api/state?full=w1')).json();
+  assert.equal(wsOf(hinted, 'w1').sessions.items.length, 15, 'full=id 让指定 ws 全量、其余 ws 保持列表');
+  assert.equal(wsOf(hinted, 'w2').sessions.items.length, 1);
+  assert.equal(wsOf(hinted, 'w2').sessions.activity.length, 0);
+
+  const detail = await (await get('/api/ws/w1')).json();
+  assert.equal(detail.sessionsList.length, 15);
+  assert.equal('activity' in detail.sessions, false, 'detail 不携带未消费的 activity');
+});

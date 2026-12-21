@@ -3123,3 +3123,236 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+
+    const w1 = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const w2 = await post('/api/workspaces', { role: 'dev', id: 'w2' });
+    const w1Files = [];
+    for (let i = 0; i < 15; i++) {
+      w1Files.push(
+        writeSession(sessionsRoot, w1.workspace, [
+          { role: 'user', timestamp: i + 1, content: [{ type: 'text', text: `w1 会话 ${i}` }] },
+          { role: 'assistant', timestamp: i + 2, content: [{ type: 'text', text: `w1 回答 ${i}` }] },
+        ], `s${String(i).padStart(2, '0')}`),
+      );
+    }
+    const w2Files = [0, 1].map((i) =>
+      writeSession(sessionsRoot, w2.workspace, [
+        { role: 'user', timestamp: i + 1, content: [{ type: 'text', text: `w2 会话 ${i}` }] },
+        { role: 'assistant', timestamp: i + 2, content: [{ type: 'text', text: `w2 回答 ${i}` }] },
+      ], `t${String(i).padStart(2, '0')}`),
+    );
+
+    const state0 = await (await fetch(`${url}/api/state?t=${srv.token}`)).json();
+    const w1Row0 = state0.workspaces.find((w) => w.id === 'w1');
+    assert.equal(w1Row0.sessions.items.length, 12, '默认状态仍只带 12 条会话窗口');
+    assert.equal(w1Row0.sessions.activity.length, 3, 'activity 只补窗口外的 3 条会话');
+    assert.equal(w1Row0.sessions.items.length + w1Row0.sessions.activity.length, 15, '窗口 + activity 覆盖全部会话');
+    const hiddenW1File = w1Row0.sessions.activity.find((s) => !w1Row0.sessions.items.some((x) => x.file === s.file))?.file;
+    assert.ok(hiddenW1File, 'w1 有会话落在 12 条窗口之外');
+    assert.ok(w1Files.includes(hiddenW1File));
+
+    page = await openBrowser({ tag: 'sidebar-focus', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '默认平铺所有 workspace');
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部', '默认选中全部');
+    assert.equal(await page.evaluate(`!!document.getElementById('ws-menu')`), false, '菜单默认收起');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('[data-block="w1"] [data-sess-file]').length`),
+      8,
+      '平铺模式每个 workspace 仍只展示前 8 条',
+    );
+
+    const openPicker = async () => {
+      await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+      return page.waitFor(`!!document.getElementById('ws-menu')`);
+    };
+    assert.ok(await openPicker(), '点下拉按钮展开自定义菜单');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
+      ['w1', 'w2'],
+      '已在「全部」时菜单只列各 workspace，不再重复「全部 workspace」',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-menu .ws-opt.active')`),
+      false,
+      '全部模式下菜单里没有需要高亮的项',
+    );
+    assert.equal(
+      await page.evaluate(`document.activeElement?.dataset.wsPick`),
+      'w1',
+      '展开菜单后焦点落在第一项',
+    );
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })), true`);
+    assert.equal(
+      await page.waitFor(`document.activeElement?.dataset.wsPick === 'w2'`),
+      true,
+      '方向键能在菜单项之间移动焦点',
+    );
+
+    // Escape / 点外面都能收起，再点还能重新展开
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), 'Esc 收起菜单');
+    assert.equal(
+      await page.evaluate(`document.activeElement?.id`),
+      'ws-picker-btn',
+      'Esc 收起后焦点回到下拉按钮',
+    );
+    assert.ok(await openPicker(), '收起后还能再展开');
+    await page.evaluate(`document.getElementById('main').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '点菜单外面收起');
+    assert.ok(await openPicker(), '点外面收起后还能再展开');
+
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0`), '切到单个 workspace 后不再平铺 workspace 块');
+    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '选完菜单收起');
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 15`), '列出这个 workspace 的全部会话，不只 8 条（也不止状态接口默认的 12 条）');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].every((x) => x.getAttribute('data-sess-ws') === 'w1')`),
+      true,
+      '不混入别的 workspace 的会话',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '下拉按钮停在被选 workspace');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '切换 workspace 也切换主区域');
+
+    await page.evaluate(`(() => {
+      const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(w1Files[0])});
+      el.click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.sess.on')`), '点会话会高亮');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '打开会话后侧栏仍只列当前 workspace 的全部会话');
+    await page.evaluate(`document.getElementById('btn-ws-home').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.sess.on') && !document.getElementById('session-name')`), '⌂ 回到 workspace 概览');
+
+    assert.ok(await openPicker());
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
+      ['', 'w1', 'w2'],
+      '单个 workspace 视图里菜单才出现「全部 workspace」入口',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu .ws-opt.active')?.dataset.wsPick`),
+      'w1',
+      '菜单高亮当前 workspace',
+    );
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '切到 w2 后只列它的 2 条会话');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].every((x) => x.getAttribute('data-sess-ws') === 'w2')`),
+      true,
+    );
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w2'`), '主区域切到 w2');
+
+    // 切到活跃会话再回来，回到之前的单个 workspace 视图
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('活跃会话')`), '能切到活跃会话视图');
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w2'`), '退出活跃会话回到之前的 workspace');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 2);
+
+    assert.ok(await openPicker());
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '选「全部 workspace」回到平铺视图');
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('[data-block="w2"] [data-sess-file]').length`),
+      2,
+      '平铺视图里各 workspace 照旧',
+    );
+
+    // 未读聚合：w2 两条 + w1 窗口外的一条；计数来自 activity，不受 12 条窗口影响
+    const seenSeed = Object.fromEntries([...w2Files, hiddenW1File].map((f) => [f, 1]));
+    await page.evaluate(`localStorage.setItem('yam-seen', ${JSON.stringify(JSON.stringify(seenSeed))}), true`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '刷新后回到平铺视图');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#ws-picker-btn .ws-picker-unread .dot')`),
+      '下拉按钮上挂未读小圆点',
+    );
+    assert.match(
+      await page.evaluate(`document.getElementById('ws-picker-btn').title`),
+      /3 条未读/,
+      '下拉按钮的提示里带未读总数',
+    );
+    assert.ok(await openPicker());
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.unread')?.innerText`),
+      '2',
+      'w2 菜单项显示 2 条未读',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.unread')?.innerText`),
+      '1',
+      'w1 窗口外的会话有未读也要算进去',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-menu [data-ws-pick=""]')`),
+      false,
+      '全部模式下菜单里没有「全部 workspace」项',
+    );
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0`), '切到 w2 单 workspace 视图');
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w2'`), '主区域切到 w2');
+    assert.ok(await openPicker());
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""] .ws-badge.unread')?.innerText`),
+      '3',
+      '单个 workspace 视图下「全部 workspace」项也聚合未读总数',
+    );
+
+    // 运行中徽章：SSE 状态变化时菜单不重建、焦点不丢
+    await page.evaluate(`window.__menuOpt = document.activeElement, true`);
+    await post('/api/ws/w2/prompt', { message: 'hold:4000', session: w2Files[1], fresh: false });
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')`, { tries: 100 }),
+      '运行中的 workspace 出现绿色运行中徽章',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')?.innerText`),
+      '1',
+      '运行中徽章计数正确',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .ws-picker-signals .dot.running')`),
+      true,
+      '下拉按钮上也显示运行中转圈点',
+    );
+    assert.deepEqual(
+      await page.evaluate(`(() => ({
+        open: !!document.getElementById('ws-menu'),
+        same: document.activeElement === window.__menuOpt,
+        pick: document.activeElement?.dataset.wsPick,
+      }))()`),
+      { open: true, same: true, pick: 'w2' },
+      '状态刷新后菜单和焦点都保持，不被整体重建',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
