@@ -593,7 +593,7 @@ function toolPart(m, ctx, ti, mi = -1) {
   const call = ctx.calls.get(m.toolCallId);
   const name = m.toolName || call?.name || 'tool';
   const brief = call?.brief || '';
-  const at = call?.at || resultAt;
+  const at = name === 'subagent' ? call?.at || resultAt : resultAt;
   if (name === 'subagent') {
     return {
       kind: 'subagent',

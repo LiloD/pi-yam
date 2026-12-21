@@ -82,8 +82,15 @@ function makeTools(env = null) {
     yamSubagentExtension(pi);
     return tools;
   };
-  if (!env) return apply();
-  for (const [k, v] of Object.entries(env)) {
+  const effective = env
+    ? env
+    : Object.fromEntries(
+        Object.keys(process.env)
+          .filter((k) => k.startsWith('YAM_SUBAGENT_'))
+          .map((k) => [k, undefined]),
+      );
+  if (Object.keys(effective).length === 0) return apply();
+  for (const [k, v] of Object.entries(effective)) {
     saved[k] = process.env[k];
     if (v === undefined) delete process.env[k];
     else process.env[k] = String(v);
@@ -2449,6 +2456,7 @@ args:
   prior:
     default: "无"
 prompt: |
+  # 审查规则
   只读审查，不要修改文件。
   审查范围：{{scope}}
   审查重点：{{focus}}
@@ -2499,6 +2507,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.match(prompt, /^\[yam subagent runtime\]/);
       assert.match(prompt, /role=review/);
       assert.ok(prompt.includes(`cwd=${focus}`));
+      assert.ok(prompt.includes('# 审查规则'), 'prompt 块里的 Markdown 标题不能丢');
       assert.ok(prompt.includes('只读审查，不要修改文件。'));
       assert.ok(prompt.includes('审查范围：git diff main...HEAD'));
       assert.ok(prompt.includes('审查重点：并发安全'));

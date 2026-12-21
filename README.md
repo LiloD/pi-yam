@@ -83,7 +83,7 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 用 subagent 派两个 reviewer 并行审查当前改动：一个看生命周期/工具，一个看 Web；完成后汇总。
 ```
 
-修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 role 的 prompt template，例如 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称和状态；点开后 banner 里显示 input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
+修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 role 的 prompt template，例如 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 里显示 role/preset/exclude、input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
 
 ## role 与 workspace
 
@@ -128,7 +128,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **失败与输入**：失败结算把结构化原因写入 store 的 `failure: { reason, detail }` 并带在通知 `data.failure`；每轮运行覆盖的输入记在 `runInputs`，结算通知 `data.inputs` 列出 `{ id, mode, preview }`，`spawn`/`subagent_send` 返回的 `details.messageId` 对应其中 `id`。
 - **协作与限制**：主 agent 和 subagent 共享 workspace 文件系统；并发写文件前先明确写入范围，整合方检查最终 diff 并运行测试。工具会按实际深度/上限动态裁剪：默认子 agent 只能看到 `subagent_send` / `subagent_answer` / `subagent_list`，根 agent 看到全部 7 个；工具描述和运行时信封里的 depth、`YAM_SUBAGENT_MAX_DEPTH`、`YAM_SUBAGENT_MAX_ACTIVE` 都来自实际环境。
 - **固定多轮流程**：把 review/fix/复审流程放进 role 的 `prompts/`，例如 `/review-round`（`examples/roles/yam/prompts/review-round.md`）。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
-- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称和状态（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
+- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称、状态和 preset 标签（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
 - **CLI**：`yam subagent ls [<workspace>] [--all] [--json]` 看树和状态（有活进程时（运行中或热常驻窗口内）带 resident 标记，error 行带错误摘要，`--json` 输出结构化的 rows/capacity），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
 ### 运行时
@@ -149,7 +149,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
 - **workspace 与会话**：侧栏新建、归档、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
-- **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称和状态）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
+- **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
 - **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。

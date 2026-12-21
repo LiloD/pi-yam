@@ -63,6 +63,30 @@ test('yaml 子集：块字面量、行内数组、序列映射', () => {
   assert.deepEqual(doc.tags, ['a', 'b']);
 });
 
+test('yaml 子集：块字面量保留 # 行，缩进不足报错，拒绝 prototype 键', () => {
+  const doc = parseYaml(
+    [
+      'name: x',
+      'prompt: |',
+      '  # 审查规则',
+      '  范围：{{scope}}',
+      '  ## 输出',
+      '  - 条目',
+    ].join('\n'),
+  );
+  assert.equal(doc.prompt, '# 审查规则\n范围：{{scope}}\n## 输出\n- 条目\n');
+  assert.throws(
+    () => parseYaml(['prompt: |', '    line1', '  line2'].join('\n')),
+    /块内容缩进不一致/,
+    '块内容缩进不一致要报错，不能静默截断',
+  );
+  assert.throws(
+    () => parseYaml(['__proto__:', '  name: x'].join('\n')),
+    /不支持的键: __proto__/,
+    '不能通过 __proto__ 绕过字段白名单',
+  );
+});
+
 test('实例生命周期：init / 幂等 / ls / rm', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-test-'));
   try {

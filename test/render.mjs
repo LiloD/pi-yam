@@ -565,6 +565,30 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
   assert.equal(pending.children.some((c) => c.includes('class="actions"')), false, '只有创建调用时不额外造折叠组');
 });
 
+test('render：普通工具折叠组的起点仍取工具结果时间，不受 subagent 时间线影响', () => {
+  const t0 = 1_700_000_000_000;
+  const msgs = [
+    userMsg('开始', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'sleep 2' } }], {
+      timestamp: t0 + 1000,
+      durationMs: 0,
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'ok' }],
+      timestamp: t0 + 3000,
+      durationMs: 0,
+    },
+    assistantMsg([{ type: 'text', text: '完了' }], { timestamp: t0 + 5000, durationMs: 0 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const group = turn.children.find((c) => c.includes('class="actions"'));
+  assert.ok(group, '应该有动作组');
+  assert.match(group, /已完成，用时 2 秒/, '普通工具折叠组应从工具结果时间算起，不把模型生成 toolCall 的时间算进去');
+});
+
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
 
   const t0 = Date.now();

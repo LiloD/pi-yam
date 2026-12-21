@@ -3150,7 +3150,7 @@ body,
   color: #c6c6c6;
   overflow-wrap: anywhere;
 }
-row.role, row.preset, Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork.subagent-banner-error {
+.subagent-banner-error {
   color: var(--err);
   font-family: var(--mono);
   font-size: 11.5px;

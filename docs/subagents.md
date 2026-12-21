@@ -17,8 +17,9 @@
 
 ### 在 Web 里看什么
 
-- 主会话上方的 **subagents 条**：每个 chip 只显示路径和状态；有归档成员时条上有一个「显示归档 / 隐藏归档」小开关，默认隐藏归档，打开后归档成员以同样只读方式列出。
+- 主会话上方的 **subagents 条**：每个 chip 显示路径、状态和 preset 标签（有 preset 时）；有归档成员时条上有一个「显示归档 / 隐藏归档」小开关，默认隐藏归档，打开后归档成员以同样只读方式列出。
 - 点开某个 subagent：只读会话视图（归档成员也可只读查看）。banner 显示
+  - `role` / `preset` / `exclude`：有对应信息时展示 role、preset 名和 `exclude_tools`；
   - `model`：例如 `deepseek/deepseek-flash`；
   - `tokens`：总 token 以及 input/output/cacheRead/cacheWrite；
   - `cost`：累计费用；
@@ -106,7 +107,7 @@ prompt: |
 - 不传 preset 时 `args` 不能使用：传了非空 `args` 会报错（避免模型误以为参数生效）；不传 preset 仍可用自由 `prompt` 模式。
 - `subagent_list` 的 `details.presets` 和文本 `Presets:` 行会带出每个 preset 的 `name`、`description`、`role`、`cwd`、`excludeTools` 与 `args` 定义（`required` / `default` / `description`，文本里必填 arg 标 `*`）；父 agent 选择前先看这些信息，而不是靠猜。
 - `args` 值是字符串；必填缺失、未知参数、类型不对、模板引用未声明参数、未闭合 `{{`、渲染结果为空或超过消息上限都会在启动子进程前报错。未知 preset 的错误会列出当前可用 preset。
-- YAML 使用 yam 的 YAML 子集：不支持行尾 `#` 注释；`default` 等字符串值里的 `true`/`false`/数字建议加引号；模板里不能写字面量 `{{`。
+- YAML 使用 yam 的 YAML 子集：不支持行尾 `#` 注释（整行 `#` 注释可以；`prompt: |` 块内缩进的 `#` 行会保留为 Markdown 内容）；块内容必须保持同一缩进；`default` 等字符串值里的 `true`/`false`/数字建议加引号；模板里不能写字面量 `{{`。
 - `prompt` 只是自由文本模板，yam 核心不规定也不校验输出格式/结构化输出；固定规则和输出格式由 preset 作者写在模板里。
 - `subagent` 用 preset 时固定 `role`/`cwd`/`excludeTools` 并写入 entry；`subagent_send` 用同 preset 时只重新渲染消息，目标 preset 不同会报错；不传 preset 的普通续发仍可给 preset 子代理发送自由消息。
 - entry 持久化 `preset`、`presetRole` 与 `excludeTools`；`presetRole` 是创建时 preset 所在的 role 目录，后续 `subagent_send` 按它解析同名 preset，避免调用方 role 变化或跨 role 同名 preset 时渲染错模板（旧 entry 缺 `presetRole` 时退回当前调用方 role）。子进程启动/冷恢复都会带 `--exclude-tools`；`subagent_list` / `yam subagent ls` 会显示 preset，未知 preset 的错误会列出可选项。

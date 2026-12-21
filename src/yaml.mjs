@@ -21,17 +21,13 @@ function tokenize(src) {
     }
     const indent = raw.length - raw.trimStart().length;
     const text = raw.slice(indent);
-    if (text.startsWith('#')) {
-      tokens.push({ indent: null, text: '', raw, n: n + 1 });
-      continue;
-    }
-    tokens.push({ indent, text, raw, n: n + 1 });
+    tokens.push({ indent, text, raw, n: n + 1, comment: text.startsWith('#') });
   }
   return tokens;
 }
 
 function skipBlank(tokens, i) {
-  while (i < tokens.length && tokens[i].indent === null) i++;
+  while (i < tokens.length && (tokens[i].indent === null || tokens[i].comment)) i++;
   return i;
 }
 
@@ -58,6 +54,9 @@ function parseMap(tokens, i, indent) {
     const m = /^([A-Za-z0-9_.-]+):(?:[ \t](.*))?$/.exec(t.text);
     if (!m) throw fail(t, `无法解析的键值行: ${t.text}`);
     const key = m[1];
+    if (key === '__proto__' || key === 'prototype' || key === 'constructor') {
+      throw fail(t, `不支持的键: ${key}`);
+    }
     const rest = (m[2] ?? '').trim();
     i++;
 
@@ -133,6 +132,7 @@ function parseBlock(tokens, i, parentIndent) {
     }
     if (t.indent <= parentIndent) break;
     if (blockIndent === null) blockIndent = t.indent;
+    if (t.indent < blockIndent) throw fail(t, `块内容缩进不一致，至少需要 ${blockIndent} 个空格`);
     out.push(t.raw.slice(blockIndent));
     i++;
   }
