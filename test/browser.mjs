@@ -185,6 +185,11 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     const url = `http://127.0.0.1:${srv.port}`;
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const imgFile = path.join(created.workspace, '中文.png');
+    fs.writeFileSync(
+      imgFile,
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n5sAAAAASUVORK5CYII=', 'base64'),
+    );
     writeSession(sessionsRoot, created.workspace, [
       { role: 'user', content: [{ type: 'text', text: '看链接' }] },
       {
@@ -199,7 +204,7 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
               '看 https://example.com/a😀后面',
               '看 https://example.com/b…',
               '编码地址 https://example.com/%E4%B8%AD 保留',
-              '显式 [链接](https://example.com/中文) 和 ![图](https://example.com/中文.png)',
+              '显式 [链接](https://example.com/中文) 和 ![图](中文.png)',
             ].join('\n\n'),
           },
         ],
@@ -234,11 +239,19 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     assert.equal(links[2].after, ',中文', '网址后面的逗号和中文不能吞进链接');
     assert.equal(links[3].after, '😀后面', '网址后面的 emoji 和文字不能吞进链接');
     assert.equal(links[4].after, '…', '网址后面的省略号不能吞进链接');
-    assert.equal(
-      await page.evaluate(`document.querySelector('#timeline .md img')?.getAttribute('src')`),
-      'https://example.com/中文.png',
-      '图片地址不能被截断',
+    assert.ok(
+      await page.waitFor(`(() => {
+        const im = document.querySelector('#timeline .md img');
+        return im && im.complete && im.naturalWidth > 0;
+      })()`),
+      '显式图片要真的加载出来（本地文件避免外部 URL 失败时被错误占位替换）',
     );
+    const imgPath = await page.evaluate(`(() => {
+      const im = document.querySelector('#timeline .md img');
+      if (!im) return null;
+      return new URL(im.getAttribute('src'), location.href).searchParams.get('path');
+    })()`);
+    assert.equal(fs.realpathSync.native(imgPath), fs.realpathSync.native(imgFile), '图片地址不能被截断');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
