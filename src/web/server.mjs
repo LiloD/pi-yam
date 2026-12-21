@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
 import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, roleSubagentsOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { sharedPresetsDirOf } from '../subagent-presets.mjs';
+import { rolePromptDirOf, sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -618,7 +620,10 @@ export async function serve({
     const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
     const agents = visibleAgents(id);
     const memory = roleMemoryRoot(meta);
+    const prompts = rolePromptsRoot(meta);
+    const sharedPrompts = sharedPromptsRoot();
     const subagents = roleSubagentsRoot(meta);
+    const sharedSubagents = sharedSubagentsRoot();
     return {
       ...row,
       agents,
@@ -628,7 +633,10 @@ export async function serve({
       roots: [
         { id: 'workspace', path: realish(dir) },
         ...(memory ? [{ id: 'memory', path: memory }] : []),
+        ...(prompts ? [{ id: 'prompts', path: prompts }] : []),
+        ...(sharedPrompts ? [{ id: 'shared-prompts', path: sharedPrompts }] : []),
         ...(subagents ? [{ id: 'subagents', path: subagents }] : []),
+        ...(sharedSubagents ? [{ id: 'shared-subagents', path: sharedSubagents }] : []),
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
@@ -687,22 +695,58 @@ export async function serve({
     }
   }
 
-  function roleSubagentsRoot(meta) {
-    if (!meta?.role) return null;
+  function existingRootDir(dir) {
     try {
-      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
-      const dir = roleSubagentsOf(root, meta.role);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      if (!fs.statSync(dir).isDirectory()) return null;
       return realish(dir);
     } catch {
       return null;
     }
   }
 
+  function roleRootDir(meta, dirOf) {
+    if (!meta?.role) return null;
+    try {
+      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
+      return existingRootDir(dirOf(root, meta.role));
+    } catch {
+      return null;
+    }
+  }
+
+  function rolePromptsRoot(meta) {
+    return roleRootDir(meta, rolePromptDirOf);
+  }
+
+  function roleSubagentsRoot(meta) {
+    return roleRootDir(meta, roleSubagentsOf);
+  }
+
+  function sharedPromptsRoot() {
+    return existingRootDir(sharedPromptDirOf(root));
+  }
+
+  function sharedSubagentsRoot() {
+    return existingRootDir(sharedPresetsDirOf(root));
+  }
+
   function browseRoots(dir) {
+    try {
+      if (!fs.statSync(dir).isDirectory()) return [];
+    } catch {
+      return [];
+    }
     const meta = readMeta(dir);
     const roots = [];
-    for (const p of [dir, roleMemoryRoot(meta), roleSubagentsRoot(meta), ...resourcesOf(meta).map((r) => r.path)]) {
+    for (const p of [
+      dir,
+      roleMemoryRoot(meta),
+      rolePromptsRoot(meta),
+      sharedPromptsRoot(),
+      roleSubagentsRoot(meta),
+      sharedSubagentsRoot(),
+      ...resourcesOf(meta).map((r) => r.path),
+    ]) {
       if (!p) continue;
       try {
         roots.push(fs.realpathSync.native(p));

@@ -100,7 +100,7 @@ export default function yamSubagentExtension(pi) {
         '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
         'subagent 是异步的：调用后继续自己的事，不要轮询或 sleep 等待；只剩等结果时直接结束本轮，结果会作为 yam msg 自动唤醒新的一轮。子 agent 默认继承当前 role，可用 role 指定其他 role；' + limitLine,
         '需要子 agent 只专注某个子目录或独立目录时，用 cwd 指定工作目录（相对当前调用方的工作目录，主 agent 是 workspace 目录、子 agent 是自己的 cwd；也可用绝对路径；必须是已存在的目录，省略则沿用调用方目录）。',
-        '需要复用 role 中定义好的固定委派标准时用 preset + args：preset 会固定 role/cwd/工具并渲染任务模板，此时不要再传 prompt/role/cwd/fork；可用 preset 见 subagent_list 的 presets。',
+        '需要复用固定委派标准时用 preset + args：preset 可来自当前 role 的 subagents/ 或 yam 共享目录 ~/.yam/presets/subagents/（同名 role preset 覆盖共享 preset）；preset 会固定 role/工具并渲染任务模板，此时不要再传 prompt/role/fork；cwd 可以传，会覆盖 preset 的 cwd。可用 preset 见 subagent_list 的 presets。',
         '主 agent 和子 agent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
       ],
       parameters: {
@@ -123,7 +123,7 @@ export default function yamSubagentExtension(pi) {
           },
           preset: {
             type: 'string',
-            description: '可选：role 的具名 subagent preset；会固定 role/cwd/工具并渲染任务模板，传 preset 时不要再传 prompt/role/cwd/fork',
+            description: '可选：具名 subagent preset（当前 role 的 subagents/ 或共享 ~/.yam/presets/subagents/）；会固定 role/工具并渲染任务模板，传 preset 时不要再传 prompt/role/fork；cwd 可覆盖 preset 的 cwd',
           },
           args: {
             type: 'object',
@@ -146,7 +146,6 @@ export default function yamSubagentExtension(pi) {
         if (preset) {
           if (typeof params?.prompt === 'string' && params.prompt.trim()) throw new Error('使用 preset 时不能同时传 prompt');
           if (typeof params?.role === 'string' && params.role.trim()) throw new Error('使用 preset 时不能同时传 role');
-          if (typeof params?.cwd === 'string' && params.cwd.trim()) throw new Error('使用 preset 时不能同时传 cwd');
           if (params?.fork === true) throw new Error('使用 preset 时不能同时传 fork');
         } else {
           if (typeof params?.prompt !== 'string' || !params.prompt.trim()) throw new Error('prompt 不能为空');
@@ -620,6 +619,7 @@ export default function yamSubagentExtension(pi) {
           cwd: row.cwd || null,
           preset: row.preset || null,
           presetRole: row.presetRole || null,
+          presetSource: row.presetSource || null,
           excludeTools: row.excludeTools || [],
           fork: Boolean(row.fork),
           resident: Boolean(row.resident),

@@ -11,6 +11,7 @@ import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNo
 import { resolveShimEntry } from '../src/spawn.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { yamExtensionArgs } from '../src/extensions.mjs';
+import { roleRuntimeArgs } from '../src/runtime.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -441,6 +442,35 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
       'mine.md',
     ]);
     assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['-p', '--', 'hi'] }), [...role, ...ext, '-c', '-p', '--', 'hi']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖，缺目录就不传', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-prompts-'));
+  try {
+    const home = path.join(root, '.yam');
+    const role = 'dev';
+    const rolePrompts = path.join(home, 'roles', role, 'prompts');
+    const sharedPrompts = path.join(home, 'prompts');
+    assert.deepEqual(roleRuntimeArgs({ home, role }), []);
+    fs.mkdirSync(sharedPrompts, { recursive: true });
+    assert.deepEqual(roleRuntimeArgs({ home, role }), [], '空目录不传，避免读接口建空目录改变启动参数');
+    fs.writeFileSync(path.join(sharedPrompts, 'shared-flow.md'), 'shared flow\n', 'utf8');
+    assert.deepEqual(roleRuntimeArgs({ home, role }), ['--prompt-template', sharedPrompts]);
+    fs.mkdirSync(rolePrompts, { recursive: true });
+    assert.deepEqual(roleRuntimeArgs({ home, role }), ['--prompt-template', sharedPrompts], '空 role 目录也不传');
+    fs.writeFileSync(path.join(rolePrompts, 'role-flow.md'), 'role flow\n', 'utf8');
+    assert.deepEqual(
+      roleRuntimeArgs({ home, role }),
+      ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts],
+      'role 在前，Pi 的同名去重才会由 role 覆盖共享',
+    );
+    assert.deepEqual(
+      roleRuntimeArgs({ home, role, sessionDir: path.join(root, 'session') }),
+      ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts, '--session-dir', path.join(root, 'session')],
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

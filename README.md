@@ -83,7 +83,7 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 用 subagent 派两个 reviewer 并行审查当前改动：一个看生命周期/工具，一个看 Web；完成后汇总。
 ```
 
-修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 role 的 prompt template，例如 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 里显示 role/preset/exclude、input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
+修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 prompt template（yam 级 `~/.yam/prompts/` 或 role 级 `<role>/prompts/`），例如 `/review-workflow`（见 [`examples/prompts/review-workflow.md`](examples/prompts/review-workflow.md)）或 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 里显示 role/preset/exclude、input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
 
 ## role 与 workspace
 
@@ -108,6 +108,15 @@ yam 把角色渲染成两份文本：
 
 role 目录下还可以放可选的 `prompts/` 和 `skills/`：yam 启动 Pi 时会用 `--prompt-template` / `--skill` 传进去。比如 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md) 提供一个 `/review-round` 模板，把“首轮派 reviewer、修复后让同一批 reviewer 复审”的流程固定下来，避免重复新建同职责的 subagent。
 
+### Prompt 模板（yam / role 级）
+
+把 workflow 写成 Markdown 文件，文件名就是 `/` 命令名：
+
+- yam 级：`~/.yam/prompts/<name>.md`，所有 role 都能用；
+- role 级：`~/.yam/roles/<role>/prompts/<name>.md`，只对当前 role 生效；同名文件覆盖 yam 级。
+
+启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/prompts/review-workflow.md`](examples/prompts/review-workflow.md) 放到 `~/.yam/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「文件」tab 会列出 `prompts` 和 `shared-prompts` 根目录。
+
 也就是说，**worktree 由 agent 按任务自己开**，yam 不管副本和分支。`profile.yaml` 是唯一真源，改完在网页里保存会立刻重渲染。
 
 ![role 编辑](assets/web-role.png)
@@ -121,13 +130,13 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 ### 怎么用
 
 - **派单**：让主 agent 用 `subagent({ prompt, name?, description?, role?, fork?, cwd? })` 新建子 agent。默认 fresh：独立 Pi 会话，看不到当前对话，所以任务 prompt 要自包含；传 `fork: true` 时用 Pi 的 `--fork` 把父会话已落盘的会话文件复制成子 agent 的新会话起点（可能包含父当前 turn 已落盘的 user/assistant 工具调用，不含之后才产生的结果；父会话原文件不动）；传 `cwd` 可让子 agent 的 Pi 进程及工具在指定目录运行（相对当前调用方的工作目录或绝对路径，必须是已存在目录，默认沿用调用方目录；在 workspace 子目录里仍继承 workspace 的 `AGENTS.md`）。调用立刻返回，完成后结果作为 `yam-msg` 自动送回并唤醒父会话。只剩等待结果时直接结束本轮，不要 `sleep` 或轮询。
-- **Preset**：把固定委派标准放进 `<role>/subagents/<name>.yaml`，调用 `subagent({ preset, args })` / `subagent_send({ agent, preset, args })`；服务端固定 `role`/`cwd`/`exclude_tools` 并渲染 `prompt` 模板（`{{arg}}`），不再由父 agent 每次重写规则。示例见 `examples/roles/yam/subagents/code-review.yaml`，字段与边界见 [`docs/subagents.md`](docs/subagents.md)。
+- **Preset**：把固定委派标准放进 `<role>/subagents/<name>.yaml`，或放进所有 role 共享的 `~/.yam/presets/subagents/<name>.yaml`（同名 role preset 覆盖共享 preset），调用 `subagent({ preset, args })` / `subagent_send({ agent, preset, args })`；服务端固定 `role`/`exclude_tools`、解析 `cwd`（显式 `cwd` 可覆盖 preset 的默认 cwd）并渲染 `prompt` 模板（`{{arg}}`），不再由父 agent 每次重写规则。示例见 `examples/roles/yam/subagents/code-review.yaml`，字段与边界见 [`docs/subagents.md`](docs/subagents.md)。
 - **复用/复审**：先用 `subagent_list` 查当前树的成员、状态和容量；续做、补充任务或修复后让原 reviewer 复审，用 `subagent_send({ agent, message, mode?, intent? })`（preset 创建的 reviewer 传同一个 `preset` + `args` 重新渲染）。子 agent 每轮结算后默认回收 Pi 子进程、保留会话，目标 `done`/空闲时默认用 `--session` 冷恢复同一会话开始新一轮（保留上下文，不会重复新建）；若配了正数 `YAM_SUBAGENT_IDLE_MS` 且进程还在热常驻窗口内则直接复用。运行中默认 `steer`，也可 `followUp` 排队。只有需要全新独立视角或新的并行范围时才新建 subagent。消息只在会改变对方下一步行动时发：不要发“收到/谢谢”确认，不要回复 `note`，只有 `question` 需要回复。
 - **中途控制**：`subagent_interrupt({ agent, stop? })` 清队列并中断当前运行；结算后子进程默认也会被回收（会话保留），`stop: true` 可立刻停掉当前常驻 Pi 子进程。`subagent_answer({ agent })` 只读查询最近一次完成的回答（运行中会附当前轮最近进展，标注为中间输出），不消费消息也不启动运行。每轮成功结算的完整回答另存在它的会话目录 `result-<runs>.md`；成功结算通知的 `data.answerPath` 带本轮路径（写盘失败时省略），失败通知不含该字段，`subagent_answer` 的 `details.answerPath` 始终为最近成功轮次路径或 `null`，正文只在被截断时附路径。
 - **清理**：`subagent_archive` 停止并隐藏但保留会话和回答；`subagent_restore` 或直接 `subagent_send` 可恢复。归档默认不显示在 Web 和 `yam subagent ls` 里。超时、失败、中断、归档或停 workspace 时会清空待发队列（超时/失败/中断包括启动失败的结算通知会逐条列出被丢弃的 yam 侧排队消息摘要和 id，归档/停 workspace 不发结算通知），完成通知按每轮结算生成稳定消息 id 去重。
 - **失败与输入**：失败结算把结构化原因写入 store 的 `failure: { reason, detail }` 并带在通知 `data.failure`；每轮运行覆盖的输入记在 `runInputs`，结算通知 `data.inputs` 列出 `{ id, mode, preview }`，`spawn`/`subagent_send` 返回的 `details.messageId` 对应其中 `id`。
 - **协作与限制**：主 agent 和 subagent 共享 workspace 文件系统；并发写文件前先明确写入范围，整合方检查最终 diff 并运行测试。工具会按实际深度/上限动态裁剪：默认子 agent 只能看到 `subagent_send` / `subagent_answer` / `subagent_list`，根 agent 看到全部 7 个；工具描述和运行时信封里的 depth、`YAM_SUBAGENT_MAX_DEPTH`、`YAM_SUBAGENT_MAX_ACTIVE` 都来自实际环境。
-- **固定多轮流程**：把 review/fix/复审流程放进 role 的 `prompts/`，例如 `/review-round`（`examples/roles/yam/prompts/review-round.md`）。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
+- **固定多轮流程**：把 review/fix/复审流程放进 prompt 模板：yam 级 `~/.yam/prompts/`（如 `/review-workflow`，示例见 `examples/prompts/review-workflow.md`）或 role 级 `~/.yam/roles/<role>/prompts/`（如 `/review-round`，示例见 `examples/roles/yam/prompts/review-round.md`）；同名时 role 级覆盖 yam 级。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
 - **Web 查看**：主会话上方 subagents 条列出子 agent 的名称、状态和 preset 标签（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
 - **CLI**：`yam subagent ls [<workspace>] [--all] [--json]` 看树和状态（有活进程时（运行中或热常驻窗口内）带 resident 标记，error 行带错误摘要，`--json` 输出结构化的 rows/capacity），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
@@ -151,7 +160,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **workspace 与会话**：侧栏新建、归档、拖动排序、一键收起/展开，还可以切到「活跃会话」视图；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
-- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory 和资源根内的文件；查看当前 workspace 的 watch 状态。
+- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。
 
 ## 命令
@@ -203,9 +212,12 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ```
 ~/.yam/
 ├── roles/<role>/profile.yaml   # role 定义（唯一真源）
-├── roles/<role>/prompts/       # 可选：/ 命令 prompt templates（如 review-round）
+├── roles/<role>/prompts/       # 可选：role 级 / 命令 prompt templates（如 review-round）
 ├── roles/<role>/skills/        # 可选：Pi skills
+├── roles/<role>/subagents/     # 可选：role 级 subagent presets
 ├── roles/<role>/memory/        # role 长期记忆：MEMORY.md + notes/
+├── prompts/                    # yam 级共享 prompt templates（同名 role 覆盖共享）
+├── presets/subagents/          # yam 级共享 subagent presets（同名 role 覆盖共享）
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志
 ├── inbox/                      # 每个会话的事件队列、agent mailbox 与已读游标

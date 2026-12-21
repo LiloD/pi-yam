@@ -174,8 +174,14 @@ async function main() {
   };
   writeRole('dev', '你是 dev。');
   writeRole('review', '你是 reviewer。');
-  fs.mkdirSync(path.join(home, 'roles', 'dev', 'subagents'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'roles', 'dev', 'subagents', 'code-review.yaml'), PRESET_YAML, 'utf8');
+  fs.mkdirSync(path.join(home, 'presets', 'subagents'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'presets', 'subagents', 'code-review.yaml'), PRESET_YAML, 'utf8');
+  fs.mkdirSync(path.join(home, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'prompts', 'review-workflow.md'), '---\ndescription: 共享 review workflow\n---\n使用 code-review preset。\n', 'utf8');
+  fs.writeFileSync(path.join(home, 'prompts', 'override.md'), 'SHARED-OVERRIDE\n', 'utf8');
+  fs.mkdirSync(path.join(home, 'roles', 'dev', 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'roles', 'dev', 'prompts', 'role-flow.md'), '---\ndescription: role workflow\n---\nrole workflow\n', 'utf8');
+  fs.writeFileSync(path.join(home, 'roles', 'dev', 'prompts', 'override.md'), 'ROLE-OVERRIDE\n', 'utf8');
   const created = init({ home, role: 'dev', as: 'w1' });
   const wsDir = created.workspace;
   const focus = path.join(wsDir, 'focus');
@@ -316,6 +322,22 @@ async function main() {
   if (!rootState.success || !rootState.data?.sessionId) throw new Error('root pi get_state 失败');
   const rootSessionId = rootState.data.sessionId;
 
+  const commandsRes = await rootRpc.request('get_commands', {}, { timeoutMs: 10000 });
+  if (!commandsRes.success) throw new Error('root pi get_commands 失败');
+  const commands = commandsRes.data?.commands || [];
+  const command = (name) => commands.find((c) => c.name === name && c.source === 'prompt');
+  for (const [name, expected] of [
+    ['review-workflow', path.join(home, 'prompts', 'review-workflow.md')],
+    ['role-flow', path.join(home, 'roles', 'dev', 'prompts', 'role-flow.md')],
+    ['override', path.join(home, 'roles', 'dev', 'prompts', 'override.md')],
+  ]) {
+    const found = command(name);
+    if (!found) throw new Error(`prompt 模板没有加载: /${name}`);
+    if (real(found.sourceInfo?.path || '') !== real(expected)) {
+      throw new Error(`/${name} 来源不对: ${found.sourceInfo?.path}`);
+    }
+  }
+
   // 1. Spawn a preset reviewer from the real root Pi.
   const prompted = await rootRpc.request('prompt', { message: '开始 review' }, { timeoutMs: 10000 });
   if (!prompted.success) throw new Error(`root prompt 失败: ${prompted.error || ''}`);
@@ -330,6 +352,7 @@ async function main() {
   const entry1 = listSubagents(home, 'w1', { tree: `session:${rootSessionId}` }).find((e) => e.name === 'real-review');
   if (!entry1) throw new Error('manager 没有记录 real-review');
   if (entry1.preset !== 'code-review') throw new Error(`entry preset 不对: ${entry1.preset}`);
+  if (entry1.presetSource !== 'shared') throw new Error(`entry presetSource 不对: ${entry1.presetSource}`);
   if (entry1.role !== 'review') throw new Error(`entry role 不对: ${entry1.role}`);
   if (real(entry1.cwd) !== real(focus)) throw new Error(`entry cwd 不对: ${entry1.cwd}`);
   if (JSON.stringify(entry1.excludeTools) !== JSON.stringify(['write', 'edit'])) {

@@ -900,6 +900,16 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(created.instance, 'w1');
   assert.equal(created.created, true);
   const wsDir = created.workspace;
+  const memoryDir = path.join(home, 'roles', 'dev', 'memory');
+  const promptsDir = path.join(home, 'roles', 'dev', 'prompts');
+  const sharedPromptsDir = path.join(home, 'prompts');
+  const subagentsDir = path.join(home, 'roles', 'dev', 'subagents');
+  const sharedSubagentsDir = path.join(home, 'presets', 'subagents');
+  for (const dir of [promptsDir, sharedPromptsDir, subagentsDir, sharedSubagentsDir]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(promptsDir, 'role-flow.md'), '---\ndescription: role flow\n---\nrole flow\n', 'utf8');
+  fs.writeFileSync(path.join(sharedPromptsDir, 'review-workflow.md'), '---\ndescription: review workflow\n---\nworkflow\n', 'utf8');
+  fs.writeFileSync(path.join(subagentsDir, 'code-review.yaml'), 'name: code-review\nprompt: |\n  review only\n', 'utf8');
+  fs.writeFileSync(path.join(sharedSubagentsDir, 'shared-review.yaml'), 'name: shared-review\nprompt: |\n  shared review\n', 'utf8');
 
   const detail = await (await get('/api/ws/w1')).json();
   assert.equal(detail.id, 'w1');
@@ -912,16 +922,28 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
     }
   };
   assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  const memoryDir = path.join(home, 'roles', 'dev', 'memory');
   assert.ok(detail.roots.some((r) => r.id === 'memory' && same(r.path, memoryDir)), 'role memory 也要出现在文件 tab 的根里');
   const memoryTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(memoryDir)}`)).json();
   assert.ok(memoryTree.entries.some((e) => e.name === 'MEMORY.md'));
   assert.ok(memoryTree.entries.some((e) => e.name === 'notes' && e.dir));
-  const subagentsDir = path.join(home, 'roles', 'dev', 'subagents');
+  assert.ok(detail.roots.some((r) => r.id === 'prompts' && same(r.path, promptsDir)), 'role prompts 目录也要出现在文件 tab 的根里');
+  const promptsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(promptsDir)}`)).json();
+  assert.ok(promptsTree.entries.some((e) => e.name === 'role-flow.md'));
+  assert.ok(
+    detail.roots.some((r) => r.id === 'shared-prompts' && same(r.path, sharedPromptsDir)),
+    '共享 prompts 目录也要出现在文件 tab 的根里',
+  );
+  const sharedPromptsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(sharedPromptsDir)}`)).json();
+  assert.ok(sharedPromptsTree.entries.some((e) => e.name === 'review-workflow.md'));
   assert.ok(detail.roots.some((r) => r.id === 'subagents' && same(r.path, subagentsDir)), 'role subagents 目录也要出现在文件 tab 的根里');
-  fs.writeFileSync(path.join(subagentsDir, 'code-review.yaml'), 'name: code-review\nprompt: |\n  review only\n', 'utf8');
   const subagentsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(subagentsDir)}`)).json();
   assert.ok(subagentsTree.entries.some((e) => e.name === 'code-review.yaml'));
+  assert.ok(
+    detail.roots.some((r) => r.id === 'shared-subagents' && same(r.path, sharedSubagentsDir)),
+    '共享 subagent preset 目录也要出现在文件 tab 的根里',
+  );
+  const sharedSubagentsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(sharedSubagentsDir)}`)).json();
+  assert.ok(sharedSubagentsTree.entries.some((e) => e.name === 'shared-review.yaml'));
 
   assert.equal(detail.agentsMd, undefined);
 
@@ -937,6 +959,13 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const outside = path.join(home, '..', 'outside.txt');
   fs.writeFileSync(outside, 'secret');
   assert.equal((await get(`/api/ws/w1/file?path=${encodeURIComponent(outside)}`)).status, 500);
+  assert.equal((await get('/api/ws/no-such-ws/tree')).status, 500, '不存在的 workspace 不能落到共享目录');
+  assert.equal((await get('/api/ws/no-such-ws/file?path=' + encodeURIComponent(path.join(sharedPromptsDir, 'review-workflow.md')))).status, 500);
+  assert.equal(
+    (await post('/api/ws/no-such-ws/open', { path: path.join(sharedPromptsDir, 'review-workflow.md') })).status,
+    500,
+    '不存在的 workspace 也不能 open 共享目录文件',
+  );
 
   assert.equal((await post('/api/workspaces', { role: 'dev', id: 'w2' }, { origin: 'http://evil.example' })).status, 403);
 
@@ -949,6 +978,12 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const at = spawnArgv.indexOf('--append-system-prompt');
   assert.ok(at >= 0, `web 起 pi 时要带 --append-system-prompt，实际：${spawnArgv.join(' ')}`);
   assert.equal(spawnArgv[at + 1], path.join(home, 'roles', 'dev', 'AGENTS.md'));
+  const promptTemplates = spawnArgv.flatMap((arg, i) => (arg === '--prompt-template' ? [spawnArgv[i + 1]] : []));
+  assert.deepEqual(
+    promptTemplates,
+    [path.join(home, 'roles', 'dev', 'prompts'), path.join(home, 'prompts')],
+    'web 起 pi 时 role prompts 在前、共享 prompts 在后',
+  );
   assert.ok(
     spawnArgv.some((arg) => arg.endsWith(path.join('extension', 'yam-web.mjs'))),
     `web 起 pi 时要带 yam-web 扩展，实际：${spawnArgv.join(' ')}`,

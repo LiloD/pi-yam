@@ -17,7 +17,11 @@ function isPlain(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function presetsDirOf(home, role) {
+export function sharedPresetsDirOf(home) {
+  return path.join(path.resolve(home), 'presets', 'subagents');
+}
+
+function rolePresetsDirOf(home, role) {
   if (!isSafePathName(role)) throw new Error(`role 名不合法: ${JSON.stringify(role)}`);
   return path.join(path.resolve(home), 'roles', role, 'subagents');
 }
@@ -134,27 +138,40 @@ function loadPresetFile(file, expectedName) {
   };
 }
 
-function presetNamesOf(home, role) {
-  const dir = presetsDirOf(home, role);
-  let names;
+function presetNamesIn(dir) {
   try {
-    names = fs
+    return fs
       .readdirSync(dir, { withFileTypes: true })
       .filter((entry) => entry.isFile() && entry.name.endsWith(PRESET_EXT))
       .map((entry) => entry.name.slice(0, -PRESET_EXT.length))
-      .filter((name) => isSafePathName(name))
-      .sort();
+      .filter((name) => isSafePathName(name));
   } catch {
     return [];
   }
-  return names;
+}
+
+function presetNamesOf(home, role) {
+  return [...new Set([...presetNamesIn(sharedPresetsDirOf(home)), ...presetNamesIn(rolePresetsDirOf(home, role))])].sort();
+}
+
+function presetLocation(home, role, name, { sharedFallback = true } = {}) {
+  const roleFile = path.join(rolePresetsDirOf(home, role), `${name}${PRESET_EXT}`);
+  if (fs.existsSync(roleFile)) return { file: roleFile, source: 'role', sourceRole: role };
+  if (!sharedFallback) return null;
+  const sharedFile = path.join(sharedPresetsDirOf(home), `${name}${PRESET_EXT}`);
+  if (fs.existsSync(sharedFile)) return { file: sharedFile, source: 'shared', sourceRole: null };
+  return null;
+}
+
+function loadPresetLocation(location, name) {
+  return { ...loadPresetFile(location.file, name), source: location.source, sourceRole: location.sourceRole };
 }
 
 export function listSubagentPresets(home, role) {
   const out = [];
   for (const name of presetNamesOf(home, role)) {
     try {
-      const preset = loadPresetFile(path.join(presetsDirOf(home, role), `${name}${PRESET_EXT}`), name);
+      const preset = loadPresetLocation(presetLocation(home, role, name), name);
       out.push({
         name: preset.name,
         description: preset.description,
@@ -181,14 +198,28 @@ export function listCallerPresets(home, workspace, parent = {}) {
   return listSubagentPresets(home, callerRoleOf(home, workspace, parent));
 }
 
-function loadPreset(home, role, name) {
+function loadPreset(home, role, name, { sharedFallback = true } = {}) {
   if (!isSafePathName(name)) throw new Error(`subagent preset 名不合法: ${JSON.stringify(name)}`);
-  const file = path.join(presetsDirOf(home, role), `${name}${PRESET_EXT}`);
-  if (!fs.existsSync(file)) {
-    const names = listSubagentPresets(home, role).map((preset) => preset.name);
-    throw new Error(`找不到 subagent preset "${name}"（role: ${role}）；可用 preset: ${names.length ? names.join(', ') : '（无）'}`);
+  const location = presetLocation(home, role, name, { sharedFallback });
+  if (!location) {
+    const names = sharedFallback
+      ? listSubagentPresets(home, role).map((preset) => preset.name)
+      : presetNamesIn(rolePresetsDirOf(home, role)).sort();
+    throw new Error(
+      `找不到 subagent preset "${name}"（role: ${role}${sharedFallback ? '，含共享 preset' : ''}）；可用 preset: ${names.length ? names.join(', ') : '（无）'}`,
+    );
   }
-  return loadPresetFile(file, name);
+  return loadPresetLocation(location, name);
+}
+
+function loadSharedPreset(home, name) {
+  if (!isSafePathName(name)) throw new Error(`subagent preset 名不合法: ${JSON.stringify(name)}`);
+  const file = path.join(sharedPresetsDirOf(home), `${name}${PRESET_EXT}`);
+  if (!fs.existsSync(file)) {
+    const names = presetNamesIn(sharedPresetsDirOf(home)).sort();
+    throw new Error(`找不到共享 subagent preset "${name}"；可用共享 preset: ${names.length ? names.join(', ') : '（无）'}`);
+  }
+  return loadPresetLocation({ file, source: 'shared', sourceRole: null }, name);
 }
 
 export function renderPresetPrompt(preset, rawArgs = {}) {
@@ -228,10 +259,16 @@ export function renderPresetPrompt(preset, rawArgs = {}) {
   return out;
 }
 
-export function resolvePresetForRole(home, role, name, args = {}) {
-  const preset = loadPreset(home, role, name);
+export function resolvePresetForRole(home, role, name, args = {}, options = {}) {
+  const preset = loadPreset(home, role, name, options);
   const prompt = renderPresetPrompt(preset, args);
   return { ...preset, prompt, callerRole: role };
+}
+
+export function resolveSharedPreset(home, name, args = {}) {
+  const preset = loadSharedPreset(home, name);
+  const prompt = renderPresetPrompt(preset, args);
+  return { ...preset, prompt, callerRole: null };
 }
 
 export function resolveCallerPreset(home, workspace, parent = {}, name, args = {}) {
