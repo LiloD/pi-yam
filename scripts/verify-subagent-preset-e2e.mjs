@@ -176,9 +176,9 @@ async function main() {
   writeRole('review', '你是 reviewer。');
   fs.mkdirSync(path.join(home, 'presets', 'subagents'), { recursive: true });
   fs.writeFileSync(path.join(home, 'presets', 'subagents', 'code-review.yaml'), PRESET_YAML, 'utf8');
-  fs.mkdirSync(path.join(home, 'prompts'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'prompts', 'review-workflow.md'), '---\ndescription: 共享 review workflow\n---\n使用 code-review preset。\n', 'utf8');
-  fs.writeFileSync(path.join(home, 'prompts', 'override.md'), 'SHARED-OVERRIDE\n', 'utf8');
+  fs.mkdirSync(path.join(home, 'presets', 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'presets', 'prompts', 'review-workflow.md'), '---\ndescription: 共享 review workflow\n---\n使用 code-review preset。\n', 'utf8');
+  fs.writeFileSync(path.join(home, 'presets', 'prompts', 'override.md'), 'SHARED-OVERRIDE\n', 'utf8');
   fs.mkdirSync(path.join(home, 'roles', 'dev', 'prompts'), { recursive: true });
   fs.writeFileSync(path.join(home, 'roles', 'dev', 'prompts', 'role-flow.md'), '---\ndescription: role workflow\n---\nrole workflow\n', 'utf8');
   fs.writeFileSync(path.join(home, 'roles', 'dev', 'prompts', 'override.md'), 'ROLE-OVERRIDE\n', 'utf8');
@@ -327,7 +327,7 @@ async function main() {
   const commands = commandsRes.data?.commands || [];
   const command = (name) => commands.find((c) => c.name === name && c.source === 'prompt');
   for (const [name, expected] of [
-    ['review-workflow', path.join(home, 'prompts', 'review-workflow.md')],
+    ['review-workflow', path.join(home, 'presets', 'prompts', 'review-workflow.md')],
     ['role-flow', path.join(home, 'roles', 'dev', 'prompts', 'role-flow.md')],
     ['override', path.join(home, 'roles', 'dev', 'prompts', 'override.md')],
   ]) {

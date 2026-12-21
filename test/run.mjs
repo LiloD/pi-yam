@@ -453,7 +453,7 @@ test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖
     const home = path.join(root, '.yam');
     const role = 'dev';
     const rolePrompts = path.join(home, 'roles', role, 'prompts');
-    const sharedPrompts = path.join(home, 'prompts');
+    const sharedPrompts = path.join(home, 'presets', 'prompts');
     assert.deepEqual(roleRuntimeArgs({ home, role }), []);
     fs.mkdirSync(sharedPrompts, { recursive: true });
     assert.deepEqual(roleRuntimeArgs({ home, role }), [], '空目录不传，避免读接口建空目录改变启动参数');

@@ -83,7 +83,7 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 用 subagent 派两个 reviewer 并行审查当前改动：一个看生命周期/工具，一个看 Web；完成后汇总。
 ```
 
-修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 prompt template（yam 级 `~/.yam/prompts/` 或 role 级 `<role>/prompts/`），例如 `/review-workflow`（见 [`examples/prompts/review-workflow.md`](examples/prompts/review-workflow.md)）或 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 里显示 role/preset/exclude、input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
+修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 prompt template（yam 级 `~/.yam/presets/prompts/` 或 role 级 `<role>/prompts/`），例如 `/review-workflow`（见 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md)）或 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 里显示 role/preset/exclude、input/output/cache、费用和 context tokens/window/percent，下面只读展示它的会话。
 
 ## role 与 workspace
 
@@ -112,10 +112,10 @@ role 目录下还可以放可选的 `prompts/` 和 `skills/`：yam 启动 Pi 时
 
 把 workflow 写成 Markdown 文件，文件名就是 `/` 命令名：
 
-- yam 级：`~/.yam/prompts/<name>.md`，所有 role 都能用；
+- yam 级：`~/.yam/presets/prompts/<name>.md`，所有 role 都能用；
 - role 级：`~/.yam/roles/<role>/prompts/<name>.md`，只对当前 role 生效；同名文件覆盖 yam 级。
 
-启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/prompts/review-workflow.md`](examples/prompts/review-workflow.md) 放到 `~/.yam/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「文件」tab 会列出 `prompts` 和 `shared-prompts` 根目录。
+启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md) 放到 `~/.yam/presets/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「文件」tab 会列出 `prompts` 和 `shared-prompts` 根目录。
 
 也就是说，**worktree 由 agent 按任务自己开**，yam 不管副本和分支。`profile.yaml` 是唯一真源，改完在网页里保存会立刻重渲染。
 
@@ -136,7 +136,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **清理**：`subagent_archive` 停止并隐藏但保留会话和回答；`subagent_restore` 或直接 `subagent_send` 可恢复。归档默认不显示在 Web 和 `yam subagent ls` 里。超时、失败、中断、归档或停 workspace 时会清空待发队列（超时/失败/中断包括启动失败的结算通知会逐条列出被丢弃的 yam 侧排队消息摘要和 id，归档/停 workspace 不发结算通知），完成通知按每轮结算生成稳定消息 id 去重。
 - **失败与输入**：失败结算把结构化原因写入 store 的 `failure: { reason, detail }` 并带在通知 `data.failure`；每轮运行覆盖的输入记在 `runInputs`，结算通知 `data.inputs` 列出 `{ id, mode, preview }`，`spawn`/`subagent_send` 返回的 `details.messageId` 对应其中 `id`。
 - **协作与限制**：主 agent 和 subagent 共享 workspace 文件系统；并发写文件前先明确写入范围，整合方检查最终 diff 并运行测试。工具会按实际深度/上限动态裁剪：默认子 agent 只能看到 `subagent_send` / `subagent_answer` / `subagent_list`，根 agent 看到全部 7 个；工具描述和运行时信封里的 depth、`YAM_SUBAGENT_MAX_DEPTH`、`YAM_SUBAGENT_MAX_ACTIVE` 都来自实际环境。
-- **固定多轮流程**：把 review/fix/复审流程放进 prompt 模板：yam 级 `~/.yam/prompts/`（如 `/review-workflow`，示例见 `examples/prompts/review-workflow.md`）或 role 级 `~/.yam/roles/<role>/prompts/`（如 `/review-round`，示例见 `examples/roles/yam/prompts/review-round.md`）；同名时 role 级覆盖 yam 级。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
+- **固定多轮流程**：把 review/fix/复审流程放进 prompt 模板：yam 级 `~/.yam/presets/prompts/`（如 `/review-workflow`，示例见 `examples/presets/prompts/review-workflow.md`）或 role 级 `~/.yam/roles/<role>/prompts/`（如 `/review-round`，示例见 `examples/roles/yam/prompts/review-round.md`）；同名时 role 级覆盖 yam 级。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
 - **Web 查看**：主会话上方 subagents 条列出子 agent 的名称、状态和 preset 标签（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
 - **CLI**：`yam subagent ls [<workspace>] [--all] [--json]` 看树和状态（有活进程时（运行中或热常驻窗口内）带 resident 标记，error 行带错误摘要，`--json` 输出结构化的 rows/capacity），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
@@ -216,7 +216,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ├── roles/<role>/skills/        # 可选：Pi skills
 ├── roles/<role>/subagents/     # 可选：role 级 subagent presets
 ├── roles/<role>/memory/        # role 长期记忆：MEMORY.md + notes/
-├── prompts/                    # yam 级共享 prompt templates（同名 role 覆盖共享）
+├── presets/prompts/            # yam 级共享 prompt templates（同名 role 覆盖共享）
 ├── presets/subagents/          # yam 级共享 subagent presets（同名 role 覆盖共享）
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志

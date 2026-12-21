@@ -64,8 +64,9 @@ function roleDirOf(home, role) {
 }
 
 export function sharedPromptDirOf(home) {
-  return path.join(path.resolve(home), 'prompts');
+  return path.join(path.resolve(home), 'presets', 'prompts');
 }
+
 
 export function rolePromptDirOf(home, role) {
   return path.join(roleDirOf(home, role), 'prompts');
