@@ -1,5 +1,5 @@
 
-import { marked } from './vendor/marked.esm.js';
+import { marked, Tokenizer } from './vendor/marked.esm.js';
 import {
   esc,
   textOf,
@@ -34,6 +34,7 @@ import {
   sessionImageUrl,
   sessionTextPath,
   codeLinkHref,
+  autolinkPrefix,
   wrapSpacedImagePaths,
   setAttachmentRoot,
   setImageToken,
@@ -292,6 +293,19 @@ const money = (n) => (n ? `$${n.toFixed(4)}` : '$0');
 const SEND_KEY = 'Ctrl';
 
 marked.setOptions({ gfm: true, breaks: true });
+
+marked.use({
+  tokenizer: {
+    url(src) {
+      const token = Tokenizer.prototype.url.call(this, src);
+      if (!token) return;
+      const prefix = autolinkPrefix(token.raw);
+      if (prefix === token.raw) return token;
+      if (!prefix) return;
+      return Tokenizer.prototype.url.call(this, src.slice(0, prefix.length));
+    },
+  },
+});
 
 const UNSAFE = 'script,style,iframe,object,embed,link,meta,base,form';
 

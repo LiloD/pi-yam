@@ -28,6 +28,7 @@ import {
   spinDelay,
   markdownImageUrl,
   codeLinkHref,
+  autolinkPrefix,
   wrapSpacedImagePaths,
   displayNameOf,
   attachmentPathOf,
@@ -1123,6 +1124,22 @@ test('codeLinkHref：整段就是一个网址才换成链接，混了别的东�
   assert.equal(codeLinkHref('https://a.com/x y'), null);
   assert.equal(codeLinkHref(''), null);
   assert.equal(codeLinkHref(undefined), null);
+});
+
+test('autolinkPrefix：裸网址只取 ASCII 部分，遇到任何非 ASCII 字符就收尾', () => {
+  assert.equal(autolinkPrefix('https://a.com/x?y=1#z'), 'https://a.com/x?y=1#z');
+  assert.equal(autolinkPrefix('https://a.com/%E4%B8%AD'), 'https://a.com/%E4%B8%AD');
+  assert.equal(autolinkPrefix('https://a.com/a，后面'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/a（原有）'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/a“引用”'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/a…'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/a😀'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/aสวัสดี'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('www.a.com/a中文'), 'www.a.com/a');
+  assert.equal(autolinkPrefix('https://a.com/a b'), 'https://a.com/a');
+  assert.equal(autolinkPrefix('https://中'), 'https://');
+  assert.equal(autolinkPrefix(''), '');
+  assert.equal(autolinkPrefix(undefined), '');
 });
 
 test('render：每条消息、每个块都带稳定的高亮锚点', () => {

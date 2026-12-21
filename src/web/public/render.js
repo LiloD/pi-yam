@@ -1012,6 +1012,15 @@ export function codeLinkHref(text) {
   return /^www\./i.test(s) ? `http://${s}` : s;
 }
 
+export function autolinkPrefix(text) {
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x21 || c > 0x7e) return s.slice(0, i);
+  }
+  return s;
+}
+
 const REMOTE_IMG = /^(?:https?|blob):/i;
 const SCHEME_LIKE = /^[a-z][a-z\d+.-]*:/i;
 const WINDOWS_DRIVE = /^[a-z]:[/\\]/i;
