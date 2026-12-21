@@ -26,6 +26,7 @@ import {
   isAlive,
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension from '../src/extension/yam-subagent.mjs';
+import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset } from '../src/subagent-presets.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -61,6 +62,12 @@ async function cleanup(root, home) {
     await stopSubagentManager(home);
   } catch {}
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+}
+
+function writePreset(home, role, name, content) {
+  const dir = path.join(home, 'roles', role, 'subagents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${name}.yaml`), content, 'utf8');
 }
 
 function makeTools(env = null) {
@@ -2421,6 +2428,331 @@ test('subagent：manager 未运行时 subagent_archive 兜底写 failure 并清 
       assert.equal(entry.pendingInput, null);
       assert.equal(entry.runInputs.length, 0);
       assert.equal(entry.queuedMessages.length, 0);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+
+const PRESET_REVIEW = `name: code-review
+description: 只读 code review
+role: review
+cwd: focus
+exclude_tools: [write, edit]
+args:
+  scope:
+    required: true
+    description: 审查范围
+  focus:
+    default: ""
+  prior:
+    default: "无"
+prompt: |
+  只读审查，不要修改文件。
+  审查范围：{{scope}}
+  审查重点：{{focus}}
+  上一轮：{{prior}}
+`;
+
+test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可用 preset', async () => {
+  const { root, home, wsDir } = makeHome();
+  try {
+    const focus = path.join(wsDir, 'focus');
+    fs.mkdirSync(focus, { recursive: true });
+    writePreset(home, 'dev', 'code-review', PRESET_REVIEW);
+    const tools = makeTools();
+    const sid = 'sess-preset-spawn';
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const argvFile = path.join(root, 'argv.jsonl');
+    const envFile = path.join(root, 'env.jsonl');
+    const env = baseEnv(home, {
+      PI_SESSION_ID: sid,
+      FAKE_PI_PROMPT_FILE: promptFile,
+      FAKE_PI_ARGV_FILE: argvFile,
+      FAKE_PI_ENV_FILE: envFile,
+      YAM_SUBAGENT_IDLE_MS: '60000',
+    });
+    await withEnv(env, async () => {
+      const started = await tools
+        .get('subagent')
+        .execute(
+          'c1',
+          { preset: 'code-review', args: { scope: 'git diff main...HEAD', focus: '并发安全' }, name: 'review-one' },
+          null,
+          () => {},
+          parentCtx(sid),
+        );
+      assert.equal(started.details.preset, 'code-review');
+      assert.equal(started.details.role, 'review');
+      assert.equal(started.details.cwd, focus);
+      assert.ok(started.details.messageId);
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+      const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
+      assert.equal(entry.preset, 'code-review');
+      assert.equal(entry.role, 'review');
+      assert.equal(entry.cwd, focus);
+      assert.deepEqual(entry.excludeTools, ['write', 'edit']);
+      assert.equal(entry.description, '只读 code review', '未显式 description 时取 preset 的 description');
+
+      const prompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
+      assert.match(prompt, /^\[yam subagent runtime\]/);
+      assert.match(prompt, /role=review/);
+      assert.ok(prompt.includes(`cwd=${focus}`));
+      assert.ok(prompt.includes('只读审查，不要修改文件。'));
+      assert.ok(prompt.includes('审查范围：git diff main...HEAD'));
+      assert.ok(prompt.includes('审查重点：并发安全'));
+      assert.ok(prompt.includes('上一轮：无'));
+      assert.doesNotMatch(prompt, /\{\{/);
+      assert.match(entry.result, /只读审查，不要修改文件。/);
+
+      const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean)[0]);
+      const xt = argv.indexOf('--exclude-tools');
+      assert.ok(xt >= 0, 'preset spawn 要传 --exclude-tools');
+      assert.equal(argv[xt + 1], 'write,edit');
+
+      const childEnv = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
+      const real = (p) => fs.realpathSync.native(p).toLowerCase();
+      assert.equal(real(childEnv.cwd), real(focus), '子进程 cwd 来自 preset');
+
+      const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
+      const text = list.content[0].text;
+      assert.match(text, /Presets: code-review — 只读 code review/);
+      assert.match(text, /review-one \[done\] — 只读 code review · preset=code-review · cwd=/);
+      assert.deepEqual(list.details.presets, [
+        {
+          name: 'code-review',
+          description: '只读 code review',
+          role: 'review',
+          cwd: 'focus',
+          excludeTools: ['write', 'edit'],
+          args: {
+            scope: { required: true, description: '审查范围' },
+            focus: { required: false, default: '' },
+            prior: { required: false, default: '无' },
+          },
+        },
+      ]);
+      assert.match(text, /args: scope\*（审查范围）, focus default="", prior default="无"/);
+      const row = list.details.agents.find((a) => a.name === 'review-one');
+      assert.equal(row.preset, 'code-review');
+      assert.equal(row.presetRole, 'dev');
+      assert.equal(entry.presetRole, 'dev');
+      assert.deepEqual(row.excludeTools, ['write', 'edit']);
+
+      const cli = execFileSync(
+        process.execPath,
+        [path.join(HERE, '..', 'bin', 'yam.mjs'), '--home', home, 'subagent', 'ls', 'w1'],
+        { encoding: 'utf8', env: { ...process.env, ...env, NODE_OPTIONS: '' } },
+      );
+      assert.match(cli, /preset=code-review/);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；错误参数与混用被拒绝', async () => {
+  const { root, home, wsDir } = makeHome();
+  try {
+    const focus = path.join(wsDir, 'focus');
+    fs.mkdirSync(focus, { recursive: true });
+    writePreset(home, 'dev', 'code-review', PRESET_REVIEW);
+    const tools = makeTools();
+    const sid = 'sess-preset-send';
+    const tree = `session:${sid}`;
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const argvFile = path.join(root, 'argv.jsonl');
+    const env = baseEnv(home, {
+      PI_SESSION_ID: sid,
+      FAKE_PI_PROMPT_FILE: promptFile,
+      FAKE_PI_ARGV_FILE: argvFile,
+      YAM_SUBAGENT_IDLE_MS: '0',
+    });
+    await withEnv(env, async () => {
+      await tools
+        .get('subagent')
+        .execute('c1', { preset: 'code-review', args: { scope: 'round 1' }, name: 'review-one' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+
+      const sent = await tools
+        .get('subagent_send')
+        .execute(
+          's1',
+          {
+            agent: 'review-one',
+            preset: 'code-review',
+            args: { scope: 'round 2', focus: '回归', prior: '上一轮 findings' },
+            mode: 'followUp',
+          },
+          null,
+          () => {},
+          parentCtx(sid),
+        );
+      assert.equal(sent.details.preset, 'code-review');
+      assert.ok(sent.details.messageId);
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 2;
+      });
+      const prompts = fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[1], /审查范围：round 2/);
+      assert.match(prompts[1], /审查重点：回归/);
+      assert.match(prompts[1], /上一轮：上一轮 findings/);
+      assert.doesNotMatch(prompts[1], /\{\{/);
+      const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.equal(argvs.length, 2, '冷恢复要重新启动子进程');
+      assert.ok(argvs[1].includes('--session'), '续发走同一会话');
+      const xt = argvs[1].indexOf('--exclude-tools');
+      assert.ok(xt >= 0, '冷恢复仍保留 preset 的工具限制');
+      assert.equal(argvs[1][xt + 1], 'write,edit');
+
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent_send')
+            .execute('s2', { agent: 'review-one', preset: 'code-review', args: { scope: 'x' }, message: 'hi' }, null, () => {}, parentCtx(sid)),
+        /不能同时传 message/,
+      );
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent_send')
+            .execute('s3', { agent: 'review-one', preset: 'other', args: {} }, null, () => {}, parentCtx(sid)),
+        /不是用 preset "other" 创建的/,
+      );
+      await assert.rejects(
+        () => tools.get('subagent').execute('c-args', { prompt: 'hi', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
+        /使用 args 需要同时传 preset/,
+      );
+      await assert.rejects(
+        () => tools.get('subagent_send').execute('s-args', { agent: 'review-one', message: 'hi', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
+        /使用 args 需要同时传 preset/,
+      );
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent')
+            .execute('c2', { preset: 'missing', args: {} }, null, () => {}, parentCtx(sid)),
+        /找不到 subagent preset "missing".*可用 preset: code-review/,
+      );
+      for (const [params, pattern] of [
+        [{ preset: 'code-review', args: { scope: 'x' }, prompt: 'hi' }, /不能同时传 prompt/],
+        [{ preset: 'code-review', args: { scope: 'x' }, role: 'dev' }, /不能同时传 role/],
+        [{ preset: 'code-review', args: { scope: 'x' }, cwd: focus }, /不能同时传 cwd/],
+        [{ preset: 'code-review', args: { scope: 'x' }, fork: true }, /不能同时传 fork/],
+        [{ preset: 'code-review', args: {} }, /缺少必填参数: scope/],
+        [{ preset: 'code-review', args: { scope: 'x', nope: 'y' } }, /不支持参数: nope/],
+        [{ preset: 'code-review', args: { scope: 123 } }, /args\.scope 必须是字符串/],
+      ]) {
+        await assert.rejects(
+          () => tools.get('subagent').execute('c-bad', params, null, () => {}, parentCtx(sid)),
+          pattern,
+        );
+      }
+
+      writePreset(home, 'dev', 'bad-name', 'name: wrong\nprompt: |\n  hi\n');
+      await assert.rejects(
+        () => tools.get('subagent').execute('c-bad2', { preset: 'bad-name', args: {} }, null, () => {}, parentCtx(sid)),
+        /name 必须与文件名一致/,
+      );
+      writePreset(home, 'dev', 'bad-placeholder', 'name: bad-placeholder\nprompt: |\n  hi {{unknown}}\n');
+      await assert.rejects(
+        () => tools.get('subagent').execute('c-bad3', { preset: 'bad-placeholder', args: {} }, null, () => {}, parentCtx(sid)),
+        /模板使用了未声明参数: \{\{unknown\}\}/,
+      );
+      const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
+      assert.deepEqual(list.details.presets, [
+        {
+          name: 'code-review',
+          description: '只读 code review',
+          role: 'review',
+          cwd: 'focus',
+          excludeTools: ['write', 'edit'],
+          args: {
+            scope: { required: true, description: '审查范围' },
+            focus: { required: false, default: '' },
+            prior: { required: false, default: '无' },
+          },
+        },
+      ]);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
+
+test('subagent：preset 字段校验、非法文件不列出、渲染大小限制', () => {
+  const { root, home } = makeHome();
+  try {
+    const write = (name, content) => writePreset(home, 'dev', name, content);
+    write('bad-top', 'name: bad-top\nunknown: 1\nprompt: x\n');
+    write('bad-role', 'name: bad-role\nrole: ../escape\nprompt: x\n');
+    write('bad-arg-name', 'name: bad-arg-name\nargs:\n  1bad:\n    required: true\nprompt: x\n');
+    write('bad-required-default', 'name: bad-required-default\nargs:\n  x:\n    required: true\n    default: y\nprompt: x\n');
+    write('bad-empty', 'name: bad-empty\nprompt: "   "\n');
+    write('bad-unclosed', 'name: bad-unclosed\nprompt: x {{oops\n');
+    write('good', 'name: good\ndescription: ok\nargs:\n  a:\n    default: hi\nprompt: |\n  val={{a}}\n');
+    assert.deepEqual(listSubagentPresets(home, 'dev'), [
+      {
+        name: 'good',
+        description: 'ok',
+        role: null,
+        cwd: null,
+        excludeTools: [],
+        args: { a: { required: false, default: 'hi' } },
+      },
+    ]);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-top', {}), /未知字段: unknown/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-empty', {}), /prompt 必填且不能为空/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-unclosed', {}), /模板里有未闭合的占位符/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'nope', {}), /找不到 subagent preset "nope".*可用 preset: good/);
+    const good = resolveCallerPreset(home, 'w1', {}, 'good', {});
+    assert.match(good.prompt, /val=hi/);
+    assert.match(good.prompt, /\n$/);
+    assert.throws(() => renderPresetPrompt(good, { a: 'x'.repeat(8001) }), /太长/);
+    assert.throws(() => renderPresetPrompt(good, { a: 1 }), /必须是字符串/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('subagent：presetRole 记录创建来源，send 按创建来源解析同名 preset', async () => {
+  const { root, home } = makeHome();
+  try {
+    fs.mkdirSync(path.join(home, 'roles', 'other'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'roles', 'other', 'profile.yaml'), 'id: other\nprompt: 你是 other。\n', 'utf8');
+    writePreset(home, 'dev', 'code-review', 'name: code-review\nargs:\n  a:\n    required: true\nprompt: |\n  DEV={{a}}\n');
+    writePreset(home, 'other', 'code-review', 'name: code-review\nargs:\n  a:\n    required: true\nprompt: |\n  OTHER={{a}}\n');
+    const tools = makeTools();
+    const sid = 'sess-preset-role';
+    const tree = `session:${sid}`;
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, YAM_SUBAGENT_IDLE_MS: '60000' });
+    await withEnv(env, async () => {
+      await tools.get('subagent').execute('c1', { preset: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+      const [created] = listSubagents(home, 'w1', { tree });
+      assert.equal(created.presetRole, 'dev');
+      // 模拟调用方 role 改了 / 另一个 role 下也有同名 preset：send 仍应使用创建时的来源 role
+      const metaFile = path.join(home, 'workspaces', 'w1', '.yam.json');
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      meta.role = 'other';
+      fs.writeFileSync(metaFile, JSON.stringify(meta), 'utf8');
+      await tools.get('subagent_send').execute('s1', { agent: 'p1', preset: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 2;
+      });
+      const prompts = fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.match(prompts[1], /DEV=two/);
+      assert.doesNotMatch(prompts[1], /OTHER=two/);
     });
   } finally {
     await cleanup(root, home);

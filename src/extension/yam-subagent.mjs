@@ -14,6 +14,7 @@ import {
   archivePatch,
 } from '../subagents.mjs';
 import { managerRequest, managerStatus, terminatePid } from '../subagent-manager.mjs';
+import { listCallerPresets } from '../subagent-presets.mjs';
 import { truncateUtf8 } from '../message.mjs';
 
 function resolveContext(ctx) {
@@ -99,6 +100,7 @@ export default function yamSubagentExtension(pi) {
         '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
         'subagent 是异步的：调用后继续自己的事，不要轮询或 sleep 等待；只剩等结果时直接结束本轮，结果会作为 yam msg 自动唤醒新的一轮。子 agent 默认继承当前 role，可用 role 指定其他 role；' + limitLine,
         '需要子 agent 只专注某个子目录或独立目录时，用 cwd 指定工作目录（相对当前调用方的工作目录，主 agent 是 workspace 目录、子 agent 是自己的 cwd；也可用绝对路径；必须是已存在的目录，省略则沿用调用方目录）。',
+        '需要复用 role 中定义好的固定委派标准时用 preset + args：preset 会固定 role/cwd/工具并渲染任务模板，此时不要再传 prompt/role/cwd/fork；可用 preset 见 subagent_list 的 presets。',
         '主 agent 和子 agent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
       ],
       parameters: {
@@ -119,13 +121,37 @@ export default function yamSubagentExtension(pi) {
             type: 'string',
             description: '可选工作目录：子 agent 的 Pi 进程及其工具在这个目录下运行（相对当前调用方的工作目录，或绝对路径；必须是已存在的目录）；省略时沿用调用方目录',
           },
+          preset: {
+            type: 'string',
+            description: '可选：role 的具名 subagent preset；会固定 role/cwd/工具并渲染任务模板，传 preset 时不要再传 prompt/role/cwd/fork',
+          },
+          args: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'preset 模板参数（值是字符串）；具体可用参数见 preset 定义',
+          },
         },
-        required: ['prompt'],
         additionalProperties: false,
       },
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const c = resolveContext(ctx);
         if (!c.sessionId) throw new Error('缺少当前 Pi 会话信息（需要 PI_SESSION_ID）');
+        const preset = typeof params?.preset === 'string' ? params.preset.trim() : '';
+        const hasArgs = (() => {
+          const a = params?.args;
+          if (a === undefined || a === null) return false;
+          if (typeof a === 'object' && !Array.isArray(a)) return Object.keys(a).length > 0;
+          return true;
+        })();
+        if (preset) {
+          if (typeof params?.prompt === 'string' && params.prompt.trim()) throw new Error('使用 preset 时不能同时传 prompt');
+          if (typeof params?.role === 'string' && params.role.trim()) throw new Error('使用 preset 时不能同时传 role');
+          if (typeof params?.cwd === 'string' && params.cwd.trim()) throw new Error('使用 preset 时不能同时传 cwd');
+          if (params?.fork === true) throw new Error('使用 preset 时不能同时传 fork');
+        } else {
+          if (typeof params?.prompt !== 'string' || !params.prompt.trim()) throw new Error('prompt 不能为空');
+          if (hasArgs) throw new Error('使用 args 需要同时传 preset');
+        }
         const res = await managerRequest(
           c.home,
           'spawn',
@@ -143,6 +169,8 @@ export default function yamSubagentExtension(pi) {
             description: params?.description,
             fork: params?.fork === true,
             cwd: params?.cwd,
+            preset: preset || undefined,
+            args: params?.args,
           }),
         );
         const entry = res.entry;
@@ -152,6 +180,7 @@ export default function yamSubagentExtension(pi) {
           name,
           role: entry.role,
           cwd: entry.cwd || null,
+          preset: entry.preset || null,
           status: entry.status,
           fork: Boolean(entry.forkParentSessionFile),
           messageId: res.messageId || null,
@@ -190,16 +219,37 @@ export default function yamSubagentExtension(pi) {
           enum: ['note', 'question'],
           description: 'note：通知/同步，无需回复；question：提问，需要对方用 subagent_send 回答',
         },
+        preset: {
+          type: 'string',
+          description: '可选：用与目标相同的 preset 重新渲染续发/复审消息；此时不要再传 message',
+        },
+        args: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'preset 模板参数（值是字符串）',
+        },
       },
-      required: ['agent', 'message'],
+      required: ['agent'],
       additionalProperties: false,
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const c = resolveContext(ctx);
       const targetRef = String(params?.agent || '').trim();
       if (!targetRef) throw new Error('agent 不能为空');
+      const preset = typeof params?.preset === 'string' ? params.preset.trim() : '';
       const message = params?.message;
-      if (typeof message !== 'string' || !message.trim()) throw new Error('message 不能为空');
+      const hasArgs = (() => {
+        const a = params?.args;
+        if (a === undefined || a === null) return false;
+        if (typeof a === 'object' && !Array.isArray(a)) return Object.keys(a).length > 0;
+        return true;
+      })();
+      if (preset) {
+        if (typeof message === 'string' && message.trim()) throw new Error('使用 preset 时不能同时传 message');
+      } else {
+        if (typeof message !== 'string' || !message.trim()) throw new Error('message 不能为空');
+        if (hasArgs) throw new Error('使用 args 需要同时传 preset');
+      }
 
       const sender = c.name || c.agent;
       const intent = params?.intent === 'question' ? 'question' : params?.intent === 'note' ? 'note' : null;
@@ -208,6 +258,7 @@ export default function yamSubagentExtension(pi) {
       const rows = listSubagents(c.home, c.workspace, { tree: c.tree });
       const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
       if (targetRef === 'lead' || targetRef === rootAgent) {
+        if (preset) throw new Error('preset 只能用于 subagent_send 给子 agent 发送');
         if (!c.subagentId && c.sessionId && (c.rootSessionId || c.sessionId) === c.sessionId) {
           throw new Error('不能给自己发消息');
         }
@@ -244,6 +295,15 @@ export default function yamSubagentExtension(pi) {
           from: sender,
           intent,
           mode: params?.mode === 'followUp' ? 'followUp' : 'steer',
+          parent: {
+            agent: c.agent,
+            sessionId: c.sessionId,
+            sessionFile: c.sessionFile,
+            subagentId: c.subagentId,
+            rootSessionId: c.rootSessionId,
+          },
+          preset: preset || undefined,
+          args: params?.args,
         }),
       );
       const entry = res.entry;
@@ -257,6 +317,7 @@ export default function yamSubagentExtension(pi) {
         id: entry.id,
         agent: name,
         status: entry.status,
+        preset: entry.preset || null,
         disposition,
         messageId: res.messageId || null,
         ...(intent ? { intent } : {}),
@@ -495,8 +556,41 @@ export default function yamSubagentExtension(pi) {
         const limits = resolveSubagentLimits(null, process.env);
         capacity = subagentCapacity(c.home, c.workspace, c.tree, { maxActive: limits.maxActive });
       }
+      let presets = [];
+      try {
+        presets = listCallerPresets(c.home, c.workspace, { subagentId: c.subagentId });
+      } catch {}
       const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
       const lines = [`Subagent capacity: running=${capacity.running}, limit=${capacity.limit}`];
+      if (presets.length) {
+        const presetText = (p) => {
+          const bits = [p.description ? `${p.name} — ${p.description}` : p.name];
+          const meta = [];
+          if (p.role) meta.push(`role=${p.role}`);
+          if (p.cwd) meta.push(`cwd=${p.cwd}`);
+          if (p.excludeTools?.length) meta.push(`exclude=${p.excludeTools.join(',')}`);
+          if (meta.length) bits.push(meta.join(' '));
+          const argList = Object.entries(p.args || {});
+          if (argList.length) {
+            bits.push(
+              'args: ' +
+                argList
+                  .map(([key, def]) => {
+                    const req = def.required ? '*' : '';
+                    const defText =
+                      def.default !== undefined ? ` default=${JSON.stringify(def.default)}` : '';
+                    const desc = def.description ? `（${def.description}）` : '';
+                    return `${key}${req}${defText}${desc}`;
+                  })
+                  .join(', '),
+            );
+          } else {
+            bits.push('args:（无）');
+          }
+          return bits.join(' · ');
+        };
+        lines.push(`Presets: ${presets.map(presetText).join('; ')}`);
+      }
       lines.push(`${rootAgent} [root]`);
       for (const row of rows) {
         const tags = [];
@@ -505,7 +599,8 @@ export default function yamSubagentExtension(pi) {
         const tail = tags.length ? ` (${tags.join(', ')})` : '';
         const failure = row.status === 'error' && row.error ? ` — ${subagentErrorSummary(row.error)}` : '';
         const cwd = row.cwd ? ` · cwd=${row.cwd}` : '';
-        lines.push(`${row.path} [${row.status}] — ${row.description}${cwd}${tail}${failure}`);
+        const preset = row.preset ? ` · preset=${row.preset}` : '';
+        lines.push(`${row.path} [${row.status}] — ${row.description}${preset}${cwd}${tail}${failure}`);
       }
       if (!includeArchived && archivedCount > 0) {
         lines.push(`(${archivedCount} archived; pass all=true to include)`);
@@ -514,6 +609,7 @@ export default function yamSubagentExtension(pi) {
         capacity,
         root: rootAgent,
         archivedCount,
+        presets,
         agents: rows.map((row) => ({
           id: row.id,
           name: row.path || row.name,
@@ -522,6 +618,9 @@ export default function yamSubagentExtension(pi) {
           role: row.role,
           depth: row.depth,
           cwd: row.cwd || null,
+          preset: row.preset || null,
+          presetRole: row.presetRole || null,
+          excludeTools: row.excludeTools || [],
           fork: Boolean(row.fork),
           resident: Boolean(row.resident),
           streaming: Boolean(row.streaming),

@@ -58,6 +58,10 @@ export function roleMemoryOf(home, role) {
   return path.join(path.dirname(roleFileOf(home, role)), 'memory');
 }
 
+export function roleSubagentsOf(home, role) {
+  return path.join(path.dirname(roleFileOf(home, role)), 'subagents');
+}
+
 export function ensureRoleMemory(home, role) {
   const dir = roleMemoryOf(home, role);
   fs.mkdirSync(path.join(dir, 'notes'), { recursive: true });

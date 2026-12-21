@@ -12,6 +12,7 @@ import { yamExtensionArgs } from './extensions.mjs';
 import { isSafePathName } from './ids.mjs';
 import { readUnread } from './inbox.mjs';
 import { agentMailboxId } from './message.mjs';
+import { resolveCallerPreset, resolvePresetForRole } from './subagent-presets.mjs';
 import {
   subagentsRoot,
   readSubagentStore,
@@ -233,6 +234,12 @@ function inputFromItem(item) {
         ? item.preview
         : clipSingleLine(item.message, INPUT_PREVIEW_CHARS),
   };
+}
+
+function hasPresetArgs(args) {
+  if (args === undefined || args === null) return false;
+  if (typeof args === 'object' && !Array.isArray(args)) return Object.keys(args).length > 0;
+  return true;
 }
 
 function dedupeDropped(list) {
@@ -701,6 +708,9 @@ export class SubagentManager {
       if (ext.length) args.push(...ext);
       if (resume) args.push('--session', entry.sessionFile);
       else if (forkSource) args.push('--fork', forkSource);
+      if (Array.isArray(entry.excludeTools) && entry.excludeTools.length) {
+        args.push('--exclude-tools', entry.excludeTools.join(','));
+      }
       args.push(...runtimeArgs);
       if (roleAgents && fs.existsSync(roleAgents)) args.push('--append-system-prompt', roleAgents);
 
@@ -1267,28 +1277,58 @@ export class SubagentManager {
     const ws = payload.workspace;
     if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
     const limits = resolveSubagentLimits(payload.limits, this.env);
+    const presetName = typeof payload.preset === 'string' && payload.preset.trim() ? payload.preset.trim() : null;
+    let prompt = payload.prompt;
+    let role = payload.role ?? null;
+    let cwd = payload.cwd ?? null;
+    let presetDescription = '';
+    let excludeTools = [];
+    let presetRole = null;
+    if (!presetName && hasPresetArgs(payload.args)) throw new Error('使用 args 需要同时传 preset');
+    if (presetName) {
+      if (payload.prompt !== undefined && payload.prompt !== null && String(payload.prompt).trim()) {
+        throw new Error('使用 preset 时不能同时传 prompt');
+      }
+      if (payload.role !== undefined && payload.role !== null && String(payload.role).trim()) {
+        throw new Error('使用 preset 时不能同时传 role');
+      }
+      if (payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim()) {
+        throw new Error('使用 preset 时不能同时传 cwd');
+      }
+      if (payload.fork === true) throw new Error('使用 preset 时不能同时传 fork');
+      const resolved = resolveCallerPreset(this.home, payload.workspace, payload.parent || {}, presetName, payload.args);
+      prompt = resolved.prompt;
+      role = resolved.role;
+      cwd = resolved.cwd;
+      excludeTools = resolved.excludeTools;
+      presetDescription = resolved.description;
+      presetRole = resolved.callerRole || null;
+    }
     const created = createSubagent({
       home: this.home,
       workspace: payload.workspace,
       parent: payload.parent || {},
       tree: payload.tree || null,
-      prompt: payload.prompt,
+      prompt,
       name: payload.name ?? null,
-      role: payload.role ?? null,
-      description: payload.description || '',
+      role,
+      description: payload.description || presetDescription || '',
       pi: payload.pi || 'pi',
       fork: payload.fork === true,
-      cwd: payload.cwd ?? null,
+      cwd,
+      preset: presetName,
+      presetRole,
+      excludeTools,
       limits,
     });
     const pendingInput = {
       id: this.queueId(),
       mode: 'start',
-      preview: clipSingleLine(payload.prompt, INPUT_PREVIEW_CHARS),
+      preview: clipSingleLine(prompt, INPUT_PREVIEW_CHARS),
     };
     const enriched = updateSubagent(this.home, payload.workspace, created.entry.id, (e) => ({
       ...e,
-      pendingPrompt: wrapSubagentPrompt(created.entry, payload.prompt, { workspace: payload.workspace, limits }),
+      pendingPrompt: wrapSubagentPrompt(created.entry, prompt, { workspace: payload.workspace, limits }),
       pendingInput,
       failure: null,
     }));
@@ -1300,8 +1340,16 @@ export class SubagentManager {
     this.touch();
     const limits = resolveSubagentLimits(payload.limits, this.env);
     const ws = payload.workspace;
-    const rawMessage = payload.message;
-    if (typeof rawMessage !== 'string' || !rawMessage.trim()) throw new Error('message 不能为空');
+    const presetName = typeof payload.preset === 'string' && payload.preset.trim() ? payload.preset.trim() : null;
+    if (presetName) {
+      if (typeof payload.message === 'string' && payload.message.trim()) {
+        throw new Error('使用 preset 时不能同时传 message');
+      }
+    } else {
+      if (typeof payload.message !== 'string' || !payload.message.trim()) throw new Error('message 不能为空');
+      if (hasPresetArgs(payload.args)) throw new Error('使用 args 需要同时传 preset');
+    }
+    let rawMessage = presetName ? '' : payload.message;
     let entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
     let key = this.key(ws, entry.id);
     let runtime = this.runtimes.get(key);
@@ -1314,6 +1362,17 @@ export class SubagentManager {
       entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
       key = this.key(ws, entry.id);
       runtime = this.runtimes.get(key);
+    }
+    if (presetName) {
+      if (entry.preset !== presetName) {
+        throw new Error(
+          `subagent "${entry.path || entry.name}" 不是用 preset "${presetName}" 创建的（当前 preset: ${entry.preset || '无'}）`,
+        );
+      }
+      const resolved = entry.presetRole
+        ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args)
+        : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args);
+      rawMessage = resolved.prompt;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
     const sender = payload.from

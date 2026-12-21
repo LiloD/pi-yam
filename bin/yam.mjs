@@ -207,7 +207,8 @@ async function main(argv) {
           if (row.archived) tags.push('archived');
           const tail = tags.length ? `  (${tags.join(', ')})` : '';
           const failure = row.status === 'error' && row.error ? `  error: ${subagentErrorSummary(row.error)}` : '';
-          console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}  ${row.description || ''}${tail}${failure}`.trimEnd());
+          const preset = row.preset ? `  preset=${row.preset}` : '';
+          console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}${preset}  ${row.description || ''}${tail}${failure}`.trimEnd());
         }
         if (!values.all && archivedCount) console.log(`(${archivedCount} archived; 加 --all 查看)`);
         return;

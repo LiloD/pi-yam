@@ -100,9 +100,16 @@ export function slimMessage(message, answered) {
     }
     if (message.role === 'assistant' && b.type === 'toolCall' && b.id && answered.has(b.id)) {
       if (b.arguments === undefined && b.input === undefined && typeof b.brief === 'string') return b;
+      const brief = briefOfToolCall(b);
+      // subagent 创建要在时间线里单独展示完整参数，不能只留 brief。
+      if (b.name === 'subagent') {
+        if (b.brief === brief) return b;
+        hit = true;
+        return { ...b, brief };
+      }
       const { arguments: _arguments, input: _input, ...rest } = b;
       hit = true;
-      return { ...rest, brief: briefOfToolCall(b) };
+      return { ...rest, brief };
     }
     return b;
   });
