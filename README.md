@@ -112,7 +112,7 @@ role 目录下还可以放可选的 `prompts/` 和 `skills/`：yam 启动 Pi 时
 
 把 workflow 写成 Markdown 文件，文件名就是 `/` 命令名：
 
-- yam 级：`~/.yam/presets/prompts/<name>.md`，所有 role 都能用（旧路径 `~/.yam/prompts/<name>.md` 仍兼容读取，优先级低于新路径）；
+- yam 级：`~/.yam/presets/prompts/<name>.md`，所有 role 都能用；
 - role 级：`~/.yam/roles/<role>/prompts/<name>.md`，只对当前 role 生效；同名文件覆盖 yam 级。
 
 启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md) 放到 `~/.yam/presets/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「文件」tab 会列出 `prompts` 和 `shared-prompts` 根目录。
@@ -216,7 +216,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ├── roles/<role>/skills/        # 可选：Pi skills
 ├── roles/<role>/subagents/     # 可选：role 级 subagent presets
 ├── roles/<role>/memory/        # role 长期记忆：MEMORY.md + notes/
-├── presets/prompts/            # yam 级共享 prompt templates（同名 role 覆盖共享；旧 ~/.yam/prompts/ 兼容）
+├── presets/prompts/            # yam 级共享 prompt templates（同名 role 覆盖共享）
 ├── presets/subagents/          # yam 级共享 subagent presets（同名 role 覆盖共享）
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志

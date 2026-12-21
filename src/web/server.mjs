@@ -10,7 +10,7 @@ import { performance } from 'node:perf_hooks';
 
 import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, roleSubagentsOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { sharedPresetsDirOf } from '../subagent-presets.mjs';
-import { rolePromptDirOf, sharedPromptDirOf, legacySharedPromptDirOf } from '../runtime.mjs';
+import { rolePromptDirOf, sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -739,7 +739,7 @@ export async function serve({
   }
 
   function sharedPromptsRoot() {
-    return existingRootDir(sharedPromptDirOf(root)) || existingRootDir(legacySharedPromptDirOf(root));
+    return existingRootDir(sharedPromptDirOf(root));
   }
 
   function sharedSubagentsRoot() {

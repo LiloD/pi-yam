@@ -127,7 +127,7 @@ prompt: |
 - 工具定义（`src/extension/yam-subagent.mjs`）里的 `description`、`promptSnippet`、`promptGuidelines` 就是 Pi 最终呈现给模型的工具说明；规则会写明 `subagent` / `subagent_send` / `subagent_list` 的复用与状态语义。
 - 续做或复审同一职责的工作时，先用 `subagent_list` 查已有成员，再用 `subagent_send` 给已有 subagent 发新一轮任务；done/空闲目标会恢复原会话并保留上一轮上下文，不要习惯性地重复 `subagent` 新建 `review2-*` 之类的新成员。只有需要全新独立视角或新的并行范围时才 fresh spawn。
 - manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth，以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `Agent <name> ...` 开头，可用 `subagent_send` 提问或同步进展；同时写明当前 depth/最多委派层数/并发上限和剩余委派空间（到达上限时明确说明不能再创建 subagent）、共享 workspace 写范围/整合测试纪律、消息去噪规范。信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。fork 子 agent 的信封额外写明 fork 来源和“复制父会话文件已落盘条目（可能含父当前 turn 已落盘的工具调用）”，并把返回约定改成“父 agent 看不到你本轮新增的完整会话…”，不再声称看不到当前对话。
-- Prompt 模板分两层：yam 级 `~/.yam/presets/prompts/*.md` 和 role 级 `~/.yam/roles/<role>/prompts/*.md`；文件名为命令名，支持 Pi 的 frontmatter（`description`、`argument-hint`）与参数替换（`$ARGUMENTS` / `$1` 等）。启动 Pi（含动态 subagent）时按「role → yam 共享 → 旧版共享」顺序传 `--prompt-template`，Pi 同名去重先到先得，所以 role 级覆盖共享。
+- Prompt 模板分两层：yam 级 `~/.yam/presets/prompts/*.md` 和 role 级 `~/.yam/roles/<role>/prompts/*.md`；文件名为命令名，支持 Pi 的 frontmatter（`description`、`argument-hint`）与参数替换（`$ARGUMENTS` / `$1` 等）。启动 Pi（含动态 subagent）时按「role → yam 共享」顺序传 `--prompt-template`，Pi 同名去重先到先得，所以 role 级覆盖共享。
 - `examples/presets/prompts/review-workflow.md` 提供一个 yam 级 `/review-workflow` 模板，直接告诉主 agent 如何用 `code-review` preset 调 `subagent` / `subagent_send`；`examples/roles/yam/prompts/review-round.md` 提供 role 级 `/review-round` 版本。prompt template 的内容由用户/role 维护，yam 只负责按层级传给 Pi；Web 的「文件」tab 会把 `prompts` 与 `shared-prompts` 目录列出来。
 - 固定委派标准优先用 `subagents/*.yaml` preset（见上节）：`role`/`exclude_tools` 由运行时固定，`cwd` 可由调用时显式覆盖，`prompt` 模板由服务端按 args 渲染；模板里可以写 review 规则、只读要求或输出格式，但 yam 核心不解析或强制输出形态。
 
@@ -151,7 +151,7 @@ prompt: |
 
 - `~/.yam/roles/<role>/subagents/`：role 的 subagent preset YAML；目录存在时，Web 的「文件」tab 会把该目录作为 `subagents` 根列出来，可直接浏览 preset 文件。
 - `~/.yam/presets/subagents/`：所有 role 共享的 subagent preset YAML；目录存在时，Web 的「文件」tab 会作为 `shared-subagents` 根列出来。同名 role preset 优先。
-- `~/.yam/presets/prompts/`：所有 role 共享的 prompt template Markdown；目录存在时 Web 的「文件」tab 作为 `shared-prompts` 根；role 的 `~/.yam/roles/<role>/prompts/` 目录存在时作为 `prompts` 根，同名 role 模板优先。旧路径 `~/.yam/prompts/` 仍兼容读取（优先级低于 `presets/prompts/` 与 role 级），新目录不存在时 Web 也回退展示它。
+- `~/.yam/presets/prompts/`：所有 role 共享的 prompt template Markdown；目录存在时 Web 的「文件」tab 作为 `shared-prompts` 根；role 的 `~/.yam/roles/<role>/prompts/` 目录存在时作为 `prompts` 根，同名 role 模板优先。
 - `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、`cwd`、`preset`、`presetRole`、`presetSource`、`excludeTools`、depth、状态、session 文件、结果、`answerPath`、`forkParentSessionFile`、pending/current prompt、pending/run inputs、`failure`、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。
 - `~/.yam/inbox/`：父会话 mailbox（`agent:<workspace>:<sessionId>`）和原有 watch 事件队列；yam-watch 同时监听两者。
 - `~/.yam/sessions/<workspace>/<subagent-id>/`：每个动态子 agent 独立会话目录，续跑复用同一 Pi 会话；每轮成功结算时完整最终回答另存为 `result-<runs>.md`（不覆盖旧轮次，归档/恢复不删，`yam rm` 随会话目录一起清理）。成功结算通知的 `data.answerPath` 带本轮 artifact 路径（写盘失败时省略），失败通知不含该字段；`subagent_answer` 的 `details.answerPath` 始终为最近成功轮次路径或 `null`；只有正文被截断时才在文本里附路径。
