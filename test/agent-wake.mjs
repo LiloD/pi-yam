@@ -25,6 +25,7 @@ import {
   workspaceLockTarget,
 } from '../src/session-lock.mjs';
 import { roleAgentsOf, up, upSessionLayout, normalizeWindowsShellPath } from '../src/commands.mjs';
+import { waitFor } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -82,17 +83,6 @@ function makeWatch(fx, { id = 'w1', maxFailures = 3, ttlMs = 3_600_000, argv = n
     note: '触发后处理',
     now: createdAt ?? Date.now(),
   });
-}
-
-async function waitFor(fn, { timeoutMs = 8000, intervalMs = 30 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < deadline) {
-    last = await fn();
-    if (last) return last;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`waitFor timeout (last=${JSON.stringify(last)})`);
 }
 
 async function withEnv(patch, fn) {
@@ -671,7 +661,7 @@ test('unknown-target 启动：agentd 先占 workspace 锁，拿到实际 session
             snapshot: false,
             env: { ...process.env, FAKE_PI_GET_STATE_DELAY_MS: '450' },
           },
-          { timeoutMs: 5000 },
+          { timeoutMs: 15000 },
         );
         await waitFor(() => isSessionLockedByOther(fx.home, { sessionId: workspaceLockTarget(fx.wsDir) }));
         const wsLock = isSessionLockedByOther(fx.home, { sessionId: workspaceLockTarget(fx.wsDir) });

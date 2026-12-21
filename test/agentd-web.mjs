@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { AgentdClient, daemonStatus, stopAgentd } from '../src/agentd-client.mjs';
+import { waitFor } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -35,17 +36,6 @@ function writeSession(sessionsRoot, wsDir, lines, name = 'test') {
   const file = path.join(dir, `2026-01-01T00-00-00-000Z_${name}.jsonl`);
   fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
   return file;
-}
-
-async function waitFor(fn, { timeoutMs = 8000, intervalMs = 40 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < deadline) {
-    last = await fn();
-    if (last) return last;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`waitFor timeout (last=${JSON.stringify(last)})`);
 }
 
 function clientFor(srv) {

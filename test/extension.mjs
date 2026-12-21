@@ -6,17 +6,7 @@ import path from 'node:path';
 import yamWatchExtension from '../src/extension/yam-watch.mjs';
 import { appendEvent, readCursor, inboxFile } from '../src/inbox.mjs';
 import { agentMailboxId, createMessageEvent } from '../src/message.mjs';
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitFor(fn, { timeout = 3000, every = 20 } = {}) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    if (fn()) return;
-    await sleep(every);
-  }
-  throw new Error('waitFor timeout');
-}
+import { removeDirSync, sleep, waitFor } from './helpers.mjs';
 
 function makeSession(sessionId) {
   const handlers = new Map();
@@ -116,7 +106,7 @@ test('扩展：session_start 后投递未读事件，走 followUp + triggerTurn�
       assert.equal(s.sent.length, 2, 'session_shutdown 之后不再投递');
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -157,7 +147,7 @@ test('扩展：agent mailbox 消息作为 yam-msg 投递，走 followUp + trigge
       { YAM_WORKSPACE_ID: 'w1' },
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -184,7 +174,7 @@ test('扩展：积压的多条事件合并成一条消息，一次唤醒', async
       await s.emit('session_shutdown', { reason: 'quit' }, s.ctx);
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -211,7 +201,7 @@ test('扩展：重启/重连不重复投递已经送过的事件；新事件继�
       await second.emit('session_shutdown', { reason: 'quit' }, second.ctx);
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -244,7 +234,7 @@ test('扩展：反复 session_start / session_shutdown 不漏 fs watch / fd', as
       assert.deepEqual(watchers, [], 'shutdown 之后不应残留 FSWatcher');
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -271,6 +261,6 @@ test('扩展：同一个事件 id 重复写两行只投递一次；ephemeral 会
       await eph.emit('session_shutdown', { reason: 'quit' }, eph.ctx);
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });

@@ -25,6 +25,7 @@ import {
   composeMessage,
   sessionRows,
   activeSessions,
+  phaseDelay,
   spinDelay,
   markdownImageUrl,
   codeLinkHref,
@@ -1018,10 +1019,17 @@ test('activeSessions：只留连着 agent 的，跨 workspace 摊平，正在跑
 
 test('spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
   assert.match(spinDelay(), /^-\d+\.\d{2}s$/);
-  assert.notEqual(spinDelay('a'), spinDelay('b'));
 
-  const turn = Number(spinDelay('x').slice(0, -1));
-  assert.ok(turn <= 0 && turn > -0.9, `转圈相位越界：${turn}`);
+  const origin = globalThis.performance?.timeOrigin || 0;
+  const now = origin + 123_400;
+  assert.notEqual(phaseDelay('a', 0.9, now), phaseDelay('b', 0.9, now));
+  for (let i = 0; i < 90; i++) {
+    const delay = phaseDelay(`seed-${i}`, 0.9, now);
+    assert.match(delay, /^-\d+\.\d{2}s$/);
+    const turn = Number(delay.slice(0, -1));
+    assert.ok(turn <= 0 && turn > -0.9, `转圈相位越界：${turn}`);
+  }
+  assert.equal(phaseDelay('', 0.9, origin + 896), '-0.00s', '四舍五入到整周期时归零，不能给出 -0.90s');
 });
 
 test('附件：消息里存路径，显示时换成缩略图/文件卡片', () => {

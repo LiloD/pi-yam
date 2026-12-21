@@ -264,8 +264,10 @@ export class AgentdClient {
       const fail = (err) => {
         if (settled) return;
         settled = true;
+        socket.removeListener('error', fail);
         reject(err);
       };
+      socket.on('error', () => {});
       socket.once('error', fail);
       socket.on('connect', async () => {
         try {
@@ -273,6 +275,7 @@ export class AgentdClient {
           if (!res?.success) throw new Error(res?.error || 'agentd 鉴权失败');
           this.connected = true;
           settled = true;
+          socket.removeListener('error', fail);
           resolve();
         } catch (err) {
           fail(err);
@@ -280,7 +283,6 @@ export class AgentdClient {
       });
       socket.on('data', (chunk) => this._feed(chunk));
       socket.on('close', () => this._onClose());
-      socket.on('error', () => {});
     });
     return this;
   }

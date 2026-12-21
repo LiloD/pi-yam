@@ -12,6 +12,7 @@ import { resolveShimEntry } from '../src/spawn.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { yamExtensionArgs } from '../src/extensions.mjs';
 import { roleRuntimeArgs } from '../src/runtime.mjs';
+import { removeDirSync } from './helpers.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -170,7 +171,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     remove({ home, instance: 'backend-dev' });
     assert.ok(!fs.existsSync(ws));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -212,7 +213,7 @@ test('只有能改的 git 资源才要求开副本', () => {
     assert.doesNotMatch(md, /worktree add/);
     assert.match(wsMd(r.workspace), /worktree add/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -230,7 +231,7 @@ test('root 是仓库子目录时也要求开副本', () => {
     const md = roleMd(home, 'sub');
     assert.match(md, /开一份副本/, '往上找 .git，子目录也算在仓库里');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -251,7 +252,7 @@ test('routing 里的反斜杠统一成 /', () => {
     const { resources } = loadProfile(path.join(home, 'roles', 'w', 'profile.yaml'));
     assert.deepEqual(resources[0].routing[0].read, ['packages/cli', 'src/db/']);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -296,7 +297,7 @@ test('append：原样接在 role 那份的最后，空白值等于没写', () =>
     assert.doesNotMatch(md2, /--every|--once|--file/, 'watch 的详细选项放在 yam watch --help 里，不塞进系统提示');
     assert.doesNotMatch(md2, /\n\n$/, '文件末尾不留空行');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -329,7 +330,7 @@ test('resources 可省略：只有 prompt / append 也能 init', () => {
     assert.match(md2, /你是 bare2 的开发者。/);
     assert.ok(md2.trimEnd().endsWith('收尾。'));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -360,7 +361,7 @@ test('id 可省略：role 用目录名，resource 用路径最后一截', () => 
     assert.match(r.instance, /^no-id-[a-z0-9]{6}$/, '不给 id 就起一个 role-xxxxxx');
     assert.match(roleMd(home, 'no-id'), /你是 projA 的开发者。/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -379,7 +380,7 @@ test('带 BOM 的 profile 也能读', () => {
     fs.writeFileSync(file, '\uFEFF' + fs.readFileSync(file, 'utf8'), 'utf8');
     assert.equal(loadProfile(file).id, 'bom');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -392,7 +393,7 @@ test('自动生成的 id 是 <role>-<6 位>，且避开看错的字符', () => {
     assert.ok(!fs.existsSync(p.workspace(id)));
     assert.notEqual(generatedId(p, 'dev'), id);
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    removeDirSync(base);
   }
 });
 
@@ -443,7 +444,7 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
     ]);
     assert.deepEqual(buildPiArgs({ roleAgents, piArgs: ['-p', '--', 'hi'] }), [...role, ...ext, '-c', '-p', '--', 'hi']);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -472,7 +473,7 @@ test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖
       ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts, '--session-dir', path.join(root, 'session')],
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -497,7 +498,7 @@ test('从 npm shim 里找出真正的 js 入口', () => {
     fs.writeFileSync(other, `@ECHO off\n"%dp0%${path.sep}node.exe" %*\n`, 'utf8');
     assert.equal(resolveShimEntry(other), null);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -530,7 +531,7 @@ test('一个 role 可以起多个 workspace', () => {
     assert.deepEqual(rows.map((r) => r.instance).sort(), [c.instance, d.instance, 'issue-42', 'issue-43'].sort());
     assert.ok(rows.every((r) => r.workspace.endsWith(r.instance)));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -560,7 +561,7 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
     assert.doesNotMatch(wsMd(a.workspace), /role|instance|a1|a2/);
     assert.ok(!wsMd(a.workspace).includes(instA));
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -599,7 +600,7 @@ test('role memory：AGENTS.md 只给路由，不内联正文，不覆盖已有�
     remove({ home, instance: 'w1' });
     assert.equal(fs.readFileSync(index, 'utf8'), '用户偏好：回答用中文。\n', '删 workspace 不删 role memory');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -615,7 +616,7 @@ test('--init 的残留文件会在进 workspace 时清掉', () => {
     prepareWorkspace(home, workspace);
     assert.ok(!fs.existsSync(stale), '不再发任何首条消息，文件也别留着误导人');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -630,7 +631,7 @@ test('init: 已移除，profile 里写着就直接报错，别静默少一段', 
       '老配置要炸出来，而不是少发一条消息也照常跑',
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -652,7 +653,7 @@ test('role 文件没了：workspace 那份照写，role 那份给 null 加警告
 
     assert.deepEqual(buildPiArgs({ roleAgents: out.roleAgents, fresh: true }), yamExtensionArgs());
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -672,7 +673,7 @@ test('meta 里的 role 被写坏时不许把路径带出 home', () => {
 
     assert.throws(() => prepareWorkspace(home, workspace), /role 名不合法/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -690,7 +691,7 @@ test('资源不存在时报错，且不留下空 workspace', () => {
     assert.throws(() => init({ home, role: 'bad', as: 'w1' }), /资源不存在/);
     assert.ok(!fs.existsSync(path.join(home, 'workspaces', 'w1')), '报错前不该建目录');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -725,7 +726,7 @@ test('role 的资源变了，up 会按新配置重写 role 那份', () => {
     assert.ok(agentsMd().includes(repo2.replace(/\\/g, '/')), 'role 那份要指向新的 root');
     assert.doesNotMatch(agentsMd(), /### extra/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -741,7 +742,7 @@ test('同一个 id 不能换 role', () => {
     init({ home, role: 'dev', as: 'w1' });
     assert.throws(() => init({ home, role: 'ops', as: 'w1' }), /是 role "dev" 的/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -798,6 +799,6 @@ test('fsutil：writeFileAtomic 写大文件时并发读者只会看到完整内�
       '不能留下临时文件',
     );
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeDirSync(dir);
   }
 });

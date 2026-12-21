@@ -41,6 +41,7 @@ import {
   sessionKey,
 } from '../src/inbox.mjs';
 import { prune } from '../src/watchd.mjs';
+import { removeDirSync, waitFor } from './helpers.mjs';
 
 process.env.YAM_AGENT_WAKE = process.env.YAM_AGENT_WAKE || '0';
 
@@ -146,7 +147,7 @@ test('owner 从会话环境 + 往上找 .yam.json 得到（副本里也能找到
     assert.throws(() => resolveOwner({ cwd: ws, env: {} }), /PI_SESSION_ID/);
     assert.throws(() => resolveOwner({ cwd: root, env: envFor() }), /找不到 workspace/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -191,7 +192,7 @@ test('watch 生命周期：add / ls / pause / resume / rm，重复 id 报错', (
     assert.equal(listWatches(home).length, 0);
     assert.throws(() => removeWatch({ home, id: 'mr-123' }), /没有这个 watch/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -222,7 +223,7 @@ test('addWatch：cwd 默认 workspace 根，显式相对路径也按 workspace �
       /检查目录不存在/,
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -243,7 +244,7 @@ test('addWatch：deferFirstTick 把首轮排在 every + timeout 之后，避免 
     assert.equal(r.state.nextTickAt, 1000 + 30_000 + 60_000);
     assert.equal(r.state.baseline, null);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -405,7 +406,7 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     assert.equal(failed.stderr, 'bad\n');
 
     fs.writeFileSync(path.join(ws, 'mode.txt'), 'hang', 'utf8');
-    const hung = await runCheck({ home, spec: { ...spec, check: { ...spec.check, timeoutMs: 300 } } });
+    const hung = await runCheck({ home, spec: { ...spec, check: { ...spec.check, timeoutMs: 1500 } } });
     assert.equal(hung.ok, false);
     assert.match(hung.error, /超时/);
 
@@ -413,7 +414,7 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
     assert.equal(missing.ok, false);
     assert.match(missing.error, /找不到命令/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -437,7 +438,7 @@ test('runCheck：超时连同检查脚本 fork 的子进程一起杀掉（不留
     const spec = baseSpec({
       id: 't-tree',
       owner: { sessionId: 's', sessionFile: '/f', workspaceId: 'w', workspaceDir: ws, role: 'dev' },
-      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 600 },
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 2000 },
     });
     let spawned = 0;
     const res = await runCheck({ home, spec, onSpawn: (child) => { spawned += 1; assert.ok(child.pid > 0); } });
@@ -447,7 +448,7 @@ test('runCheck：超时连同检查脚本 fork 的子进程一起杀掉（不留
     assert.ok(killCheckTree({ pid: null }) === undefined);
     const pid = Number(fs.readFileSync(path.join(ws, 'child.pid'), 'utf8'));
     let alive = true;
-    for (let i = 0; i < 40 && alive; i++) {
+    for (let i = 0; i < 200 && alive; i++) {
       try {
         process.kill(pid, 0);
         await new Promise((r) => setTimeout(r, 25));
@@ -457,7 +458,7 @@ test('runCheck：超时连同检查脚本 fork 的子进程一起杀掉（不留
     }
     assert.equal(alive, false, '检查脚本的子进程应随进程组一起被杀掉');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -488,7 +489,7 @@ test('同一个 watch id 删除重登记后：instanceId 和事件 id 都不重�
     const e3 = decideTick({ spec: { ...legacy, createdAt: 123 }, state: primed(), result: ok('b'), now: 3000 }).event;
     assert.match(e3.id, /^evt_reuse_123_1_[0-9a-f]{8}$/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -517,7 +518,7 @@ test('inbox：inbox 文件被 prune 删掉后，残留 cursor 不能从新事件
     ackEvents(home, sid, { offset: again.offset, ids: ['e2'] });
     assert.deepEqual(readUnread(home, sid).events, []);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -527,7 +528,21 @@ test('executeTick：pause+resume 会 bump state 版本，在途 tick 结果不�
     const home = path.join(root, '.yam');
     const ws = makeWorkspace(root);
     const script = path.join(ws, 'slow.mjs');
-    fs.writeFileSync(script, "setTimeout(() => process.stdout.write('done'), 120);", 'utf8');
+    const started = path.join(ws, 'started.txt');
+    const release = path.join(ws, 'release.txt');
+    fs.writeFileSync(
+      script,
+      `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(started)}, '1');
+const limit = setTimeout(() => { clearInterval(timer); process.stdout.write('timeout'); }, 10_000);
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(release)})) return;
+  clearInterval(timer);
+  clearTimeout(limit);
+  process.stdout.write('done');
+}, 10);`,
+      'utf8',
+    );
     const env = envFor('sess-pause');
     const r = addWatch({
       home,
@@ -538,10 +553,11 @@ test('executeTick：pause+resume 会 bump state 版本，在途 tick 结果不�
     });
     const tick = executeTick({ home, id: r.id });
     try {
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await waitFor(() => fs.existsSync(started));
       pauseWatch({ home, id: r.id });
       const resumed = resumeWatch({ home, id: r.id, now: 12345 });
       assert.equal(resumed.rev, 2, 'pause / resume 各推进一次版本');
+      fs.writeFileSync(release, '1');
       const out = await tick;
       assert.equal(out, null, '在途 tick 发现版本变了要丢弃结果');
       const st = readState(home, r.id);
@@ -551,10 +567,11 @@ test('executeTick：pause+resume 会 bump state 版本，在途 tick 结果不�
       assert.equal(st.nextTickAt, 12345, 'resume 写的调度不能被旧 tick 覆盖');
       assert.equal(readUnread(home, 'sess-pause').events.length, 0, '在途 tick 被丢弃时不发事件');
     } finally {
+      fs.writeFileSync(release, '1');
       await tick.catch(() => {});
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -591,7 +608,7 @@ test('保留名（daemon.lock / daemon.log）不能当 watch id，rm 不会误�
       );
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -601,21 +618,41 @@ test('rm 后在跑的旧 tick 不会写进同 id 的新 watch（instanceId 守�
     const home = path.join(root, '.yam');
     const ws = makeWorkspace(root);
     const slow = path.join(ws, 'slow.mjs');
-    fs.writeFileSync(slow, "setTimeout(() => process.stdout.write('old'), 150);", 'utf8');
+    const started = path.join(ws, 'started.txt');
+    const release = path.join(ws, 'release.txt');
+    fs.writeFileSync(
+      slow,
+      `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(started)}, '1');
+const limit = setTimeout(() => { clearInterval(timer); process.stdout.write('timeout'); }, 10_000);
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(release)})) return;
+  clearInterval(timer);
+  clearTimeout(limit);
+  process.stdout.write('old');
+}, 10);`,
+      'utf8',
+    );
     const env = envFor('sess-inst');
     const w1 = addWatch({ home, id: 'swap', check: { argv: [process.execPath, slow], everyMs: 1000 }, cwd: ws, env });
     const tick = executeTick({ home, id: 'swap' });
-    await new Promise((r) => setTimeout(r, 40));
-    removeWatch({ home, id: 'swap' });
-    const w2 = addWatch({ home, id: 'swap', check: { argv: ['node', '-e', '0'], everyMs: 1000 }, cwd: ws, env });
-    assert.notEqual(w1.spec.instanceId, w2.spec.instanceId);
-    const out = await tick;
-    assert.equal(out, null, '旧实例的 tick 结果应被丢弃');
-    const st2 = readState(home, 'swap');
-    assert.equal(st2.baseline, null, '新 watch 不应被旧 tick 写成已有基线');
-    assert.equal(st2.seq, 0);
+    try {
+      await waitFor(() => fs.existsSync(started));
+      removeWatch({ home, id: 'swap' });
+      const w2 = addWatch({ home, id: 'swap', check: { argv: ['node', '-e', '0'], everyMs: 1000 }, cwd: ws, env });
+      assert.notEqual(w1.spec.instanceId, w2.spec.instanceId);
+      fs.writeFileSync(release, '1');
+      const out = await tick;
+      assert.equal(out, null, '旧实例的 tick 结果应被丢弃');
+      const st2 = readState(home, 'swap');
+      assert.equal(st2.baseline, null, '新 watch 不应被旧 tick 写成已有基线');
+      assert.equal(st2.seq, 0);
+    } finally {
+      fs.writeFileSync(release, '1');
+      await tick.catch(() => {});
+    }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -625,7 +662,21 @@ test('rm 与在跑的 tick 并发：删掉之后不会被写回/复活目录', a
     const home = path.join(root, '.yam');
     const ws = makeWorkspace(root);
     const script = path.join(root, 'slow-check.mjs');
-    fs.writeFileSync(script, "setTimeout(() => process.stdout.write('x'), 150);", 'utf8');
+    const started = path.join(root, 'race-started.txt');
+    const release = path.join(root, 'race-release.txt');
+    fs.writeFileSync(
+      script,
+      `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(started)}, '1');
+const limit = setTimeout(() => { clearInterval(timer); process.stdout.write('timeout'); }, 10_000);
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(release)})) return;
+  clearInterval(timer);
+  clearTimeout(limit);
+  process.stdout.write('x');
+}, 10);`,
+      'utf8',
+    );
     addWatch({
       home,
       id: 'race',
@@ -634,13 +685,19 @@ test('rm 与在跑的 tick 并发：删掉之后不会被写回/复活目录', a
       env: envFor('sess-race'),
     });
     const tick = executeTick({ home, id: 'race' });
-    await new Promise((r) => setTimeout(r, 40));
-    removeWatch({ home, id: 'race' });
-    const out = await tick;
-    assert.equal(out, null, '删掉后这次 tick 结果应被丢弃');
-    assert.equal(fs.existsSync(watchDir(home, 'race')), false, '目录不能被写回来');
+    try {
+      await waitFor(() => fs.existsSync(started));
+      removeWatch({ home, id: 'race' });
+      fs.writeFileSync(release, '1');
+      const out = await tick;
+      assert.equal(out, null, '删掉后这次 tick 结果应被丢弃');
+      assert.equal(fs.existsSync(watchDir(home, 'race')), false, '目录不能被写回来');
+    } finally {
+      fs.writeFileSync(release, '1');
+      await tick.catch(() => {});
+    }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -684,7 +741,7 @@ test('executeTick：真跑一次检查 -> 基线 -> 变化 -> 发事件 + 写 st
     assert.equal(log.length, 2);
     assert.equal(JSON.parse(log[1]).fired, true);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -723,7 +780,7 @@ test('inbox：只消费完整行，坏行/重复行跳过并推进 offset，批�
     assert.equal(replay.events.length, 0);
     assert.ok(replay.offset > third.offset, '重复行也被消费掉，offset 前进');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -765,7 +822,7 @@ test('inbox：sessionId 再怪也关在 inbox/ 里；格式化消息把备注和
     assert.match(multi, /收到 2 条事件/);
     assert.equal((multi.match(/\[yam watch w/g) || []).length, 2);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -783,7 +840,7 @@ test('log.jsonl 超过 2MB 才裁剪，保留最近 5000 行（一天 30s 间隔
     assert.equal(lines.length, 5000);
     assert.equal(JSON.parse(lines.at(-1)).at, 2);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -849,6 +906,6 @@ test('runCheck 清理 agent / subagent 会话环境变量，保留 YAM_WORKSPACE
       if (old[k] === undefined) delete process.env[k];
       else process.env[k] = old[k];
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
