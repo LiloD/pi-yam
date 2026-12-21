@@ -7,6 +7,7 @@ import { yamExtensionArgs } from '../extensions.mjs';
 import { homeFrom } from '../home.mjs';
 import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from '../runtime.mjs';
 import { applyDeltaToMessage, inTimelineMessage } from './public/messages.mjs';
+import { acquireSessionLock, releaseSessionLock, isSessionLockedByOther, workspaceLockTarget } from '../session-lock.mjs';
 
 function canonicalPath(file) {
   if (!file) return null;
@@ -172,6 +173,7 @@ export class AgentHub {
     this.home = home || homeFrom();
     this.agents = new Map();
     this.starting = new Map();
+    this.workspaceStarts = new Set();
     this.stopping = new Map();
     this.sweeping = false;
     if (idleMs > 0) {
@@ -184,6 +186,19 @@ export class AgentHub {
 
   dispose() {
     if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  setIdle(idleMs) {
+    const next = Number(idleMs);
+    this.idleMs = Number.isFinite(next) && next >= 0 ? next : 0;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    if (this.idleMs > 0) {
+      const every = Math.max(1000, Math.min(60_000, Math.floor(this.idleMs / 4)));
+      this.timer = setInterval(() => this._sweep(), every);
+      this.timer.unref?.();
+    }
   }
 
   listByWs(ws) {
@@ -207,6 +222,7 @@ export class AgentHub {
     return {
       key: a.key,
       ws: a.ws,
+      kind: a.kind,
       running: true,
       streaming: a.streaming,
       sessionId: a.sessionId,
@@ -215,6 +231,8 @@ export class AgentHub {
       cost: a.cost,
       model: a.model,
       startedAt: a.startedAt,
+      lastAt: a.lastAt ?? null,
+      pid: a.rpc?.pid ?? null,
       live: Boolean(a.live),
       pendingUi: a.pendingUi.size ? [...a.pendingUi.values()] : [],
     };
@@ -226,7 +244,7 @@ export class AgentHub {
       .map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true }) {
+  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true, env = null }) {
     if (!fresh) {
       const existing = this.findFor(ws, session);
       if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
@@ -246,15 +264,59 @@ export class AgentHub {
       }
     }
     if (this.starting.has(slot)) return this.starting.get(slot);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot }).finally(() => {
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot, env }).finally(() => {
       if (this.starting.get(slot) === job) this.starting.delete(slot);
     });
     this.starting.set(slot, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true }) {
+  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true, env = null }) {
     if (this.agents.has(key)) await this.stop(key);
+    const wsTarget = workspaceLockTarget(dir);
+    const wsLock = isSessionLockedByOther(this.home, { sessionId: wsTarget });
+    if (wsLock) {
+      const who = wsLock.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+      throw new Error(`会话正在被${who}占用（这个 workspace 有终端正在启动新会话）`);
+    }
+    let lockedSessionFile = null;
+    let preLock = null;
+    let workspaceLocked = false;
+    const releaseWorkspaceLock = () => {
+      if (!workspaceLocked) return;
+      workspaceLocked = false;
+      releaseSessionLock(this.home, { sessionId: wsTarget });
+      this.workspaceStarts.delete(wsTarget);
+    };
+    if (!session) {
+      // 目标未知（fresh 或首次 -c）：抢占 workspace 占位锁，拿到实际 sessionFile 后再降级为文件锁
+      if (this.workspaceStarts.has(wsTarget)) {
+        throw new Error('这个 workspace 已有新会话正在启动');
+      }
+      this.workspaceStarts.add(wsTarget);
+      const res = acquireSessionLock(this.home, { sessionId: wsTarget, owner: 'agentd' });
+      if (!res.acquired) {
+        this.workspaceStarts.delete(wsTarget);
+        const who = res.lock?.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+        throw new Error(`这个 workspace 正被${who}占用（有进程正在启动新会话）`);
+      }
+      workspaceLocked = true;
+    } else {
+      if (this.workspaceStarts.has(wsTarget)) {
+        throw new Error('这个 workspace 已有新会话正在启动');
+      }
+      const other = isSessionLockedByOther(this.home, { sessionFile: session });
+      if (other) {
+        const who = other.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+        throw new Error(`会话正在被${who}占用`);
+      }
+      preLock = acquireSessionLock(this.home, { sessionFile: session, owner: 'agentd' });
+      if (!preLock.acquired) {
+        const who = preLock.lock?.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+        throw new Error(`会话正在被${who}占用`);
+      }
+      lockedSessionFile = path.resolve(session);
+    }
     const args = ['--mode', 'rpc'];
 
     if (roleAgents && fs.existsSync(roleAgents)) args.unshift('--append-system-prompt', roleAgents);
@@ -265,12 +327,19 @@ export class AgentHub {
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c');
 
-    const rpc = new PiRpc({
-      exe: this.pi,
-      cwd: dir,
-      args,
-      env: agentEnv({ home: this.home, workspace: ws, agent: DEFAULT_AGENT_NAME, pi: this.pi }),
-    }).start();
+    let rpc;
+    try {
+      rpc = new PiRpc({
+        exe: this.pi,
+        cwd: dir,
+        args,
+        env: agentEnv({ home: this.home, workspace: ws, agent: DEFAULT_AGENT_NAME, pi: this.pi, baseEnv: env || process.env }),
+      }).start();
+    } catch (err) {
+      releaseWorkspaceLock();
+      if (preLock?.acquired && session) releaseSessionLock(this.home, { sessionFile: session });
+      throw err;
+    }
     const agent = {
       key,
       ws,
@@ -296,6 +365,7 @@ export class AgentHub {
       userEntryIds: new Map(),
       pendingUi: new Map(),
       uiTimers: new Map(),
+      sessionLock: lockedSessionFile,
     };
     this.agents.set(key, agent);
 
@@ -305,6 +375,11 @@ export class AgentHub {
       for (const timer of agent.uiTimers.values()) clearTimeout(timer);
       agent.uiTimers.clear();
       agent.live = null;
+      if (agent.sessionLock) {
+        releaseSessionLock(this.home, { sessionFile: agent.sessionLock });
+        agent.sessionLock = null;
+      }
+      releaseWorkspaceLock();
 
       this.onEvent({
         ws,
@@ -376,11 +451,32 @@ export class AgentHub {
       agent.sessionFile = state.data.sessionFile || agent.sessionFile;
       agent.messageCount = state.data.messageCount || 0;
       agent.model = state.data.model ? `${state.data.model.provider}/${state.data.model.id}` : null;
+      if (!agent.sessionLock && agent.sessionFile) {
+        const other = isSessionLockedByOther(this.home, { sessionFile: agent.sessionFile });
+        if (other) {
+          const who = other.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+          throw new Error(`会话正在被${who}占用`);
+        }
+        const lock = acquireSessionLock(this.home, { sessionFile: agent.sessionFile, sessionId: agent.sessionId, owner: 'agentd' });
+        if (!lock.acquired) {
+          const who = lock.lock?.owner === 'up' ? '终端 pi（yam up）' : '其他 pi 进程';
+          throw new Error(`会话正在被${who}占用`);
+        }
+        agent.sessionLock = path.resolve(agent.sessionFile);
+      }
+      releaseWorkspaceLock();
       return snapshot ? this.snapshotOf(key) : this.status(agent);
     } catch (err) {
       agent.stopping = true;
       if (this.agents.get(key)?.rpc === rpc) this.agents.delete(key);
       await rpc.stop().catch(() => {});
+      if (agent.sessionLock) {
+        releaseSessionLock(this.home, { sessionFile: agent.sessionLock });
+        agent.sessionLock = null;
+      } else if (preLock?.acquired && session) {
+        releaseSessionLock(this.home, { sessionFile: session });
+      }
+      releaseWorkspaceLock();
       throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
     }
   }
@@ -458,11 +554,20 @@ export class AgentHub {
   uiRespond(key, id, response) {
     const a = this.agents.get(key);
     if (!a) return false;
+    a.lastAt = Date.now();
     a.pendingUi.delete(id);
     const timer = a.uiTimers.get(id);
     if (timer) clearTimeout(timer);
     a.uiTimers.delete(id);
     return a.rpc.send({ type: 'extension_ui_response', id, ...response });
+  }
+
+  async setSessionName(key, name) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    const res = await a.rpc.request('set_session_name', { name }).catch((err) => ({ success: false, error: err.message }));
+    if (!res?.success) throw new Error(res?.error || '改名失败');
+    return { ok: true, name, sessionFile: a.sessionFile };
   }
 
   async prompt(key, message) {
@@ -501,8 +606,17 @@ export class AgentHub {
       await this.stop(a.key).catch(() => {});
       throw new Error(`fork 之后读不到新会话：${state.error || 'get_state 失败'}`);
     }
-    a.sessionFile = state.data.sessionFile || a.sessionFile;
+    const nextSessionFile = state.data.sessionFile || a.sessionFile;
+    if (a.sessionLock && path.resolve(a.sessionLock) !== path.resolve(nextSessionFile)) {
+      releaseSessionLock(this.home, { sessionFile: a.sessionLock });
+      a.sessionLock = null;
+    }
+    a.sessionFile = nextSessionFile;
     a.sessionId = state.data.sessionId || a.sessionId;
+    if (!a.sessionLock && a.sessionFile) {
+      const lock = acquireSessionLock(this.home, { sessionFile: a.sessionFile, sessionId: a.sessionId, owner: 'agentd' });
+      if (lock.acquired) a.sessionLock = path.resolve(a.sessionFile);
+    }
     a.messageCount = state.data.messageCount || 0;
     a.live = null;
     a.streaming = false;
@@ -590,7 +704,7 @@ export class AgentHub {
     try {
       const now = Date.now();
       for (const [key, a] of [...this.agents]) {
-        if (a.stopping || a.streaming || now - a.lastAt < this.idleMs) continue;
+        if (a.stopping || a.streaming || a.pendingUi.size > 0 || now - a.lastAt < this.idleMs) continue;
         await this.stop(key);
         this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
       }

@@ -24,7 +24,7 @@ import {
   MAX_STDOUT_BYTES,
   MAX_STDERR_BYTES,
 } from './watch.mjs';
-import { ensureDaemon, daemonStatus, stopDaemon, runDaemon, notifyDaemon } from './watchd.mjs';
+import { ensureDaemon, daemonStatus, stopDaemon, runDaemon, notifyDaemon, wakeForWatchEvent } from './watchd.mjs';
 import { pendingCount } from './inbox.mjs';
 import { homeFrom } from './home.mjs';
 
@@ -170,7 +170,7 @@ export async function watchdCommand(args, { env = process.env } = {}) {
   if (values.idle !== undefined) {
     idleMs = String(values.idle).trim() === '0' ? 0 : parseDurationMs(values.idle, { name: '--idle' });
   }
-  await runDaemon({ home, idleMs });
+  await runDaemon({ home, idleMs, wake: wakeForWatchEvent });
 }
 
 export async function watchCommand(args, { cwd = process.cwd(), env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {

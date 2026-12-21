@@ -6,15 +6,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { serve, encodeSessionDir } from '../src/web/server.mjs';
+import { serve as serveRaw, encodeSessionDir } from '../src/web/server.mjs';
+const serve = (opts) => serveRaw({ ...opts, stopAgentdOnClose: true });
 import { addWatch } from '../src/watch.mjs';
 import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
+import { stopAgentd } from '../src/agentd-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
+process.env.YAM_AGENTD_IDLE_EXIT_MS = process.env.YAM_AGENTD_IDLE_EXIT_MS || '50';
+const testHomes = new Set();
 
 after(async () => {
+  await Promise.all([...testHomes].map((h) => stopAgentd(h).catch(() => {})));
   await closeBrowser();
 });
 
@@ -22,6 +27,7 @@ function makeHome() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-browser-test-'));
   const home = path.join(base, 'home');
   const repo = path.join(base, 'repo');
+  testHomes.add(home);
   fs.mkdirSync(path.join(home, 'roles', 'dev'), { recursive: true });
   fs.mkdirSync(repo, { recursive: true });
   fs.writeFileSync(
@@ -304,7 +310,7 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     await say('第一句');
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`), '第一句要出现在时间流里');
 
-    const oldKey = srv.hub.listByWs('w1')[0]?.key;
+    const oldKey = (await srv.hub.listByWs('w1'))[0]?.key;
     assert.match(String(oldKey), /^w1::/, '已经连到这条真实会话');
 
     const broadcast = srv.hub.onEvent;

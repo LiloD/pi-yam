@@ -19,6 +19,7 @@ import {
   INBOX_RETENTION_MS,
 } from './watch.mjs';
 import { inboxRoot } from './inbox.mjs';
+import { wakeAgentSession } from './agentd-client.mjs';
 
 export const LOCK_NAME = 'daemon.lock';
 export const WAKE_NAME = '.wake';
@@ -29,6 +30,11 @@ const MAX_CONCURRENT = 4;
 
 export function lockFile(home) {
   return path.join(watchRoot(home), LOCK_NAME);
+}
+
+export async function wakeForWatchEvent({ home, spec, event }) {
+  if (!event || !spec?.owner?.sessionId) return { woke: false, reason: 'no-event' };
+  return wakeAgentSession({ home, sessionId: spec.owner.sessionId, watchId: spec.id });
 }
 
 export function isAlive(pid) {
@@ -294,6 +300,7 @@ export async function runDaemon({
   maxSleepMs = FALLBACK_SLEEP_MS,
   idleMs = idleFromEnv(),
   signal = null,
+  wake: wakeFn = null,
 } = {}) {
   const root = path.resolve(home);
   acquireLock(root);
@@ -418,6 +425,14 @@ export async function runDaemon({
             onSpawn,
             stopping: () => !running,
           })
+            .then((result) => {
+              if (wakeFn && result?.event) {
+                try {
+                  Promise.resolve(wakeFn({ home: root, spec: result.spec, event: result.event })).catch(() => {});
+                } catch {}
+              }
+              return result;
+            })
             .catch((e) => {
               log(`[watchd] tick error: ${e && e.message ? e.message : e}`);
             })
