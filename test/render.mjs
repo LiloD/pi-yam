@@ -485,6 +485,110 @@ test('render：一轮里的工具调用收进折叠组，出结果后不重复�
   assert.match(inner, /bash/);
 });
 
+test('render：subagent 创建在时间线里单独显示，参数可见，其他动作仍收在折叠组', () => {
+  clearToolBodies();
+  const t0 = 1733234401000;
+  const msgs = [
+    userMsg('审查一下', t0),
+    assistantMsg(
+      [
+        { type: 'thinking', thinking: '先看看文件' },
+        { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat src/cache.js' } },
+        {
+          type: 'toolCall',
+          id: 's1',
+          name: 'subagent',
+          arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
+        },
+      ],
+      { timestamp: t0 + 100 },
+    ),
+    toolResult('c1', 'export function get() {}', t0 + 200),
+    {
+      role: 'toolResult',
+      toolCallId: 's1',
+      toolName: 'subagent',
+      content: [{ type: 'text', text: 'started subagent review-cache' }],
+      timestamp: t0 + 300,
+    },
+    assistantMsg([{ type: 'text', text: '已派发 review' }], { timestamp: t0 + 400, durationMs: 10 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const spawn = turn.children.find((c) => c.startsWith('<div class="subagent-spawn"'));
+  assert.ok(spawn, 'subagent 创建是独立的顶层块，不在折叠组里');
+  assert.equal(topLevelCount(spawn), 1, '单独块也是一个顶层元素');
+  assert.match(spawn, /创建 subagent · review-cache/);
+  assert.match(spawn, /SUBAGENT/);
+  assert.match(spawn, /preset<\/span>=code-review/);
+  assert.match(spawn, /scope<\/span>=src\/cache\.js/);
+  assert.match(spawn, /focus<\/span>=并发/);
+  assert.match(spawn, /started subagent review-cache/);
+  assert.match(spawn, /参数 JSON/);
+  assert.match(spawn, /&quot;preset&quot;: &quot;code-review&quot;/);
+  assert.match(spawn, /data-hl="\d+:r"/);
+  assert.equal(spawn.includes('class="actions"'), false, '创建块里不包动作组');
+
+  const actions = turn.children.find((c) => c.includes('class="actions"'));
+  assert.ok(actions, 'thinking + 其他 toolcall 仍在折叠组');
+  const inner = actionBody(actionKeyOf(actions));
+  assert.match(inner, /思考/);
+  assert.match(inner, /bash/);
+  assert.doesNotMatch(inner, /review-cache/, 'subagent 创建不能同时重复收进折叠组');
+  assert.equal(turn.html.includes('review-cache'), true);
+  for (const child of turn.children) assert.equal(topLevelCount(child), 1);
+
+  const pending = buildTurns(
+    [
+      userMsg('派一个', t0),
+      assistantMsg(
+        [
+          {
+            type: 'toolCall',
+            id: 's2',
+            name: 'subagent',
+            arguments: { prompt: '帮我看看并发问题', name: 'review-pending', fork: true },
+          },
+        ],
+        { timestamp: t0 + 100, durationMs: 0 },
+      ),
+    ],
+    null,
+    true,
+    md,
+  ).find((t) => t.children);
+  const pendingSpawn = pending.children.find((c) => c.startsWith('<div class="subagent-spawn"'));
+  assert.ok(pendingSpawn, '没有结果时也单独显示创建块');
+  assert.match(pendingSpawn, /review-pending/);
+  assert.match(pendingSpawn, /fork<\/span>=true/);
+  assert.match(pendingSpawn, /帮我看看并发问题/);
+  assert.match(pendingSpawn, /&quot;prompt&quot;: &quot;帮我看看并发问题&quot;/);
+  assert.equal(pending.children.some((c) => c.includes('class="actions"')), false, '只有创建调用时不额外造折叠组');
+});
+
+test('render：普通工具折叠组的起点仍取工具结果时间，不受 subagent 时间线影响', () => {
+  const t0 = 1_700_000_000_000;
+  const msgs = [
+    userMsg('开始', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'sleep 2' } }], {
+      timestamp: t0 + 1000,
+      durationMs: 0,
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'ok' }],
+      timestamp: t0 + 3000,
+      durationMs: 0,
+    },
+    assistantMsg([{ type: 'text', text: '完了' }], { timestamp: t0 + 5000, durationMs: 0 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const group = turn.children.find((c) => c.includes('class="actions"'));
+  assert.ok(group, '应该有动作组');
+  assert.match(group, /已完成，用时 2 秒/, '普通工具折叠组应从工具结果时间算起，不把模型生成 toolCall 的时间算进去');
+});
+
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
 
   const t0 = Date.now();
@@ -1259,6 +1363,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     {
       id: 'sub-1',
       path: 'worker',
+      preset: 'code-review',
       status: 'running',
       description: '做点事 <script>',
       model: 'fake/fake-1',
@@ -1272,6 +1377,8 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   const html = subagentBarHtml(rows, { currentId: 'sub-2' });
   assert.match(html, /data-subagent-id="sub-1"/);
   assert.match(html, /<span class="dot running"><\/span>/);
+  assert.match(html, /<span class="subagent-chip-preset">code-review<\/span>/, 'chip 显示 preset');
+  assert.match(html, /title="worker · preset=code-review · 做点事/, 'chip tooltip 带 preset');
   assert.match(html, /class="subagent-chip on" data-subagent-id="sub-2"/, '当前选中的子 agent 要有选中态');
   assert.match(html, /<span class="dot on"><\/span>/);
   assert.match(html, /<span class="dot err"><\/span>/);
@@ -1305,6 +1412,8 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     path: 'worker/checker',
     status: 'error',
     role: 'dev',
+    preset: 'code-review',
+    excludeTools: ['write', 'edit'],
     fork: true,
     sessionId: 'sess-1',
     runs: 2,
@@ -1318,6 +1427,9 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(banner, /返回主会话/);
   assert.match(banner, /worker\/checker/);
   assert.match(banner, /role=dev/);
+  assert.match(banner, /preset=code-review/);
+  assert.match(banner, /exclude=write,edit/);
+  assert.equal(banner.includes('preset yaml'), false, 'banner 不再展示 preset 文件内容');
   assert.match(banner, /fork/);
   assert.match(banner, /id=sub-1/);
   assert.match(banner, /session=sess-1/);

@@ -174,6 +174,14 @@ function sanitizeEntry(raw) {
   return {
     id: raw.id,
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : null,
+    preset: typeof raw.preset === 'string' && raw.preset ? raw.preset : null,
+    presetRole: typeof raw.presetRole === 'string' && raw.presetRole ? raw.presetRole : null,
+    excludeTools: Array.isArray(raw.excludeTools)
+      ? raw.excludeTools
+          .filter((x) => typeof x === 'string' && x.trim())
+          .map((x) => x.trim())
+          .slice(0, 50)
+      : [],
     name: raw.name,
     parentId: typeof raw.parentId === 'string' && raw.parentId ? raw.parentId : null,
     parentAgent: typeof raw.parentAgent === 'string' ? raw.parentAgent : null,
@@ -370,6 +378,9 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     rootAgent: entry.rootAgent || DEFAULT_AGENT_NAME,
     role: entry.role || null,
     cwd: entry.cwd || null,
+    preset: entry.preset || null,
+    presetRole: entry.presetRole || null,
+    excludeTools: [...(entry.excludeTools || [])],
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
     status: entry.status,
@@ -481,6 +492,9 @@ export function createSubagent({
   pi = 'pi',
   fork = false,
   cwd = null,
+  preset = null,
+  presetRole = null,
+  excludeTools = [],
   limits = null,
 }) {
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt 不能为空');
@@ -555,6 +569,11 @@ export function createSubagent({
       rootAgent: parentEntry?.rootAgent || DEFAULT_AGENT_NAME,
       role: finalRole,
       cwd: resolvedCwd,
+      preset: typeof preset === 'string' && preset ? preset : null,
+      presetRole: typeof presetRole === 'string' && presetRole ? presetRole : null,
+      excludeTools: Array.isArray(excludeTools)
+        ? [...new Set(excludeTools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
+        : [],
       depth,
       description: String(description || '').trim() || summarizePrompt(prompt) || finalName,
       status: 'starting',

@@ -185,6 +185,11 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     const url = `http://127.0.0.1:${srv.port}`;
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const imgFile = path.join(created.workspace, '中文.png');
+    fs.writeFileSync(
+      imgFile,
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n5sAAAAASUVORK5CYII=', 'base64'),
+    );
     writeSession(sessionsRoot, created.workspace, [
       { role: 'user', content: [{ type: 'text', text: '看链接' }] },
       {
@@ -199,7 +204,7 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
               '看 https://example.com/a😀后面',
               '看 https://example.com/b…',
               '编码地址 https://example.com/%E4%B8%AD 保留',
-              '显式 [链接](https://example.com/中文) 和 ![图](https://example.com/中文.png)',
+              '显式 [链接](https://example.com/中文) 和 ![图](中文.png)',
             ].join('\n\n'),
           },
         ],
@@ -234,11 +239,19 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     assert.equal(links[2].after, ',中文', '网址后面的逗号和中文不能吞进链接');
     assert.equal(links[3].after, '😀后面', '网址后面的 emoji 和文字不能吞进链接');
     assert.equal(links[4].after, '…', '网址后面的省略号不能吞进链接');
-    assert.equal(
-      await page.evaluate(`document.querySelector('#timeline .md img')?.getAttribute('src')`),
-      'https://example.com/中文.png',
-      '图片地址不能被截断',
+    assert.ok(
+      await page.waitFor(`(() => {
+        const im = document.querySelector('#timeline .md img');
+        return im && im.complete && im.naturalWidth > 0;
+      })()`),
+      '显式图片要真的加载出来（本地文件避免外部 URL 失败时被错误占位替换）',
     );
+    const imgPath = await page.evaluate(`(() => {
+      const im = document.querySelector('#timeline .md img');
+      if (!im) return null;
+      return new URL(im.getAttribute('src'), location.href).searchParams.get('path');
+    })()`);
+    assert.equal(fs.realpathSync.native(imgPath), fs.realpathSync.native(imgFile), '图片地址不能被截断');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
@@ -404,6 +417,9 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   fs.writeFileSync(path.join(repo, 'sub', 'keep.txt'), 'x', 'utf8');
 
   fs.writeFileSync(path.join(repo, 'conf.yaml'), 'name: yam\ntags:\n  - dev\n', 'utf8');
+  const presetDir = path.join(home, 'roles', 'dev', 'subagents');
+  fs.mkdirSync(presetDir, { recursive: true });
+  fs.writeFileSync(path.join(presetDir, 'code-review.yaml'), 'name: code-review\nprompt: |\n  review only\n', 'utf8');
 
   fs.writeFileSync(
     path.join(repo, 'shot.png'),
@@ -548,7 +564,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].map((b) => b.textContent)`),
-      ['workspace', 'memory', 'repo'],
+      ['workspace', 'memory', 'subagents', 'repo'],
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
@@ -574,6 +590,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'notes/')`),
       'memory 目录里该看到 notes/',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'subagents').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'code-review.yaml')`),
+      'role 的 subagents 目录里该看到 preset yaml',
     );
     await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'workspace').click(), true`);
     assert.ok(
@@ -2729,7 +2750,26 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
     const mainFile = writeSession(sessionsRoot, created.workspace, [
       { role: 'user', timestamp: 1, content: [{ type: 'text', text: '主会话的问题' }] },
-      { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '主会话的回答' }] },
+      {
+        role: 'assistant',
+        timestamp: 2,
+        content: [
+          {
+            type: 'toolCall',
+            id: 'spawn-1',
+            name: 'subagent',
+            arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
+          },
+        ],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'spawn-1',
+        toolName: 'subagent',
+        timestamp: 3,
+        content: [{ type: 'text', text: 'started subagent review-cache' }],
+      },
+      { role: 'assistant', timestamp: 4, content: [{ type: 'text', text: '主会话的回答' }] },
     ]);
     const secondFile = path.join(path.dirname(mainFile), '2026-01-01T00-00-01-000Z_second.jsonl');
     fs.writeFileSync(
@@ -2773,6 +2813,8 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       status: 'done',
       sessionId: 'sub-s1',
       sessionFile: subFile,
+      preset: 'code-review',
+      excludeTools: ['write', 'edit'],
       model: 'fake/fake-1',
       usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
       contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
@@ -2855,13 +2897,24 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话要渲染出来');
     assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id]')`), '主会话里能看到它生成的 subagent 入口');
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /code-review/);
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
     assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /显示归档 \(2\)/);
 
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .subagent-spawn')`), '主会话时间线里 subagent 创建单独显示');
+    assert.equal(await page.evaluate(`!document.querySelector('#timeline .subagent-spawn').closest('details.actions')`), true, '创建块不在折叠动作组里');
+    const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
+    assert.match(spawnText, /创建 subagent · review-cache/);
+    assert.match(spawnText, /preset=code-review/);
+    assert.match(spawnText, /scope=src\/cache\.js/);
+    assert.match(spawnText, /started subagent review-cache/);
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '点了 subagent 要看到它的会话');
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /preset=code-review/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /exclude=write,edit/);
+    assert.equal(await page.evaluate(`!!document.querySelector('.subagent-preset')`), false, 'banner 不再展示 preset yaml');
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /session=sub-s1/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /context 3\.6k\/128\.0k \(2\.8%\)/);

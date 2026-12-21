@@ -284,11 +284,13 @@ export function subagentBarHtml(rows = [], { currentId = null, showArchived = fa
     .map((row) => {
       const on = currentId && row.id === currentId;
       const path = row.path || row.name || row.id || '';
+      const preset = String(row.preset || '').trim();
       const desc = String(row.description || '').replace(/\s+/g, ' ').trim();
-      const title = desc ? `${path} · ${desc}` : path;
+      const title = [path, preset ? `preset=${preset}` : '', desc].filter(Boolean).join(' · ');
       return `<button type="button" class="subagent-chip${on ? ' on' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
         <span class="dot ${subagentDotClass(row.status)}"></span>
         <span class="subagent-chip-name">${esc(path)}</span>
+        ${preset ? `<span class="subagent-chip-preset">${esc(preset)}</span>` : ''}
         <span class="subagent-chip-status">${esc(row.status || '')}</span>
       </button>`;
     })
@@ -305,6 +307,8 @@ export function subagentBannerHtml(row) {
   const path = row.path || row.name || row.id || '';
   const meta = [];
   if (row.role) meta.push(`role=${row.role}`);
+  if (row.preset) meta.push(`preset=${row.preset}`);
+  if (Array.isArray(row.excludeTools) && row.excludeTools.length) meta.push(`exclude=${row.excludeTools.join(',')}`);
   if (row.fork) meta.push('fork');
   if (row.id) meta.push(`id=${row.id}`);
   meta.push(row.sessionId ? `session=${row.sessionId}` : 'session 尚未创建');
@@ -383,7 +387,13 @@ function extendSegCache(c, messages) {
     if (m?.role === 'assistant' && Array.isArray(m.content)) {
       for (const b of m.content) {
         if (b?.type === 'toolCall' && b.id) {
-          c.ctx.calls.set(b.id, { name: b.name || 'tool', brief: briefOfToolCall(b) });
+          const rawArgs = b.arguments !== undefined ? b.arguments : b.input;
+          c.ctx.calls.set(b.id, {
+            name: b.name || 'tool',
+            brief: briefOfToolCall(b),
+            at: Number(m.timestamp) || 0,
+            ...(b.name === 'subagent' ? { args: rawArgs ?? null } : {}),
+          });
         }
       }
     }
@@ -579,10 +589,30 @@ function turnHtml(turn, ctx, live, md, msgIndex) {
 
 function toolPart(m, ctx, ti, mi = -1) {
 
-  const at = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
+  const resultAt = (m.timestamp || 0) - (m.durationMs || 0) || m.timestamp || Date.now();
   const call = ctx.calls.get(m.toolCallId);
   const name = m.toolName || call?.name || 'tool';
   const brief = call?.brief || '';
+  const at = name === 'subagent' ? call?.at || resultAt : resultAt;
+  if (name === 'subagent') {
+    return {
+      kind: 'subagent',
+      sub: 'tool',
+      mi,
+      name,
+      brief,
+      label: '创建 subagent',
+      at,
+      html: renderSubagentSpawnHtml({
+        id: m.toolCallId || `${ti}:${mi}`,
+        args: call?.args,
+        fallbackBrief: brief,
+        at,
+        anchor: anchorAttr(mi, 'r'),
+        result: m,
+      }),
+    };
+  }
   return {
     kind: 'action',
     sub: 'tool',
@@ -1144,6 +1174,66 @@ export function queuedHtml(texts = [], md) {
     .join('');
 }
 
+function clipSpawnText(value, max = 160) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const chars = [...text];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : text;
+}
+
+function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor = '', result = null } = {}) {
+  let obj = null;
+  if (typeof args === 'string') {
+    try {
+      const parsed = JSON.parse(args);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {}
+  } else if (args && typeof args === 'object' && !Array.isArray(args)) {
+    obj = args;
+  }
+  const name = obj?.name ? String(obj.name) : '';
+  const tags = [];
+  if (obj?.preset) tags.push(['preset', String(obj.preset)]);
+  if (obj?.role) tags.push(['role', String(obj.role)]);
+  if (obj?.fork === true) tags.push(['fork', 'true']);
+  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
+  if (obj?.description) tags.push(['description', String(obj.description)]);
+  if (obj?.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) {
+    for (const [key, value] of Object.entries(obj.args)) {
+      tags.push([key, typeof value === 'string' ? value : JSON.stringify(value)]);
+    }
+  }
+  const tagsHtml = tags
+    .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipSpawnText(value, 160))}</span>`)
+    .join('');
+  const prompt = typeof obj?.prompt === 'string' ? obj.prompt : typeof args === 'string' && !obj ? args : '';
+  const promptPreview = prompt.trim() ? `<div class="subagent-spawn-prompt">${esc(clipSpawnText(prompt, 240))}</div>` : '';
+  const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
+  const resultHtml = resultText
+    ? `<div class="subagent-spawn-result${result?.isError ? ' err' : ''}"><span class="k">${result?.isError ? '失败' : '结果'}</span> · ${esc(clipSpawnText(resultText, 160))}</div>`
+    : '';
+  let detailsBody;
+  if (obj) detailsBody = JSON.stringify(obj, null, 2);
+  else if (typeof args === 'string') detailsBody = args;
+  else if (args !== undefined && args !== null) detailsBody = JSON.stringify(args, null, 2);
+  else detailsBody = fallbackBrief || '{}';
+  const time = msgTime(at);
+  return `<div class="subagent-spawn"${anchor}>
+      <div class="subagent-spawn-head">
+        <span class="subagent-spawn-badge">SUBAGENT</span>
+        <span class="subagent-spawn-title">创建 subagent${name ? ` · ${esc(name)}` : ''}</span>
+        ${time ? `<span class="subagent-spawn-time">${esc(time)}</span>` : ''}
+      </div>
+      ${tagsHtml ? `<div class="subagent-spawn-tags">${tagsHtml}</div>` : ''}
+      ${promptPreview}
+      ${resultHtml}
+      <details class="subagent-spawn-args" data-k="spawn:${esc(id || at)}">
+        <summary>参数 JSON</summary>
+        <pre>${esc(detailsBody)}</pre>
+      </details>
+    </div>`;
+}
+
 function renderToolResult(m, ctx, ti = 0, mi = -1) {
   const call = ctx.calls.get(m.toolCallId);
   const label = call?.brief || previewOf(m.content).split('\n')[0].trim().slice(0, 120);
@@ -1197,6 +1287,26 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
       if (b.id && ctx.answered.has(b.id)) return;
       const arg = b.arguments ?? b.input ?? {};
       const brief = briefOfToolCall(b);
+      if (b.name === 'subagent') {
+        const rawAt = m.timestamp || Date.now();
+        out.push({
+          kind: 'subagent',
+          sub: 'tool',
+          mi,
+          name: 'subagent',
+          brief: String(brief).slice(0, 120),
+          label: '创建 subagent',
+          at: rawAt,
+          html: renderSubagentSpawnHtml({
+            id: b.id || `${ti}:${i}`,
+            args: arg,
+            fallbackBrief: String(brief),
+            at: rawAt,
+            anchor: anchor(`c${i}`),
+          }),
+        });
+        return;
+      }
       const body = typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2);
       out.push({
         kind: 'action',

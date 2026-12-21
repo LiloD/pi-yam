@@ -1667,7 +1667,7 @@ function paintSubagentChrome() {
   const showArchived = Boolean(S.subagentShowArchived);
   if (bar) {
     const sig = active
-      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${showArchived ? '1' : '0'}\u0003${archivedCount}`
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${showArchived ? '1' : '0'}\u0003${archivedCount}`
       : '';
     if (bar._sig !== sig) {
       const focusedId =
@@ -1703,7 +1703,7 @@ function paintSubagentChrome() {
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       const backFocused = document.activeElement?.id === 'btn-subagent-back' && banner.contains(document.activeElement);

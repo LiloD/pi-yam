@@ -1,0 +1,25 @@
+name: code-review
+description: 只读 code review，按固定规则输出 findings
+exclude_tools: [write, edit]
+args:
+  scope:
+    required: true
+    description: 审查范围（模块、文件、commit 或相对 main 的 diff）
+  focus:
+    default: ""
+    description: 本轮审查重点
+  prior:
+    default: "无"
+    description: 复审时上一轮 findings；首轮省略
+prompt: |
+  你负责只读 code review。只读审查：不要修改文件、不要做 git 写操作、不要启动长期服务。
+
+  审查范围：{{scope}}
+  审查重点：{{focus}}
+  上一轮 findings：{{prior}}
+
+  输出格式：
+  - 按 Critical / High / Medium / Low 列出问题；
+  - 每条给出 文件:行号、问题、触发条件/时序或边界场景、影响、修复方向；
+  - 最后说明覆盖模块与未覆盖点。
+  - 如果是复审：逐条验证上一轮 findings 是否已修复、是否引入回归；不扩大 scope、不引入新决定。

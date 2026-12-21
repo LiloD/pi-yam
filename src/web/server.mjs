@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, roleSubagentsOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -618,6 +618,7 @@ export async function serve({
     const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30);
     const agents = visibleAgents(id);
     const memory = roleMemoryRoot(meta);
+    const subagents = roleSubagentsRoot(meta);
     return {
       ...row,
       agents,
@@ -627,6 +628,7 @@ export async function serve({
       roots: [
         { id: 'workspace', path: realish(dir) },
         ...(memory ? [{ id: 'memory', path: memory }] : []),
+        ...(subagents ? [{ id: 'subagents', path: subagents }] : []),
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
       ],
     };
@@ -685,10 +687,22 @@ export async function serve({
     }
   }
 
+  function roleSubagentsRoot(meta) {
+    if (!meta?.role) return null;
+    try {
+      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
+      const dir = roleSubagentsOf(root, meta.role);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      return realish(dir);
+    } catch {
+      return null;
+    }
+  }
+
   function browseRoots(dir) {
     const meta = readMeta(dir);
     const roots = [];
-    for (const p of [dir, roleMemoryRoot(meta), ...resourcesOf(meta).map((r) => r.path)]) {
+    for (const p of [dir, roleMemoryRoot(meta), roleSubagentsRoot(meta), ...resourcesOf(meta).map((r) => r.path)]) {
       if (!p) continue;
       try {
         roots.push(fs.realpathSync.native(p));

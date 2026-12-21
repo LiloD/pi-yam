@@ -917,6 +917,11 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const memoryTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(memoryDir)}`)).json();
   assert.ok(memoryTree.entries.some((e) => e.name === 'MEMORY.md'));
   assert.ok(memoryTree.entries.some((e) => e.name === 'notes' && e.dir));
+  const subagentsDir = path.join(home, 'roles', 'dev', 'subagents');
+  assert.ok(detail.roots.some((r) => r.id === 'subagents' && same(r.path, subagentsDir)), 'role subagents 目录也要出现在文件 tab 的根里');
+  fs.writeFileSync(path.join(subagentsDir, 'code-review.yaml'), 'name: code-review\nprompt: |\n  review only\n', 'utf8');
+  const subagentsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(subagentsDir)}`)).json();
+  assert.ok(subagentsTree.entries.some((e) => e.name === 'code-review.yaml'));
 
   assert.equal(detail.agentsMd, undefined);
 
@@ -2016,10 +2021,17 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
         { type: 'thinking', thinking: '短的思考' },
         { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big.log' } },
         { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: '还在跑' } },
+        {
+          type: 'toolCall',
+          id: 's1',
+          name: 'subagent',
+          arguments: { preset: 'code-review', args: { scope: 'src/cache.js' }, name: 'review-cache' },
+        },
       ],
     },
     { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: longText }] },
     { role: 'toolResult', toolCallId: 'c9', toolName: 'bash', content: [short] },
+    { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', content: [{ type: 'text', text: 'started subagent review-cache' }] },
   ];
 
   const out = slimTranscript(messages);
@@ -2032,6 +2044,12 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
   assert.equal(assistant[2].arguments, undefined, '已配到结果的 toolCall 不再带完整参数');
   assert.equal(assistant[2].brief, 'cat big.log', '标题用的 brief 留着');
   assert.deepEqual(assistant[3].arguments, { command: '还在跑' }, '还没结果的 toolCall 参数不能丢');
+  assert.deepEqual(
+    assistant[4].arguments,
+    { preset: 'code-review', args: { scope: 'src/cache.js' }, name: 'review-cache' },
+    '已配到结果的 subagent 创建调用仍保留完整参数（时间线单独展示要用）',
+  );
+  assert.equal(assistant[4].brief.includes('code-review'), true);
 
   const result = out[2].content[0];
   assert.equal(result.text.length, PREVIEW_CHARS);
