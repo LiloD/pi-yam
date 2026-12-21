@@ -3,8 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+import { removeDirSync, sleep } from './helpers.mjs';
 
 const CANDIDATES = [
   process.env.YAM_BROWSER,
@@ -79,7 +78,7 @@ async function launch(tag) {
 
   const cleanup = () => {
     try { proc.kill(); } catch {}
-    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+    try { removeDirSync(profile, { timeout: 5000 }); } catch {}
   };
 
   try {
@@ -153,7 +152,7 @@ export async function closeBrowser() {
   try { b.ws.close(); } catch {}
   try { b.proc.kill(); } catch {}
   await sleep(200);
-  try { fs.rmSync(b.profile, { recursive: true, force: true }); } catch {}
+  try { removeDirSync(b.profile, { timeout: 5000 }); } catch {}
 }
 
 process.on('exit', () => {

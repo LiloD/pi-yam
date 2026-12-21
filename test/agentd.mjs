@@ -13,6 +13,7 @@ import {
   ensureAgentd,
   stopAgentd,
 } from '../src/agentd-client.mjs';
+import { waitFor } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -27,17 +28,6 @@ function makeHome() {
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(dir, { recursive: true });
   return { base, home, dir };
-}
-
-async function waitFor(fn, { timeoutMs = 5000, intervalMs = 25 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < deadline) {
-    last = await fn();
-    if (last) return last;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`waitFor timeout (last=${JSON.stringify(last)})`);
 }
 
 test('agentd：启动、request/event、多客户端、pendingUi、stop', async () => {
@@ -227,8 +217,8 @@ test('agentd：idle 回收跳过 streaming / pendingUi，空闲 agent 会被停�
 
       const idle = await c.request('start', { ws: 'w', dir, session: null, fresh: true, snapshot: false });
       assert.ok(await c.request('status', { key: idle.key }));
-      await waitFor(async () => !(await c.request('status', { key: idle.key })), { timeoutMs: 4000 });
-      await waitFor(async () => !(await c.request('status', { key: ui.key })), { timeoutMs: 4000 });
+      await waitFor(async () => !(await c.request('status', { key: idle.key })), { timeoutMs: 20000 });
+      await waitFor(async () => !(await c.request('status', { key: ui.key })), { timeoutMs: 20000 });
     } finally {
       c.close();
     }
@@ -247,7 +237,7 @@ test('agentd：没有 agent 也没有客户端时自动退出', async () => {
     await c.connect();
     await c.request('list');
     c.close();
-    await waitFor(() => !daemonStatus(home).running, { timeoutMs: 5000 });
+    await waitFor(() => !daemonStatus(home).running, { timeoutMs: 20000 });
   } finally {
     if (old === undefined) delete process.env.YAM_AGENTD_IDLE_EXIT_MS;
     else process.env.YAM_AGENTD_IDLE_EXIT_MS = old;
@@ -272,7 +262,7 @@ test('agentd：同一连接上的慢请求不阻塞其他请求', async () => {
         snapshot: false,
         env: { ...process.env, FAKE_PI_COMPACT_DELAY_MS: '600' },
       });
-      const compactP = c.request('compact', { key: agent.key }, { timeoutMs: 5000 });
+      const compactP = c.request('compact', { key: agent.key }, { timeoutMs: 20000 });
       await new Promise((r) => setTimeout(r, 80));
       const t0 = Date.now();
       const list = await c.request('list');

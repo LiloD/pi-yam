@@ -13,6 +13,7 @@ import {
   webSearchExtensionArgs,
 } from '../src/web-search.mjs';
 import yamWebExtension from '../src/extension/yam-web.mjs';
+import { removeDirSync } from './helpers.mjs';
 
 function withEnv(values, fn) {
   const saved = {};
@@ -65,7 +66,7 @@ test('resolveApiKey：优先环境变量，其次 Pi 的 auth.json，都没有�
       assert.equal(resolveApiKey(), '');
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -341,7 +342,7 @@ test('扩展：注册 web_search / web_fetch，执行时带上当前问题并返
     });
   } finally {
     globalThis.fetch = originalFetch;
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 

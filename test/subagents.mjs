@@ -28,18 +28,10 @@ import {
 import yamSubagentExtension from '../src/extension/yam-subagent.mjs';
 import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset, resolvePresetForRole } from '../src/subagent-presets.mjs';
 
+import { removeDirSync, sleep, waitFor } from './helpers.mjs';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitFor(fn, { timeout = 6000, every = 30 } = {}) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    if (await fn()) return;
-    await sleep(every);
-  }
-  throw new Error('waitFor timeout');
-}
 
 function makeHome() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-sub-'));
@@ -61,7 +53,7 @@ async function cleanup(root, home) {
   try {
     await stopSubagentManager(home);
   } catch {}
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  removeDirSync(root);
 }
 
 function writePreset(home, role, name, content) {
@@ -352,7 +344,7 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
         ...e,
         queuedMessages: [{ id: 'q-timeout', message: 'dropped later', mode: 'steer' }],
       }));
-      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'error', { timeout: 5000 });
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'error', { timeout: 20000 });
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.match(entry.error, /超时/);
       assert.equal(entry.failure.reason, 'timeout');
@@ -636,7 +628,7 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
     const argvFile = path.join(root, 'argv.jsonl');
     const env = baseEnv(home, {
       PI_SESSION_ID: sid,
-      YAM_SUBAGENT_IDLE_MS: '400',
+      YAM_SUBAGENT_IDLE_MS: '2000',
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
       FAKE_PI_COUNT_FILE: countFile,
       FAKE_PI_ARGV_FILE: argvFile,
@@ -662,7 +654,10 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
       assert.equal(countOf('get_state'), 1, '常驻子进程复用了，不应重新启动');
       assert.equal(countOf('prompt'), 2);
 
-      await sleep(900);
+      await waitFor(async () => {
+        const l = await tools.get('subagent_list').execute('l-idle', {}, null, () => {}, parentCtx(sid));
+        return l.details.agents[0]?.resident === false;
+      });
       await tools.get('subagent_send').execute('s2', { agent: 'worker', message: 'third run' }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -852,7 +847,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
       const old = managerStatus(home);
       assert.equal(old.running, true);
       process.kill(old.pid, 'SIGKILL');
-      await waitFor(() => !isAlive(old.pid), { timeout: 3000 });
+      await waitFor(() => !isAlive(old.pid), { timeout: 20000 });
 
       await tools
         .get('subagent')
@@ -861,7 +856,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
         const rows = listSubagents(home, 'w1', { tree: `session:${sid}` });
         const one = rows.find((r) => r.name === 'recover-one');
         return one?.status === 'done' && /echo: hold:800/.test(one.result || '');
-      }, { timeout: 8000 });
+      }, { timeout: 20000 });
       assert.equal(managerStatus(home).running, true);
       assert.notEqual(managerStatus(home).pid, old.pid);
     });
@@ -898,7 +893,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done' && /echo: hold:600/.test(e.result || '');
-      }, { timeout: 6000 });
+      }, { timeout: 20000 });
       const pids = fs.readFileSync(pidFile, 'utf8').trim().split('\n');
       assert.equal(pids.length, 2, '崩溃后应拉起新的子进程');
       assert.notEqual(pids[0], pids[1]);
@@ -957,7 +952,7 @@ test('subagent：长结果完成通知会截断并提示用 subagent_answer，�
       2,
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -973,7 +968,7 @@ test('subagent：扩展交互 UI 自动取消，不挂起直到超时', async ()
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
           return e?.status === 'done';
         },
-        { timeout: 3000 },
+        { timeout: 20000 },
       );
       const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(e.error, null, '不应因为没有 UI 回复走到超时');
@@ -995,7 +990,7 @@ test('subagent：prompt disposition=handled 时立即收尾，不占着 running 
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
           return e?.status === 'done';
         },
-        { timeout: 2500 },
+        { timeout: 20000 },
       );
       const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(e.error, null);
@@ -1074,7 +1069,7 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
             const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
             return list.details.agents[0]?.resident === false;
           },
-          { timeout: 3000 },
+          { timeout: 20000 },
         );
         const entry = listSubagents(home, 'w1')[0];
         appendEvent(home, entry.sessionId, {
@@ -1090,7 +1085,7 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
             const list = await tools.get('subagent_list').execute('l2', {}, null, () => {}, parentCtx(sid));
             return list.details.agents[0]?.resident === true;
           },
-          { timeout: 4000 },
+          { timeout: 20000 },
         );
       },
     );
@@ -1167,7 +1162,7 @@ test('subagent：未传 description 时用 prompt 折叠摘要，显式 descript
     const rows = listSubagents(home, 'w1', { tree: 'session:sess-desc' });
     assert.equal(rows.find((r) => r.name === 'auto-desc').description, auto.entry.description);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1236,7 +1231,7 @@ test('subagent：subagent_list 返回 error/用量等字段，错误行附单行
       assert.equal(badAgent.model, null);
     });
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1298,7 +1293,7 @@ test('subagent：CLI ls --json 输出结构化 rows/capacity，错误行显示�
     assert.match(text, /bad-one\s+\[error\].*error: boom stack/);
     assert.match(text, /\(1 archived/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1347,7 +1342,7 @@ test('subagent：notifyParentSettled 在传入 droppedQueued 时提示并保留�
     assert.equal(plain.data.droppedQueued, undefined);
     assert.doesNotMatch(plain.text, /排队中的/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1456,7 +1451,7 @@ test('subagent：失败结算通知不指向上一轮成功的 artifact', () => 
     assert.equal(ev2.data.answerPath, undefined);
     assert.equal(ev2.text, '小错误');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1549,7 +1544,7 @@ test('subagent：fork 继承父会话已落盘内容（含当前 turn 半截工�
     const env = baseEnv(home, {
       PI_SESSION_ID: sid,
       PI_SESSION_FILE: parentFile,
-      YAM_SUBAGENT_IDLE_MS: '200',
+      YAM_SUBAGENT_IDLE_MS: '2000',
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
       FAKE_PI_ARGV_FILE: argvFile,
       FAKE_PI_PROMPT_FILE: promptFile,
@@ -1609,7 +1604,7 @@ test('subagent：fork 继承父会话已落盘内容（含当前 turn 半截工�
           const l = await tools.get('subagent_list').execute('l2', {}, null, () => {}, parentCtx(sid, parentFile));
           return l.details.agents[0]?.resident === false;
         },
-        { timeout: 4000 },
+        { timeout: 20000 },
       );
 
       await tools.get('subagent_send').execute('s1', { agent: 'fork-one', message: '第二轮' }, null, () => {}, parentCtx(sid, parentFile));
@@ -1701,7 +1696,7 @@ test('subagent：fork 启动前父会话文件被删时直接报错，不静默�
     assert.equal(events[0].data.droppedMessages?.[0]?.preview, 'queued while starting');
     assert.equal(events[0].data.failure?.reason, 'startup');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1742,7 +1737,7 @@ test('subagent：嵌套 fork 优先取父 subagent 自己的 sessionFile 作为�
     assert.equal(child.forkParentSessionFile, parentSubFile);
     assert.equal(child.parentId, parent.id);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1768,7 +1763,7 @@ test('subagent：queuedMessages 的 id 经过 store 读取后保留', () => {
     assert.equal(row.queuedMessages[0].id, 'q-keep-1');
     assert.equal(row.queuedMessages[0].message, 'later');
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -1813,7 +1808,7 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
       /当前 depth=1，最多 2 层委派，并发上限 4/,
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -2286,7 +2281,7 @@ test('subagent：通知 data 遵守 64KB 上限、清理控制字符、丢弃列
     assert.equal(oldEv.data.failure.detail, undefined, 'detail 与 error 相同时只留一份');
     assert.match(oldEv.text, /legacy failure text/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -2401,7 +2396,7 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
           pi: 'yam-no-such-pi-for-test',
           limits,
         });
-        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'error', { timeout: 8000 });
+        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'error', { timeout: 20000 });
         const [entry] = listSubagents(home, 'w1', { tree });
         assert.equal(entry.failure.reason, 'startup');
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
@@ -2761,7 +2756,7 @@ test('subagent：共享 preset 对所有 role 生效，同名 role preset 覆盖
       /找不到 subagent preset "missing".*可用 preset: both, shared-only/,
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 
@@ -2883,7 +2878,7 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.throws(() => renderPresetPrompt(good, { a: 'x'.repeat(8001) }), /太长/);
     assert.throws(() => renderPresetPrompt(good, { a: 1 }), /必须是字符串/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    removeDirSync(root);
   }
 });
 

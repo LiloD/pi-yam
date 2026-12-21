@@ -289,7 +289,8 @@ export async function serve({
     if (connectPromise) return connectPromise;
     connectPromise = (async () => {
       let lastErr = null;
-      for (let attempt = 0; attempt < 80; attempt++) {
+      const deadline = Date.now() + 20_000;
+      for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt++) {
         if (shuttingDown) throw new Error('web 正在关闭');
         try {
           await ensureAgentd(root, { pi: exe, idleMs });
@@ -300,10 +301,10 @@ export async function serve({
         } catch (err) {
           lastErr = err;
           const msg = String(err?.message || '');
+          const code = err?.code || err?.cause?.code;
           const retryable =
-            err?.code === 'ECONNREFUSED' ||
-            err?.code === 'ECONNRESET' ||
-            /agentd 没在运行|连接已断开|已退出|closed/i.test(msg);
+            ['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'EAI_AGAIN'].includes(code) ||
+            /agentd 没在运行|agentd 没起来|agentd 已在运行|抢不到 agentd 锁|连接已断开|已退出|closed|socket hang up|请求 hello 超时/i.test(msg);
           try {
             client.close();
           } catch {}

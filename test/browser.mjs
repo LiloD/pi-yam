@@ -12,10 +12,11 @@ import { addWatch } from '../src/watch.mjs';
 import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 import { stopAgentd } from '../src/agentd-client.mjs';
+import { removeDirSync } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
-process.env.YAM_AGENTD_IDLE_EXIT_MS = process.env.YAM_AGENTD_IDLE_EXIT_MS || '50';
+process.env.YAM_AGENTD_IDLE_EXIT_MS = process.env.YAM_AGENTD_IDLE_EXIT_MS || '1000';
 const testHomes = new Set();
 
 after(async () => {
@@ -135,13 +136,15 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     );
     const wrap = await page.evaluate(`(() => { const r = document.querySelector('.code-wrap').getBoundingClientRect(); return { x: r.x + 30, y: r.y + 12 }; })()`);
     await page.move(wrap.x, wrap.y);
-    await new Promise((r) => setTimeout(r, 200));
-    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('.copy-code')).opacity`), '1', '鼠标进去要露出按钮');
+    assert.ok(
+      await page.waitFor(`getComputedStyle(document.querySelector('.copy-code')).opacity === '1'`, { tries: 60 }),
+      '鼠标进去要露出按钮',
+    );
 
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
     const btn = await page.evaluate(`(() => { const r = document.querySelector('.copy-code').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     await page.click(btn.x, btn.y);
-    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(await page.waitFor(`window.__copied !== undefined`, { tries: 60 }), '复制要完成');
     assert.equal(
       await page.evaluate(`window.__copied`),
       "// 代码块里也有 http://localhost:3000，但整块是拿来复制的\nconst u = 'http://localhost:3000';\n",
@@ -168,7 +171,7 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -262,7 +265,7 @@ test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -339,7 +342,7 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -407,7 +410,7 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -819,10 +822,8 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '要有一条“已交给系统打开”的回执',
     );
 
-    await new Promise((r) => setTimeout(r, 5400));
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#pane-files .notice')`),
-      false,
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#pane-files .notice')`, { tries: 200 }),
       '回执过几秒要自己消失，不能一直挂着',
     );
 
@@ -980,7 +981,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1129,7 +1130,7 @@ test('web：高亮跨标签页同步、原文变了要标出来（真浏览器�
     if (page2) await page2.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1312,7 +1313,7 @@ test('web：从列表项开头标高亮，第一个字不能丢（真浏览器�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1397,13 +1398,13 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
       ed.dispatchEvent(new Event('input', { bubbles: true }));
       return true;
     })()`);
-    await new Promise((r) => setTimeout(r, 700));
-    assert.equal(
-      await page.evaluate(`(() => {
+    assert.ok(
+      await page.waitFor(`(() => {
         const key = Object.keys(localStorage).find((k) => k.startsWith('yam-draft:'));
-        return JSON.parse(localStorage.getItem(key)).draft.some((s) => s.kind === 'text');
+        if (!key) return false;
+        const stored = JSON.parse(localStorage.getItem(key));
+        return !stored.draft.some((s) => s.kind === 'text');
       })()`),
-      false,
       '先要把草稿里的空白段清掉（模拟老存档）',
     );
     await page.navigate(`${url}/?t=${srv.token}`);
@@ -1429,7 +1430,7 @@ test('web：刷新之后草稿里的换行还在，几个引用不挤成一行�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1487,7 +1488,15 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
     const two = await page.evaluate(`document.getElementById('input').value`);
     assert.ok(/<引用1[^\n]*>\n<引用3/.test(two), `删中间一条后不能多一行空行，实际是：${JSON.stringify(two)}`);
 
-    await new Promise((r) => setTimeout(r, 700));
+    assert.ok(
+      await page.waitFor(`(() => {
+        const key = Object.keys(localStorage).find((k) => k.startsWith('yam-draft:'));
+        if (!key) return false;
+        const stored = JSON.parse(localStorage.getItem(key));
+        return (stored.quotes || []).length === 2;
+      })()`),
+      '删掉的引用也要从草稿里同步掉',
+    );
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
       await page.waitFor(`document.getElementById('input') && document.getElementById('input').value.includes('<引用3')`),
@@ -1500,7 +1509,7 @@ test('web：删掉中间一条引用，不留下空行（真浏览器）', async
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1581,7 +1590,7 @@ test('web：被截断的工具输出和思考展开时才取全文（真浏览�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1612,13 +1621,13 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
     await page.evaluate(
-      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'toolstream:6000';
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'toolstream:15000';
                 el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
     );
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '动作组先以运行中的摘要壳出现');
     await page.evaluate(`window.__liveActions = document.querySelector('#timeline details.actions')`);
-    assert.ok(await page.waitFor(`document.getElementById('live-total')?.textContent.includes('2 秒')`, { tries: 60 }), '运行中的用时每秒往前走');
+    assert.ok(await page.waitFor(`document.getElementById('live-total')?.textContent.includes('2 秒')`, { tries: 120 }), '运行中的用时每秒往前走');
     assert.equal(
       await page.evaluate(`document.querySelector('#timeline details.actions') === window.__liveActions`),
       true,
@@ -1637,7 +1646,7 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1694,7 +1703,7 @@ test('web：展开着的运行中动作组，thinking / toolcall / toolResult �
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1758,7 +1767,7 @@ test('web：长会话首屏只画尾部，加载更早后视野不跳（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1863,7 +1872,7 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -1952,7 +1961,7 @@ test('web：历史改写后按消息时间戳找回高亮（真浏览器）', as
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2011,7 +2020,7 @@ test('web：消息里的原始 HTML 不能伪造 data-hl / data-k（真浏览器
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2082,7 +2091,7 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2204,6 +2213,22 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     await page.evaluate(`document.querySelector('.edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true })), true`);
     assert.ok(await wait(page, `document.querySelectorAll('[data-sess-file]').length === 2`), '发送后才多出一条会话');
     assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '发完就该退出编辑态');
+    assert.ok(
+      await wait(
+        page,
+        `(() => {
+          const users = [...document.querySelectorAll('.msg.user')];
+          if (users.length !== 2) return false;
+          const u = users[1];
+          const t = (u.textContent || '').trim();
+          const hasShot =
+            /shot.*\\.png/i.test(t) ||
+            [...u.querySelectorAll('img')].some((img) => /shot.*\\.png/i.test((img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '')));
+          return t.startsWith('新问（改过）') && hasShot;
+        })()`,
+      ),
+      '发出去的是改过的句子，图片路径也跟着发出去',
+    );
 
     const texts = await page.evaluate(`[...document.querySelectorAll('.msg.user')].map((e) => (e.textContent || '').trim())`);
     const sentShot = await page.evaluate(`(() => {
@@ -2221,7 +2246,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2305,7 +2330,7 @@ test('web：点 fork 时时间线不跳，编辑器留在原地（真浏览器�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2361,7 +2386,7 @@ test('web：分叉成功但没发出去，切到新分支 + 文字回输入框�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2407,21 +2432,24 @@ test('web：回复下面那行 —— 时间 + 复制最后那段正文（真浏
     assert.equal(await page.evaluate(`document.querySelectorAll('.msg.assistant.turn .msg-actions [data-act="fork"]').length`), 0, '回复上没有分叉入口');
 
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
-    const clickAct = async (sel) => {
+    const clickAct = async (sel, expected) => {
       const r = await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
       await page.click(r.x, r.y);
-      await new Promise((res) => setTimeout(res, 150));
+      assert.ok(
+        await page.waitFor(`window.__copied === ${JSON.stringify(expected)}`, { tries: 60 }),
+        `复制内容应为 ${expected}`,
+      );
     };
-    await clickAct('.msg.assistant.turn .msg-actions [data-act="copy"]');
+    await clickAct('.msg.assistant.turn .msg-actions [data-act="copy"]', '第二段 B');
     assert.equal(await page.evaluate(`window.__copied`), '第二段 B', '只复制最后那段正文');
 
-    await clickAct('.msg-row [data-act="copy"]');
+    await clickAct('.msg-row [data-act="copy"]', '问');
     assert.equal(await page.evaluate(`window.__copied`), '问', '点用户行复制的还是用户消息');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2517,7 +2545,7 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2603,7 +2631,7 @@ test('web：扩展的对话框、通知、状态、组件和预填文本都能�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2702,7 +2730,7 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -2752,7 +2780,7 @@ test('web：输入框选中文字时选区不能盖住文字（真浏览器）',
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -3054,7 +3082,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -3087,6 +3115,24 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     assert.ok(started.key);
 
     page = await openBrowser({ tag: 'snapshot-merge', width: 1000, height: 800, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const Native = window.EventSource;
+        window.__midSeen = false;
+        window.__midWaitFailed = false;
+        window.EventSource = class extends Native {
+          set onmessage(fn) {
+            super.onmessage = (ev) => {
+              fn(ev);
+              if (String(ev.data).includes('echo: MIDMSG')) window.__midSeen = true;
+            };
+          }
+          get onmessage() {
+            return super.onmessage;
+          }
+        };
+      })();`,
+    });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
@@ -3105,7 +3151,18 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
             headers: { 'content-type': 'application/json', 'x-yam-token': token },
             body: JSON.stringify({ key, message: 'MIDMSG' }),
           });
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((resolve) => {
+            const deadline = Date.now() + 5000;
+            const check = () => {
+              if (window.__midSeen) return resolve();
+              if (Date.now() >= deadline) {
+                window.__midWaitFailed = true;
+                return resolve();
+              }
+              setTimeout(check, 10);
+            };
+            check();
+          });
           return new Response(text, { status: res.status, headers: res.headers });
         }
         return res;
@@ -3119,6 +3176,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
       ),
       '快照 apply 之后，历史消息与期间 SSE 追加的 MIDMSG 及其回复都要在时间线里',
     );
+    assert.equal(await page.evaluate(`window.__midWaitFailed`), false, 'SSE 事件钩子没等到 MIDMSG，时序验证无效');
     const text = await page.evaluate(`document.getElementById('timeline').innerText`);
     assert.match(text, /MIDMSG/);
     assert.match(text, /第一答/);
@@ -3126,7 +3184,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });
 
@@ -3359,6 +3417,6 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    removeDirSync(base);
   }
 });

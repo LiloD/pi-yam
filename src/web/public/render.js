@@ -677,12 +677,15 @@ function summaryHtml(turn) {
 const SPIN_CYCLE = 0.9;
 const SPIN_CYCLE_REDUCED = 2.4;
 
-export function phaseDelay(seed = '', cycle = SPIN_CYCLE) {
+export function phaseDelay(seed = '', cycle = SPIN_CYCLE, now = Date.now()) {
   let h = 0;
   const text = String(seed);
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) % 140;
-  const docTime = (Date.now() - (globalThis.performance?.timeOrigin || 0)) / 1000;
-  return `-${((docTime + h / 100) % cycle).toFixed(2)}s`;
+  const docTime = (now - (globalThis.performance?.timeOrigin || 0)) / 1000;
+  const raw = (((docTime + h / 100) % cycle) + cycle) % cycle;
+  const rounded = Math.round(raw * 100) / 100;
+  const shown = rounded >= cycle ? 0 : rounded;
+  return `-${shown.toFixed(2)}s`;
 }
 
 const prefersReducedMotion = () => Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);

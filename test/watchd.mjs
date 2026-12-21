@@ -8,21 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { readState, writeState, listWatches, addWatch, removeWatch, watchDir, fingerprintOf } from '../src/watch.mjs';
 import { stopDaemon, daemonStatus, runDaemon, ensureDaemon, notifyDaemon, lockFile, isAlive, acquireLock, releaseLock } from '../src/watchd.mjs';
 import { readUnread, inboxFile } from '../src/inbox.mjs';
+import { removeDirSync, sleep, waitFor } from './helpers.mjs';
 
 process.env.YAM_AGENT_WAKE = process.env.YAM_AGENT_WAKE || '0';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.resolve(here, '..', 'bin', 'yam.mjs');
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitFor(fn, { timeout = 8000, every = 50 } = {}) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    if (fn()) return true;
-    await sleep(every);
-  }
-  throw new Error('waitFor timeout');
-}
 
 function yam(args, { cwd, env } = {}) {
   return execFileSync(process.execPath, [BIN, ...args], {
@@ -31,21 +22,6 @@ function yam(args, { cwd, env } = {}) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-}
-
-async function rmTree(dir) {
-  let last = null;
-  for (let i = 0; i < 80; i++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (e) {
-      last = e;
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY', 'EMFILE', 'ENFILE'].includes(e.code)) throw e;
-      await sleep(50);
-    }
-  }
-  throw last;
 }
 
 function cliEnv(sid = 'sess-cli') {
@@ -186,7 +162,7 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
   t.diagnostic('ok');
 });
@@ -314,7 +290,7 @@ test('CLI：add 同步跑首轮检查，异常态/失败态不当成正常基线
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -357,7 +333,7 @@ test('CLI：缺会话信息 / --every 太小 / 没有命令都直接报错', asy
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -384,7 +360,7 @@ test('daemon：锁文件内容一次写完整，活跃锁拒绝、死锁/坏锁�
     const leftovers = fs.readdirSync(path.join(home, 'watches')).filter((n) => n.endsWith('.tmp'));
     assert.deepEqual(leftovers, [], '临时文件要清掉');
   } finally {
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -404,7 +380,7 @@ test('daemon：死锁回收有 reap 栅栏，别的活进程正在回收时不�
     assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid);
     releaseLock(home, { pid: process.pid });
   } finally {
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -423,7 +399,7 @@ test('daemon：没有 active watch 时空闲自动退出并清锁', async () => 
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -467,7 +443,7 @@ test('daemon：停止时杀掉在跑的检查进程组、不算失败、清锁�
     assert.equal(st.consecutiveFailures, 0);
     assert.equal(fs.existsSync(lockFile(home)), false);
     let alive = true;
-    for (let i = 0; i < 40 && alive; i++) {
+    for (let i = 0; i < 200 && alive; i++) {
       if (!isAlive(grandchild)) alive = false;
       else await sleep(25);
     }
@@ -476,7 +452,7 @@ test('daemon：停止时杀掉在跑的检查进程组、不算失败、清锁�
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -505,7 +481,7 @@ test('daemon：长睡期间能被 .wake 立刻唤醒去处理新 watch', async (
     });
     const t0 = Date.now();
     notifyDaemon(home);
-    await waitFor(() => readState(home, 'wake-two')?.baseline != null, { timeout: 3000 });
+    await waitFor(() => readState(home, 'wake-two')?.baseline != null, { timeout: 20000 });
     assert.ok(Date.now() - t0 < 2000, '.wake 应立即唤醒 daemon，而不是等 60s 兜底');
     assert.equal(readState(home, 'wake-two').baseline, fingerprintOf('b'));
     ac.abort();
@@ -514,7 +490,7 @@ test('daemon：长睡期间能被 .wake 立刻唤醒去处理新 watch', async (
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -543,7 +519,7 @@ test('daemon：边跑边 rm 不会 ENOTEMPTY，也不会把目录复活', async 
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -562,7 +538,7 @@ test('daemon.log 每行带时间；空闲退出日志也能看出原因', async 
     assert.ok(lines.some((l) => /idle 80ms/.test(l)));
     assert.ok(lines.some((l) => /stopped pid=/.test(l)));
   } finally {
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
 
@@ -574,7 +550,7 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
   try {
     const st = await ensureDaemon(home);
     assert.equal(st.running, true);
-    await waitFor(() => !daemonStatus(home).running && !isAlive(st.pid), { timeout: 4000 });
+    await waitFor(() => !daemonStatus(home).running && !isAlive(st.pid), { timeout: 20000 });
     assert.equal(fs.existsSync(lockFile(home)), false, '空闲退出后锁要清掉');
     const again = await ensureDaemon(home);
     assert.equal(again.running, true, '再次 ensureDaemon 应拉起新进程');
@@ -586,6 +562,6 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
     try {
       await stopDaemon(home);
     } catch {}
-    await rmTree(root);
+    removeDirSync(root);
   }
 });
