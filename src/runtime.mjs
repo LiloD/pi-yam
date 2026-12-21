@@ -64,6 +64,11 @@ function roleDirOf(home, role) {
 }
 
 export function sharedPromptDirOf(home) {
+  return path.join(path.resolve(home), 'presets', 'prompts');
+}
+
+// 旧版 yam 级 prompt 模板目录，保留读取以兼容已有配置。
+export function legacySharedPromptDirOf(home) {
   return path.join(path.resolve(home), 'prompts');
 }
 
@@ -81,6 +86,8 @@ export function roleRuntimeArgs({ home, role, sessionDir = null }) {
   if (hasPromptTemplates(rolePrompts)) args.push('--prompt-template', rolePrompts);
   const sharedPrompts = sharedPromptDirOf(home);
   if (hasPromptTemplates(sharedPrompts)) args.push('--prompt-template', sharedPrompts);
+  const legacySharedPrompts = legacySharedPromptDirOf(home);
+  if (hasPromptTemplates(legacySharedPrompts)) args.push('--prompt-template', legacySharedPrompts);
   const skills = roleSkillsDirOf(home, role);
   if (isDirectory(skills)) args.push('--skill', skills);
   if (sessionDir) args.push('--session-dir', sessionDir);

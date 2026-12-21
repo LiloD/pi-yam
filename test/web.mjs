@@ -902,7 +902,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const wsDir = created.workspace;
   const memoryDir = path.join(home, 'roles', 'dev', 'memory');
   const promptsDir = path.join(home, 'roles', 'dev', 'prompts');
-  const sharedPromptsDir = path.join(home, 'prompts');
+  const sharedPromptsDir = path.join(home, 'presets', 'prompts');
   const subagentsDir = path.join(home, 'roles', 'dev', 'subagents');
   const sharedSubagentsDir = path.join(home, 'presets', 'subagents');
   for (const dir of [promptsDir, sharedPromptsDir, subagentsDir, sharedSubagentsDir]) fs.mkdirSync(dir, { recursive: true });
@@ -981,7 +981,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const promptTemplates = spawnArgv.flatMap((arg, i) => (arg === '--prompt-template' ? [spawnArgv[i + 1]] : []));
   assert.deepEqual(
     promptTemplates,
-    [path.join(home, 'roles', 'dev', 'prompts'), path.join(home, 'prompts')],
+    [path.join(home, 'roles', 'dev', 'prompts'), path.join(home, 'presets', 'prompts')],
     'web 起 pi 时 role prompts 在前、共享 prompts 在后',
   );
   assert.ok(

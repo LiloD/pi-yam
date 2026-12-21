@@ -453,7 +453,7 @@ test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖
     const home = path.join(root, '.yam');
     const role = 'dev';
     const rolePrompts = path.join(home, 'roles', role, 'prompts');
-    const sharedPrompts = path.join(home, 'prompts');
+    const sharedPrompts = path.join(home, 'presets', 'prompts');
     assert.deepEqual(roleRuntimeArgs({ home, role }), []);
     fs.mkdirSync(sharedPrompts, { recursive: true });
     assert.deepEqual(roleRuntimeArgs({ home, role }), [], '空目录不传，避免读接口建空目录改变启动参数');
@@ -470,6 +470,19 @@ test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖
     assert.deepEqual(
       roleRuntimeArgs({ home, role, sessionDir: path.join(root, 'session') }),
       ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts, '--session-dir', path.join(root, 'session')],
+    );
+    const legacyPrompts = path.join(home, 'prompts');
+    fs.mkdirSync(legacyPrompts, { recursive: true });
+    assert.deepEqual(
+      roleRuntimeArgs({ home, role }),
+      ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts],
+      '旧目录空着不算',
+    );
+    fs.writeFileSync(path.join(legacyPrompts, 'legacy-flow.md'), 'legacy flow\n', 'utf8');
+    assert.deepEqual(
+      roleRuntimeArgs({ home, role }),
+      ['--prompt-template', rolePrompts, '--prompt-template', sharedPrompts, '--prompt-template', legacyPrompts],
+      '旧版共享 prompts 目录仍兼容读取，排在 role 与新版共享之后',
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

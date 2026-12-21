@@ -426,7 +426,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   const promptDir = path.join(home, 'roles', 'dev', 'prompts');
   fs.mkdirSync(promptDir, { recursive: true });
   fs.writeFileSync(path.join(promptDir, 'role-flow.md'), '---\ndescription: role flow\n---\nrole flow\n', 'utf8');
-  const sharedPromptDir = path.join(home, 'prompts');
+  const sharedPromptDir = path.join(home, 'presets', 'prompts');
   fs.mkdirSync(sharedPromptDir, { recursive: true });
   fs.writeFileSync(path.join(sharedPromptDir, 'review-workflow.md'), '---\ndescription: review workflow\n---\nworkflow\n', 'utf8');
 
