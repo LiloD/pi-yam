@@ -93,9 +93,9 @@ export function ensureDir(dir) {
   return dir;
 }
 
-export function agentEnv({ home, workspace = null, agent = DEFAULT_AGENT_NAME, pi = null } = {}) {
+export function agentEnv({ home, workspace = null, agent = DEFAULT_AGENT_NAME, pi = null, baseEnv = process.env } = {}) {
   const env = {
-    ...process.env,
+    ...(baseEnv || process.env),
     YAM_HOME: path.resolve(home),
     YAM_AGENT: agent || DEFAULT_AGENT_NAME,
   };

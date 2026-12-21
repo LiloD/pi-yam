@@ -42,6 +42,8 @@ import {
 } from '../src/inbox.mjs';
 import { prune } from '../src/watchd.mjs';
 
+process.env.YAM_AGENT_WAKE = process.env.YAM_AGENT_WAKE || '0';
+
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watch-'));
 
 function makeWorkspace(root, instance = 'w1', role = 'dev') {

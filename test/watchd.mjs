@@ -9,6 +9,8 @@ import { readState, writeState, listWatches, addWatch, removeWatch, watchDir, fi
 import { stopDaemon, daemonStatus, runDaemon, ensureDaemon, notifyDaemon, lockFile, isAlive, acquireLock, releaseLock } from '../src/watchd.mjs';
 import { readUnread, inboxFile } from '../src/inbox.mjs';
 
+process.env.YAM_AGENT_WAKE = process.env.YAM_AGENT_WAKE || '0';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.resolve(here, '..', 'bin', 'yam.mjs');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

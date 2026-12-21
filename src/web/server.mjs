@@ -14,7 +14,7 @@ import { rolePromptDirOf, sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
-import { AgentHub } from './agents.mjs';
+import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
 
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
@@ -167,6 +167,8 @@ export async function serve({
   open = openExternal,
 
   onMetric = null,
+
+  stopAgentdOnClose = false,
 } = {}) {
   const root = path.resolve(home);
   const metric = onMetric ? (name, data) => onMetric({ name, ...data }) : null;
@@ -179,16 +181,6 @@ export async function serve({
   const tokenFile = path.join(root, '.token');
   const { token, reused: tokenReused } = loadOrCreateToken(tokenFile, { quiet });
   const clients = new Set();
-  const hub = new AgentHub({
-    pi: exe,
-    home: root,
-    idleMs,
-    onEvent: (ev) => {
-
-      if (ev.type === 'message_end' && ev.message?.role === 'user') notePrompt(ev.sessionFile, ev.message.timestamp);
-      broadcast(Object.assign({ ws: ev.ws }, ev));
-    },
-  });
 
   function broadcast(ev) {
     const line = `data: ${JSON.stringify(ev)}\n\n`;
@@ -198,6 +190,171 @@ export async function serve({
       } catch {}
     }
   }
+
+  let shuttingDown = false;
+  let connectPromise = null;
+  let reconnectTimer = null;
+
+  const client = new AgentdClient({ home: root });
+  const hub = {
+    onEvent: (ev) => {
+      if (ev.type === 'message_end' && ev.message?.role === 'user') notePrompt(ev.sessionFile, ev.message.timestamp);
+      broadcast(Object.assign({ ws: ev.ws }, ev));
+    },
+    async start(params) {
+      return call('start', params);
+    },
+    async snapshotOf(key) {
+      try {
+        return await call('snapshot', { key }, { spawn: false });
+      } catch (err) {
+        if (err.code === 'ENO_AGENTD') return null;
+        throw err;
+      }
+    },
+    async listByWs(ws) {
+      try {
+        const res = await call('list', { ws }, { spawn: false });
+        return res?.agents || [];
+      } catch (err) {
+        if (err.code === 'ENO_AGENTD') return [];
+        throw err;
+      }
+    },
+    async wsAgents(ws) {
+      return this.listByWs(ws);
+    },
+    async findBySession(ws, file) {
+      if (!file) return null;
+      const agents = await this.listByWs(ws);
+      return agents.find((a) => !a.stopping && a.sessionFile && sameFile(a.sessionFile, file)) || null;
+    },
+    async findFor(ws, session) {
+      if (session) return this.findBySession(ws, session);
+      const agents = await this.listByWs(ws);
+      return agents.find((a) => a.kind === 'latest') || null;
+    },
+    async status(x) {
+      if (typeof x === 'string') {
+        try {
+          return await call('status', { key: x }, { spawn: false });
+        } catch (err) {
+          if (err.code === 'ENO_AGENTD') return null;
+          throw err;
+        }
+      }
+      return x;
+    },
+    async prompt(key, message) {
+      return call('prompt', { key, message });
+    },
+    async compact(key, instructions) {
+      return call('compact', { key, instructions }, { timeoutMs: 10 * 60_000 });
+    },
+    async fork(key, timestamp) {
+      return call('fork', { key, timestamp });
+    },
+    async abort(key) {
+      return call('abort', { key });
+    },
+    async stats(key) {
+      return call('stats', { key }, { spawn: false });
+    },
+    async commands(key) {
+      const res = await call('commands', { key }, { spawn: false });
+      return res?.commands || [];
+    },
+    async uiRespond(key, uiId, response) {
+      const res = await call('ui_respond', { key, uiId, response });
+      return Boolean(res?.ok);
+    },
+    async setSessionName(key, name) {
+      return call('set_session_name', { key, name });
+    },
+    async stop(key) {
+      return call('stop', { key });
+    },
+    async stopWs(ws) {
+      return call('stop_ws', { ws });
+    },
+    async stopAll() {
+      return call('stop_all');
+    },
+    dispose() {},
+  };
+
+  async function connectAgentd() {
+    if (shuttingDown) throw new Error('web 正在关闭');
+    if (client.connected) return;
+    if (connectPromise) return connectPromise;
+    connectPromise = (async () => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        if (shuttingDown) throw new Error('web 正在关闭');
+        try {
+          await ensureAgentd(root, { pi: exe, idleMs });
+          await client.connect();
+          await client.subscribe();
+          await client.request('set_idle', { idleMs }).catch(() => {});
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = String(err?.message || '');
+          const retryable =
+            err?.code === 'ECONNREFUSED' ||
+            err?.code === 'ECONNRESET' ||
+            /agentd 没在运行|连接已断开|已退出|closed/i.test(msg);
+          try {
+            client.close();
+          } catch {}
+          if (!retryable) throw err;
+          // 旧 agentd 可能正在空闲退出：等它彻底退出后再重新 ensure / connect
+          await new Promise((r) => setTimeout(r, attempt < 10 ? 25 : 100));
+        }
+      }
+      throw lastErr || new Error('连不上 agentd');
+    })().finally(() => {
+      connectPromise = null;
+    });
+    return connectPromise;
+  }
+
+  async function call(type, params = {}, opts = {}) {
+    const requestOpts = opts && typeof opts === 'object' && 'timeoutMs' in opts ? opts : {};
+    const noSpawn = opts && typeof opts === 'object' && opts.spawn === false;
+    if (!client.connected) {
+      if (noSpawn && !agentdStatus(root).running) {
+        const err = new Error('agentd 没在运行');
+        err.code = 'ENO_AGENTD';
+        throw err;
+      }
+      await connectAgentd();
+    }
+    try {
+      return await client.request(type, params, requestOpts);
+    } catch (err) {
+      if (!client.connected && !shuttingDown && !['prompt', 'fork', 'compact', 'abort'].includes(type)) {
+        if (noSpawn && !agentdStatus(root).running) {
+          const e2 = new Error('agentd 没在运行');
+          e2.code = 'ENO_AGENTD';
+          throw e2;
+        }
+        await connectAgentd();
+        return client.request(type, params, requestOpts);
+      }
+      throw err;
+    }
+  }
+
+  client.onEvent((ev) => {
+    try {
+      hub.onEvent(ev);
+    } catch {}
+  });
+  client.onDisconnect(() => {
+    // 不自动重连/拉起 agentd：下一次有实际请求时按需重连（只读查询在 agentd 停掉时直接视为空）
+  });
+  await connectAgentd();
 
   function authorized(req, url) {
     if (url.searchParams.get('t') === token) return true;
@@ -342,17 +499,19 @@ export async function serve({
   }
 
   async function setSessionNameViaRpc(agent, name) {
-    const res = await agent.rpc
-      .request('set_session_name', { name })
-      .catch((err) => ({ success: false, error: err.message }));
-    if (!res?.success) return { ok: false, error: res?.error || '改名失败' };
-    setCachedName(agent.sessionFile, name);
+    if (!agent?.key) return { ok: false, error: '这个会话还没连上 agent' };
+    try {
+      await hub.setSessionName(agent.key, name);
+    } catch (err) {
+      return { ok: false, error: err.message || '改名失败' };
+    }
+    if (agent.sessionFile) setCachedName(agent.sessionFile, name);
     return { ok: true, name };
   }
 
   async function nameSession(agent, raw) {
     const name = normalizeSessionName(raw);
-    if (!agent?.rpc || !name) return null;
+    if (!agent?.key || !name) return null;
     const result = await setSessionNameViaRpc(agent, name);
     return result.ok ? name : null;
   }
@@ -564,15 +723,16 @@ export async function serve({
     return { role, workspace: path.join(dir, 'AGENTS.md') };
   }
 
-  function visibleAgents(id) {
-    return hub.wsAgents(id).filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
+  async function visibleAgents(id) {
+    const agents = await hub.wsAgents(id);
+    return agents.filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
   }
 
-  function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true } = {}) {
+  async function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true } = {}) {
     const meta = readMeta(row.workspace);
     const resources = resourcesOf(meta);
     const sessions = listSessions(row.instance, sessionLimit, { activity: withActivity });
-    const agents = visibleAgents(row.instance);
+    const agents = await visibleAgents(row.instance);
 
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
     const items = sessions.items.map((s) => {
@@ -611,7 +771,7 @@ export async function serve({
     };
   }
 
-  function state(onlyWs = null, allSessions = false, fullWs = null) {
+  async function state(onlyWs = null, allSessions = false, fullWs = null) {
     let rows = [];
     try {
       rows = list({ home: root });
@@ -625,16 +785,16 @@ export async function serve({
       maxAttachmentBytes: MAX_BYTES,
       roles: roleList(),
 
-      workspaces: rows.map((row) => workspaceRow(row, fullId && row.instance === fullId ? 0 : undefined)),
+      workspaces: await Promise.all(rows.map((row) => workspaceRow(row, fullId && row.instance === fullId ? 0 : undefined))),
     };
   }
 
-  function detail(id) {
+  async function detail(id) {
     const dir = wsDir(id);
     if (!fs.existsSync(dir)) throw new Error(`没有这个 workspace: ${id}`);
     const meta = readMeta(dir);
-    const row = workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30, { activity: false });
-    const agents = visibleAgents(id);
+    const row = await workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30, { activity: false });
+    const agents = await visibleAgents(id);
     const memory = roleMemoryRoot(meta);
     const prompts = rolePromptsRoot(meta);
     const sharedPrompts = sharedPromptsRoot();
@@ -904,18 +1064,18 @@ export async function serve({
     const dir = wsDir(id);
     const real = fs.realpathSync.native(dir);
 
-    const existing = fresh ? null : hub.findFor(id, session || null);
-    if (existing) return snapshot ? hub.snapshotOf(existing.key) : hub.status(existing);
+    const existing = fresh ? null : await hub.findFor(id, session || null);
+    if (existing) return snapshot ? hub.snapshotOf(existing.key) : existing;
 
     const { roleAgents, meta } = prepareWorkspace(root, real);
 
     const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
     const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot });
+    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot, env: process.env });
   }
 
-  function agentKey(id, session) {
-    const a = hub.findFor(id, session || null);
+  async function agentKey(id, session) {
+    const a = await hub.findFor(id, session || null);
     if (!a) throw new Error('这个会话还没连上 agent');
     return a.key;
   }
@@ -1302,7 +1462,7 @@ export async function serve({
 
       if (req.method === 'GET' && parts[1] === 'state') {
         const ws = url.searchParams.get('ws') || null;
-        return json(200, state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
+        return json(200, await state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
       }
 
       if (req.method === 'GET' && parts[1] === 'events') {
@@ -1458,7 +1618,7 @@ export async function serve({
 
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
-        if (req.method === 'GET' && !action) return json(200, detail(id));
+        if (req.method === 'GET' && !action) return json(200, await detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
         if (req.method === 'GET' && action === 'subagents') {
           const all = url.searchParams.get('all') === '1';
@@ -1557,7 +1717,7 @@ export async function serve({
 
         if (req.method === 'POST' && action === 'reload') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const a = hub.findFor(id, body.session || null);
+          const a = await hub.findFor(id, body.session || null);
           if (a) await hub.stop(a.key);
           return json(200, await startAgent(id, { session: body.session }));
         }
@@ -1567,9 +1727,9 @@ export async function serve({
             await hub.stopWs(id);
             return json(200, { stopped: true });
           }
-          const byKey = body.key ? hub.agents.get(body.key) : null;
+          const byKey = body.key ? await hub.status(body.key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-          const a = byKey || (!body.key ? hub.findFor(id, body.session || null) : null);
+          const a = byKey || (!body.key ? await hub.findFor(id, body.session || null) : null);
           if (!a) return json(200, { stopped: false });
           await hub.stop(a.key);
           return json(200, { stopped: true });
@@ -1577,9 +1737,9 @@ export async function serve({
 
         if (req.method === 'GET' && action === 'stats') {
           const key = url.searchParams.get('key') || '';
-          const byKey = key ? hub.agents.get(key) : null;
+          const byKey = key ? await hub.status(key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-          const a = (byKey && !byKey.stopping ? byKey : null) || (!key ? hub.findFor(id, url.searchParams.get('session') || null) : null);
+          const a = (byKey && !byKey.stopping ? byKey : null) || (!key ? await hub.findFor(id, url.searchParams.get('session') || null) : null);
           if (!a) return json(200, { connected: false });
           try {
             return json(200, { connected: true, ...(await hub.stats(a.key)) });
@@ -1591,8 +1751,8 @@ export async function serve({
         if (req.method === 'GET' && action === 'commands') {
           const key = url.searchParams.get('key') || '';
           const session = url.searchParams.get('session') || null;
-          const byKey = key ? hub.agents.get(key) : null;
-          const a = (byKey && !byKey.stopping ? byKey : null) || (session ? hub.findFor(id, session) : null);
+          const byKey = key ? await hub.status(key) : null;
+          const a = (byKey && !byKey.stopping ? byKey : null) || (session ? await hub.findFor(id, session) : null);
           if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
           try {
             return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
@@ -1605,7 +1765,7 @@ export async function serve({
           const body = await readRequestBody(req).catch(() => ({}));
           const key = typeof body.key === 'string' ? body.key : '';
           const uiId = typeof body.id === 'string' ? body.id : '';
-          const a = key ? hub.agents.get(key) : null;
+          const a = key ? await hub.status(key) : null;
           if (!a || a.stopping || a.ws !== id) return json(404, { error: '这个会话还没连上 agent' });
           if (!uiId) return json(400, { error: '缺少请求 id' });
           let response;
@@ -1613,7 +1773,7 @@ export async function serve({
           else if (typeof body.value === 'string') response = { value: body.value };
           else if (typeof body.confirmed === 'boolean') response = { confirmed: body.confirmed };
           else return json(400, { error: '响应格式不对' });
-          const ok = hub.uiRespond(key, uiId, response);
+          const ok = await hub.uiRespond(key, uiId, response);
           if (ok) broadcast({ ws: id, key, startedAt: a.startedAt, type: 'extension_ui_resolved', id: uiId });
           return json(200, { ok });
         }
@@ -1647,7 +1807,7 @@ export async function serve({
           const body = await readRequestBody(req);
           if (!body.message || !String(body.message).trim()) return json(400, { error: '消息是空的' });
 
-          const existing0 = body.key ? hub.agents.get(body.key) : null;
+          const existing0 = body.key ? await hub.status(body.key) : null;
           if (existing0 && existing0.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
           const existing = existing0 && !existing0.stopping ? existing0 : null;
 
@@ -1662,26 +1822,29 @@ export async function serve({
             } catch (err) {
               return json(400, { error: err.message });
             }
-            if (parentTitle) await nameSession(hub.agents.get(key), `fork - ${parentTitle}`);
+            if (parentTitle) {
+              const forked = await hub.status(key).catch(() => null);
+              await nameSession(forked || agent, `fork - ${parentTitle}`);
+            }
           }
           let d;
           try {
             d = await hub.prompt(key, String(body.message));
           } catch (err) {
 
-            const a = hub.agents.get(key) || agent;
-            return json(500, { error: err.message, key, sessionFile: a.sessionFile });
+            const a = (await hub.status(key).catch(() => null)) || agent;
+            return json(500, { error: err.message, key, sessionFile: a?.sessionFile || null });
           }
-          const a = hub.agents.get(key) || agent;
-          return json(200, { key, sessionFile: a.sessionFile, disposition: d.disposition });
+          const a = (await hub.status(key).catch(() => null)) || agent;
+          return json(200, { key, sessionFile: a?.sessionFile || agent.sessionFile, disposition: d.disposition });
         }
 
         if (req.method === 'POST' && action === 'compact') {
           const body = await readRequestBody(req).catch(() => ({}));
 
-          const byKey = body.key ? hub.agents.get(body.key) : null;
+          const byKey = body.key ? await hub.status(body.key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-          const a = (byKey && !byKey.stopping ? byKey : null) || hub.findFor(id, body.session || null);
+          const a = (byKey && !byKey.stopping ? byKey : null) || (await hub.findFor(id, body.session || null));
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
 
@@ -1694,12 +1857,12 @@ export async function serve({
           const body = await readRequestBody(req).catch(() => ({}));
           let key = body.key || null;
           if (key) {
-            const byKey = hub.agents.get(key);
+            const byKey = await hub.status(key);
             if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
             if (!byKey || byKey.stopping) key = null;
           }
           if (!key) {
-            const a = hub.findFor(id, body.session || null);
+            const a = await hub.findFor(id, body.session || null);
             if (!a) return json(200, { steering: [], followUp: [], interrupted: false });
             key = a.key;
           }
@@ -1712,8 +1875,8 @@ export async function serve({
           const real = sessionPathOf(wsDir(id), body.session);
 
           const name = normalizeSessionName(body.name);
-          const agent = hub.listByWs(id).find((a) => !a.stopping && sameFile(a.sessionFile, real));
-          if (agent?.rpc) {
+          const agent = (await hub.listByWs(id)).find((a) => !a.stopping && a.sessionFile && sameFile(a.sessionFile, real));
+          if (agent?.key) {
             const result = await setSessionNameViaRpc(agent, name);
             if (!result.ok) return json(500, { error: result.error });
           } else {
@@ -1728,7 +1891,7 @@ export async function serve({
           const real = sessionPathOf(wsDir(id), body.session);
 
           archiveSession(id, real);
-          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
+          const agent = (await hub.listByWs(id)).find((a) => a.sessionFile && sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           return json(200, { archived: true });
         }
@@ -1737,7 +1900,7 @@ export async function serve({
           if (!file) return json(400, { error: '缺少 session 参数' });
           const real = sessionPathOf(wsDir(id), file);
 
-          const agent = hub.listByWs(id).find((a) => sameFile(a.sessionFile, real));
+          const agent = (await hub.listByWs(id)).find((a) => a.sessionFile && sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           unarchiveSession(id, real);
           fs.unlinkSync(real);
@@ -1777,6 +1940,23 @@ export async function serve({
       res.end(JSON.stringify({ error: err.message }));
     });
   });
+  server.on('close', () => {
+    shuttingDown = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    client.close();
+  });
+  if (stopAgentdOnClose) {
+    const rawClose = server.close.bind(server);
+    server.close = (cb) => {
+      rawClose(async (err) => {
+        try {
+          await stopAgentd(root);
+        } catch {}
+        if (typeof cb === 'function') cb(err);
+      });
+      return server;
+    };
+  }
 
   const beat = setInterval(() => {
     const line = `data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`;
@@ -1815,27 +1995,41 @@ export async function serve({
 
     console.log(`  token ${tokenFile}${tokenReused ? '（复用）' : '（新生成，删掉可换）'}`);
     console.log(`  pi    ${exe}`);
-    console.log('  Ctrl+C 退出（同时会停掉所有在跑的 agent）');
+    console.log('  Ctrl+C 退出 web（agent 继续在 agentd 里跑；停 agent 用 yam agent stop）');
   }
 
-  const shutdown = async () => {
+  const disconnect = async () => {
+    shuttingDown = true;
     clearInterval(beat);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     hub.dispose();
     for (const res of clients) {
       try {
         res.end();
       } catch {}
     }
-    await hub.stopAll();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1500).unref();
+    clients.clear();
+    client.close();
+    await new Promise((resolve) => {
+      try {
+        server.close(() => resolve());
+      } catch {
+        resolve();
+      }
+      setTimeout(resolve, 1500).unref?.();
+    });
+  };
+
+  const shutdown = async () => {
+    await disconnect();
+    process.exit(0);
   };
   if (handleSignals) {
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
   }
 
-  return { server, url, hub, port: actualPort, token, shutdown };
+  return { server, url, hub, port: actualPort, token, shutdown, disconnect };
 }
 
 export function encodeSessionDir(cwd) {

@@ -169,26 +169,34 @@ function handle(cmd) {
     out({ type: 'extension_ui_request', ...request });
   };
   switch (cmd.type) {
-    case 'get_state':
-      return out({
-        id: cmd.id,
-        type: 'response',
-        command: 'get_state',
-        success: true,
-        data: {
-          model: { provider: 'fake', id: 'fake-1' },
-          thinkingLevel: 'off',
-          isStreaming: false,
-          isCompacting: false,
-          steeringMode: 'all',
-          followUpMode: 'all',
-          sessionFile,
-          sessionId,
-          autoCompactionEnabled: true,
-          messageCount: messages.length,
-          pendingMessageCount: 0,
-        },
-      });
+    case 'get_state': {
+      const sendState = () =>
+        out({
+          id: cmd.id,
+          type: 'response',
+          command: 'get_state',
+          success: true,
+          data: {
+            model: { provider: 'fake', id: 'fake-1' },
+            thinkingLevel: 'off',
+            isStreaming: false,
+            isCompacting: false,
+            steeringMode: 'all',
+            followUpMode: 'all',
+            sessionFile,
+            sessionId,
+            autoCompactionEnabled: true,
+            messageCount: messages.length,
+            pendingMessageCount: 0,
+          },
+        });
+      const delay = Number(process.env.FAKE_PI_GET_STATE_DELAY_MS || 0);
+      if (delay > 0) {
+        setTimeout(sendState, delay);
+        return;
+      }
+      return sendState();
+    }
 
     case 'get_messages':
       return out({ id: cmd.id, type: 'response', command: 'get_messages', success: true, data: { messages } });
@@ -263,9 +271,17 @@ function handle(cmd) {
         tokensBefore: 84000,
         estimatedTokensAfter: 12000,
       };
-      out({ type: 'compaction_start', reason: 'manual' });
-      out({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
-      return out({ id: cmd.id, type: 'response', command: 'compact', success: true, data: result });
+      const finishCompact = () => {
+        out({ type: 'compaction_start', reason: 'manual' });
+        out({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+        out({ id: cmd.id, type: 'response', command: 'compact', success: true, data: result });
+      };
+      const delay = Number(process.env.FAKE_PI_COMPACT_DELAY_MS || 0);
+      if (delay > 0) {
+        setTimeout(finishCompact, delay);
+        return;
+      }
+      return finishCompact();
     }
 
     case 'set_session_name': {

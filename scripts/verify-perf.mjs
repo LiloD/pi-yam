@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve, encodeSessionDir } from '../src/web/server.mjs';
 import { init } from '../src/commands.mjs';
+import { stopAgentd } from '../src/agentd-client.mjs';
 import { findBrowser, openBrowser, closeBrowser } from '../test/cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1030,6 +1031,7 @@ async function runOnce(fixture, runIndex, names) {
       await srv.hub.stopAll().catch(() => {});
       srv.hub.dispose();
       await new Promise((resolve) => srv.server.close(resolve));
+      await stopAgentd(fixture.home).catch(() => {});
     }
     delete process.env.FAKE_PI_COUNT_FILE;
     await closeBrowser().catch(() => {});
@@ -1287,6 +1289,7 @@ async function main() {
     if (failed) process.exitCode = 1;
   } finally {
     await closeBrowser().catch(() => {});
+    await stopAgentd(fixture.home).catch(() => {});
     fs.rmSync(fixture.base, { recursive: true, force: true });
   }
 }

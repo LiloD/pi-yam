@@ -14,7 +14,8 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 
 - **role + workspace**：role 是模板（身份、资源地图、读取路由），workspace 是实例（一块具体干活的目录）。一个 role 可以开多个 workspace 并行。
 - **Web 控制台**：最常用的入口。看 workspace 和会话、继续对话、编辑 role、看文件与 watch 状态都在浏览器里。
-- **CLI**：`yam init / up / ls / rm`，网页和终端共享同一份 Pi 会话，随时切换。
+- **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
+- **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
@@ -73,7 +74,7 @@ yam init yam issue-42    # 只建目录和文本，不花 token
 yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 ```
 
-`yam up` 默认续上次会话，`--new` 开新的；`--` 之后的参数原样交给 pi。**同一个会话不要同时在终端和网页里开**——Pi 的会话文件没有锁。
+`yam up` 默认续上次会话，`--new` 开新的；`--` 之后的参数原样交给 pi。**同一个会话不要同时在终端和网页里开**——yam 会给会话加锁（支持默认续最近会话、`--session <path|id>`、`--session-id`、`--fork`），冲突时后开的一方会明确报错，先在 Web 里停掉 agent 或退出终端再切换；交互式 `-r/--resume` 无法在启动前确定会话文件，`yam up` 会直接拒绝，请改用 `--session <path|id>`。`yam up` 运行期间还会持有 workspace 占位锁：首次启动/`--new`/新的 `--session-id`/`--fork` 用它串行化“启动前目标文件未知”的启动，同时终端开着时 Web/wake 不会在这个 workspace 里启动新的 agent（已经在跑的 agent 不受影响）；agentd 冷启动新会话时也会短暂占这把锁，拿到实际 sessionFile 锁后再释放。
 
 **3. 用 subagent（可选）**
 
@@ -161,7 +162,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
 - **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前 workspace 的 watch 状态。
-- **连接方式**：网页和终端共用同一个 workspace 会话；agent 空闲 60 分钟自动回收。
+- **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
 ## 命令
 
@@ -170,8 +171,10 @@ yam init <role> [<id>] [--force]    建 workspace；不给 id 就生成 <role>-x
 yam up <id> [--new] [-- <pi 参数>]  渲染 AGENTS.md 并启动 pi
 yam ls                              列出 workspace
 yam rm <id>                         删 workspace（停掉它的 subagent 进程并清理状态/会话）
-yam web [--port 7777] [--idle 60]   起控制台
+yam web [--port 7777] [--idle 60]   起控制台（退出 web 不会停掉 agentd 里的 agent）
 yam watch <子命令>                  等外部状态变化，变了叫醒当前会话
+yam agent ls [--json]               列出 agentd 托管运行中的 agent
+yam agent stop                      停掉这个 yam home 的 agentd（含所有托管 agent）
 yam subagent ls [<workspace>] [--all] [--json]
                                     列出动态 subagent
   yam subagent stop                 停掉这个 yam home 的 subagent manager
@@ -183,7 +186,7 @@ yam subagent ls [<workspace>] [--all] [--json]
 
 ## watch
 
-让 agent 等外部状态时，路由到 `yam watch`：agent 用 `yam watch add` 登记检查脚本然后结束本轮；yam daemon 定时跑脚本，输出变化就把事件投递回对应会话——空闲立刻叫醒，正忙排在当前轮之后，会话没开着就留在 inbox 下次连上补送。daemon 由 `watch add` 自动拉起，不依赖 `yam web`。
+让 agent 等外部状态时，路由到 `yam watch`：agent 用 `yam watch add` 登记检查脚本然后结束本轮；yam daemon 定时跑脚本，输出变化就把事件投递回对应会话——空闲立刻叫醒，正忙排在当前轮之后。**没有连接时（浏览器/web 都关着，甚至那个会话的 agent 已经被回收）也会自动叫醒**：watchd 写 inbox 后通知 agentd，必要时拉起 agentd 并用 `--session` 冷启动对应会话，pi 里的 `yam-watch` 扩展读到 inbox 未读事件后触发一轮。只有真正产生事件的变化才唤醒（ttl 过期不唤醒，连续失败标 broken 的 error 事件会唤醒）；无人连接时自动唤醒默认开启，怕意外花 token 可设 `YAM_AGENT_WAKE=0` 关闭（事件仍留在 inbox 等连接后补送）。若该会话正被终端 `yam up` 占用（会话锁），wake 会跳过，事件留给终端里的 pi 消费。daemon 由 `watch add` 自动拉起，不依赖 `yam web`。
 
 ```bash
 # 检查脚本 stdout 只打印判定所需的稳定内容（别带时间戳；列表先排序）
@@ -220,6 +223,8 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ├── presets/subagents/          # yam 级共享 subagent presets（同名 role 覆盖共享）
 ├── workspaces/<id>/            # 工作目录 + .yam.json + AGENTS.md
 ├── watches/<id>/               # watch 的 spec / state / 脚本 / 日志
+├── agents/                     # agentd 的 lock / info（端口与 token）/ 日志
+├── locks/sessions/             # 会话锁（web 的 agentd 与终端 yam up 互斥）
 ├── inbox/                      # 每个会话的事件队列、agent mailbox 与已读游标
 ├── subagents/                  # subagent manager 的 store / daemon 状态 / 日志
 ├── sessions/<ws>/<subagent>/   # 动态子 agent 的独立 Pi 会话目录
@@ -228,7 +233,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 └── .token                      # 控制台 token
 ```
 
-主 agent 会话在 `~/.pi/agent/sessions/`，关掉 `yam web` 只停掉它管着的 agent，不删任何文件；`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
+主 agent 会话在 `~/.pi/agent/sessions/`；关掉 `yam web` 只断开浏览器入口，agentd 和正在跑的 agent 继续运行，不删任何文件（`yam agent stop` 才会停掉 agentd 及其托管 agent）。`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
 ## 开发
 

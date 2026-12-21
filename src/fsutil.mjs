@@ -48,8 +48,8 @@ export function writeFileAtomic(file, data, { mkdir = true, encoding = undefined
   }
 }
 
-export function writeJsonAtomic(file, data, { mkdir = true } = {}) {
-  writeFileAtomic(file, JSON.stringify(data, null, 2) + '\n', { mkdir, encoding: 'utf8' });
+export function writeJsonAtomic(file, data, { mkdir = true, mode = undefined } = {}) {
+  writeFileAtomic(file, JSON.stringify(data, null, 2) + '\n', { mkdir, encoding: 'utf8', mode });
 }
 
 export function sleep(ms) {
