@@ -3445,6 +3445,155 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
   }
 });
 
+test('web：运行中的 subagent 最后一段显示正在运行中而不是已完成，收尾后自动变成已完成（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: '派个 worker' }] },
+    ]);
+
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '还在干活',
+      pi: FAKE,
+      limits,
+    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    const tasksAt = Date.now() - 4000;
+    const callAt = Date.now() - 1000;
+    const writeTranscript = (tail = []) =>
+      fs.writeFileSync(
+        subFile,
+        [
+          { type: 'session', version: 3, id: 'sub-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+          { type: 'message', id: 'm1', parentId: null, timestamp: new Date(tasksAt).toISOString(), message: { role: 'user', timestamp: tasksAt, content: [{ type: 'text', text: '子 agent 收到的任务' }] } },
+          {
+            type: 'message',
+            id: 'm2',
+            parentId: 'm1',
+            timestamp: new Date(callAt).toISOString(),
+            message: {
+              role: 'assistant',
+              timestamp: callAt,
+              stopReason: 'toolUse',
+              content: [
+                { type: 'thinking', thinking: '先看目录' },
+                { type: 'toolCall', id: 'tc-1', name: 'bash', arguments: { command: 'ls' } },
+              ],
+            },
+          },
+          ...tail,
+        ]
+          .map((x) => JSON.stringify(x))
+          .join('\n') + '\n',
+      );
+    writeTranscript();
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'running',
+      sessionId: 'sub-s1',
+      sessionFile: subFile,
+      startedAt: tasksAt,
+    }));
+
+    page = await openBrowser({ tag: 'subagent-running', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有主会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-subagents')`), '有 subagent 时要出现子代理 tab');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#timeline details.actions summary#live-summary')?.innerText.includes('正在运行中') || false`),
+      '还在运行的 subagent 最后一段要显示正在运行中',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#timeline').innerText.includes('已完成')`),
+      false,
+      '还在运行的 subagent 不能把最后一段说成已完成',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('live-total')?.textContent.startsWith('正在运行中，用时') || false`),
+      '运行中的摘要要显示正在跑的用时',
+    );
+    const beforeElapsed = await page.evaluate(`document.getElementById('live-total').textContent`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('live-total')?.textContent !== ${JSON.stringify(beforeElapsed)}`, { tries: 120 }),
+      '运行中的用时每秒往前走',
+    );
+    await page.evaluate(`document.querySelector('#timeline details.actions > summary').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#timeline details.actions[open]')?.innerText.includes('bash ls') || false`),
+      '点开运行中的摘要能看到子 agent 正在跑的动作',
+    );
+
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      finishedAt: Date.now(),
+    }));
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#timeline summary#live-summary')`),
+      '状态收尾但转录没变时也要重绘，摘掉运行中的摘要',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('#timeline').innerText.includes('已完成')`),
+      '收尾后最后一段要变成已完成',
+    );
+
+    writeTranscript([
+      {
+        type: 'message',
+        id: 'm3',
+        parentId: 'm2',
+        timestamp: new Date().toISOString(),
+        message: { role: 'assistant', timestamp: Date.now(), stopReason: 'stop', content: [{ type: 'text', text: '子 agent 的结论' }] },
+      },
+    ]);
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      result: '子 agent 的结论',
+      lastAnswer: '子 agent 的结论',
+    }));
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`, { tries: 120 }),
+      'subagent 收尾后轮询要带出最终回复',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整表覆盖（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 

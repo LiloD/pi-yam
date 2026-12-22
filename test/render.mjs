@@ -182,6 +182,22 @@ test('render：回复的动作行挂在最后一段正文下面，跑着和没�
   const running = buildTurns([userMsg('问'), assistantMsg([{ type: 'text', text: '在写' }])], null, true, md);
   assert.equal(running.find((s) => s.children).html.includes('msg-actions'), false, '跑着的时候不摆');
 
+  const resumed = buildTurns(
+    [
+      userMsg('上一轮', 1),
+      assistantMsg([{ type: 'text', text: '上一轮的回复' }], { timestamp: 100 }),
+      userMsg('新的一轮', 2),
+    ],
+    null,
+    true,
+    md,
+  );
+  assert.equal(
+    resumed.some((s) => (s.html || s.children?.join('') || '').includes('正在运行中')),
+    false,
+    '新一轮还没有回复时不能把上一轮标成运行中',
+  );
+
   const toolsOnly = buildTurns(
     [
       userMsg('问'),
