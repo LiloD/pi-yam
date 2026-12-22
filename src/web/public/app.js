@@ -640,7 +640,7 @@ function checkLive() {
 }
 
 function tickLive() {
-  if (!S.streaming && !S.pendingConnect) return;
+  if (!timelineRunning()) return;
   const el = document.getElementById('live-summary');
   if (!el) return;
   const start = Number(el.dataset.start || 0);
@@ -2071,14 +2071,15 @@ async function loadSubagents({ quiet = false } = {}) {
   paintSubagentChrome();
   syncTabs();
   if (S.view.kind === 'ws' && S.view.subagent) {
+    let res = null;
     try {
-      const res = await loadSubagentTranscript(S.view.subagent, { ifChanged: true });
-      if (res.changed) {
-        paintTimeline();
-        paintHead();
-        paintStatus();
-      }
+      res = await loadSubagentTranscript(S.view.subagent, { ifChanged: true });
     } catch {}
+    if (res?.changed || S.rendered.running !== timelineRunning()) {
+      paintTimeline();
+      paintHead();
+      paintStatus();
+    }
   }
 }
 
@@ -4255,6 +4256,15 @@ function mainAgentStreaming() {
   return Boolean((S.detail?.agents || []).find((a) => a.key === key)?.streaming);
 }
 
+function subagentRunning() {
+  if (!S.view.subagent) return false;
+  return subagentById(S.view.subagent)?.status === 'running';
+}
+
+function timelineRunning() {
+  return Boolean(S.streaming || S.pendingConnect || S.live || subagentRunning());
+}
+
 function headerAgentOn() {
   return Boolean(mainAgentKey());
 }
@@ -5547,7 +5557,7 @@ function loadEarlier() {
   if (nextFrom === S.windowFrom) return;
   S.follow = false;
 
-  const running = S.streaming || S.pendingConnect || Boolean(S.live);
+  const running = timelineRunning();
   const oldCount = S.rendered.count || 0;
   const oldFirst = S.rendered.firstIndex ?? S.windowFrom;
   const turns = buildTurns(S.messages, S.live, running, md, { from: nextFrom, fork: !S.view.subagent });
@@ -5626,7 +5636,7 @@ function paintTimeline() {
     S.rendered = { count: 0, last: '', lastChildren: null };
   }
 
-  const running = S.streaming || S.pendingConnect || Boolean(S.live);
+  const running = timelineRunning();
   const fork = !S.view.subagent;
   let turns;
   if (S.windowFrom == null) {
@@ -5652,7 +5662,7 @@ function paintTimeline() {
         : '这个子 agent 还没有会话记录。'
       : '还没有消息。<br />说点什么试试。';
     box.innerHTML = `<div class="empty">${emptyText}</div>`;
-    S.rendered = { count: 0, last: '', lastChildren: null };
+    S.rendered = { count: 0, last: '', lastChildren: null, running };
     paintInserted(box);
     paintMarks();
     if (S.follow) pinToBottom(box);
@@ -5710,6 +5720,7 @@ function paintTimeline() {
     from: S.windowFrom,
     hidden,
     firstIndex: turns.firstIndex ?? 0,
+    running,
   };
 
   for (const node of fresh) {

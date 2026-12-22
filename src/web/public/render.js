@@ -481,13 +481,10 @@ function splitTurnSegments(messages, live, running) {
     }
   }
 
-  for (let i = segs.length - 1; i >= 0; i--) {
-    if (segs[i].kind !== 'turn') continue;
-    if (segs[i].running !== running) {
-      if (segs === base.segs) segs = segs.slice();
-      segs[i] = { ...segs[i], running };
-    }
-    break;
+  const lastSeg = segs[segs.length - 1];
+  if (lastSeg?.kind === 'turn' && lastSeg.running !== running) {
+    segs = segs.slice();
+    segs[segs.length - 1] = { ...lastSeg, running };
   }
   return { all, ctx, msgIndex, segs };
 }
