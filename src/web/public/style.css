@@ -11,7 +11,10 @@
   --dim: #9b9b9b;
   --accent: #7aa2f7;
   --ok: #6cc38a;
+  --wait: #22d3ee;
   --warn: #e0af68;
+  --dot-size: 8px;
+  --spin-size: 14px;
   --err: #f07178;
 
   --unread: #ff9e64;
@@ -249,16 +252,6 @@ body.dragging {
   gap: 4px;
   flex: none;
 }
-.ws-picker-signals .dot {
-  width: 6px;
-  height: 6px;
-}
-.ws-picker-signals .dot.running {
-  width: 9px;
-  height: 9px;
-  margin: 0;
-  border-width: 1.5px;
-}
 .ws-picker-unread {
   display: inline-flex;
   align-items: center;
@@ -356,8 +349,6 @@ body.dragging {
   border-color: rgba(255, 158, 100, 0.22);
 }
 .ws-badge.unread .dot {
-  width: 5px;
-  height: 5px;
   background: var(--unread);
   box-shadow: 0 0 6px rgba(255, 158, 100, 0.6);
 }
@@ -366,11 +357,10 @@ body.dragging {
   background: rgba(108, 195, 138, 0.1);
   border-color: rgba(108, 195, 138, 0.22);
 }
-.ws-badge.run .dot.running {
-  width: 9px;
-  height: 9px;
-  margin: 0;
-  border-width: 1.5px;
+.ws-badge.run.waiting {
+  color: var(--wait);
+  background: rgba(34, 211, 238, 0.1);
+  border-color: rgba(34, 211, 238, 0.22);
 }
 
 .item {
@@ -440,8 +430,8 @@ body.ws-dragging {
 }
 
 .dot {
-  width: 7px;
-  height: 7px;
+  width: var(--dot-size);
+  height: var(--dot-size);
   border-radius: 50%;
   flex: none;
   background: #4a4a4a;
@@ -460,17 +450,21 @@ body.ws-dragging {
   box-shadow: 0 0 6px rgba(240, 113, 120, 0.5);
 }
 
-.dot.running {
-
-  width: 11px;
-  height: 11px;
+.dot.running,
+.dot.waiting {
+  width: var(--spin-size);
+  height: var(--spin-size);
   background: none;
   box-shadow: none;
-
   border: 2px solid rgba(108, 195, 138, 0.25);
   border-top-color: var(--ok);
   border-right-color: var(--ok);
   animation: live-spin 0.9s linear infinite;
+}
+.dot.waiting {
+  border-color: rgba(34, 211, 238, 0.25);
+  border-top-color: var(--wait);
+  border-right-color: var(--wait);
 }
 @keyframes live-spin {
   to {
@@ -478,20 +472,10 @@ body.ws-dragging {
   }
 }
 
-.sess .dot.running,
-.ov-row .dot.running {
-  width: 12px;
-  height: 12px;
-  margin: 0 -2px;
-}
-.chip .dot.running {
-  width: 10px;
-  height: 10px;
-  margin: 0;
-}
 @media (prefers-reduced-motion: reduce) {
 
-  .dot.running {
+  .dot.running,
+  .dot.waiting {
     animation-duration: 2.4s;
   }
 }
@@ -2254,10 +2238,6 @@ body.row-dragging {
   flex: none;
 }
 
-.chip .dot {
-  width: 6px;
-  height: 6px;
-}
 .chip.on {
   border-color: #2f5b45;
 }
@@ -2306,6 +2286,11 @@ body.row-dragging {
 .tabs-nav button.on {
   color: var(--text);
   box-shadow: inset 0 -2px 0 var(--accent);
+}
+.tabs-nav button .dot.waiting {
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: -1px;
 }
 .tabs .actions {
   flex: none;
@@ -2388,10 +2373,6 @@ body.row-dragging {
 }
 .watch-daemon.off {
   color: var(--dim);
-}
-.watch-daemon .dot {
-  width: 7px;
-  height: 7px;
 }
 .watch-list {
   display: flex;
@@ -2746,11 +2727,6 @@ body.row-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sess .dot,
-.ov-row .dot {
-  width: 8px;
-  height: 8px;
-}
 .sess.more {
   cursor: default;
   opacity: 0.7;
@@ -2786,8 +2762,8 @@ body.row-dragging {
   color: var(--err);
 }
 
-.sess.unread .dot:not(.running),
-.ov-row.unread .dot:not(.running) {
+.sess.unread .dot:not(.running):not(.waiting),
+.ov-row.unread .dot:not(.running):not(.waiting) {
   background: var(--unread);
   box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
 }
@@ -2877,10 +2853,6 @@ button.mini.chip-active {
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--dim);
-}
-button.mini.chip-active .dot {
-  width: 6px;
-  height: 6px;
 }
 
 button.mini.chip-active.cur {

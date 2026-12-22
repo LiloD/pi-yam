@@ -27,7 +27,7 @@ import {
   composeMessage,
   sessionRows,
   activeSessions,
-  spinDelay,
+  sessionDotOf,
   markdownImageUrl,
   attachmentUrl,
   imageBlockIndexes,
@@ -1155,19 +1155,35 @@ function statsOfWorkspace(w) {
   const rows = [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])];
   let unread = 0;
   let running = 0;
+  let mainRunning = 0;
+  let subagentWaiting = 0;
   for (const s of rows) {
     if (isUnread(S.seen, s)) unread++;
-    if (s.streaming) running++;
+    const sub = Number(s.subagentRunning) || 0;
+    if (s.streaming) mainRunning++;
+    if (s.streaming || sub) running++;
+    if (!s.streaming && sub) subagentWaiting++;
   }
-  return { unread, running };
+  return { unread, running, mainRunning, subagentWaiting };
+}
+
+function runningTitle(running, subagentWaiting) {
+  return subagentWaiting
+    ? `${running} 个会话正在运行（${subagentWaiting} 个在等子代理）`
+    : `${running} 个会话正在运行`;
+}
+
+function runDotClass(stats) {
+  return stats?.mainRunning ? 'running' : 'waiting';
 }
 
 function wsBadgesHtml(stats) {
-  const { unread = 0, running = 0 } = stats || {};
+  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0 } = stats || {};
   if (!unread && !running) return '';
+  const runCls = runDotClass(stats);
   return `<span class="ws-badges">${
     running
-      ? `<span class="ws-badge run" title="${running} 个会话正在运行"><span class="dot running"></span>${running}</span>`
+      ? `<span class="ws-badge run ${runCls}" title="${runningTitle(running, subagentWaiting)}"><span class="dot ${runCls}"></span>${running}</span>`
       : ''
   }${
     unread
@@ -1177,11 +1193,12 @@ function wsBadgesHtml(stats) {
 }
 
 function wsSignalsHtml(stats) {
-  const { unread = 0, running = 0 } = stats || {};
+  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0 } = stats || {};
   if (!unread && !running) return '';
+  const runCls = runDotClass(stats);
   return `<span class="ws-picker-signals">${
     running
-      ? `<span class="dot running" title="${running} 个会话正在运行"></span>`
+      ? `<span class="dot ${runCls}" title="${runningTitle(running, subagentWaiting)}"></span>`
       : ''
   }${
     unread
@@ -1191,10 +1208,12 @@ function wsSignalsHtml(stats) {
 }
 
 function wsSwitcherHtml(ws, focusId, wsStats) {
-  const total = { unread: 0, running: 0 };
+  const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0 };
   for (const st of wsStats.values()) {
     total.unread += st.unread;
     total.running += st.running;
+    total.mainRunning += st.mainRunning || 0;
+    total.subagentWaiting += st.subagentWaiting || 0;
   }
   const current = focusId ? ws.find((w) => w.id === focusId) : null;
   const currentStats = focusId ? wsStats.get(focusId) : total;
@@ -1233,13 +1252,13 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
 }
 
 function sessHtml(wsId, s, { current, busy, flat = false }) {
-  const state = busy ? 'running' : s.attached ? 'on' : '';
+  const dot = sessionDotOf(s, { busy });
   const here = current != null && current === s.file;
+  const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''}`;
   return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}"
     data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"
     title="${esc(time(s.mtime))} · 双击改名">
-    <span class="dot ${state}"${busy ? ` style="animation-delay:${spinDelay(s.file)}"` : ''}
-      title="${busy ? 'agent 正在工作' : s.attached ? 'agent 已连接，空闲' : '没有 agent'}${s.unread ? ' · 有新消息没看' : ''}"></span>
+    <span class="dot ${dot.cls}"${dot.delay ? ` style="animation-delay:${dot.delay}"` : ''} title="${esc(title)}"></span>
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
@@ -1980,6 +1999,21 @@ function currentSubagentRows() {
   );
 }
 
+function runningSubagentSig(rows) {
+  return (rows || [])
+    .filter((r) => !r.archived && (r.status === 'starting' || r.status === 'running'))
+    .map((r) => `${r.id}:${r.status}`)
+    .join(',');
+}
+
+function currentSubagentRunning() {
+  const rootId = currentMainSessionId();
+  if (!rootId) return 0;
+  return subagentRowsOfRoot(rootId).filter(
+    (r) => !r.archived && (r.status === 'starting' || r.status === 'running'),
+  ).length;
+}
+
 function paintSubagentChrome() {
   const bar = document.getElementById('subagent-bar');
   const banner = document.getElementById('subagent-banner');
@@ -2055,11 +2089,16 @@ async function loadSubagents({ quiet = false } = {}) {
   const ws = S.view.id;
   const seq = ++S.subagents.seq;
   S.subagents.loading = true;
+  let activeChanged = false;
   try {
     const r = await api(`/api/ws/${encodeURIComponent(ws)}/subagents?all=1`);
     if (seq !== S.subagents.seq || S.view.kind !== 'ws' || S.view.id !== ws) return;
+    const rows = Array.isArray(r.agents) ? r.agents : [];
+    const nextSig = runningSubagentSig(rows);
+    activeChanged = (S.subagents.runningSig || '') !== nextSig;
+    S.subagents.runningSig = nextSig;
     S.subagents.ws = ws;
-    S.subagents.rows = Array.isArray(r.agents) ? r.agents : [];
+    S.subagents.rows = rows;
     S.subagents.error = null;
   } catch (err) {
     if (seq !== S.subagents.seq || S.view.kind !== 'ws' || S.view.id !== ws) return;
@@ -2070,6 +2109,11 @@ async function loadSubagents({ quiet = false } = {}) {
   subagentPollAt = Date.now();
   paintSubagentChrome();
   syncTabs();
+  if (activeChanged && S.view.kind === 'ws' && S.view.id === ws) {
+    paintHead();
+    paintStatus();
+    refreshSidebarOnly(ws).catch(() => {});
+  }
   if (S.view.kind === 'ws' && S.view.subagent) {
     let res = null;
     try {
@@ -4360,7 +4404,7 @@ function updateWorkspaceChromeInPlace() {
   if (!head || !tabsEl) return false;
   head.outerHTML = shellHeadHtml();
   tabsEl.outerHTML = shellTabsHtml(tabs);
-  tabsKey = tabs.join(',');
+  tabsKey = tabsKeyOf(tabs);
   wireWorkspaceChrome();
   updatePlaceholder();
   paintSubagentChrome();
@@ -4386,7 +4430,7 @@ function updateWorkspaceShellInPlace() {
   if (!head || !tabsEl) return false;
   head.outerHTML = shellHeadHtml();
   tabsEl.outerHTML = shellTabsHtml(tabs);
-  tabsKey = tabs.join(',');
+  tabsKey = tabsKeyOf(tabs);
   wireWorkspaceChrome();
 
   const box = document.getElementById('timeline');
@@ -4438,7 +4482,7 @@ function renderWorkspaceShell(loading) {
     savePaneMemo();
     tabs = visibleTabs();
   }
-  tabsKey = tabs.join(',');
+  tabsKey = tabsKeyOf(tabs);
   main.dataset.wsId = d.id;
   main.innerHTML = `
     ${shellHeadHtml()}
@@ -4888,6 +4932,10 @@ const PANE_MEMO_KEY = 'yam-pane';
 
 let tabsKey = '';
 
+function tabsKeyOf(tabs, running = currentSubagentRunning()) {
+  return `${tabs.join(',')}|${running || 0}`;
+}
+
 function readPaneMemo() {
   try {
     const v = JSON.parse(localStorage.getItem(PANE_MEMO_KEY) || '{}');
@@ -4976,8 +5024,11 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
 
 function tabBtn(id, label) {
   const on = S.pane.tab === id;
+  const running = id === 'subagents' && currentSubagentRunning() > 0;
+  const spin = running ? '<span class="dot waiting" aria-hidden="true"></span>' : '';
+  const title = running ? ' title="子代理正在运行"' : '';
   return `<button data-pane="${id}" id="tab-${id}" class="${on ? 'on' : ''}" role="tab"
-    aria-controls="pane-${id}" aria-selected="${on}">${label}</button>`;
+    aria-controls="pane-${id}" aria-selected="${on}"${title}>${spin}${label}</button>`;
 }
 
 function hasSubagentsForCurrentSession() {
@@ -5007,7 +5058,7 @@ function syncTabs() {
   const nav = document.getElementById('tabs-nav');
   if (!nav) return;
   const tabs = visibleTabs();
-  const key = tabs.join(',');
+  const key = tabsKeyOf(tabs);
   let activeChanged = false;
   if (!tabs.includes(S.pane.tab)) {
     S.pane.tab = 'chat';
@@ -5015,7 +5066,7 @@ function syncTabs() {
     activeChanged = true;
   }
   if (key !== tabsKey) {
-    const prev = tabsKey ? tabsKey.split(',') : [];
+    const prev = tabsKey ? tabsKey.split('|')[0].split(',') : [];
     tabsKey = key;
     nav.innerHTML = tabs.map((id) => tabBtn(id, TAB_LABELS[id])).join('');
     bindTabButtons(nav);
@@ -5982,6 +6033,7 @@ function paintStatus() {
       const modelName = a?.model || (m?.model ? `${m.provider || ''}/${m.model}`.replace(/^\//, '') : null);
       bits.push(modelName || '已连接');
       if (S.streaming) bits.push('正在回复…');
+      else if (currentSubagentRunning()) bits.push('等子代理…');
       const tps = replyTps();
       if (tps) {
         bits.push(`${tps} tok/s`);

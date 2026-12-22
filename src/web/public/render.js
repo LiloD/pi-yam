@@ -691,6 +691,30 @@ function runningDot() {
   return `<span class="dot running" style="animation-delay:${spinDelay()}"></span>`;
 }
 
+export function sessionDotOf(s, { busy = null } = {}) {
+  const main = busy == null ? Boolean(s?.streaming) : Boolean(busy);
+  const sub = Math.max(0, Math.floor(Number(s?.subagentRunning) || 0));
+  if (main) {
+    return {
+      cls: 'running',
+      delay: spinDelay(s?.file),
+      title: sub ? '主 agent 正在工作，子代理也在跑' : 'agent 正在工作',
+    };
+  }
+  if (sub) {
+    return {
+      cls: 'waiting',
+      delay: spinDelay(s?.file),
+      title: '主 agent 空闲，等子代理干完',
+    };
+  }
+  return {
+    cls: s?.attached ? 'on' : '',
+    delay: '',
+    title: s?.attached ? 'agent 已连接，空闲' : '没有 agent',
+  };
+}
+
 export function formatDuration(sec) {
   if (!sec) return '0 秒';
   if (sec < 60) return `${sec} 秒`;
@@ -723,11 +747,11 @@ export function overviewHtml(items = [], now = Date.now()) {
       if (s.messages) bits.push(`${s.messages} 条消息`);
       const when = ago(s.mtime, now);
       if (when) bits.push(when);
-      const state = s.streaming ? 'running' : s.attached ? 'on' : '';
-
-      const delay = s.streaming ? ` style="animation-delay:${spinDelay(s.file)}"` : '';
+      const dot = sessionDotOf(s);
+      if (dot.cls === 'waiting' || (dot.cls === 'running' && s.subagentRunning)) bits.push('子代理在跑');
+      const delay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
       return `<div class="ov-row${s.unread ? ' unread' : ''}" data-ov-file="${esc(s.file)}">
-        <span class="dot ${state}"${delay}></span>
+        <span class="dot ${dot.cls}"${delay} title="${esc(dot.title)}"></span>
         <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
         <span class="ov-go">进入</span>
       </div>`;
@@ -1333,20 +1357,24 @@ function sameSessionPath(a, b) {
 }
 
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
-  const keep = (s) => !onlyAttached || s.attached || (current != null && sameSessionPath(s.file, current));
+  const keep = (s) =>
+    !onlyAttached || s.attached || s.streaming || s.subagentRunning > 0 || (current != null && sameSessionPath(s.file, current));
   return items.filter(keep).slice(0, limit);
+}
+
+function activityRank(s) {
+  if (s.streaming) return 2;
+  if (s.subagentRunning > 0) return 1;
+  return 0;
 }
 
 export function activeSessions(workspaces = []) {
   const out = [];
   for (const w of workspaces || []) {
     for (const s of w?.sessions?.items || []) {
-      if (s.attached || s.streaming) out.push({ ...s, ws: w.id });
+      if (s.attached || s.streaming || s.subagentRunning > 0) out.push({ ...s, ws: w.id });
     }
   }
-  out.sort(
-    (a, b) =>
-      Number(Boolean(b.streaming)) - Number(Boolean(a.streaming)) || (b.mtime || 0) - (a.mtime || 0),
-  );
+  out.sort((a, b) => activityRank(b) - activityRank(a) || (b.mtime || 0) - (a.mtime || 0));
   return out;
 }

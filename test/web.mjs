@@ -2615,13 +2615,21 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
 
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = created.workspace;
-  const mainFile = writeSession(sessionsRoot, wsDir, [
-    { type: 'session', version: 3, id: 'main-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
-    { type: 'message', timestamp: 1, message: { role: 'user', content: [{ type: 'text', text: '派个 worker' }] } },
-  ]);
-  const otherFile = writeSession(sessionsRoot, wsDir, [
-    { type: 'session', version: 3, id: 'main-other', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
-  ]);
+  const mainFile = writeSession(
+    sessionsRoot,
+    wsDir,
+    [
+      { type: 'session', version: 3, id: 'main-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', timestamp: 1, message: { role: 'user', content: [{ type: 'text', text: '派个 worker' }] } },
+    ],
+    'main',
+  );
+  const otherFile = writeSession(
+    sessionsRoot,
+    wsDir,
+    [{ type: 'session', version: 3, id: 'main-other', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir }],
+    'other',
+  );
   await post('/api/workspaces', { role: 'dev', id: 'w2' });
 
   const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
@@ -2671,6 +2679,7 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   updateSubagent(home, 'w1', archived.entry.id, (e) => ({ ...e, archived: true, status: 'done' }));
 
   const other = mk('other', 'main-other', otherFile, 'session:main-other');
+  updateSubagent(home, 'w1', other.entry.id, (e) => ({ ...e, status: 'done' }));
 
   // 默认隐藏归档；all=1 一并列出
   const visible = await (await get('/api/ws/w1/subagents')).json();
@@ -2700,6 +2709,12 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   assert.equal('sessionFile' in w, false, '列表不直接把磁盘路径交给前端');
   assert.equal(all.agents.find((a) => a.id === other.entry.id).rootSessionId, 'main-other');
   assert.equal(all.agents.find((a) => a.id === archived.entry.id).archived, true);
+
+  // /api/state 把每个会话正在跑的 subagent 数带出来，归档的和已结算的不算
+  const st = await (await get('/api/state')).json();
+  const w1State = st.workspaces.find((x) => x.id === 'w1');
+  assert.equal(w1State.sessions.items.find((x) => x.id === 'main-s1').subagentRunning, 1);
+  assert.equal(w1State.sessions.items.find((x) => x.id === 'main-other').subagentRunning, 0);
 
   // 只读 transcript + 版本缓存
   const tr = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
@@ -2765,8 +2780,9 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
   });
 
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  let oldestFile = null;
   for (let i = 0; i < 15; i++) {
-    writeSession(
+    const file = writeSession(
       sessionsRoot,
       created.workspace,
       [
@@ -2781,6 +2797,7 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
       ],
       `s${String(i).padStart(2, '0')}`,
     );
+    if (i === 0) oldestFile = file;
   }
   const created2 = await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json();
   writeSession(
@@ -2800,7 +2817,7 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
   assert.equal(row.sessions.items.length, 12, '默认只返回 12 条展示窗口');
   assert.equal(row.sessions.activity.length, 3, 'activity 只补窗口外的 3 条，不重复窗口内会话');
   assert.equal(row.sessions.items.length + row.sessions.activity.length, 15, '窗口 + activity 覆盖全部会话');
-  assert.ok(row.sessions.activity.every((s) => s.file && s.mtime > 0));
+  assert.ok(row.sessions.activity.every((s) => s.file && s.id && s.mtime > 0));
   assert.equal(wsOf(full, 'w2').sessions.items.length, 1);
 
   const one = wsOf(await (await get('/api/state?ws=w1')).json(), 'w1');
@@ -2822,4 +2839,23 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
   const detail = await (await get('/api/ws/w1')).json();
   assert.equal(detail.sessionsList.length, 15);
   assert.equal('activity' in detail.sessions, false, 'detail 不携带未消费的 activity');
+
+  const running = createSubagent({
+    home,
+    workspace: 'w1',
+    parent: { agent: 'main', sessionId: 's0', sessionFile: oldestFile },
+    tree: 'session:s0',
+    prompt: '窗口外的会话也有子代理在跑',
+    name: 'worker',
+    role: 'dev',
+    pi: FAKE,
+    limits: { maxDepth: 1, maxActive: 8, timeoutMs: 30000, idleMs: 1000, managerIdleMs: 1000 },
+  });
+  const promoted = wsOf(await (await get('/api/state')).json(), 'w1');
+  assert.equal(promoted.sessions.items.length, 13, '窗口外正在等子代理的会话要被提升进 items');
+  const runningItem = promoted.sessions.items.find((s) => s.file === oldestFile);
+  assert.equal(runningItem.id, 's0');
+  assert.equal(runningItem.subagentRunning, 1);
+  assert.equal(promoted.sessions.activity.length, 2, '已提升的会话不再重复出现在 activity 里');
+  assert.equal(running.entry.name, 'worker');
 });

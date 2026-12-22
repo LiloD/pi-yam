@@ -25,6 +25,7 @@ import {
   composeMessage,
   sessionRows,
   activeSessions,
+  sessionDotOf,
   phaseDelay,
   spinDelay,
   markdownImageUrl,
@@ -861,9 +862,15 @@ test('overview：点 workspace 进来先看会话清单，标题/状态/时间�
   assert.ok(html.includes('看看这个接口'));
 
   const DOT = 'style="animation-delay:-[\\d.]+s"';
-  assert.match(html, new RegExp(`<span class="dot running" ${DOT}></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`));
-  assert.match(html, /<span class="dot on"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/);
-  assert.match(html, /<span class="dot "><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
+  assert.match(
+    html,
+    new RegExp(`<span class="dot running" ${DOT} title="agent 正在工作"></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`),
+  );
+  assert.match(
+    html,
+    /<span class="dot on" title="agent 已连接，空闲"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/,
+  );
+  assert.match(html, /<span class="dot " title="没有 agent"><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
 
   assert.ok(html.includes('12 条消息 · 5 分钟前'));
   assert.ok(html.includes('3 条消息 · 3 小时前'));
@@ -1031,6 +1038,64 @@ test('activeSessions：只留连着 agent 的，跨 workspace 摊平，正在跑
 
   assert.deepEqual(activeSessions(undefined), []);
   assert.equal(workspaces[0].sessions.items[0].ws, undefined, '不该改原对象');
+});
+
+test('activeSessions：等 subagent 的会话也算活跃，排在主 agent 在跑之后、其余之前', () => {
+  const workspaces = [
+    {
+      id: 'w1',
+      sessions: {
+        items: [
+          { file: 'idle', attached: true, mtime: 600 },
+          { file: 'wait', attached: true, subagentRunning: 2, mtime: 100 },
+          { file: 'main', streaming: true, attached: true, mtime: 50 },
+        ],
+      },
+    },
+    { id: 'w2', sessions: { items: [{ file: 'detached', subagentRunning: 1, mtime: 700 }] } },
+  ];
+  assert.deepEqual(
+    activeSessions(workspaces).map((s) => `${s.ws}:${s.file}`),
+    ['w1:main', 'w2:detached', 'w1:wait', 'w1:idle'],
+  );
+});
+
+test('sessionDotOf：连接、空闲、主 agent 在跑、等 subagent 分得清', () => {
+  assert.deepEqual(sessionDotOf({ attached: true }), {
+    cls: 'on',
+    delay: '',
+    title: 'agent 已连接，空闲',
+  });
+  assert.equal(sessionDotOf({}).cls, '');
+  assert.equal(sessionDotOf({}).title, '没有 agent');
+
+  const main = sessionDotOf({ file: '/s/a.jsonl', streaming: true, attached: true, subagentRunning: 2 });
+  assert.equal(main.cls, 'running');
+  assert.match(main.delay, /^-\d+\.\d{2}s$/);
+  assert.match(main.title, /子代理也在跑/);
+
+  const waiting = sessionDotOf({ file: '/s/b.jsonl', attached: true, subagentRunning: 3 });
+  assert.equal(waiting.cls, 'waiting');
+  assert.match(waiting.delay, /^-\d+\.\d{2}s$/);
+  assert.equal(waiting.title, '主 agent 空闲，等子代理干完');
+
+  assert.equal(sessionDotOf({ attached: true, subagentRunning: 1 }, { busy: true }).cls, 'running');
+  assert.equal(sessionDotOf({ attached: false, subagentRunning: 1 }, { busy: true }).cls, 'running');
+});
+
+test('overview：等 subagent 的会话用等待圆点，不显示数量', () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const html = overviewHtml(
+    [{ file: '/s/w.jsonl', name: '等 worker', messages: 2, mtime: now - 1000, attached: true, subagentRunning: 2 }],
+    now,
+  );
+  assert.match(
+    html,
+    /<span class="dot waiting" style="animation-delay:-[\d.]+s" title="主 agent 空闲，等子代理干完"><\/span>/,
+  );
+  assert.ok(html.includes('子代理在跑'));
+  assert.ok(!html.includes('等 2 个'));
+  assert.ok(!html.includes('2 个子代理'));
 });
 
 test('spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
