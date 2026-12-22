@@ -3263,7 +3263,7 @@ body,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.subagent-archived-toggle {
+.subagent-running-toggle {
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
@@ -3271,8 +3271,8 @@ body,
   background: transparent;
   color: var(--dim);
 }
-.subagent-archived-toggle:hover,
-.subagent-archived-toggle[aria-pressed="true"] {
+.subagent-running-toggle:hover,
+.subagent-running-toggle[aria-pressed="true"] {
   border-color: var(--accent);
   color: var(--text);
 }

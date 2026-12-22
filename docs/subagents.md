@@ -17,7 +17,7 @@
 
 ### 在 Web 里看什么
 
-- 主会话上方的 **subagents 条**：每个 chip 显示路径、状态和 preset 标签（有 preset 时）；有归档成员时条上有一个「显示归档 / 隐藏归档」小开关，默认隐藏归档，打开后归档成员以同样只读方式列出。
+- 主会话上方的 **subagents 条**：每个 chip 显示路径、状态和 preset 标签（有 preset 时）；归档成员默认隐藏（当前正在查看的归档成员仍显示）；同时有运行中和已结束的成员时，条上有一个「只看运行中 / 显示全部」小开关，方便子代理多时只看正在跑的。
 - 时间线里的 **MSG 卡片**：收到其他 agent 的消息（`yam-msg`）和用 `subagent_send` 发出的消息都会单独显示成 MSG 卡片，不混进折叠的动作组；收到的卡片是蓝色 `MSG FROM`（标题写「来自 …」），发出的是绿色 `MSG TO`（标题写「发给 …」），点开可看消息正文。
 - 点开某个 subagent：只读会话视图（归档成员也可只读查看）。banner 显示
   - `role` / `preset` / `exclude`：有对应信息时展示 role、preset 名和 `exclude_tools`；
@@ -163,5 +163,5 @@ prompt: |
 - fork 复制的是父会话文件在 fork 时刻已落盘的全部条目，因此可能包含父当前 turn 已落盘的 user / assistant 工具调用消息（未闭合的 toolCall 由 Pi 侧补合成结果），不包含之后才产生的结果；fork 后父子会话各自独立演进，父会话原文件不被修改；fork 启动用 `--fork` + `--session-dir`，而 Pi 的 `--fork` 不能与 `--session` 组合，所以续跑/恢复已有子会话时改走 `--session <子会话文件>`。Web/主会话里的「fork」是主会话分支功能，不是 subagent fork。
 - manager 能保证“已写入 store 的待执行任务”和“重启/重试”不丢，但 Pi 会话恢复不是 Durable 那种事务级 checkpoint：崩溃重试时如果上一次运行已经写过用户消息或执行过带副作用的工具，重试可能重复发送 prompt/重复工具调用。
 - 每个动态子 agent 有自己的 Pi 子进程，但同一 workspace 共享文件系统环境；`cwd` 只改变子 agent 进程及其工具的工作目录（会话目录仍按 workspace/subagent 归属；嵌套子 agent 的相对 `cwd` 按父 subagent 的 cwd 解析）：位于 workspace 内的子目录仍向上继承 workspace 的 `AGENTS.md`（Pi 从 cwd 向上加载）；放到 workspace 之外时，该目录及其祖先的 `AGENTS.md` 才会被 Pi 加载，workspace 的 `AGENTS.md` 不一定会带上，role 文本仍通过 `--append-system-prompt` 生效，`YAM_WORKSPACE`/工具仍识别原 workspace。结算回收、`stop`、归档或停止都会终止进程，会话靠 Pi session 文件恢复。
-- Web 会在主会话上方列出当前主会话派出的 subagent；chip 显示名称、状态和 preset 标签，点开后 banner 显示 role/preset/exclude 工具、模型、token 明细、费用和 context，只读查看它的 transcript/状态/session 信息；不能从 Web 发消息或管理生命周期。侧栏仍然只列主 agent session，不把 subagent 当成独立会话混进去；归档的 subagent 默认隐藏，需要时用 subagents 条上的归档开关显示（仍只读）。刷新后会恢复上次看的 subagent 只读视图，但不会把别的 root session 的 subagent 恢复进来。
+- Web 会在主会话上方列出当前主会话派出的 subagent；chip 显示名称、状态和 preset 标签，点开后 banner 显示 role/preset/exclude 工具、模型、token 明细、费用和 context，只读查看它的 transcript/状态/session 信息；不能从 Web 发消息或管理生命周期。侧栏仍然只列主 agent session，不把 subagent 当成独立会话混进去；归档的 subagent 默认隐藏，当前正在查看的归档成员仍会显示（仍只读）。刷新后会恢复上次看的 subagent 只读视图，但不会把别的 root session 的 subagent 恢复进来。
 - manager 只监听 `127.0.0.1` 的随机端口，用 `daemon.json` 里的 token 鉴权；同机其他进程能读 `~/.yam` 就能连。

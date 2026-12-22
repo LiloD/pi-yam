@@ -186,7 +186,7 @@ const S = {
   agentKey: null,
   pendingConnect: false,
   subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
-  subagentShowArchived: false,
+  subagentRunningOnly: false,
   subTranscriptVersion: null,
   subTranscriptSeq: 0,
   subTranscriptPending: false,
@@ -1683,7 +1683,7 @@ async function selectWorkspace(id, session, subagent = null) {
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
-  S.subagentShowArchived = false;
+  S.subagentRunningOnly = false;
   resetViewFlags();
   S.windowFrom = null;
   S.pendingPrepend = null;
@@ -1870,7 +1870,7 @@ async function selectSession(file) {
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: wsId, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
-  S.subagentShowArchived = false;
+  S.subagentRunningOnly = false;
   resetViewFlags();
   S.agentKey = null;
   S.windowFrom = null;
@@ -1992,16 +1992,22 @@ function subagentRowsOfRoot(rootId) {
   return (S.subagents?.rows || []).filter((r) => r.rootSessionId === rootId);
 }
 
+function isRunningSubagent(row) {
+  return row?.status === 'starting' || row?.status === 'running';
+}
+
 function currentSubagentRows() {
   if (S.view.kind !== 'ws' || !S.view.session) return [];
-  return subagentRowsOfRoot(currentMainSessionId()).filter(
-    (r) => !r.archived || S.subagentShowArchived || r.id === S.view.subagent,
-  );
+  return subagentRowsOfRoot(currentMainSessionId()).filter((r) => {
+    if (r.archived) return r.id === S.view.subagent;
+    if (S.subagentRunningOnly) return isRunningSubagent(r) || r.id === S.view.subagent;
+    return true;
+  });
 }
 
 function runningSubagentSig(rows) {
   return (rows || [])
-    .filter((r) => !r.archived && (r.status === 'starting' || r.status === 'running'))
+    .filter((r) => !r.archived && isRunningSubagent(r))
     .map((r) => `${r.id}:${r.status}`)
     .join(',');
 }
@@ -2009,9 +2015,7 @@ function runningSubagentSig(rows) {
 function currentSubagentRunning() {
   const rootId = currentMainSessionId();
   if (!rootId) return 0;
-  return subagentRowsOfRoot(rootId).filter(
-    (r) => !r.archived && (r.status === 'starting' || r.status === 'running'),
-  ).length;
+  return subagentRowsOfRoot(rootId).filter((r) => !r.archived && isRunningSubagent(r)).length;
 }
 
 function paintSubagentChrome() {
@@ -2022,20 +2026,23 @@ function paintSubagentChrome() {
   const rows = active ? currentSubagentRows() : [];
   const error = active && S.subagents.error ? String(S.subagents.error) : '';
   const rootId = active ? currentMainSessionId() : null;
-  const archivedCount = rootId ? subagentRowsOfRoot(rootId).filter((r) => r.archived).length : 0;
-  const showArchived = Boolean(S.subagentShowArchived);
+  const activeRows = rootId ? subagentRowsOfRoot(rootId).filter((r) => !r.archived) : [];
+  const runningCount = activeRows.filter(isRunningSubagent).length;
+  const totalCount = activeRows.length;
+  const runningOnly = Boolean(S.subagentRunningOnly);
+  const showToggle = (runningOnly && totalCount > 0) || (runningCount > 0 && totalCount > runningCount);
   if (bar) {
     const sig = active
-      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${showArchived ? '1' : '0'}\u0003${archivedCount}`
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${runningOnly ? '1' : '0'}\u0003${runningCount}\u0003${totalCount}`
       : '';
     if (bar._sig !== sig) {
       const focusedId =
         document.activeElement && bar.contains(document.activeElement)
           ? document.activeElement.dataset.subagentId || null
           : null;
-      const toggleFocused = document.activeElement?.id === 'btn-subagent-archived';
+      const toggleFocused = document.activeElement?.id === 'btn-subagent-running-only';
       bar.innerHTML = active
-        ? `${subagentBarHtml(rows, { currentId: S.view.subagent || null, showArchived, archivedCount })}${
+        ? `${subagentBarHtml(rows, { currentId: S.view.subagent || null, runningOnly, runningCount, totalCount })}${
             error ? `<span class="subagent-bar-error" title="${esc(error)}">${esc(error)}</span>` : ''
           }`
         : '';
@@ -2043,10 +2050,10 @@ function paintSubagentChrome() {
       for (const el of bar.querySelectorAll('[data-subagent-id]')) {
         el.onclick = () => selectSubagent(el.dataset.subagentId);
       }
-      const toggle = bar.querySelector('#btn-subagent-archived');
+      const toggle = bar.querySelector('#btn-subagent-running-only');
       if (toggle) {
         toggle.onclick = () => {
-          S.subagentShowArchived = !S.subagentShowArchived;
+          S.subagentRunningOnly = !S.subagentRunningOnly;
           paintSubagentChrome();
           if (S.pane.tab === 'subagents' && !S.view.subagent) ensureSubagentSelected();
         };
@@ -2058,7 +2065,7 @@ function paintSubagentChrome() {
         }
       }
     }
-    bar.hidden = !(onTab && (rows.length || error || archivedCount));
+    bar.hidden = !(onTab && (rows.length || error || showToggle));
   }
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
@@ -2391,7 +2398,7 @@ function newSession() {
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
   S.subagents = { ws: S.view.id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
-  S.subagentShowArchived = false;
+  S.subagentRunningOnly = false;
   resetViewFlags();
   rememberView();
   restoreDraft();
@@ -5107,15 +5114,20 @@ function setPaneTab(tab) {
 
 function subagentEmptyHtml() {
   const rows = subagentRowsOfRoot(currentMainSessionId());
-  return `<div class="empty">${
-    rows.some((r) => r.archived) ? '归档的 subagent 已隐藏；点「显示归档」查看。' : '这个会话还没有 subagent。'
-  }</div>`;
+  const active = rows.filter((r) => !r.archived);
+  const text = S.subagentRunningOnly && active.length
+    ? '当前没有运行中的 subagent；点「显示全部」查看。'
+    : rows.some((r) => r.archived)
+      ? '归档的 subagent 已隐藏。'
+      : '这个会话还没有 subagent。';
+  return `<div class="empty">${text}</div>`;
 }
 
 function ensureSubagentSelected() {
   if (S.view.subagent) return;
   const rootId = currentMainSessionId();
-  const visible = subagentRowsOfRoot(rootId).filter((r) => !r.archived || S.subagentShowArchived);
+  const active = subagentRowsOfRoot(rootId).filter((r) => !r.archived);
+  const visible = S.subagentRunningOnly ? active.filter(isRunningSubagent) : active;
   const remembered = subagentById(S.pane.subagent);
   const pick =
     (remembered && visible.some((r) => r.id === remembered.id) ? remembered : null) ||
