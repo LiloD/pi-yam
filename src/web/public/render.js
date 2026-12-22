@@ -216,7 +216,7 @@ function agentMessageHtml(m, mi = -1) {
   const { title } = agentMessageSummaryOf(m);
   const key = mi >= 0 ? `agent-msg:${mi}` : `agent-msg:${m.timestamp || 0}`;
   return `<details class="watch-event agent-msg" data-k="${esc(key)}">
-    <summary><span class="watch-badge">MSG</span><span class="watch-title">${esc(title)}</span></summary>
+    <summary><span class="watch-badge">MSG FROM</span><span class="watch-title">${esc(title)}</span></summary>
     <pre class="watch-body">${esc(text)}</pre>
   </details>`;
 }
@@ -391,7 +391,7 @@ function extendSegCache(c, messages) {
             name: b.name || 'tool',
             brief: briefOfToolCall(b),
             at: Number(m.timestamp) || 0,
-            ...(b.name === 'subagent' ? { args: rawArgs ?? null } : {}),
+            ...(b.name === 'subagent' || b.name === 'subagent_send' ? { args: rawArgs ?? null } : {}),
           });
         }
       }
@@ -589,7 +589,7 @@ function toolPart(m, ctx, ti, mi = -1) {
   const call = ctx.calls.get(m.toolCallId);
   const name = m.toolName || call?.name || 'tool';
   const brief = call?.brief || '';
-  const at = name === 'subagent' ? call?.at || resultAt : resultAt;
+  const at = name === 'subagent' || name === 'subagent_send' ? call?.at || resultAt : resultAt;
   if (name === 'subagent') {
     return {
       kind: 'subagent',
@@ -600,6 +600,25 @@ function toolPart(m, ctx, ti, mi = -1) {
       label: '创建 subagent',
       at,
       html: renderSubagentSpawnHtml({
+        id: m.toolCallId || `${ti}:${mi}`,
+        args: call?.args,
+        fallbackBrief: brief,
+        at,
+        anchor: anchorAttr(mi, 'r'),
+        result: m,
+      }),
+    };
+  }
+  if (name === 'subagent_send') {
+    return {
+      kind: 'subagentSend',
+      sub: 'tool',
+      mi,
+      name,
+      brief,
+      label: '发送消息给 agent',
+      at,
+      html: renderSubagentSendHtml({
         id: m.toolCallId || `${ti}:${mi}`,
         args: call?.args,
         fallbackBrief: brief,
@@ -1204,28 +1223,38 @@ function clipSpawnText(value, max = 160) {
   return chars.length > max ? `${chars.slice(0, max).join('')}…` : text;
 }
 
-function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor = '', result = null } = {}) {
-  let obj = null;
+function objectArgsOf(args) {
   if (typeof args === 'string') {
     try {
       const parsed = JSON.parse(args);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
     } catch {}
-  } else if (args && typeof args === 'object' && !Array.isArray(args)) {
-    obj = args;
+    return null;
   }
-  const name = obj?.name ? String(obj.name) : '';
+  if (args && typeof args === 'object' && !Array.isArray(args)) return args;
+  return null;
+}
+
+function presetArgTags(obj) {
   const tags = [];
   if (obj?.preset) tags.push(['preset', String(obj.preset)]);
-  if (obj?.role) tags.push(['role', String(obj.role)]);
-  if (obj?.fork === true) tags.push(['fork', 'true']);
-  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
-  if (obj?.description) tags.push(['description', String(obj.description)]);
   if (obj?.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) {
     for (const [key, value] of Object.entries(obj.args)) {
       tags.push([key, typeof value === 'string' ? value : JSON.stringify(value)]);
     }
   }
+  return tags;
+}
+
+function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor = '', result = null } = {}) {
+  const obj = objectArgsOf(args);
+  const name = obj?.name ? String(obj.name) : '';
+  const tags = [];
+  if (obj?.role) tags.push(['role', String(obj.role)]);
+  if (obj?.fork === true) tags.push(['fork', 'true']);
+  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
+  if (obj?.description) tags.push(['description', String(obj.description)]);
+  tags.push(...presetArgTags(obj));
   const tagsHtml = tags
     .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipSpawnText(value, 160))}</span>`)
     .join('');
@@ -1255,6 +1284,41 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
         <pre>${esc(detailsBody)}</pre>
       </details>
     </div>`;
+}
+
+function subagentSendLabel(intent) {
+  if (intent === 'question') return 'subagent question（需要回复）';
+  if (intent === 'note') return 'subagent note（无需回复）';
+  return 'subagent 消息';
+}
+
+function renderSubagentSendHtml({ id, args, fallbackBrief = '', at = 0, anchor = '', result = null } = {}) {
+  const obj = objectArgsOf(args);
+  const details = result?.details && typeof result.details === 'object' && !Array.isArray(result.details) ? result.details : {};
+  const target = String(details.agent || obj?.agent || '').trim() || 'agent';
+  const intent = obj?.intent ?? details.intent;
+  const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
+  const dropped = details.disposition === 'dropped';
+  const failed = Boolean(result?.isError) || dropped;
+  const tags = presetArgTags(obj);
+  if (obj?.mode) tags.push(['mode', String(obj.mode)]);
+  const note = failed ? clipSpawnText(resultText, 160) : tags.map(([k, v]) => `${k}=${clipSpawnText(v, 120)}`).join(' · ');
+  const message = typeof obj?.message === 'string' ? obj.message : '';
+  let body = message;
+  if (!body.trim() && obj) {
+    const { message: _message, ...rest } = obj;
+    body = JSON.stringify(rest, null, 2);
+  }
+  if (!body.trim()) body = fallbackBrief || resultText;
+  if (failed && resultText && !body.includes(resultText)) body = body ? `${body}\n\n${resultText}` : resultText;
+  const key = `agent-send:${id || at}`;
+  const label = `发给 ${target} · ${subagentSendLabel(intent)}`;
+  return `<details class="watch-event agent-msg sent${failed ? ' err' : ''}" data-k="${esc(key)}"${anchor}>
+    <summary><span class="watch-badge">MSG TO</span><span class="watch-title">${esc(label)}</span>${
+      note ? `<span class="watch-note">${esc(note)}</span>` : ''
+    }</summary>
+    <pre class="watch-body">${esc(body)}</pre>
+  </details>`;
 }
 
 function renderToolResult(m, ctx, ti = 0, mi = -1) {
@@ -1310,23 +1374,25 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
       if (b.id && ctx.answered.has(b.id)) return;
       const arg = b.arguments ?? b.input ?? {};
       const brief = briefOfToolCall(b);
-      if (b.name === 'subagent') {
+      if (b.name === 'subagent' || b.name === 'subagent_send') {
         const rawAt = m.timestamp || Date.now();
+        const isSend = b.name === 'subagent_send';
+        const opts = {
+          id: b.id || `${ti}:${i}`,
+          args: arg,
+          fallbackBrief: String(brief),
+          at: rawAt,
+          anchor: anchor(`c${i}`),
+        };
         out.push({
-          kind: 'subagent',
+          kind: isSend ? 'subagentSend' : 'subagent',
           sub: 'tool',
           mi,
-          name: 'subagent',
+          name: b.name,
           brief: String(brief).slice(0, 120),
-          label: '创建 subagent',
+          label: isSend ? '发送消息给 agent' : '创建 subagent',
           at: rawAt,
-          html: renderSubagentSpawnHtml({
-            id: b.id || `${ti}:${i}`,
-            args: arg,
-            fallbackBrief: String(brief),
-            at: rawAt,
-            anchor: anchor(`c${i}`),
-          }),
+          html: isSend ? renderSubagentSendHtml(opts) : renderSubagentSpawnHtml(opts),
         });
         return;
       }

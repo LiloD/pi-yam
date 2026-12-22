@@ -18,6 +18,7 @@
 ### 在 Web 里看什么
 
 - 主会话上方的 **subagents 条**：每个 chip 显示路径、状态和 preset 标签（有 preset 时）；有归档成员时条上有一个「显示归档 / 隐藏归档」小开关，默认隐藏归档，打开后归档成员以同样只读方式列出。
+- 时间线里的 **MSG 卡片**：收到其他 agent 的消息（`yam-msg`）和用 `subagent_send` 发出的消息都会单独显示成 MSG 卡片，不混进折叠的动作组；收到的卡片是蓝色 `MSG FROM`（标题写「来自 …」），发出的是绿色 `MSG TO`（标题写「发给 …」），点开可看消息正文。
 - 点开某个 subagent：只读会话视图（归档成员也可只读查看）。banner 显示
   - `role` / `preset` / `exclude`：有对应信息时展示 role、preset 名和 `exclude_tools`；
   - `model`：例如 `deepseek/deepseek-flash`；

@@ -2097,11 +2097,18 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
           name: 'subagent',
           arguments: { preset: 'code-review', args: { scope: 'src/cache.js' }, name: 'review-cache' },
         },
+        {
+          type: 'toolCall',
+          id: 's2',
+          name: 'subagent_send',
+          arguments: { agent: 'review-cache', message: '再复核一遍', intent: 'question' },
+        },
       ],
     },
     { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: longText }] },
     { role: 'toolResult', toolCallId: 'c9', toolName: 'bash', content: [short] },
     { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', content: [{ type: 'text', text: 'started subagent review-cache' }] },
+    { role: 'toolResult', toolCallId: 's2', toolName: 'subagent_send', content: [{ type: 'text', text: 'message delivered to agent review-cache' }] },
   ];
 
   const out = slimTranscript(messages);
@@ -2120,6 +2127,11 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
     '已配到结果的 subagent 创建调用仍保留完整参数（时间线单独展示要用）',
   );
   assert.equal(assistant[4].brief.includes('code-review'), true);
+  assert.deepEqual(
+    assistant[5].arguments,
+    { agent: 'review-cache', message: '再复核一遍', intent: 'question' },
+    '已配到结果的 subagent_send 调用仍保留完整参数（时间线发消息卡片要用）',
+  );
 
   const result = out[2].content[0];
   assert.equal(result.text.length, PREVIEW_CHARS);
