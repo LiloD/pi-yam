@@ -21,7 +21,7 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { daemonStatus, listWatchesCached } from '../watchd.mjs';
-import { listSubagents, getSubagent, subagentListRow } from '../subagents.mjs';
+import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
 import { stopWorkspaceSubagents } from '../subagent-manager.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeFileAtomic, writeJsonAtomic } from '../fsutil.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
@@ -658,7 +658,7 @@ export async function serve({
     const shown = limit > 0 ? items.slice(0, limit) : items;
     const out = { total: items.length, items: shown.map((it) => listItem(it.file, it.scan)) };
     if (activity) {
-      out.activity = items.map((it) => ({ file: it.file, mtime: Number(it.scan?.mtime) || 0 }));
+      out.activity = items.map((it) => ({ file: it.file, id: it.scan?.id || null, mtime: Number(it.scan?.mtime) || 0 }));
     }
     return out;
   }
@@ -736,29 +736,49 @@ export async function serve({
     const agents = await visibleAgents(row.instance);
 
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
+    const subagentsOf = subagentRunningByRoot(row.instance);
+    const withSubagents = (s) => ({ ...s, subagentRunning: subagentsOf.get(s.id) || 0 });
     const items = sessions.items.map((s) => {
       const a = agentOf.get(fold(s.file));
-      return { ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) };
+      return withSubagents({ ...s, attached: Boolean(a), streaming: Boolean(a?.streaming) });
     });
 
     const known = new Set(items.map((s) => fold(s.file)));
     for (const a of agents) {
       if (!a.sessionFile || known.has(fold(a.sessionFile))) continue;
       known.add(fold(a.sessionFile));
-      items.push({
-        ...listItem(a.sessionFile, scanSession(a.sessionFile)),
-        attached: true,
-        streaming: Boolean(a.streaming),
-      });
+      items.push(
+        withSubagents({
+          ...listItem(a.sessionFile, scanSession(a.sessionFile)),
+          attached: true,
+          streaming: Boolean(a.streaming),
+        }),
+      );
+    }
+    if (subagentsOf.size && withActivity) {
+      for (const s of sessions.activity || []) {
+        if (known.has(fold(s.file)) || !subagentsOf.get(s.id)) continue;
+        known.add(fold(s.file));
+        const a = agentOf.get(fold(s.file));
+        items.push(
+          withSubagents({
+            ...listItem(s.file, scanSession(s.file)),
+            attached: Boolean(a),
+            streaming: Boolean(a?.streaming),
+          }),
+        );
+      }
     }
 
     const activity = withActivity
       ? (sessions.activity || [])
           .filter((s) => !known.has(fold(s.file)))
-          .map((s) => ({
-            ...s,
-            streaming: Boolean(agentOf.get(fold(s.file))?.streaming),
-          }))
+          .map((s) =>
+            withSubagents({
+              ...s,
+              streaming: Boolean(agentOf.get(fold(s.file))?.streaming),
+            }),
+          )
       : null;
 
     return {
@@ -1096,6 +1116,30 @@ export async function serve({
 
   function subagentRowOf(entry) {
     return { ...subagentListRow(entry), hasSession: Boolean(entry.sessionFile) };
+  }
+
+  const subagentRunningCache = new Map();
+
+  function subagentRunningByRoot(id) {
+    let st;
+    try {
+      st = fs.statSync(subagentsFile(root, id));
+    } catch {
+      subagentRunningCache.delete(id);
+      return new Map();
+    }
+    const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    const hit = subagentRunningCache.get(id);
+    if (hit && hit.key === key) return hit.counts;
+    const counts = new Map();
+    for (const a of subagentRowsOf(id)) {
+      if (a.archived || !a.rootSessionId) continue;
+      if (a.status !== 'starting' && a.status !== 'running') continue;
+      counts.set(a.rootSessionId, (counts.get(a.rootSessionId) || 0) + 1);
+    }
+    if (subagentRunningCache.size >= 128) subagentRunningCache.delete(subagentRunningCache.keys().next().value);
+    subagentRunningCache.set(id, { key, counts });
+    return counts;
   }
 
   function subagentRowsOf(id) {
@@ -1604,6 +1648,7 @@ export async function serve({
           const id = decodeURIComponent(parts[2]);
           await hub.stopWs(id);
           await stopWorkspaceSubagents(root, id);
+          subagentRunningCache.delete(id);
 
           forgetDir(sessionDir(wsDir(id)));
           const subPrefix = realish(path.join(root, 'sessions', id)) + path.sep;
