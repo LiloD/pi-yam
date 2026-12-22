@@ -521,7 +521,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.getElementById('pane-watch')?.innerText.includes('browser-w1-watch')`), 'Watch tab 要列出当前 watch');
     assert.match(await page.evaluate(`document.getElementById('pane-watch').innerText`), /运行中/);
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-watch #watch-refresh')`), true, 'Watch tab 有自己的刷新按钮');
-    assert.equal(await page.evaluate(shown('.composer')), false, 'Watch tab 里不该有输入框');
+    assert.equal(await page.evaluate(shown('.composer')), true, 'Watch tab 里也要有输入框');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.equal(await page.evaluate(tab), 'chat');
 
@@ -529,7 +529,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await new Promise((r) => setTimeout(r, 150));
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), 'AGENTS.md 要真读出来');
-    assert.equal(await page.evaluate(shown('.composer')), false, 'AGENTS.md 里不该有输入框');
+    assert.equal(await page.evaluate(shown('.composer')), true, 'AGENTS.md 里也要有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-refresh')`), true, 'AGENTS.md 有自己的一键重读');
 
     assert.deepEqual(
@@ -650,7 +650,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
         textTop: Math.round(r.getBoundingClientRect().top * 10) / 10,
       };
     })()`);
-    assert.equal(await page.evaluate(shown('.composer')), false, '文件里不该有输入框');
+    assert.equal(await page.evaluate(shown('.composer')), true, '文件里也要有输入框');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #files-refresh')`), true);
 
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="AGENTS.md"]').click(), true`);
@@ -2784,6 +2784,184 @@ test('web：输入框选中文字时选区不能盖住文字（真浏览器）',
   }
 });
 
+test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const repo = path.join(base, 'repo');
+  fs.writeFileSync(path.join(repo, 'note.txt'), '文件里的第一句话\n第二行\n', 'utf8');
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '给个结论' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '助手说的第一段可引用文字。' }] },
+    ]);
+    addWatch({
+      home,
+      id: 'q-watch',
+      check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once' },
+      note: '测试 watch',
+      cwd: created.workspace,
+      env: { PI_SESSION_ID: 'sess-browser', PI_SESSION_FILE: '/fake/session.jsonl' },
+    });
+
+    page = await openBrowser({ tag: 'cross-tab-quote', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('助手说的第一段') || false`), '会话要渲染出来');
+
+    const tab = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
+    const composerShown = `(() => { const el = document.querySelector('.composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`;
+    const markHidden = `(() => { const b = document.getElementById('q-mark'); return b.hidden && getComputedStyle(b).display === 'none'; })()`;
+    const selectIn = (sel) =>
+      page.evaluate(`(() => {
+        const root = document.querySelector(${JSON.stringify(sel)});
+        if (!root) return '';
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) {
+          const data = n.data;
+          const trimmed = data.trimStart();
+          if (!trimmed) continue;
+          const i = data.length - trimmed.length;
+          const r = document.createRange();
+          r.setStart(n, i);
+          r.setEnd(n, i + Math.min(3, data.length - i));
+          const sel = getSelection();
+          sel.removeAllRanges();
+          sel.addRange(r);
+          document.dispatchEvent(new Event('selectionchange'));
+          return r.toString();
+        }
+        return '';
+      })()`);
+    const type = (value) =>
+      page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(value)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return el.value;
+      })()`);
+
+    assert.equal(await page.evaluate(`!document.querySelector('#pane-chat .composer')`), true, '输入框要提到 tabs 外面');
+    assert.equal(await page.evaluate(composerShown), true);
+
+    // 先在对话里标一条高亮，后面高亮 tab 才有正文
+    const chatPick = await selectIn('#timeline .md p');
+    assert.ok(chatPick.length > 0);
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '对话里选中要弹出引用/高亮菜单');
+    assert.equal(await page.evaluate(markHidden), false, '对话里要保留高亮按钮');
+    await page.evaluate(`document.getElementById('q-mark').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-marks')`), '标了高亮后高亮 tab 要出现');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+
+    await type('共享草稿 ');
+
+    // AGENTS.md 正文选区：只给引用，不切走 tab，引用进共享输入框
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-agents .fileview')`), 'AGENTS.md 要读出来');
+    assert.equal(await page.evaluate(tab), 'agents');
+    assert.equal(await page.evaluate(composerShown), true, 'AGENTS.md tab 里也要有输入框');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '共享草稿 ', '草稿跨 tab 共享');
+    const agentsPick = await selectIn('#pane-agents .fileview');
+    assert.ok(agentsPick.length > 0);
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), 'AGENTS.md 里选中要弹出菜单');
+    assert.equal(await page.evaluate(markHidden), true, '非对话 tab 只给引用，不给高亮');
+    assert.equal(
+      await page.evaluate(`(() => {
+        const m = document.getElementById('qmenu').getBoundingClientRect();
+        const b = document.querySelector('#pane-agents .pane-body').getBoundingClientRect();
+        return m.width > 0 && m.top >= b.top - 1 && m.bottom <= b.bottom + 1;
+      })()`),
+      true,
+      '菜单要落在当前 pane 的可见区域里',
+    );
+    await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '引用卡片要出现');
+    assert.equal(await page.evaluate(tab), 'agents', '点引用不切 tab');
+    assert.ok(await page.evaluate(`document.getElementById('input').value.startsWith('共享草稿 ') && document.getElementById('input').value.includes('<引用')`), '草稿和引用占位符要同时留在输入框里');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+
+    // 文件正文选区：同样只给引用；面包屑不是正文，不弹菜单
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '文件 tab 要列目录');
+    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'repo').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .entry[data-file$="note.txt"]')`), '要看到 repo 里的 note.txt');
+    await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="note.txt"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '文件预览要打开');
+    assert.equal(await page.evaluate(composerShown), true, '文件 tab 里也要有输入框');
+    assert.ok(await page.evaluate(`document.getElementById('input').value.includes('<引用')`), '切到文件 tab 草稿还在');
+    const filePick = await selectIn('#pane-files .fileview');
+    assert.ok(filePick.length > 0);
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '文件正文选中要弹出菜单');
+    assert.equal(await page.evaluate(markHidden), true, '文件 tab 只给引用');
+    await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 2`), '第二条引用要加进同一份草稿');
+    assert.equal(await page.evaluate(tab), 'files', '文件 tab 点引用也不切走');
+    await selectIn('#pane-files .crumbs');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await page.evaluate(`document.getElementById('qmenu').hidden`), true, '面包屑不算正文，不弹菜单');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+
+    // 高亮 tab 里的文字也能引用，选字不会触发跳回原文
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="marks"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-marks .mark-text')`), '高亮 tab 要列出高亮文字');
+    assert.equal(await page.evaluate(composerShown), true, '高亮 tab 里也要有输入框');
+    const markPick = await selectIn('#pane-marks .mark-text');
+    assert.ok(markPick.length > 0);
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '高亮正文选中要弹出菜单');
+    assert.equal(await page.evaluate(markHidden), true, '高亮 tab 只给引用');
+    await page.evaluate(`document.querySelector('#pane-marks .mark-row').click(), true`);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await page.evaluate(tab), 'marks', '选中高亮文字后的点击不跳回原文');
+    await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 3`), '高亮 tab 的引用也要加进草稿');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+
+    // Watch tab 也有输入框，但选区引用暂不做
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '有 watch 时 Watch tab 要出现');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="watch"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-watch .watch-id')`), 'Watch tab 要列 watch');
+    assert.equal(await page.evaluate(composerShown), true, 'Watch tab 里也要有输入框');
+    await selectIn('#pane-watch .watch-id');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await page.evaluate(`document.getElementById('qmenu').hidden`), true, 'Watch tab 暂不弹引用菜单');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+
+    // 非对话 tab 点发送：自动回到对话并发出引用内容
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`${tab} === 'chat'`), '非对话 tab 点发送要切回对话');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo:') || false`), '消息要发到当前会话并收到回复');
+    const sentText = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.ok(sentText.includes('共享草稿'), '发出的内容要带上草稿文字');
+    assert.ok(sentText.includes(agentsPick) && sentText.includes(filePick), '发出的内容要带上各 tab 选来的引用');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '', '发送后输入框清空');
+    assert.equal(await page.evaluate(`document.getElementById('qcards').hidden`), true, '发送后引用卡片收起');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列主 session（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -2953,11 +3131,12 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
 
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话要渲染出来');
-    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id]')`), '主会话里能看到它生成的 subagent 入口');
-    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /code-review/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
-    assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /显示归档 \(2\)/);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-subagents')`), '有 subagent 时要出现子代理 tab');
+    assert.equal(await page.evaluate(`document.getElementById('tab-subagents').innerText`), '子代理', 'tab 标题只写子代理，不带对不上的数字');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), true, '对话 tab 不再展示 subagent bar');
+    await page.evaluate(`window.__headBefore = document.querySelector('.head').innerText, true`);
+    await page.evaluate(`window.__tabsRectBefore = (() => { const r = document.querySelector('.tabs').getBoundingClientRect(); return { top: r.top, height: r.height }; })(), true`);
+    await page.evaluate(`window.__actionsBefore = { placeholder: document.getElementById('input').placeholder, connect: document.getElementById('btn-connect')?.innerText, compact: document.getElementById('btn-compact')?.innerText, compactDisabled: document.getElementById('btn-compact')?.disabled }, true`);
 
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .subagent-spawn')`), '主会话时间线里 subagent 创建单独显示');
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .subagent-spawn').closest('details.actions')`), true, '创建块不在折叠动作组里');
@@ -2966,8 +3145,14 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(spawnText, /preset=code-review/);
     assert.match(spawnText, /scope=src\/cache\.js/);
     assert.match(spawnText, /started subagent review-cache/);
-    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '点了 subagent 要看到它的会话');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子代理 tab 要能看到它的会话');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '进入子代理 tab 要高亮它');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), false, '子代理 tab 要显示 bar');
+    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
+    assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /code-review/);
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
+    assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /显示归档 \(2\)/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /preset=code-review/);
@@ -2977,68 +3162,162 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /context 3\.6k\/128\.0k \(2\.8%\)/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /cost \$0\.0123/);
-    assert.match(await page.evaluate(`document.getElementById('session-name').innerText`), /worker/);
-    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !el || el.hidden || el.offsetParent === null; })()`), true, 'subagent 只读，不显示输入框');
-    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length`), 1, 'subagent 视图只留对话 tab');
+    assert.equal(await page.evaluate(`document.querySelector('.head').innerText`), await page.evaluate(`window.__headBefore`), 'header 切到子代理 tab 也要保持完全一致');
+    assert.deepEqual(
+      await page.evaluate(`(() => { const r = document.querySelector('.tabs').getBoundingClientRect(); return { top: r.top, height: r.height }; })()`),
+      await page.evaluate(`window.__tabsRectBefore`),
+      '切到子代理 tab 后 tabs 栏高度和位置不能跳',
+    );
+    assert.match(await page.evaluate(`document.getElementById('session-name').innerText`), /主会话的问题/, 'header 展示主会话名字，不展示 subagent 名字');
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, 'subagent 视图也要显示输入框');
+    assert.deepEqual(
+      await page.evaluate(`({ placeholder: document.getElementById('input').placeholder, connect: document.getElementById('btn-connect')?.innerText, compact: document.getElementById('btn-compact')?.innerText, compactDisabled: document.getElementById('btn-compact')?.disabled })`),
+      await page.evaluate(`window.__actionsBefore`),
+      '子代理 tab 的 placeholder 和右上按钮要跟主会话完全一致',
+    );
+    assert.deepEqual(
+      await page.evaluate(`['btn-connect', 'btn-restart', 'btn-compact'].map((id) => !!document.getElementById(id)?.offsetParent)`),
+      [true, true, true],
+      '子代理 tab 也要显示右上的三个按钮',
+    );
+
+    // 右上按钮作用在主会话，且不切走子代理 tab
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '子代理 tab 里也能连接主会话 agent');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '连接 agent 后仍留在子代理 tab');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '连接主会话不能覆盖子代理 timeline');
+    assert.equal(await page.evaluate(`document.getElementById('agent-chip')?.classList.contains('on')`), true, 'header agent chip 要同步为已连接');
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '子代理 tab 里也能断开主会话 agent');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '断开 agent 后仍留在子代理 tab');
+    assert.equal(await page.evaluate(`document.getElementById('agent-chip')?.classList.contains('on')`), false, '断开后 header chip 要同步');
+    assert.equal(await page.evaluate(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), true, '断开主会话也不能动子代理 timeline');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.dataset.pane)`),
+      ['chat', 'subagents', 'agents', 'files'],
+      '子代理 tab 里其它 tab 仍然都在',
+    );
     assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 2, '侧栏还是只有主会话');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).classList.contains('on')`), true, '侧栏主会话保持选中');
 
+    // 从子代理 tab 切去别的 tab 会恢复主会话；切回来记得刚才选中的 subagent
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('pane-files')?.hidden === false`), '子代理 tab 里能切去文件 tab');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '切走要恢复主会话时间线');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true, '到文件 tab 后 banner 收起');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '切回子代理 tab 要恢复选中的 subagent');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false, '切回来 banner 还在');
+
     // 轮询时内容没变就不重绘 bar/banner，焦点和节点都要保留
-    await page.evaluate(`(() => { const b = document.getElementById('btn-subagent-back'); b.focus(); window.__backNode = b; return true; })()`);
+    await page.evaluate(`(() => { const b = document.querySelector('#subagent-bar [data-subagent-id]'); b.focus(); window.__backNode = b; return true; })()`);
     await new Promise((r) => setTimeout(r, 2300));
     assert.deepEqual(
       await page.evaluate(`(() => ({
-        same: document.getElementById('btn-subagent-back') === window.__backNode,
+        same: document.querySelector('#subagent-bar [data-subagent-id]') === window.__backNode,
         focused: document.activeElement === window.__backNode,
       }))()`),
       { same: true, focused: true },
       '轮询不应该每 2 秒重建 DOM、丢掉焦点',
     );
 
-    await page.evaluate(`document.getElementById('btn-subagent-back').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '返回后主会话内容还在');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '切回对话后主会话内容还在');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'chat', '返回主会话落在对话 tab');
     assert.equal(await page.evaluate(`!!document.getElementById('subagent-banner') && !document.getElementById('subagent-banner').hidden`), false, '返回后 banner 收起');
-    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '返回后输入框恢复');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), true, '返回对话后 bar 收起');
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '返回后输入框还在');
     assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length >= 2`), true, '返回后其余 tab 恢复');
 
-    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '点侧栏主会话也要退出 subagent 视图');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'chat', '点侧栏主会话回到对话 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
 
     // 归档开关：打开后能看到归档成员，点开仍只读
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
     await page.evaluate(`document.getElementById('btn-subagent-archived').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 3`), '打开开关后露出归档成员');
     assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /隐藏归档/);
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${oldEntry.id}"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('旧 subagent 的结论') || false`), '归档成员也能只读看 transcript');
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
-    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('#pane-chat .composer'); return !el || el.hidden || el.offsetParent === null; })()`), true, '归档只读视图也不给输入框');
+    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '归档 subagent 视图也要显示输入框');
+    const oldPick = await page.evaluate(`(() => {
+      const ps = document.querySelectorAll('#timeline .md p');
+      const root = ps[ps.length - 1];
+      if (!root) return '';
+      root.scrollIntoView({ block: 'center' });
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const trimmed = n.data.trimStart();
+        if (!trimmed) continue;
+        const i = n.data.length - trimmed.length;
+        const r = document.createRange();
+        r.setStart(n, i);
+        r.setEnd(n, i + Math.min(3, n.data.length - i));
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+        return r.toString();
+      }
+      return '';
+    })()`);
+    assert.ok(oldPick.length > 0, '归档 subagent 正文要能选中');
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '归档 subagent 视图选中也要弹菜单');
+    assert.equal(
+      await page.evaluate(`(() => { const b = document.getElementById('q-mark'); return b.hidden && getComputedStyle(b).display === 'none'; })()`),
+      true,
+      'subagent timeline 只给引用，不给高亮',
+    );
+    await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '归档 subagent 的引用要进输入框');
+    assert.ok(await page.evaluate(`document.getElementById('input').value.includes('<引用')`), '归档 subagent 引用占位符要在输入框里');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false, '点引用后还留在归档 subagent 视图');
+    await page.evaluate(`document.querySelector('#qcards .qcard .a-x').click(), true`);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      getSelection().removeAllRanges();
+    })()`);
     await page.evaluate(`document.getElementById('btn-subagent-archived').click(), true`);
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '关掉开关后除当前选中的归档外不再显示其他归档');
-    await page.evaluate(`document.getElementById('btn-subagent-back').click(), true`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '回到主会话且开关关闭时归档重新隐藏');
 
     // 刷新后恢复同一个 subagent 只读视图
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]')`));
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`),
+      '归档开关关闭时再进子代理 tab，应该选可见的 worker，而不是自动打开归档项',
+    );
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '刷新后回到同一个 subagent 只读视图');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '刷新后仍停在子代理 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false, '刷新后 subagent banner 还在');
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
 
     // 刷新主会话保持主会话
-    await page.evaluate(`document.getElementById('btn-subagent-back').click(), true`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '刷新主会话保持主会话');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'chat', '刷新主会话停在对话 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
 
     // 切到另一条主会话：不恢复上一条主会话的 subagent
-    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
     const picked = await page.evaluate(`(() => {
       const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(secondFile)});
@@ -3069,6 +3348,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     // 存档里是当前选中的归档 subagent：刷新后仍恢复它的只读视图
     await seedView({ ws: 'w1', session: mainFile, subagent: oldEntry.id });
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('旧 subagent 的结论') || false`));
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '刷新恢复到子代理 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '归档默认隐藏，但当前选中的归档仍可见');
@@ -3078,6 +3358,85 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
     assert.equal((await savedView())?.subagent, undefined);
+
+    // 主会话有高亮时，子代理 tab 里高亮 tab 仍在；切过去还是主会话的高亮
+    const markPick = await page.evaluate(`(() => {
+      const ps = document.querySelectorAll('#timeline .md p');
+      const root = ps[ps.length - 1];
+      if (!root) return '';
+      root.scrollIntoView({ block: 'center' });
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const trimmed = n.data.trimStart();
+        if (!trimmed) continue;
+        const i = n.data.length - trimmed.length;
+        const r = document.createRange();
+        r.setStart(n, i);
+        r.setEnd(n, i + Math.min(3, n.data.length - i));
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+        return r.toString();
+      }
+      return '';
+    })()`);
+    assert.ok(markPick.length > 0, '主会话正文要能选中');
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '主会话选中弹出菜单');
+    await page.evaluate(`document.getElementById('q-mark').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-marks')`), '标了高亮后高亮 tab 出现');
+    await page.evaluate(`getSelection().removeAllRanges(), true`);
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-marks')`), '子代理 tab 里高亮 tab 仍然在');
+    assert.ok(await page.waitFor(`document.getElementById('subagent-banner')?.hidden === false || false`), '进入子代理 tab 要看到 subagent 视图');
+    await page.evaluate(`document.getElementById('tab-marks').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-marks .mark-row')`), '切到高亮 tab 要看到主会话的高亮');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'marks', '高亮 tab 高亮自己的按钮');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true, '到高亮 tab 后 subagent banner 收起');
+
+    // 子代理视图里框选引用，点发送回到主会话发出去
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-subagents')`), '主会话里要能再进子代理 tab');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]')`));
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
+    await new Promise((r) => setTimeout(r, 200));
+    const subPick = await page.evaluate(`(() => {
+      const ps = document.querySelectorAll('#timeline .md p');
+      const root = ps[ps.length - 1];
+      if (!root) return '';
+      root.scrollIntoView({ block: 'center' });
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const trimmed = n.data.trimStart();
+        if (!trimmed) continue;
+        const i = n.data.length - trimmed.length;
+        const r = document.createRange();
+        r.setStart(n, i);
+        r.setEnd(n, i + Math.min(3, n.data.length - i));
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+        return r.toString();
+      }
+      return '';
+    })()`);
+    assert.ok(subPick.length > 0, 'subagent timeline 要能选中');
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), 'subagent timeline 选中要弹菜单');
+    await page.evaluate(`document.getElementById('q-ref').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), 'subagent 引用要进输入框');
+    assert.ok(await page.evaluate(`document.getElementById('input').value.includes('<引用')`), 'subagent 引用占位符要在输入框里');
+    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false, '点引用还留在 subagent 视图');
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('subagent-banner').hidden`), 'subagent 里点发送要回到主会话');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo:') || false`), '消息要发给主会话并收到回复');
+    assert.ok(await page.evaluate(`document.getElementById('timeline').innerText.includes(${JSON.stringify(subPick)})`), '主会话消息里要带上引用文字');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '', '发送后输入框清空');
+    assert.equal(await page.evaluate(`document.getElementById('qcards').hidden`), true, '发送后引用卡片收起');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#tabs-nav [data-pane]').length >= 2`), true, '回到主会话后其余 tab 恢复');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();

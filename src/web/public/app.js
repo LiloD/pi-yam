@@ -208,6 +208,7 @@ const S = {
 
   pane: {
     tab: 'chat',
+    subagent: null,
     path: null,
     crumbs: [],
     entries: [],
@@ -1967,28 +1968,27 @@ function currentMainSessionId() {
   return attached?.sessionId || null;
 }
 
+function subagentRowsOfRoot(rootId) {
+  if (!rootId) return [];
+  return (S.subagents?.rows || []).filter((r) => r.rootSessionId === rootId);
+}
+
 function currentSubagentRows() {
   if (S.view.kind !== 'ws' || !S.view.session) return [];
-  const rootId = currentMainSessionId();
-  if (!rootId) return [];
-  return (S.subagents?.rows || []).filter(
-    (r) =>
-      r.rootSessionId === rootId &&
-      (!r.archived || S.subagentShowArchived || r.id === S.view.subagent),
+  return subagentRowsOfRoot(currentMainSessionId()).filter(
+    (r) => !r.archived || S.subagentShowArchived || r.id === S.view.subagent,
   );
 }
 
 function paintSubagentChrome() {
   const bar = document.getElementById('subagent-bar');
   const banner = document.getElementById('subagent-banner');
-  const composer = document.querySelector('#pane-chat .composer');
   const active = S.view.kind === 'ws' && Boolean(S.view.session);
+  const onTab = active && S.pane.tab === 'subagents';
   const rows = active ? currentSubagentRows() : [];
   const error = active && S.subagents.error ? String(S.subagents.error) : '';
   const rootId = active ? currentMainSessionId() : null;
-  const archivedCount = rootId
-    ? (S.subagents?.rows || []).filter((r) => r.rootSessionId === rootId && r.archived).length
-    : 0;
+  const archivedCount = rootId ? subagentRowsOfRoot(rootId).filter((r) => r.archived).length : 0;
   const showArchived = Boolean(S.subagentShowArchived);
   if (bar) {
     const sig = active
@@ -2014,6 +2014,7 @@ function paintSubagentChrome() {
         toggle.onclick = () => {
           S.subagentShowArchived = !S.subagentShowArchived;
           paintSubagentChrome();
+          if (S.pane.tab === 'subagents' && !S.view.subagent) ensureSubagentSelected();
         };
       }
       if (toggleFocused && toggle) toggle.focus();
@@ -2023,7 +2024,7 @@ function paintSubagentChrome() {
         }
       }
     }
-    bar.hidden = !(rows.length || error || archivedCount);
+    bar.hidden = !(onTab && (rows.length || error || archivedCount));
   }
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
@@ -2031,16 +2032,11 @@ function paintSubagentChrome() {
       ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
-      const backFocused = document.activeElement?.id === 'btn-subagent-back' && banner.contains(document.activeElement);
       banner.innerHTML = row ? subagentBannerHtml(row) : '';
       banner._sig = sig;
-      const back = banner.querySelector('#btn-subagent-back');
-      if (back) back.onclick = () => leaveSubagent();
-      if (backFocused && back) back.focus();
     }
-    banner.hidden = !row;
+    banner.hidden = !(onTab && row);
   }
-  if (composer) composer.hidden = Boolean(active && S.view.subagent);
 }
 
 let subagentLoadTimer = 0;
@@ -2073,6 +2069,7 @@ async function loadSubagents({ quiet = false } = {}) {
   }
   subagentPollAt = Date.now();
   paintSubagentChrome();
+  syncTabs();
   if (S.view.kind === 'ws' && S.view.subagent) {
     try {
       const res = await loadSubagentTranscript(S.view.subagent, { ifChanged: true });
@@ -2148,7 +2145,9 @@ async function selectSubagent(id) {
   S.view.subagent = id;
   S.view.fresh = false;
   rememberView();
-  S.pane.tab = 'chat';
+  S.pane.tab = 'subagents';
+  S.pane.subagent = id;
+  savePaneMemo();
   S.messages = [];
   S.live = null;
   S.streaming = false;
@@ -2162,7 +2161,6 @@ async function selectSubagent(id) {
   clearToolBodies();
   S.banner = null;
   S.follow = true;
-  S.marks = [];
   cancelStatsSoon();
   resetViewFlags({ preserveMain: true });
   try {
@@ -2178,12 +2176,15 @@ async function selectSubagent(id) {
   renderSidebar();
   renderWorkspaceShell(false);
 }
-async function leaveSubagent() {
+async function leaveSubagent({ tab = 'chat' } = {}) {
   if (S.view.kind !== 'ws' || !S.view.subagent) return;
   endEditQuietly();
   saveDraftNow();
   const ws = S.view.id;
   const session = S.view.session;
+  S.pane.subagent = S.view.subagent;
+  S.pane.tab = tab;
+  savePaneMemo();
   S.view.subagent = null;
   S.view.fresh = false;
   rememberView();
@@ -2231,7 +2232,8 @@ async function leaveSubagent() {
   const marks = session ? readMarks(marksKeyOf(ws, session)) : [];
   S.marks = marks;
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
-  resetPane(ws, session, { keepWatches: true });
+  const targetTab = S.pane.tab === tab ? tab : S.pane.tab;
+  resetPane(ws, session, { keepWatches: true, tab: targetTab });
   renderSidebar();
   renderWorkspaceShell(false);
   ensurePaneLoaded();
@@ -2250,17 +2252,25 @@ async function connectAgent() {
   S.pendingConnect = true;
   resetCommands();
   const ws = S.view.id;
-  const sig = currentViewSig();
+  const session = S.view.session || null;
   const startSeq = S.messageSeq;
+  const sameTarget = () =>
+    S.view.kind === 'ws' && S.view.id === ws && (session ? sameLoose(S.view.session, session) : !S.view.session);
   try {
     S.banner = null;
     const a = await api(`/api/ws/${encodeURIComponent(ws)}/start`, {
       method: 'POST',
-      body: JSON.stringify({ session: S.view.session || undefined, fresh: S.view.fresh && !S.view.session ? true : undefined }),
+      body: JSON.stringify({ session: session || undefined, fresh: S.view.fresh && !session ? true : undefined }),
     });
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
-    S.agentKey = a.key;
+    if (!sameTarget()) return;
     rememberAgentStart(a.key, a.startedAt);
+    if (S.view.subagent) {
+      S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
+      refreshSidebarOnly(ws);
+      renderWorkspaceShell(false);
+      return;
+    }
+    S.agentKey = a.key;
     if (a.sessionFile) {
       S.view.session = a.sessionFile;
       S.view.fresh = false;
@@ -2278,43 +2288,51 @@ async function connectAgent() {
     ingestPendingUi(a);
     refreshStats();
   } catch (err) {
-    if (currentViewSig() !== sig) return;
+    if (!sameTarget()) return;
     showError(err);
     paintHead();
   } finally {
     if (S.connectSeq === connId) S.pendingConnect = false;
   }
-  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+  if (!sameTarget() || S.view.subagent) return;
   refreshSidebarOnly(ws);
   renderWorkspaceShell(false);
 }
 
 async function disconnectAgent() {
-  const key = S.agentKey;
+  const key = mainAgentKey();
   const ws = S.view.id;
-  const sig = currentViewSig();
+  const session = S.view.session || null;
+  const sameTarget = () =>
+    S.view.kind === 'ws' && S.view.id === ws && (session ? sameLoose(S.view.session, session) : !S.view.session);
   S.stats = null;
   resetCommands();
   if (key) clearAgentUi(ws, key);
   try {
     await api(`/api/ws/${encodeURIComponent(ws)}/stop`, {
       method: 'POST',
-      body: JSON.stringify({ key: key || undefined, session: S.view.session || undefined }),
+      body: JSON.stringify({ key: key || undefined, session: session || undefined }),
     });
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+    if (!sameTarget()) {
       refreshSidebarOnly(ws);
+      return;
+    }
+    if (S.view.subagent) {
+      S.detail.agents = (S.detail?.agents || []).filter((a) => a.key !== key);
+      refreshSidebarOnly(ws);
+      renderWorkspaceShell(false);
       return;
     }
     S.streaming = false;
     S.detail.agents = (S.detail.agents || []).filter((a) => a.key !== key);
     if (S.agentKey === key) S.agentKey = null;
   } catch (err) {
-    if (currentViewSig() === sig) {
+    if (sameTarget()) {
       S.banner = err.message;
       paintHead();
     }
   }
-  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+  if (!sameTarget() || S.view.subagent) return;
   refreshSidebarOnly(ws);
   renderWorkspaceShell(false);
 }
@@ -2883,6 +2901,8 @@ function wireQuoteMenu() {
 
   let picked = '';
   let pickedRange = null;
+  let pickedScroller = null;
+  let menuMarkable = null;
 
   let menuW = 0;
   let menuH = 0;
@@ -2895,15 +2915,15 @@ function wireQuoteMenu() {
   const hide = () => {
     if (!menu.hidden) menu.hidden = true;
     pickedRange = null;
+    pickedScroller = null;
 
     menuW = 0;
     menuH = 0;
   };
   hideQuoteMenu = hide;
 
-  const place = (range) => {
-    const tl = document.getElementById('timeline');
-    const view = tl ? tl.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const place = (range, scroller) => {
+    const view = scroller ? scroller.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
     const rect = range.getBoundingClientRect();
     const top = Math.max(rect.top, view.top + 4);
     const bottom = Math.min(rect.bottom, view.bottom - 4);
@@ -2921,26 +2941,51 @@ function wireQuoteMenu() {
     menu.style.top = `${Math.round(y)}px`;
   };
 
+  const zoneOf = (range) => {
+    const composer = document.querySelector('.composer');
+    if (!composer || composer.hidden) return null;
+    const node = range.commonAncestorContainer;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el) return null;
+    if (S.pane.tab === 'chat' || S.pane.tab === 'subagents') {
+      const tl = document.getElementById('timeline');
+      if (tl && tl.contains(node) && tl.querySelector('.msg')) return { scroller: tl, markable: S.pane.tab === 'chat' };
+      return null;
+    }
+    if (S.view.subagent) return null;
+    const pane = document.getElementById(`pane-${S.pane.tab}`);
+    const target = S.pane.tab === 'files' || S.pane.tab === 'agents' ? el.closest('.fileview') : S.pane.tab === 'marks' ? el.closest('.pane-body') : null;
+    if (!pane || !target || pane.hidden) return null;
+    const body = target.closest('.pane-body');
+    if (!body || body.closest('.pane') !== pane) return null;
+    return { scroller: body, markable: false };
+  };
+
   const check = () => {
-    if (S.view.subagent) return hide();
     const sel = document.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
     const range = sel.getRangeAt(0);
-    const tl = document.getElementById('timeline');
-
-    if (!tl || !tl.contains(range.commonAncestorContainer) || !tl.querySelector('.msg')) return hide();
+    const zone = zoneOf(range);
+    if (!zone) return hide();
     const text = selectionText(range);
     if (!text.trim()) return hide();
     picked = text;
 
-    pickedRange = range.cloneRange();
-    place(range);
+    if (menuMarkable !== zone.markable) {
+      menuMarkable = zone.markable;
+      markBtn.hidden = !zone.markable;
+      menuW = 0;
+      menuH = 0;
+    }
+    pickedRange = zone.markable ? range.cloneRange() : null;
+    pickedScroller = zone.scroller;
+    place(range, zone.scroller);
   };
 
   const reposition = () => {
     const sel = document.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
-    if (!menu.hidden) place(sel.getRangeAt(0));
+    if (!menu.hidden) place(sel.getRangeAt(0), pickedScroller);
   };
 
   document.addEventListener(
@@ -3351,6 +3396,10 @@ function resolveFrag(f, state, mark = null) {
 
 function paintMarks() {
   if (!globalThis.CSS?.highlights) return;
+  if (S.view.subagent) {
+    CSS.highlights.delete(MARK_PAINT);
+    return;
+  }
   const state = { dirty: false };
   const ranges = [];
   for (const mark of S.marks || []) {
@@ -3564,7 +3613,11 @@ function renderMarksView() {
 function wireMarks(el) {
   for (const row of el.querySelectorAll('[data-mark-id]')) {
     const id = Number(row.dataset.markId);
-    const open = () => jumpToMark(id);
+    const open = () => {
+      const sel = document.getSelection();
+      if (sel && !sel.isCollapsed && row.contains(sel.anchorNode)) return;
+      jumpToMark(id);
+    };
     row.onclick = open;
     row.onkeydown = (e) => {
 
@@ -4189,18 +4242,36 @@ function wireGrip(ta) {
   });
 }
 
+function mainAgentKey() {
+  if (!S.view.subagent) return S.agentKey || null;
+  const main = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, S.view.session) && !a.stopping);
+  return main?.key || null;
+}
+
+function mainAgentStreaming() {
+  if (!S.view.subagent) return Boolean(S.streaming);
+  const key = mainAgentKey();
+  if (!key) return false;
+  return Boolean((S.detail?.agents || []).find((a) => a.key === key)?.streaming);
+}
+
+function headerAgentOn() {
+  return Boolean(mainAgentKey());
+}
+
 function shellHeadHtml() {
   const d = S.detail;
   const title = sessionName();
   const updated = sessionTime();
+  const agentOn = headerAgentOn();
   return `<div class="head">
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
       ${
-        S.view.session && !S.view.subagent
-          ? `<span class="chip ${S.agentKey ? 'on' : ''}" id="agent-chip" role="img" aria-label="${S.agentKey ? '已连接' : '未连接'}" title="${S.agentKey ? '已连接' : '未连接'}"><span class="dot ${
-              S.agentKey ? 'on' : ''
+        S.view.session
+          ? `<span class="chip ${agentOn ? 'on' : ''}" id="agent-chip" role="img" aria-label="${agentOn ? '已连接' : '未连接'}" title="${agentOn ? '已连接' : '未连接'}"><span class="dot ${
+              agentOn ? 'on' : ''
             }"></span></span>`
           : ''
       }
@@ -4211,6 +4282,7 @@ function shellHeadHtml() {
 }
 
 function shellTabsHtml(tabs) {
+  const key = mainAgentKey();
   return `<div class="tabs">
       <div class="tabs-nav" id="tabs-nav" role="tablist">
         ${tabs.map((id) => tabBtn(id, TAB_LABELS[id])).join('')}
@@ -4218,14 +4290,14 @@ function shellTabsHtml(tabs) {
       <span class="spacer"></span>
       <span class="actions">
         ${
-          S.view.session && !S.view.subagent
-            ? `<button id="btn-connect" class="${S.agentKey ? '' : 'primary'}">${S.agentKey ? '断开' : '连接 agent'}</button>`
+          S.view.session
+            ? `<button id="btn-connect" class="${key ? '' : 'primary'}">${key ? '断开' : '连接 agent'}</button>`
             : ''
         }
-        ${S.view.session && !S.view.subagent ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
+        ${S.view.session ? '<button id="btn-restart" title="重新渲染 AGENTS.md 并重建这个会话的连接">Reload</button>' : ''}
         ${
-          S.view.session && !S.view.subagent
-            ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）"${S.agentKey ? '' : ' disabled'}>${S.compacting ? '压缩中…' : '压缩'}</button>`
+          S.view.session
+            ? `<button id="btn-compact" title="把老消息摘要掉腾出上下文（有损，写进会话文件）"${key ? '' : ' disabled'}>${S.compacting ? '压缩中…' : '压缩'}</button>`
             : ''
         }
       </span>
@@ -4252,7 +4324,7 @@ function wireTabsNav() {
 
 function wireWorkspaceChrome() {
   const btnConnect = document.getElementById('btn-connect');
-  if (btnConnect) btnConnect.onclick = () => (S.agentKey ? disconnectAgent() : connectAgent());
+  if (btnConnect) btnConnect.onclick = () => (mainAgentKey() ? disconnectAgent() : connectAgent());
   const btnRestart = document.getElementById('btn-restart');
   if (btnRestart) btnRestart.onclick = restartAgent;
   const btnCompact = document.getElementById('btn-compact');
@@ -4366,30 +4438,30 @@ function renderWorkspaceShell(loading) {
       <div class="subagent-bar" id="subagent-bar" hidden></div>
       <div class="subagent-banner" id="subagent-banner" hidden></div>
       <div class="timeline" id="timeline"></div>
-    <div class="composer">
-        <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
-        <div class="atts qcards" id="qcards" hidden></div>
-        <div class="atts" id="atts" hidden></div>
-        <div class="ext-widgets" id="ext-widgets-above" hidden></div>
-        <div class="field">
-          <div class="slash-menu" id="slash-menu" role="listbox" aria-label="skills 和 prompts" hidden></div>
-          <div class="editor-mirror" id="input-mirror" aria-hidden="true"></div>
-          <textarea id="input" class="editor" spellcheck="false" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu" placeholder="${esc(placeholder())}"></textarea>
-        </div>
-        <div class="ext-widgets" id="ext-widgets-below" hidden></div>
-        <div class="row">
-          <span id="status"></span>
-          <span class="spacer"></span>
-          <span class="cost" id="cost"></span>
-          <button id="btn-abort" class="danger" disabled>中止</button>
-          <button id="btn-send" class="primary">发送</button>
-        </div>
-      </div>
     </section>
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
     <section class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
     <section class="pane" data-pane="watch" id="pane-watch" role="tabpanel" aria-labelledby="tab-watch" hidden></section>
+    <div class="composer">
+      <div class="grip" id="grip" title="拖动调整输入框高度（双击复位）"></div>
+      <div class="atts qcards" id="qcards" hidden></div>
+      <div class="atts" id="atts" hidden></div>
+      <div class="ext-widgets" id="ext-widgets-above" hidden></div>
+      <div class="field">
+        <div class="slash-menu" id="slash-menu" role="listbox" aria-label="skills 和 prompts" hidden></div>
+        <div class="editor-mirror" id="input-mirror" aria-hidden="true"></div>
+        <textarea id="input" class="editor" spellcheck="false" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu" placeholder="${esc(placeholder())}"></textarea>
+      </div>
+      <div class="ext-widgets" id="ext-widgets-below" hidden></div>
+      <div class="row">
+        <span id="status"></span>
+        <span class="spacer"></span>
+        <span class="cost" id="cost"></span>
+        <button id="btn-abort" class="danger" disabled>中止</button>
+        <button id="btn-send" class="primary">发送</button>
+      </div>
+    </div>
   `;
 
   document.getElementById('btn-send').onclick = send;
@@ -4440,7 +4512,7 @@ function paintHead() {
   }
   const chip = document.getElementById('agent-chip');
   if (chip) {
-    const on = Boolean(S.agentKey);
+    const on = headerAgentOn();
     chip.classList.toggle('on', on);
 
     chip.title = on ? '已连接' : '未连接';
@@ -4458,12 +4530,14 @@ function paintHead() {
 function paintCompactBtn() {
   const b = document.getElementById('btn-compact');
   if (!b) return;
+  const key = mainAgentKey();
+  const streaming = mainAgentStreaming();
 
-  b.disabled = Boolean(S.compacting || S.streaming || !S.agentKey);
+  b.disabled = Boolean(S.compacting || streaming || !key);
   b.textContent = S.compacting ? '压缩中…' : '压缩';
-  b.title = !S.agentKey
+  b.title = !key
     ? '先连接 agent 才能压缩'
-    : S.streaming
+    : streaming
       ? '正在跑这一轮，压缩会中止它，等跑完再点'
       : '把老消息摘要掉腾出上下文（有损，写进会话文件）';
 }
@@ -4471,7 +4545,7 @@ function paintCompactBtn() {
 function placeholder() {
   const send = `（Enter 换行，${SEND_KEY}+Enter 发送）`;
   if (!S.view.session) return `输入一句话就是新开一条会话${send}`;
-  return S.agentKey ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
+  return mainAgentKey() ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
 }
 
 const SOURCE_LABELS = { skill: 'skill', prompt: '模板', extension: '命令' };
@@ -4785,18 +4859,11 @@ function sessionName() {
     const text = first ? stripAttachmentPaths(textOf(first.content)).replace(/\s+/g, ' ').trim() : '';
     main = text ? text.slice(0, 72) : '(空会话)';
   }
-  const sub = S.view.subagent ? subagentById(S.view.subagent) : null;
-  if (sub) {
-    const p = sub.path || sub.name || sub.id || '';
-    return main ? `${main} / ${p}` : p;
-  }
   return main;
 }
 
 function sessionTime() {
   if (!S.view.session) return '';
-  const sub = S.view.subagent ? subagentById(S.view.subagent) : null;
-  if (sub) return time(sub.updatedAt || sub.finishedAt || sub.startedAt || sub.createdAt);
   const s = (S.detail?.sessionsList || []).find((x) => sameLoose(x.file, S.view.session));
   if (s?.mtime) return time(s.mtime);
   const base = String(S.view.session).split(/[\\/]/).pop() || '';
@@ -4805,8 +4872,8 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-const PANE_TABS = ['chat', 'marks', 'agents', 'files', 'watch'];
-const TAB_LABELS = { chat: '对话', marks: '高亮', agents: 'AGENTS.md', files: '文件', watch: 'Watch' };
+const PANE_TABS = ['chat', 'subagents', 'marks', 'agents', 'files', 'watch'];
+const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', agents: 'AGENTS.md', files: '文件', watch: 'Watch' };
 const PANE_MEMO_KEY = 'yam-pane';
 
 let tabsKey = '';
@@ -4825,7 +4892,7 @@ const paneKeyOf = (id, session) => (session ? `${id}\u0000${session}` : id);
 function savePaneMemo() {
   if (S.view.kind !== 'ws') return;
   const all = readPaneMemo();
-  const v = { tab: S.pane.tab, path: S.pane.path || null, t: Date.now() };
+  const v = { tab: S.pane.tab, subagent: S.pane.subagent || null, path: S.pane.path || null, t: Date.now() };
   all[paneKeyOf(S.view.id, S.view.session)] = v;
 
   all[S.view.id] = v;
@@ -4858,14 +4925,17 @@ let treeSeq = 0;
 
 let lastWatchPollAt = 0;
 
-function resetPane(id, session = S.view.session, { keepWatches = false } = {}) {
+function resetPane(id, session = S.view.session, { keepWatches = false, tab: forcedTab = null } = {}) {
   paneGen++;
   const memo = readPaneMemo()[paneKeyOf(id, session)];
-  const tab = PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
+  let tab = PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
+  if (forcedTab && PANE_TABS.includes(forcedTab)) tab = forcedTab;
+  if (tab === 'subagents' && !S.view.subagent) tab = 'chat';
   const prev = S.pane;
   const sameWsWatch = keepWatches && prev?.watchData?.ws === id;
   S.pane = {
     tab,
+    subagent: typeof memo?.subagent === 'string' && memo.subagent ? memo.subagent : null,
 
     path: typeof memo?.path === 'string' && memo.path ? memo.path : null,
     crumbs: [],
@@ -4900,9 +4970,16 @@ function tabBtn(id, label) {
     aria-controls="pane-${id}" aria-selected="${on}">${label}</button>`;
 }
 
+function hasSubagentsForCurrentSession() {
+  if (S.view.subagent) return true;
+  const rootId = currentMainSessionId();
+  if (!rootId) return false;
+  return Boolean(S.subagents?.error) || subagentRowsOfRoot(rootId).length > 0;
+}
+
 function visibleTabs() {
-  if (S.view.subagent) return ['chat'];
   const tabs = ['chat'];
+  if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
   tabs.push('agents', 'files');
   const watches = S.pane.watchData?.watches;
@@ -4945,13 +5022,50 @@ function syncTabs() {
 function setPaneTab(tab) {
   if (!visibleTabs().includes(tab) || S.pane.tab === tab) return;
 
-  if (S.pane.tab === 'chat') rememberScroll(document.getElementById('timeline'));
-  S.pane.tab = tab;
-
+  hideQuoteMenu();
+  const prevTab = S.pane.tab;
+  if (prevTab === 'chat' || prevTab === 'subagents') rememberScroll(document.getElementById('timeline'));
   S.pane.error = null;
+
+  if (prevTab === 'subagents' && S.view.subagent) {
+    S.pane.subagent = S.view.subagent;
+    S.pane.tab = tab;
+    savePaneMemo();
+    leaveSubagent({ tab }).catch(() => {});
+    return;
+  }
+
+  S.pane.tab = tab;
   savePaneMemo();
+  if (prevTab === 'subagents') paintTimeline();
+  paintSubagentChrome();
   renderPane();
   ensurePaneLoaded();
+  if (tab === 'subagents') ensureSubagentSelected();
+}
+
+function subagentEmptyHtml() {
+  const rows = subagentRowsOfRoot(currentMainSessionId());
+  return `<div class="empty">${
+    rows.some((r) => r.archived) ? '归档的 subagent 已隐藏；点「显示归档」查看。' : '这个会话还没有 subagent。'
+  }</div>`;
+}
+
+function ensureSubagentSelected() {
+  if (S.view.subagent) return;
+  const rootId = currentMainSessionId();
+  const visible = subagentRowsOfRoot(rootId).filter((r) => !r.archived || S.subagentShowArchived);
+  const remembered = subagentById(S.pane.subagent);
+  const pick =
+    (remembered && visible.some((r) => r.id === remembered.id) ? remembered : null) ||
+    visible.find((r) => r.status === 'running' || r.status === 'starting') ||
+    visible[0] ||
+    null;
+  if (pick) return selectSubagent(pick.id);
+  const box = document.getElementById('timeline');
+  if (box) box.innerHTML = subagentEmptyHtml();
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  paintSubagentChrome();
 }
 
 function ensurePaneLoaded() {
@@ -4975,6 +5089,7 @@ const paneScroll = new Map();
 let paintedPaneKey = '';
 
 function paneKey() {
+  if (S.pane.tab === 'subagents') return 'subagents';
   if (S.pane.tab === 'marks') return 'marks';
   if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}`;
   if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
@@ -4989,6 +5104,8 @@ function paneScroller(el) {
 function renderPane() {
   const chat = document.querySelector('.pane[data-pane="chat"]');
   if (!chat) return;
+  const onTimeline = S.pane.tab === 'chat' || S.pane.tab === 'subagents';
+  if (!onTimeline) hideQuoteMenu();
   const panes = {
     agents: document.getElementById('pane-agents'),
     files: document.getElementById('pane-files'),
@@ -5000,9 +5117,9 @@ function renderPane() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
   }
-  chat.hidden = S.pane.tab !== 'chat';
+  chat.hidden = !onTimeline;
   for (const [name, el] of Object.entries(panes)) if (el) el.hidden = S.pane.tab !== name;
-  if (S.pane.tab !== 'chat') {
+  if (!onTimeline) {
     const el = panes[S.pane.tab];
     if (!el) return;
 
@@ -5027,7 +5144,7 @@ function renderPane() {
     const top = paneScroll.get(paintedPaneKey);
     if (next && top) next.scrollTop = top;
   }
-  if (S.pane.tab === 'chat') restoreTimelineView();
+  if (onTimeline) restoreTimelineView();
 }
 
 function restoreTimelineView() {
@@ -5485,6 +5602,13 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
+
+  if (S.pane.tab === 'subagents' && !S.view.subagent) {
+    box.innerHTML = subagentEmptyHtml();
+    S.rendered = { count: 0, last: '', lastChildren: null };
+    paintSubagentChrome();
+    return;
+  }
 
   if (S.edit) return paintEditMode(box);
 
@@ -6193,11 +6317,6 @@ function dropEcho(msg) {
 async function send() {
 
   if (S.sending) return;
-  const sendId = ++S.sendSeq;
-  const ws = S.view.id;
-  const sig = currentViewSig();
-  const draftKeyBefore = draftKeyOf(ws, S.view.session);
-  const draftKeyIdBefore = S.draftKey;
 
   ensureLive();
   if (S.uploading) {
@@ -6205,6 +6324,23 @@ async function send() {
     paintHead();
     return;
   }
+  if (!composeMessage(readEditor(), S.quotes, S.atts)) return;
+
+  if (S.view.subagent) {
+    const ws0 = S.view.id;
+    const session0 = S.view.session || null;
+    await leaveSubagent();
+    if (S.view.kind !== 'ws' || S.view.subagent || S.view.id !== ws0) return;
+    if (session0 ? !sameLoose(S.view.session, session0) : Boolean(S.view.session)) return;
+  }
+  if (S.pane.tab !== 'chat') setPaneTab('chat');
+
+  const sendId = ++S.sendSeq;
+  const ws = S.view.id;
+  const sig = currentViewSig();
+  const draftKeyBefore = draftKeyOf(ws, S.view.session);
+  const draftKeyIdBefore = S.draftKey;
+
   const ta = document.getElementById('input');
   const draft = readEditor();
   const atts = S.atts;
@@ -6652,8 +6788,9 @@ async function restartAgent() {
   resetCommands();
   const ws = S.view.id;
   const session = S.view.session || null;
-  const sig = currentViewSig();
   const startSeq = S.messageSeq;
+  const sameTarget = () =>
+    S.view.kind === 'ws' && S.view.id === ws && (session ? sameLoose(S.view.session, session) : !S.view.session);
   try {
     S.banner = null;
     S.live = null;
@@ -6662,9 +6799,20 @@ async function restartAgent() {
       method: 'POST',
       body: JSON.stringify({ session: session || undefined }),
     });
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
-    S.agentKey = a.key;
+    if (!sameTarget()) return;
     rememberAgentStart(a.key, a.startedAt);
+    if (S.view.subagent) {
+      S.detail.agents = [a, ...(S.detail?.agents || []).filter((x) => x.key !== a.key)];
+      S.pane.agentsMd = undefined;
+      const detail = await api(`/api/ws/${id}`).catch(() => S.detail);
+      if (!sameTarget() || !S.view.subagent) return;
+      S.detail = detail;
+      refreshSidebarOnly(ws);
+      renderWorkspaceShell(false);
+      ensurePaneLoaded();
+      return;
+    }
+    S.agentKey = a.key;
     S.messages = mergeIncomingMessages(a.messages || [], incomingMessagesSince(startSeq));
     if (a.version && S.view.session) cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
     S.echoed = null;
@@ -6673,39 +6821,39 @@ async function restartAgent() {
     S.cost = sumCost(S.messages);
     S.pane.agentsMd = undefined;
     const detail = await api(`/api/ws/${id}`).catch(() => S.detail);
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+    if (!sameTarget() || S.view.subagent) return;
     S.detail = detail;
     refreshSidebarOnly(ws);
     renderWorkspaceShell(false);
     ensurePaneLoaded();
   } catch (err) {
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) return;
+    if (!sameTarget()) return;
     showError(err);
     renderWorkspaceShell(false);
   }
 }
 
 async function compactContext() {
-  if (!S.agentKey || S.compacting) return;
+  const key = mainAgentKey();
+  if (!key || S.compacting) return;
   const ws = S.view.id;
-  const key = S.agentKey;
-  const sig = currentViewSig();
   const compactId = ++S.compactSeq;
   S.compacting = true;
   S.banner = null;
   paintHead();
   paintCompactBtn();
+  const sameTarget = () => S.compactSeq === compactId && S.view.kind === 'ws' && S.view.id === ws;
   try {
     await api(`/api/ws/${encodeURIComponent(ws)}/compact`, {
       method: 'POST',
       body: JSON.stringify({ key }),
     });
   } catch (err) {
-    if (currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent) {
+    if (sameTarget()) {
       S.banner = err.message;
     }
   } finally {
-    if (S.compactSeq === compactId && currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent) {
+    if (sameTarget()) {
       S.compacting = false;
       paintCompactBtn();
       paintHead();

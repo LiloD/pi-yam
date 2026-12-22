@@ -221,7 +221,8 @@ function agentMessageHtml(m, mi = -1) {
   </details>`;
 }
 
-function subagentDotClass(status) {
+function subagentDotClass(status, archived = false) {
+  if (archived) return 'archived';
   if (status === 'starting' || status === 'running') return 'running';
   if (status === 'done') return 'on';
   if (status === 'error') return 'err';
@@ -287,11 +288,13 @@ export function subagentBarHtml(rows = [], { currentId = null, showArchived = fa
       const preset = String(row.preset || '').trim();
       const desc = String(row.description || '').replace(/\s+/g, ' ').trim();
       const title = [path, preset ? `preset=${preset}` : '', desc].filter(Boolean).join(' · ');
-      return `<button type="button" class="subagent-chip${on ? ' on' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
-        <span class="dot ${subagentDotClass(row.status)}"></span>
+      const archived = Boolean(row.archived);
+      const statusText = archived ? '已归档' : row.status || '';
+      return `<button type="button" class="subagent-chip${on ? ' on' : ''}${archived ? ' archived' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
+        <span class="dot ${subagentDotClass(row.status, archived)}"></span>
         <span class="subagent-chip-name">${esc(path)}</span>
         ${preset ? `<span class="subagent-chip-preset">${esc(preset)}</span>` : ''}
-        <span class="subagent-chip-status">${esc(row.status || '')}</span>
+        <span class="subagent-chip-status">${esc(statusText)}</span>
       </button>`;
     })
     .join('');
@@ -299,12 +302,11 @@ export function subagentBarHtml(rows = [], { currentId = null, showArchived = fa
     showToggle
       ? `<button type="button" class="subagent-archived-toggle" id="btn-subagent-archived" aria-pressed="${showArchived ? 'true' : 'false'}">${showArchived ? '隐藏归档' : `显示归档 (${Number(archivedCount) || 0})`}</button>`
       : '';
-  return `${list.length ? '<span class="subagent-bar-label">subagents</span>' : ''}${chips}${toggle}`;
+  return `${chips}${toggle}`;
 }
 
 export function subagentBannerHtml(row) {
   if (!row) return '';
-  const path = row.path || row.name || row.id || '';
   const meta = [];
   if (row.role) meta.push(`role=${row.role}`);
   if (row.preset) meta.push(`preset=${row.preset}`);
@@ -316,14 +318,11 @@ export function subagentBannerHtml(row) {
   const desc = String(row.description || '').trim();
   const error = String(row.error || '').trim();
   return `<div class="subagent-banner-main">
-      <button type="button" id="btn-subagent-back">← 返回主会话</button>
-      <span class="subagent-banner-path">${esc(path)}</span>
-      <span class="watch-phase ${esc(row.status || '')}">${esc(row.status || '')}</span>
       <span class="subagent-banner-meta">${meta.map((x) => esc(x)).join(' · ')}</span>
+      ${desc ? `<span class="subagent-banner-desc">${esc(desc)}</span>` : ''}
       <span class="subagent-readonly">只读</span>
     </div>
     ${subagentBannerStatsHtml(row)}
-    ${desc ? `<div class="subagent-banner-desc">${esc(desc)}</div>` : ''}
     ${error ? `<div class="subagent-banner-error">${esc(error)}</div>` : ''}`;
 }
 

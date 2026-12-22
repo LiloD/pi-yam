@@ -541,7 +541,7 @@ body.ws-dragging {
 .head h1.title .ws {
 
   flex: 0 1 auto;
-  min-width: 8ch;
+  min-width: 0;
   max-width: 40vw;
 }
 .head h1.title .sep {
@@ -1446,6 +1446,7 @@ details.watch-event.err .watch-badge {
 }
 
 .composer {
+  flex: none;
   border-top: 1px solid var(--line);
   padding: 10px 18px 14px;
   background: var(--bg-2);
@@ -1871,6 +1872,9 @@ body.row-dragging {
   background: #32507c;
   border: 1px solid #5b83c8;
   border-radius: 6px;
+}
+.qmenu button[hidden] {
+  display: none;
 }
 .qmenu button::before {
 
@@ -2308,7 +2312,6 @@ body.row-dragging {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 0;
 }
 
 .tabs .actions button {
@@ -3225,13 +3228,6 @@ body,
   border-bottom: 1px solid var(--line);
   background: var(--bg-2);
 }
-.subagent-bar-label {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--dim);
-  margin-right: 2px;
-}
 .subagent-chip {
   display: inline-flex;
   align-items: center;
@@ -3251,6 +3247,13 @@ body,
 .subagent-chip.on {
   border-color: var(--accent);
   background: #22304a;
+}
+.subagent-chip.archived {
+  border-style: dashed;
+}
+.dot.archived {
+  background: transparent;
+  border: 1px dashed var(--dim);
 }
 .subagent-chip-name {
   color: var(--text);
@@ -3304,16 +3307,6 @@ body,
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-.subagent-banner-main > button {
-  font-size: 12px;
-  padding: 2px 8px;
-}
-.subagent-banner-path {
-  font-family: var(--mono);
-  font-weight: 600;
-  color: var(--text);
-  overflow-wrap: anywhere;
 }
 .subagent-banner-meta {
   color: var(--dim);
