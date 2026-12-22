@@ -1383,6 +1383,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     { id: 'sub-4', path: 'new', status: 'starting' },
   ];
   const html = subagentBarHtml(rows, { currentId: 'sub-2' });
+  assert.equal(html.includes('subagent-bar-label'), false, 'tab 已经是子代理，不再重复 SUBAGENTS 标题');
   assert.match(html, /data-subagent-id="sub-1"/);
   assert.match(html, /<span class="dot running"><\/span>/);
   assert.match(html, /<span class="subagent-chip-preset">code-review<\/span>/, 'chip 显示 preset');
@@ -1409,6 +1410,9 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(shown, /aria-pressed="true"/);
   assert.match(shown, /隐藏归档/);
   assert.match(shown, /data-subagent-id="sub-9"/);
+  assert.match(shown, /class="subagent-chip archived" data-subagent-id="sub-9"/, '归档 chip 要和普通 chip 区分开');
+  assert.match(shown, /<span class="dot archived"><\/span>[\s\S]*?<span class="subagent-chip-name">old-one<\/span>[\s\S]*?<span class="subagent-chip-status">已归档<\/span>/, '归档 chip 用虚线点 + 已归档，不再显示绿点 done');
+  assert.equal(html.includes('archived'), false, '非归档 chip 不带归档样式');
   assert.match(
     subagentBarHtml([], { showArchived: false, archivedCount: 1 }),
     /id="btn-subagent-archived"/,
@@ -1431,9 +1435,12 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
     contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
   });
-  assert.match(banner, /id="btn-subagent-back"/);
-  assert.match(banner, /返回主会话/);
-  assert.match(banner, /worker\/checker/);
+  assert.equal(banner.includes('btn-subagent-back'), false, '不再需要返回主会话按钮');
+  assert.equal(banner.includes('返回主会话'), false, 'header/tab 已经能回主会话，不重复放按钮');
+  assert.equal(banner.includes('subagent-banner-path'), false, 'chip 已经写了名字，banner 不重复');
+  assert.equal(banner.includes('worker/checker'), false, 'banner 不再重复 subagent 名字');
+  assert.equal(banner.includes('watch-phase'), false, 'chip 已经写了状态，banner 不重复');
+  assert.equal(banner.includes('>error<'), false, 'banner 不再重复状态');
   assert.match(banner, /role=dev/);
   assert.match(banner, /preset=code-review/);
   assert.match(banner, /exclude=write,edit/);
@@ -1443,7 +1450,8 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(banner, /session=sess-1/);
   assert.match(banner, /runs=2/);
   assert.match(banner, /class="subagent-readonly">只读/);
-  assert.match(banner, /检查 &lt;b&gt;改动&lt;\/b&gt;/);
+  assert.match(banner, /class="subagent-banner-main">[\s\S]*?class="subagent-banner-desc">检查 &lt;b&gt;改动&lt;\/b&gt;/, '描述和元信息放在同一行');
+  assert.equal(banner.includes('</div>\n    检查'), false, '描述不再单独另起一行');
   assert.match(banner, /boom &lt;tag&gt;/);
   assert.match(banner, /class="subagent-banner-stats"/);
   assert.match(banner, /model fake\/fake-1/);
