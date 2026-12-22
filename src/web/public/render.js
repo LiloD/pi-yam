@@ -224,9 +224,13 @@ function agentMessageHtml(m, mi = -1) {
 function subagentDotClass(status, archived = false) {
   if (archived) return 'archived';
   if (status === 'starting' || status === 'running') return 'running';
-  if (status === 'done') return 'on';
   if (status === 'error') return 'err';
   return '';
+}
+
+function subagentChipRank(row) {
+  if (row?.archived) return 2;
+  return row?.status === 'starting' || row?.status === 'running' ? 0 : 1;
 }
 
 function tokenText(n) {
@@ -277,9 +281,14 @@ function subagentBannerStatsHtml(row) {
   return `<div class="subagent-banner-stats">${parts.map((x) => `<span>${esc(x)}</span>`).join('')}</div>`;
 }
 
-export function subagentBarHtml(rows = [], { currentId = null, showArchived = false, archivedCount = 0 } = {}) {
-  const list = Array.isArray(rows) ? rows : [];
-  const showToggle = archivedCount > 0 || showArchived;
+export function subagentBarHtml(rows = [], { currentId = null, runningOnly = false, runningCount = 0, totalCount = 0 } = {}) {
+  const list = (Array.isArray(rows) ? rows : [])
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => subagentChipRank(a.row) - subagentChipRank(b.row) || a.index - b.index)
+    .map((x) => x.row);
+  const running = Number(runningCount) || 0;
+  const total = Number(totalCount) || 0;
+  const showToggle = (runningOnly && total > 0) || (running > 0 && total > running);
   if (!list.length && !showToggle) return '';
   const chips = list
     .map((row) => {
@@ -290,18 +299,18 @@ export function subagentBarHtml(rows = [], { currentId = null, showArchived = fa
       const title = [path, preset ? `preset=${preset}` : '', desc].filter(Boolean).join(' · ');
       const archived = Boolean(row.archived);
       const statusText = archived ? '已归档' : row.status || '';
+      const dot = subagentDotClass(row.status, archived);
       return `<button type="button" class="subagent-chip${on ? ' on' : ''}${archived ? ' archived' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
-        <span class="dot ${subagentDotClass(row.status, archived)}"></span>
+        ${dot ? `<span class="dot ${dot}"></span>` : ''}
         <span class="subagent-chip-name">${esc(path)}</span>
         ${preset ? `<span class="subagent-chip-preset">${esc(preset)}</span>` : ''}
         <span class="subagent-chip-status">${esc(statusText)}</span>
       </button>`;
     })
     .join('');
-  const toggle =
-    showToggle
-      ? `<button type="button" class="subagent-archived-toggle" id="btn-subagent-archived" aria-pressed="${showArchived ? 'true' : 'false'}">${showArchived ? '隐藏归档' : `显示归档 (${Number(archivedCount) || 0})`}</button>`
-      : '';
+  const toggle = showToggle
+    ? `<button type="button" class="subagent-running-toggle" id="btn-subagent-running-only" aria-pressed="${runningOnly ? 'true' : 'false'}">${runningOnly ? `显示全部 (${total})` : `只看运行中 (${running})`}</button>`
+    : '';
   return `${chips}${toggle}`;
 }
 

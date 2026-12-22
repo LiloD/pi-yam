@@ -138,7 +138,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **失败与输入**：失败结算把结构化原因写入 store 的 `failure: { reason, detail }` 并带在通知 `data.failure`；每轮运行覆盖的输入记在 `runInputs`，结算通知 `data.inputs` 列出 `{ id, mode, preview }`，`spawn`/`subagent_send` 返回的 `details.messageId` 对应其中 `id`。
 - **协作与限制**：主 agent 和 subagent 共享 workspace 文件系统；并发写文件前先明确写入范围，整合方检查最终 diff 并运行测试。工具会按实际深度/上限动态裁剪：默认子 agent 只能看到 `subagent_send` / `subagent_answer` / `subagent_list`，根 agent 看到全部 7 个；工具描述和运行时信封里的 depth、`YAM_SUBAGENT_MAX_DEPTH`、`YAM_SUBAGENT_MAX_ACTIVE` 都来自实际环境。
 - **固定多轮流程**：把 review/fix/复审流程放进 prompt 模板：yam 级 `~/.yam/presets/prompts/`（如 `/review-workflow`，示例见 `examples/presets/prompts/review-workflow.md`）或 role 级 `~/.yam/roles/<role>/prompts/`（如 `/review-round`，示例见 `examples/roles/yam/prompts/review-round.md`）；同名时 role 级覆盖 yam 级。工具提示、role 的 `AGENTS.md`、prompt template 和子 agent runtime 信封会一起引导模型复用同一批 reviewer。
-- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称、状态和 preset 标签（有归档成员时可开关显示归档，默认隐藏）；点开是只读视图，banner 显示 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
+- **Web 查看**：主会话上方 subagents 条列出子 agent 的名称、状态和 preset 标签（归档成员默认隐藏；同时有运行中和已结束的成员时，可切换「只看运行中 / 显示全部」）；点开是只读视图，banner 显示 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent（fork 来的额外标 `fork`），时间线展示子 agent 会话；刷新会恢复上次看的 subagent 只读视图。侧栏仍只列主 agent session。
 - **CLI**：`yam subagent ls [<workspace>] [--all] [--json]` 看树和状态（有活进程时（运行中或热常驻窗口内）带 resident 标记，error 行带错误摘要，`--json` 输出结构化的 rows/capacity），`yam subagent stop` 停掉这个 home 的 manager；`yam rm` / Web 删除 workspace 会先停掉它名下的 subagent 并清理 store 与 `~/.yam/sessions/<workspace>/`。
 
 ### 运行时

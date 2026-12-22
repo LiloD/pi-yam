@@ -3178,7 +3178,8 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /code-review/);
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
-    assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /显示归档 \(2\)/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"] .dot')`), false, '已完成的 subagent 不再显示绿点');
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-subagent-running-only')`), false, '没有运行中的 subagent 时不显示只看运行中开关');
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /preset=code-review/);
@@ -3263,68 +3264,54 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'chat', '点侧栏主会话回到对话 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
 
-    // 归档开关：打开后能看到归档成员，点开仍只读
+    // 只看运行中开关：有运行中的 subagent 时隐藏已结束的成员
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
-    await page.evaluate(`document.getElementById('btn-subagent-archived').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 3`), '打开开关后露出归档成员');
-    assert.match(await page.evaluate(`document.getElementById('btn-subagent-archived').innerText`), /隐藏归档/);
-    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${oldEntry.id}"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('旧 subagent 的结论') || false`), '归档成员也能只读看 transcript');
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
-    assert.equal(await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && !el.hidden && el.offsetParent !== null; })()`), true, '归档 subagent 视图也要显示输入框');
-    const oldPick = await page.evaluate(`(() => {
-      const ps = document.querySelectorAll('#timeline .md p');
-      const root = ps[ps.length - 1];
-      if (!root) return '';
-      root.scrollIntoView({ block: 'center' });
-      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      let n;
-      while ((n = w.nextNode())) {
-        const trimmed = n.data.trimStart();
-        if (!trimmed) continue;
-        const i = n.data.length - trimmed.length;
-        const r = document.createRange();
-        r.setStart(n, i);
-        r.setEnd(n, i + Math.min(3, n.data.length - i));
-        const sel = getSelection();
-        sel.removeAllRanges();
-        sel.addRange(r);
-        document.dispatchEvent(new Event('selectionchange'));
-        return r.toString();
-      }
-      return '';
-    })()`);
-    assert.ok(oldPick.length > 0, '归档 subagent 正文要能选中');
-    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), '归档 subagent 视图选中也要弹菜单');
-    assert.equal(
-      await page.evaluate(`(() => { const b = document.getElementById('q-mark'); return b.hidden && getComputedStyle(b).display === 'none'; })()`),
-      true,
-      'subagent timeline 只给引用，不给高亮',
-    );
-    await page.evaluate(`document.getElementById('q-ref').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '归档 subagent 的引用要进输入框');
-    assert.ok(await page.evaluate(`document.getElementById('input').value.includes('<引用')`), '归档 subagent 引用占位符要在输入框里');
-    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false, '点引用后还留在归档 subagent 视图');
-    await page.evaluate(`document.querySelector('#qcards .qcard .a-x').click(), true`);
-    await page.evaluate(`(() => {
-      const el = document.getElementById('input');
-      el.value = '';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      getSelection().removeAllRanges();
-    })()`);
-    await page.evaluate(`document.getElementById('btn-subagent-archived').click(), true`);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '关掉开关后除当前选中的归档外不再显示其他归档');
+    const runner = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '跑个活',
+      name: 'runner',
+      role: 'dev',
+      pi: FAKE,
+      limits,
+    }).entry;
+    updateSubagent(home, 'w1', runner.id, (e) => ({ ...e, status: 'running', startedAt: 30 }));
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${runner.id}"]')`), '等待轮询加载新的 subagent');
+    assert.equal(await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').dataset.subagentId`), runner.id, '运行中的 subagent 排在前面');
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-subagent-running-only')`));
+    assert.match(await page.evaluate(`document.getElementById('btn-subagent-running-only').innerText`), /只看运行中 \(1\)/);
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '默认显示所有未归档的 subagent');
+    await page.evaluate(`document.getElementById('btn-subagent-running-only').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 2`), '当前选中的已结束 subagent 在只看运行中时仍保留');
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"].on')`));
+    assert.match(await page.evaluate(`document.getElementById('btn-subagent-running-only').innerText`), /显示全部 \(2\)/);
+    await page.evaluate(`document.getElementById('btn-subagent-running-only').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 2`), '切回显示全部后已完成的 subagent 回来');
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${runner.id}"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${runner.id}"].on')`), '先选中运行中的 subagent');
+    await page.evaluate(`document.getElementById('btn-subagent-running-only').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 1`), '只看运行中时隐藏未选中的已完成 subagent');
+    assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${runner.id}"]')`));
+    assert.equal(await page.evaluate(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]')`), false, '已完成的 subagent 被过滤掉');
+    assert.match(await page.evaluate(`document.getElementById('btn-subagent-running-only').innerText`), /显示全部 \(2\)/);
+    await page.evaluate(`document.getElementById('btn-subagent-running-only').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 2`), '切回显示全部后已完成的 subagent 回来');
+    assert.match(await page.evaluate(`document.getElementById('btn-subagent-running-only').innerText`), /只看运行中 \(1\)/);
+    await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '切回 worker 视图');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '回到主会话且开关关闭时归档重新隐藏');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '回到主会话时归档仍然隐藏');
 
     // 刷新后恢复同一个 subagent 只读视图
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]')`));
     assert.ok(
       await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`),
-      '归档开关关闭时再进子代理 tab，应该选可见的 worker，而不是自动打开归档项',
+      '归档默认隐藏时再进子代理 tab，应该选可见的 worker，而不是自动打开归档项',
     );
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
@@ -3377,7 +3364,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '刷新恢复到子代理 tab');
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false);
     assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '归档默认隐藏，但当前选中的归档仍可见');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 3, '归档默认隐藏，但当前选中的归档仍可见');
 
     // 存档里的 subagent 已不存在：回到主会话并清掉 subagent 字段
     await seedView({ ws: 'w1', session: mainFile, subagent: 'sub-gone' });

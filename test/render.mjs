@@ -1600,35 +1600,66 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(html, /<span class="subagent-chip-preset">code-review<\/span>/, 'chip 显示 preset');
   assert.match(html, /title="worker · preset=code-review · 做点事/, 'chip tooltip 带 preset');
   assert.match(html, /class="subagent-chip on" data-subagent-id="sub-2"/, '当前选中的子 agent 要有选中态');
-  assert.match(html, /<span class="dot on"><\/span>/);
+  assert.equal(html.includes('<span class="dot on">'), false, '已完成的 subagent 不再展示绿点');
   assert.match(html, /<span class="dot err"><\/span>/);
+  const order = ['sub-1', 'sub-4', 'sub-2', 'sub-3'].map((id) => html.indexOf(`data-subagent-id="${id}"`));
+  assert.deepEqual([...order].sort((a, b) => a - b), order, '运行中/启动中的 subagent 要排在前面，其余保持原顺序');
   assert.ok(html.includes('做点事 &lt;script&gt;'), '描述里的标签必须转义');
   assert.match(html, /worker\/checker/);
   assert.equal(html.includes('subagent-chip-stats'), false, 'chip 不显示 token/context 统计');
+  assert.equal(html.includes('btn-subagent-running-only'), false, '没传计数时不凭空画开关');
   assert.equal(html.includes('context 3.6k/128.0k'), false, 'chip tooltip 也不重复统计信息');
   assert.equal(subagentBarHtml([], { currentId: null }), '');
   assert.equal(subagentBarHtml(null), '');
 
-  const withToggle = subagentBarHtml(rows, { currentId: 'sub-2', archivedCount: 2 });
-  assert.match(withToggle, /id="btn-subagent-archived"/);
+  const withToggle = subagentBarHtml(rows, { currentId: 'sub-2', runningOnly: false, runningCount: 2, totalCount: 6 });
+  assert.match(withToggle, /id="btn-subagent-running-only"/);
   assert.match(withToggle, /aria-pressed="false"/);
-  assert.match(withToggle, /显示归档 \(2\)/);
-  assert.match(withToggle, /class="subagent-chip on" data-subagent-id="sub-2"/, '归档开关不影响 chip 渲染');
-  assert.equal(withToggle.includes('subagent-chip-stats'), false, 'chip 加了归档开关后仍不显示统计');
+  assert.match(withToggle, /只看运行中 \(2\)/);
+  assert.match(withToggle, /class="subagent-chip on" data-subagent-id="sub-2"/, '运行中开关不影响 chip 渲染');
+  assert.equal(withToggle.includes('subagent-chip-stats'), false, 'chip 加了运行中开关后仍不显示统计');
+  assert.equal(
+    subagentBarHtml([rows[0]], { runningCount: 1, totalCount: 1 }).includes('btn-subagent-running-only'),
+    false,
+    '全都在跑时不需要只看运行中开关',
+  );
+  assert.equal(
+    subagentBarHtml([rows[1]], { runningCount: 0, totalCount: 1 }).includes('btn-subagent-running-only'),
+    false,
+    '一个运行中的都没有时不需要只看运行中开关',
+  );
+
+  const runningOnly = subagentBarHtml([rows[0], rows[3]], { currentId: null, runningOnly: true, runningCount: 2, totalCount: 4 });
+  assert.match(runningOnly, /aria-pressed="true"/);
+  assert.match(runningOnly, /显示全部 \(4\)/);
+  assert.match(runningOnly, /data-subagent-id="sub-1"/);
+  assert.match(runningOnly, /data-subagent-id="sub-4"/);
+  assert.equal(runningOnly.includes('data-subagent-id="sub-2"'), false, '只看运行中时不渲染已完成的 subagent');
+  const selectedDone = subagentBarHtml([rows[0], rows[1], rows[3]], { currentId: 'sub-2', runningOnly: true, runningCount: 2, totalCount: 4 });
+  assert.match(selectedDone, /class="subagent-chip on" data-subagent-id="sub-2"/, '当前选中的已结束 subagent 在只看运行中时仍要保留');
+  assert.match(
+    subagentBarHtml([], { runningOnly: true, runningCount: 0, totalCount: 3 }),
+    /id="btn-subagent-running-only"/,
+    '没有运行中的 subagent 时也要留开关入口方便切回全部',
+  );
+  assert.match(subagentBarHtml([], { runningOnly: true, runningCount: 0, totalCount: 3 }), /显示全部 \(3\)/);
+  assert.equal(
+    subagentBarHtml([], { runningOnly: true, runningCount: 0, totalCount: 0 }).includes('btn-subagent-running-only'),
+    false,
+    '没有任何未归档成员时不再保留开关',
+  );
+
+  const doneOnly = subagentBarHtml([{ id: 'sub-2', path: 'worker/checker', status: 'done' }]);
+  assert.match(doneOnly, /data-subagent-id="sub-2"/);
+  assert.equal(doneOnly.includes('<span class="dot'), false, 'done 的 chip 不画状态点');
+  assert.match(doneOnly, /<span class="subagent-chip-status">done<\/span>/);
 
   const archivedRow = { id: 'sub-9', path: 'old-one', status: 'done', archived: true };
-  const shown = subagentBarHtml([...rows, archivedRow], { currentId: null, showArchived: true, archivedCount: 1 });
-  assert.match(shown, /aria-pressed="true"/);
-  assert.match(shown, /隐藏归档/);
+  const shown = subagentBarHtml([archivedRow], { currentId: null, runningCount: 0, totalCount: 1 });
   assert.match(shown, /data-subagent-id="sub-9"/);
   assert.match(shown, /class="subagent-chip archived" data-subagent-id="sub-9"/, '归档 chip 要和普通 chip 区分开');
   assert.match(shown, /<span class="dot archived"><\/span>[\s\S]*?<span class="subagent-chip-name">old-one<\/span>[\s\S]*?<span class="subagent-chip-status">已归档<\/span>/, '归档 chip 用虚线点 + 已归档，不再显示绿点 done');
   assert.equal(html.includes('archived'), false, '非归档 chip 不带归档样式');
-  assert.match(
-    subagentBarHtml([], { showArchived: false, archivedCount: 1 }),
-    /id="btn-subagent-archived"/,
-    '只剩归档成员时也要留开关入口',
-  );
 
   const banner = subagentBannerHtml({
     id: 'sub-1',
