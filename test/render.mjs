@@ -481,7 +481,7 @@ test('render：yam-msg 作为 MSG 卡片单独成段', () => {
   const segs = buildTurns(msgs, null, false, md);
   assert.equal(segs.length, 3, '用户消息、MSG 分界、之后的一轮');
   assert.match(segs[1].html, /class="watch-event agent-msg"/);
-  assert.match(segs[1].html, /class="watch-badge">MSG</);
+  assert.match(segs[1].html, /class="watch-badge">MSG FROM</);
   assert.match(segs[1].html, /来自 worker · subagent done/);
   assert.match(segs[1].html, /done/);
   assert.match(segs[2].html, /收到结果/);
@@ -581,6 +581,136 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
   assert.match(pendingSpawn, /帮我看看并发问题/);
   assert.match(pendingSpawn, /&quot;prompt&quot;: &quot;帮我看看并发问题&quot;/);
   assert.equal(pending.children.some((c) => c.includes('class="actions"')), false, '只有创建调用时不额外造折叠组');
+});
+
+test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不混进折叠组', () => {
+  clearToolBodies();
+  const t0 = 1733234401000;
+  const msgs = [
+    userMsg('让 reviewer 再复核', t0),
+    assistantMsg(
+      [
+        { type: 'thinking', thinking: '再发一次复审' },
+        { type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'git diff --stat' } },
+        {
+          type: 'toolCall',
+          id: 'send1',
+          name: 'subagent_send',
+          arguments: { agent: 'reviewer-s2', message: '修复已完成，请复核 src/cache.js', intent: 'question', mode: 'followUp' },
+        },
+      ],
+      { timestamp: t0 + 100 },
+    ),
+    toolResult('c1', 'diff ok', t0 + 200),
+    {
+      role: 'toolResult',
+      toolCallId: 'send1',
+      toolName: 'subagent_send',
+      details: { agent: 'review-cache', intent: 'question' },
+      content: [{ type: 'text', text: 'message delivered to agent review-cache' }],
+      timestamp: t0 + 300,
+    },
+    assistantMsg([{ type: 'text', text: '已发给 reviewer' }], { timestamp: t0 + 400, durationMs: 10 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const card = turn.children.find((c) => c.startsWith('<details class="watch-event agent-msg sent"'));
+  assert.ok(card, 'subagent_send 是独立的 MSG 卡片，不在折叠组里');
+  assert.equal(topLevelCount(card), 1, '单独块也是一个顶层元素');
+  assert.match(card, /class="watch-badge">MSG TO</);
+  assert.match(card, /发给 review-cache · subagent question（需要回复）/);
+  assert.match(card, /mode=followUp/);
+  assert.match(card, /修复已完成，请复核 src\/cache\.js/);
+  assert.match(card, /data-hl="\d+:r"/);
+  assert.equal(card.includes('class="actions"'), false, '发消息卡片里不包动作组');
+
+  const actions = turn.children.find((c) => c.includes('class="actions"'));
+  assert.ok(actions, 'thinking + 其他 toolcall 仍在折叠组');
+  const inner = actionBody(actionKeyOf(actions));
+  assert.match(inner, /思考/);
+  assert.match(inner, /git diff --stat/);
+  assert.doesNotMatch(inner, /修复已完成/, 'subagent_send 不能同时重复收进折叠组');
+  assert.equal(turn.html.includes('修复已完成'), true);
+  for (const child of turn.children) assert.equal(topLevelCount(child), 1);
+
+  const pending = buildTurns(
+    [
+      userMsg('发个通知', t0),
+      assistantMsg(
+        [
+          {
+            type: 'toolCall',
+            id: 'send2',
+            name: 'subagent_send',
+            arguments: { agent: 'builder', message: '先别提交', intent: 'note' },
+          },
+        ],
+        { timestamp: t0 + 100, durationMs: 0 },
+      ),
+    ],
+    null,
+    true,
+    md,
+  ).find((t) => t.children);
+  const pendingCard = pending.children.find((c) => c.startsWith('<details class="watch-event agent-msg sent"'));
+  assert.ok(pendingCard, '没有结果时也显示发消息卡片');
+  assert.match(pendingCard, /发给 builder · subagent note（无需回复）/);
+  assert.match(pendingCard, /先别提交/);
+  assert.equal(pending.children.some((c) => c.includes('class="actions"')), false, '只有发消息调用时不额外造折叠组');
+
+  const presetCard = buildTurns(
+    [
+      userMsg('复审', t0),
+      assistantMsg(
+        [{ type: 'toolCall', id: 'send3', name: 'subagent_send', arguments: { agent: 'reviewer', preset: 'code-review', args: { scope: 'src/a.js' } } }],
+        { timestamp: t0 + 100 },
+      ),
+      {
+        role: 'toolResult',
+        toolCallId: 'send3',
+        toolName: 'subagent_send',
+        details: { agent: 'reviewer', preset: 'code-review' },
+        content: [{ type: 'text', text: 'message delivered to agent reviewer' }],
+        timestamp: t0 + 200,
+      },
+    ],
+    null,
+    false,
+    md,
+  )
+    .find((t) => t.children)
+    .children.find((c) => c.startsWith('<details class="watch-event agent-msg sent"'));
+  assert.ok(presetCard, 'preset 发消息也显示卡片');
+  assert.match(presetCard, /发给 reviewer · subagent 消息/);
+  assert.match(presetCard, /preset=code-review · scope=src\/a\.js/);
+  assert.match(presetCard, /&quot;preset&quot;: &quot;code-review&quot;/);
+  assert.match(presetCard, /&quot;scope&quot;: &quot;src\/a\.js&quot;/);
+
+  const droppedCard = buildTurns(
+    [
+      userMsg('发消息', t0),
+      assistantMsg(
+        [{ type: 'toolCall', id: 'send4', name: 'subagent_send', arguments: { agent: 'worker', message: '继续' } }],
+        { timestamp: t0 + 100 },
+      ),
+      {
+        role: 'toolResult',
+        toolCallId: 'send4',
+        toolName: 'subagent_send',
+        isError: true,
+        details: { agent: 'worker', disposition: 'dropped' },
+        content: [{ type: 'text', text: 'message dropped for agent worker（subagent 被中断，消息未投递）' }],
+        timestamp: t0 + 200,
+      },
+    ],
+    null,
+    false,
+    md,
+  )
+    .find((t) => t.children)
+    .children.find((c) => c.includes('agent-msg sent err'));
+  assert.ok(droppedCard, '未投递的发消息卡片要标失败样式');
+  assert.match(droppedCard, /message dropped for agent worker（subagent 被中断，消息未投递）/);
+  assert.match(droppedCard, /继续/);
 });
 
 test('render：普通工具折叠组的起点仍取工具结果时间，不受 subagent 时间线影响', () => {

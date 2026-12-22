@@ -3005,7 +3005,27 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
         timestamp: 3,
         content: [{ type: 'text', text: 'started subagent review-cache' }],
       },
-      { role: 'assistant', timestamp: 4, content: [{ type: 'text', text: '主会话的回答' }] },
+      {
+        role: 'assistant',
+        timestamp: 4,
+        content: [
+          {
+            type: 'toolCall',
+            id: 'send-1',
+            name: 'subagent_send',
+            arguments: { agent: 'review-cache', message: '修复后请再复核', intent: 'question' },
+          },
+        ],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'send-1',
+        toolName: 'subagent_send',
+        timestamp: 5,
+        details: { agent: 'review-cache', intent: 'question' },
+        content: [{ type: 'text', text: 'message delivered to agent review-cache' }],
+      },
+      { role: 'assistant', timestamp: 6, content: [{ type: 'text', text: '主会话的回答' }] },
     ]);
     const secondFile = path.join(path.dirname(mainFile), '2026-01-01T00-00-01-000Z_second.jsonl');
     fs.writeFileSync(
@@ -3145,6 +3165,12 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(spawnText, /preset=code-review/);
     assert.match(spawnText, /scope=src\/cache\.js/);
     assert.match(spawnText, /started subagent review-cache/);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .agent-msg.sent')`), '主会话时间线里给 subagent 发消息也单独显示 MSG 卡片');
+    assert.equal(await page.evaluate(`!document.querySelector('#timeline .agent-msg.sent').closest('details.actions')`), true, '发消息卡片不在折叠动作组里');
+    const sendText = await page.evaluate(`document.querySelector('#timeline .agent-msg.sent').textContent`);
+    assert.match(sendText, /MSG TO/);
+    assert.match(sendText, /发给 review-cache · subagent question（需要回复）/);
+    assert.match(sendText, /修复后请再复核/);
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子代理 tab 要能看到它的会话');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '进入子代理 tab 要高亮它');

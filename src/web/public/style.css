@@ -921,6 +921,19 @@ details.watch-event > pre.watch-body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+details.watch-event.agent-msg.sent:not(.err) {
+  border-color: rgba(158, 206, 106, 0.32);
+  border-left-color: #9ece6a;
+  background: rgba(158, 206, 106, 0.07);
+}
+details.watch-event.agent-msg.sent:not(.err) > summary::before {
+  color: #9ece6a;
+}
+details.watch-event.agent-msg.sent:not(.err) .watch-badge {
+  border-color: rgba(158, 206, 106, 0.55);
+  background: rgba(158, 206, 106, 0.16);
+  color: #9ece6a;
+}
 details.watch-event.err {
   border-left-color: var(--err);
   border-color: rgba(240, 113, 120, 0.32);
