@@ -303,7 +303,11 @@ async function browserPerf(page, origin) {
   })()`);
   const metricsRaw = await page.cdp('Performance.getMetrics');
   const metrics = Object.fromEntries(metricsRaw.metrics.map((item) => [item.name, item.value]));
-  const api = raw.resources.filter((resource) => resource.name.startsWith(`${origin}/api/`));
+  const api = raw.resources.filter((resource) => {
+    if (!resource.name.startsWith(`${origin}/api/`)) return false;
+    const path = new URL(resource.name).pathname;
+    return path !== '/api/update' && path !== '/api/health';
+  });
   const byPath = {};
   for (const resource of api) {
     const url = new URL(resource.name);
@@ -331,7 +335,7 @@ async function browserPerf(page, origin) {
 }
 
 function summarizeServer(events) {
-  const http = events.filter((event) => event.name === 'http');
+  const http = events.filter((event) => event.name === 'http' && event.path !== '/api/update' && event.path !== '/api/health');
   const httpByPath = {};
   for (const event of http) {
     const slot = httpByPath[event.path] || (httpByPath[event.path] = { count: 0, bytes: 0, ms: 0 });
@@ -1009,6 +1013,8 @@ async function runOnce(fixture, runIndex, names) {
       handleSignals: false,
       quiet: true,
       onMetric: collector.record,
+      checkUpdate: async () => ({ available: false, behind: 0 }),
+      sourceHead: async () => 'perf-head',
     });
     const origin = `http://127.0.0.1:${srv.port}`;
     page = await openBrowser({ tag: `perf-verify-${runIndex}`, width: 1200, height: 900, dpr: 1 });

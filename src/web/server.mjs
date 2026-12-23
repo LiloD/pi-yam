@@ -15,14 +15,15 @@ import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
+import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
 
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
-import { daemonStatus, listWatchesCached } from '../watchd.mjs';
+import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
 import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
-import { stopWorkspaceSubagents } from '../subagent-manager.mjs';
+import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeFileAtomic, writeJsonAtomic } from '../fsutil.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
@@ -169,6 +170,11 @@ export async function serve({
   onMetric = null,
 
   stopAgentdOnClose = false,
+
+  selfUpdate = updateYam,
+  checkUpdate = checkYamUpdate,
+  sourceHead = readYamHead,
+  restart = restartSelf,
 } = {}) {
   const root = path.resolve(home);
   const metric = onMetric ? (name, data) => onMetric({ name, ...data }) : null;
@@ -194,6 +200,13 @@ export async function serve({
   let shuttingDown = false;
   let connectPromise = null;
   let reconnectTimer = null;
+  let updating = false;
+  let updateCheckPromise = null;
+  const runningHeadPromise = Promise.resolve()
+    .then(() => sourceHead())
+    .then((head) => head || null)
+    .catch(() => null);
+  const instanceId = crypto.randomBytes(8).toString('hex');
 
   const client = new AgentdClient({ home: root });
   const hub = {
@@ -1505,9 +1518,48 @@ export async function serve({
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
+      if (req.method === 'GET' && parts[1] === 'health') {
+        return json(200, { ok: true, instance: instanceId });
+      }
+
       if (req.method === 'GET' && parts[1] === 'state') {
         const ws = url.searchParams.get('ws') || null;
         return json(200, await state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
+      }
+
+      if (parts[1] === 'update') {
+        if (req.method === 'GET') return json(200, await checkForUpdate());
+        if (req.method === 'POST') {
+          if (updating) return json(409, { error: '已经在更新了，请稍候' });
+          updating = true;
+          let result;
+          try {
+            const status = updateCheckPromise
+              ? await updateCheckPromise.catch(() => null)
+              : await checkForUpdate({ force: true });
+            const checked = status || (await checkForUpdate({ force: true }));
+            if (checked.error && !checked.stale) {
+              updating = false;
+              return json(500, { error: checked.error });
+            }
+            result = checked.pullable
+              ? await selfUpdate()
+              : { updated: false, head: null, output: '' };
+          } catch (err) {
+            updating = false;
+            return json(500, { error: err.message || String(err) });
+          }
+          const payload = {
+            ok: true,
+            updated: Boolean(result?.updated),
+            stale: await sourceIsStale(result?.head || null),
+            head: result?.head || null,
+            output: result?.output || '',
+            restarting: true,
+            instance: instanceId,
+          };
+          return finishWithRestart(res, () => json(200, payload));
+        }
       }
 
       if (req.method === 'GET' && parts[1] === 'events') {
@@ -2004,15 +2056,19 @@ export async function serve({
     };
   }
 
-  const beat = setInterval(() => {
-    const line = `data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`;
-    for (const res of clients) {
-      try {
-        res.write(line);
-      } catch {}
-    }
-  }, beatMs);
-  beat.unref();
+  let beat = null;
+  function startBeat() {
+    if (beat) return;
+    beat = setInterval(() => {
+      const line = `data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`;
+      for (const res of clients) {
+        try {
+          res.write(line);
+        } catch {}
+      }
+    }, beatMs);
+    beat.unref?.();
+  }
 
   const bind = (p) =>
     new Promise((resolve, reject) => {
@@ -2033,6 +2089,7 @@ export async function serve({
     await bind(port);
   }
   actualPort = server.address().port;
+  startBeat();
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
   if (!quiet) {
@@ -2046,7 +2103,8 @@ export async function serve({
 
   const disconnect = async () => {
     shuttingDown = true;
-    clearInterval(beat);
+    if (beat) clearInterval(beat);
+    beat = null;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     hub.dispose();
     for (const res of clients) {
@@ -2065,6 +2123,153 @@ export async function serve({
       setTimeout(resolve, 1500).unref?.();
     });
   };
+
+  async function resumeAfterFailedRestart() {
+    updating = false;
+    shuttingDown = false;
+    try {
+      let attempts = 0;
+      await new Promise((resolve, reject) => {
+        const tryBind = () => {
+          const onError = (err) => {
+            server.removeListener('listening', onListening);
+            if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && attempts < 20) {
+              attempts += 1;
+              setTimeout(tryBind, 100);
+              return;
+            }
+            reject(err);
+          };
+          const onListening = () => {
+            server.removeListener('error', onError);
+            resolve();
+          };
+          server.once('error', onError);
+          server.once('listening', onListening);
+          try {
+            server.listen(actualPort, '127.0.0.1');
+          } catch (err) {
+            onError(err);
+          }
+        };
+        tryBind();
+      });
+      startBeat();
+    } catch (err) {
+      console.error(`yam web: 恢复旧服务失败: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  async function sourceIsStale(headHint = null) {
+    const running = await runningHeadPromise;
+    if (!running) return false;
+    try {
+      const current = headHint || (await sourceHead());
+      return Boolean(current && current !== running);
+    } catch {
+      return false;
+    }
+  }
+
+  function checkForUpdate({ force = false } = {}) {
+    if (updating && !force) {
+      return Promise.resolve({ available: false, behind: 0, updating: true, instance: instanceId });
+    }
+    if (!updateCheckPromise) {
+      updateCheckPromise = (async () => {
+        let out;
+        try {
+          const res = await checkUpdate();
+          const pullable = Boolean(res?.available);
+          out = {
+            available: pullable,
+            behind: Number(res?.behind) || 0,
+            pullable,
+            instance: instanceId,
+          };
+        } catch (err) {
+          out = { available: false, behind: 0, pullable: false, error: err.message || String(err), instance: instanceId };
+        }
+        if (await sourceIsStale()) {
+          out.available = true;
+          out.stale = true;
+        }
+        return out;
+      })().finally(() => {
+        updateCheckPromise = null;
+      });
+    }
+    return updateCheckPromise;
+  }
+
+  function finishWithRestart(res, send) {
+    let fired = false;
+    let fallback = null;
+    const fire = () => {
+      if (fired) return;
+      fired = true;
+      if (fallback) clearTimeout(fallback);
+      setImmediate(() => {
+        void restartYam().catch((err) => {
+          console.error(`yam web: 重启失败: ${err?.message || err}`);
+        });
+      });
+    };
+    if (res.destroyed) {
+      try {
+        send();
+      } catch {}
+      setImmediate(fire);
+      return;
+    }
+    res.once('finish', fire);
+    res.once('close', fire);
+    fallback = setTimeout(fire, 1000);
+    fallback.unref?.();
+    try {
+      send();
+    } catch (err) {
+      fired = true;
+      clearTimeout(fallback);
+      updating = false;
+      throw err;
+    }
+  }
+
+  async function stopUpdateDaemons() {
+    try {
+      await stopAgentd(root);
+    } catch (err) {
+      console.error(`yam web: 停 agentd 失败: ${err.message}`);
+    }
+    try {
+      await stopSubagentManager(root);
+    } catch (err) {
+      console.error(`yam web: 停 subagent manager 失败: ${err.message}`);
+    }
+    try {
+      if (daemonStatus(root).running) {
+        await stopDaemon(root);
+        await ensureDaemon(root).catch((err) => {
+          console.error(`yam web: 重启 watchd 失败: ${err.message}`);
+        });
+      }
+    } catch (err) {
+      console.error(`yam web: 重启 watchd 失败: ${err.message}`);
+    }
+  }
+
+  async function restartYam() {
+    try {
+      await disconnect();
+      await stopUpdateDaemons();
+      await restart({ home: root, port: actualPort, token, instance: instanceId });
+    } catch (err) {
+      console.error(`yam web: 重启失败: ${err?.message || err}`);
+      await resumeAfterFailedRestart();
+    }
+  }
 
   const shutdown = async () => {
     await disconnect();
@@ -2139,4 +2344,45 @@ function openExternal(target) {
   try {
     spawn(cmd, args, options).unref();
   } catch {}
+}
+
+function restartSelf({ port, token, instance } = {}) {
+  if (typeof process.send !== 'function') {
+    throw new Error('当前 web 不是由 yam web supervisor 启动的，无法自动重启');
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      process.off('message', onMessage);
+      process.off('disconnect', onDisconnect);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onMessage = (msg) => {
+      if (msg?.type === 'restart-ok') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        process.exit(0);
+        return;
+      }
+      if (msg?.type === 'restart-failed') fail(new Error(msg.error || '重启新进程失败'));
+    };
+    const onDisconnect = () => fail(new Error('supervisor 连接已断开'));
+    process.on('message', onMessage);
+    process.once('disconnect', onDisconnect);
+    timer = setTimeout(() => fail(new Error('等 supervisor 重启超时')), 20_000);
+    timer.unref?.();
+    try {
+      process.send({ type: 'restart', port, token, instance });
+    } catch (err) {
+      fail(err);
+    }
+  });
 }

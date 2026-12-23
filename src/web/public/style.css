@@ -144,6 +144,13 @@ body.dragging {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.brand-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .brand-logo {
   flex: none;
@@ -155,6 +162,46 @@ body.dragging {
 .brand small {
   color: var(--dim);
   font-weight: 400;
+}
+.brand .brand-update {
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+  padding: 0 9px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
+  color: #101828;
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.22);
+  animation: update-glow 2.4s ease-in-out infinite;
+}
+.brand .brand-update[hidden] {
+  display: none;
+}
+.brand .brand-update:hover:not(:disabled) {
+  color: #0b1220;
+  background: #96b7ff;
+  border-color: #96b7ff;
+}
+.brand .brand-update:disabled {
+  animation: none;
+}
+@keyframes update-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(122, 162, 247, 0.36);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand .brand-update {
+    animation: none;
+  }
 }
 
 .side-section {

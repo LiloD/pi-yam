@@ -5,7 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { serve, encodeSessionDir } from '../src/web/server.mjs';
+import { serve as serveRaw, encodeSessionDir } from '../src/web/server.mjs';
+const serve = (opts) =>
+  serveRaw({
+    checkUpdate: async () => ({ available: false, behind: 0 }),
+    sourceHead: async () => 'test-head',
+    ...opts,
+  });
 import { AgentdClient, daemonStatus, stopAgentd } from '../src/agentd-client.mjs';
 import { waitFor } from './helpers.mjs';
 
