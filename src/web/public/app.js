@@ -1487,7 +1487,11 @@ function renderSidebar() {
         <span class="title-actions">
           ${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}
           ${modeBtn}
-          <button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId || '')} 下新建对话">+</button>
+          ${
+            focusId
+              ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
+              : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
+          }
         </span>
       </div>
       ${
@@ -1621,7 +1625,7 @@ function renderSidebar() {
     newSessBtn.onclick = (e) => {
       e.stopPropagation();
       const id = focusWsOf(ws);
-      if (!id) return;
+      if (!id) return openNewWorkspace();
       if (S.view.kind === 'ws' && S.view.id === id) newSession();
       else selectWorkspace(id);
     };

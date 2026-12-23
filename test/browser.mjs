@@ -3976,6 +3976,44 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
   }
 });
 
+test('web：单 workspace 视图下没有 workspace 时 + 回落到新建 workspace（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    page = await openBrowser({ tag: 'sidebar-focus-empty', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0 && document.getElementById('btn-new-ws')`), '空列表默认在多 workspace 视图');
+    await page.evaluate(`localStorage.setItem('yam-side-mode', 'focus'), true`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-new-ws') && !document.getElementById('btn-new-sess')`),
+      'focus 模式但没有 workspace 时 + 回落到新建 workspace，而不是无响应的新建对话',
+    );
+    await page.evaluate(`document.getElementById('btn-new-ws').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('h1')?.innerText.includes('新建 workspace')`),
+      '回落的 + 能打开新建 workspace 页面',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：「更新并重启」按钮状态切换、失败弹错、成功后自动刷新（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
