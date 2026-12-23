@@ -1009,6 +1009,8 @@ async function runOnce(fixture, runIndex, names) {
       handleSignals: false,
       quiet: true,
       onMetric: collector.record,
+      checkUpdate: async () => ({ available: false, behind: 0 }),
+      sourceHead: async () => 'perf-head',
     });
     const origin = `http://127.0.0.1:${srv.port}`;
     page = await openBrowser({ tag: `perf-verify-${runIndex}`, width: 1200, height: 900, dpr: 1 });

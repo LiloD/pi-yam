@@ -585,6 +585,7 @@ function init() {
   build();
   restoreSideWidth();
   wireResizer();
+  wireUpdate();
   wireQuoteMenu();
   wireFollow();
   wireLightbox();
@@ -618,6 +619,7 @@ function init() {
 
     if (ensureLive() >= RESYNC_MS) resyncFromServer();
     if (S.view.kind === 'ws' && S.pane.tab === 'watch') loadWatches();
+    if (Date.now() - updateCheckedAt > 60_000) void refreshUpdateBadge();
   });
   connect();
   refresh();
@@ -626,6 +628,10 @@ function init() {
     const onlyWs = S.view.kind === 'ws' ? S.view.id : S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
     refreshSidebarOnly(onlyWs);
   }, 15_000);
+  setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    void refreshUpdateBadge();
+  }, 5 * 60_000);
   setInterval(checkLive, 10_000);
   setInterval(tickLive, 1_000);
   setInterval(tickWatches, 2_000);
@@ -650,11 +656,109 @@ function tickLive() {
   if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
 }
 
+let updateBusy = false;
+let updateStale = false;
+let updateBehind = 0;
+let updateCheckedAt = 0;
+let updateChecking = null;
+
+function wireUpdate() {
+  const btn = document.getElementById('btn-update');
+  if (btn) btn.onclick = () => runUpdate(btn);
+  void refreshUpdateBadge();
+}
+
+function updateRestartOnly() {
+  return updateStale && updateBehind === 0;
+}
+
+function updateButtonLabel() {
+  return updateRestartOnly() ? '重启生效' : '更新并重启';
+}
+
+function refreshUpdateBadge() {
+  if (updateChecking) return updateChecking;
+  updateCheckedAt = Date.now();
+  updateChecking = (async () => {
+    try {
+      const res = await api('/api/update');
+      const btn = document.getElementById('btn-update');
+      if (!btn || updateBusy) return;
+      updateStale = Boolean(res.stale);
+      updateBehind = Number(res.behind) || 0;
+      btn.hidden = !res.available;
+      if (res.available) {
+        btn.textContent = updateButtonLabel();
+        if (updateRestartOnly()) btn.title = '源码已经更新，点这里重启让它生效';
+        else if (updateBehind > 1) btn.title = `发现 ${updateBehind} 个新提交，点这里更新并重启`;
+        else btn.title = '发现新版本，点这里更新并重启';
+      }
+    } catch {
+      // 检查失败时保持现状，不显示错误也不弹出按钮
+    } finally {
+      updateChecking = null;
+    }
+  })();
+  return updateChecking;
+}
+
+async function runUpdate(btn) {
+  if (btn.disabled || updateBusy) return;
+  const restartOnly = updateRestartOnly();
+  const ok = await confirmModal(
+    restartOnly ? '重启 yam' : '更新并重启 yam',
+    restartOnly
+      ? 'yam 源码已经更新，重启控制台和 agentd 让新代码生效。正在运行的 agent 会被中断（会话保留）。'
+      : '会先在 yam 源码目录执行 git pull 更新代码，然后重启控制台和 agentd。正在运行的 agent 会被中断（会话保留）。',
+    restartOnly ? '重启' : '更新并重启',
+  );
+  if (!ok) return;
+  updateBusy = true;
+  btn.disabled = true;
+  btn.textContent = '更新中…';
+  let res;
+  try {
+    res = await api('/api/update', { method: 'POST' });
+  } catch (err) {
+    updateBusy = false;
+    btn.disabled = false;
+    btn.textContent = updateButtonLabel();
+    await alertModal(err.message, '更新失败');
+    return;
+  }
+  btn.textContent = '重启中…';
+  showExtensionNotice(res.updated ? '已更新代码，正在重启…' : res.stale ? '源码已更新，正在重启…' : '已是最新，正在重启…');
+  await waitForRestart(res.instance);
+}
+
+async function waitForRestart(instance) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 300));
+    try {
+      const res = await fetch('/api/health', { headers: { 'x-yam-token': S.token || '' } });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data.instance && data.instance !== instance) {
+        location.reload();
+        return;
+      }
+    } catch {}
+  }
+  updateBusy = false;
+  const btn = document.getElementById('btn-update');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = updateButtonLabel();
+  }
+  await alertModal('重启后 30 秒内没等到控制台回来，看一下终端里的 yam web 输出，或手动刷新页面。', '重启超时');
+}
+
 function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" />yam <small>· 控制台</small></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" />yam <small>· 控制台</small><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
       </aside>

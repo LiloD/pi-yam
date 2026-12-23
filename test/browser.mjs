@@ -7,12 +7,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { serve as serveRaw, encodeSessionDir } from '../src/web/server.mjs';
-const serve = (opts) => serveRaw({ ...opts, stopAgentdOnClose: true });
+const serve = (opts) =>
+  serveRaw({
+    checkUpdate: async () => ({ available: false, behind: 0 }),
+    sourceHead: async () => 'test-head',
+    ...opts,
+    stopAgentdOnClose: true,
+  });
 import { addWatch } from '../src/watch.mjs';
 import { createSubagent, updateSubagent } from '../src/subagents.mjs';
 import { findBrowser, openBrowser, closeBrowser } from './cdp.mjs';
 import { stopAgentd } from '../src/agentd-client.mjs';
-import { removeDirSync } from './helpers.mjs';
+import { removeDirSync, waitFor } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, 'fake-pi.mjs');
@@ -3938,6 +3944,135 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：「更新并重启」按钮先确认，失败弹错，成功后进入重启中（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  let fail = true;
+  let available = false;
+  let checkError = null;
+  let checks = 0;
+  let head = 'head-1';
+  let restarts = 0;
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    sourceHead: async () => head,
+    checkUpdate: async () => {
+      checks += 1;
+      if (checkError) throw new Error(checkError);
+      return { available, behind: available ? 2 : 0 };
+    },
+    selfUpdate: async () => {
+      if (fail) throw new Error('git 拉取失败啦');
+      return { updated: true, head: 'abc123', output: '' };
+    },
+    restart: async () => {
+      restarts += 1;
+    },
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    page = await openBrowser({ tag: 'update', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-update')`), '侧栏顶部要有更新并重启按钮');
+    await waitFor(() => checks >= 1, { label: '等首次检查更新' });
+    assert.equal(await page.evaluate(`document.getElementById('btn-update').hidden`), true, '没有更新时按钮要藏起来');
+
+    checkError = '网络不可用';
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await waitFor(() => checks >= 2, { label: '等检查失败' });
+    assert.equal(await page.evaluate(`document.getElementById('btn-update').hidden`), true, '检查失败时也不能显示按钮');
+
+    checkError = null;
+    head = 'head-2';
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await waitFor(() => checks >= 3, { label: '等发现源码已更新' });
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-update').hidden === false`),
+      '源码已更新但进程还是老的时候也要显示按钮',
+    );
+    const staleLook = await page.evaluate(`(() => {
+      const btn = document.getElementById('btn-update');
+      return { text: btn.textContent, title: btn.title };
+    })()`);
+    assert.equal(staleLook.text, '重启生效');
+    assert.match(staleLook.title, /源码已经更新/);
+    await page.evaluate(`document.getElementById('btn-update').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal')`));
+    const staleConfirm = await page.evaluate(`document.querySelector('.modal').innerText`);
+    assert.ok(staleConfirm.includes('重启 yam'));
+    assert.ok(staleConfirm.includes('源码已经更新'));
+    await page.evaluate(`document.querySelector('.modal .cancel').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`));
+
+    head = 'head-1';
+    available = true;
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await waitFor(() => checks >= 4, { label: '等发现更新' });
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-update').hidden === false`),
+      '真有更新时才显示按钮',
+    );
+    const look = await page.evaluate(`(() => {
+      const btn = document.getElementById('btn-update');
+      const cs = getComputedStyle(btn);
+      return { display: cs.display, bg: cs.backgroundColor, color: cs.color, title: btn.title };
+    })()`);
+    assert.notEqual(look.display, 'none');
+    assert.equal(look.bg, 'rgb(122, 162, 247)', '按钮要用强调色，够醒目');
+    assert.equal(look.color, 'rgb(16, 24, 40)');
+    assert.match(look.title, /新提交/);
+
+    await page.evaluate(`document.getElementById('btn-update').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal')`), '点按钮要先弹确认');
+    const confirmText = await page.evaluate(`document.querySelector('.modal').innerText`);
+    assert.ok(confirmText.includes('更新并重启 yam'));
+    assert.ok(confirmText.includes('agent'));
+    await page.evaluate(`document.querySelector('.modal .cancel').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`), '取消要关掉弹窗');
+    assert.equal(restarts, 0);
+
+    await page.evaluate(`document.getElementById('btn-update').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal')`));
+    await page.evaluate(`document.querySelector('.modal button.primary').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.modal')?.innerText.includes('更新失败')`, { tries: 100 }),
+      '更新失败要弹错误',
+    );
+    assert.ok((await page.evaluate(`document.querySelector('.modal').innerText`)).includes('git 拉取失败啦'));
+    await page.evaluate(`document.querySelector('.modal button.primary').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`));
+    assert.equal(await page.evaluate(`document.getElementById('btn-update').disabled`), false, '失败后按钮要能再点');
+    assert.equal(restarts, 0, '失败时不能重启');
+
+    fail = false;
+    await page.evaluate(`document.getElementById('btn-update').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal')`));
+    await page.evaluate(`document.querySelector('.modal button.primary').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-update')?.textContent === '重启中…'`, { tries: 100 }),
+      '更新成功后要显示重启中',
+    );
+    assert.ok(await waitFor(() => restarts === 1, { label: '等重启回调' }));
+    const toast = await page.evaluate(`document.querySelector('.toast')?.textContent || ''`);
+    assert.ok(toast.includes('正在重启'), '要有正在重启的提示');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await srv.disconnect().catch(() => {});
     removeDirSync(base);
   }
 });

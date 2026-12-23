@@ -15,6 +15,7 @@ import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
+import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
 
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
@@ -169,6 +170,11 @@ export async function serve({
   onMetric = null,
 
   stopAgentdOnClose = false,
+
+  selfUpdate = updateYam,
+  checkUpdate = checkYamUpdate,
+  sourceHead = readYamHead,
+  restart = restartSelf,
 } = {}) {
   const root = path.resolve(home);
   const metric = onMetric ? (name, data) => onMetric({ name, ...data }) : null;
@@ -194,6 +200,13 @@ export async function serve({
   let shuttingDown = false;
   let connectPromise = null;
   let reconnectTimer = null;
+  let updating = false;
+  let updateCheckPromise = null;
+  const runningHeadPromise = Promise.resolve()
+    .then(() => sourceHead())
+    .then((head) => head || null)
+    .catch(() => null);
+  const instanceId = crypto.randomBytes(8).toString('hex');
 
   const client = new AgentdClient({ home: root });
   const hub = {
@@ -1505,9 +1518,42 @@ export async function serve({
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
+      if (req.method === 'GET' && parts[1] === 'health') {
+        return json(200, { ok: true, instance: instanceId });
+      }
+
       if (req.method === 'GET' && parts[1] === 'state') {
         const ws = url.searchParams.get('ws') || null;
         return json(200, await state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
+      }
+
+      if (parts[1] === 'update') {
+        if (req.method === 'GET') return json(200, await checkForUpdate());
+        if (req.method === 'POST') {
+          if (updating) return json(409, { error: '已经在更新了，请稍候' });
+          updating = true;
+          let result;
+          try {
+            result = await selfUpdate();
+          } catch (err) {
+            updating = false;
+            return json(500, { error: err.message || String(err) });
+          }
+          res.once('finish', () => {
+            setImmediate(() => {
+              void restartYam();
+            });
+          });
+          return json(200, {
+            ok: true,
+            updated: Boolean(result?.updated),
+            stale: await sourceIsStale(result?.head || null),
+            head: result?.head || null,
+            output: result?.output || '',
+            restarting: true,
+            instance: instanceId,
+          });
+        }
       }
 
       if (req.method === 'GET' && parts[1] === 'events') {
@@ -2066,6 +2112,48 @@ export async function serve({
     });
   };
 
+  async function sourceIsStale(headHint = null) {
+    const running = await runningHeadPromise;
+    if (!running) return false;
+    try {
+      const current = headHint || (await sourceHead());
+      return Boolean(current && current !== running);
+    } catch {
+      return false;
+    }
+  }
+
+  function checkForUpdate() {
+    if (updating) return Promise.resolve({ available: true, behind: 0, updating: true });
+    if (!updateCheckPromise) {
+      updateCheckPromise = (async () => {
+        let out;
+        try {
+          const res = await checkUpdate();
+          out = { available: Boolean(res?.available), behind: Number(res?.behind) || 0 };
+        } catch (err) {
+          out = { available: false, behind: 0, error: err.message || String(err) };
+        }
+        if (await sourceIsStale()) {
+          out.available = true;
+          out.stale = true;
+        }
+        return out;
+      })().finally(() => {
+        updateCheckPromise = null;
+      });
+    }
+    return updateCheckPromise;
+  }
+
+  async function restartYam() {
+    await disconnect();
+    try {
+      await stopAgentd(root);
+    } catch {}
+    await restart();
+  }
+
   const shutdown = async () => {
     await disconnect();
     process.exit(0);
@@ -2139,4 +2227,20 @@ function openExternal(target) {
   try {
     spawn(cmd, args, options).unref();
   } catch {}
+}
+
+function restartSelf() {
+  const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: 'inherit',
+  });
+  const code = new Promise((resolve) => {
+    child.once('error', (err) => {
+      console.error(`yam web: 重启失败: ${err.message}`);
+      resolve(1);
+    });
+    child.once('exit', (exitCode) => resolve(exitCode ?? 0));
+  });
+  return code.then((exitCode) => process.exit(exitCode));
 }
