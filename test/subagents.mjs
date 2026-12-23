@@ -27,6 +27,7 @@ import {
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension from '../src/extension/yam-subagent.mjs';
 import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset, resolvePresetForRole } from '../src/subagent-presets.mjs';
+import { YAM_TOOL_NAMES, YAM_WEB_TOOL_NAMES } from '../src/extensions.mjs';
 
 import { removeDirSync, sleep, waitFor } from './helpers.mjs';
 
@@ -1565,6 +1566,7 @@ test('subagent：fork 继承父会话已落盘内容（含当前 turn 半截工�
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(entry.forkParentSessionFile, parentFile);
+      assert.equal(argvs()[0].includes('--tools'), false, '未用 preset 时不传 --tools');
       assert.equal(entry.result, 'echo: 继续分析');
       assert.ok(entry.sessionFile.startsWith(path.join(home, 'sessions', 'w1', entry.id)), 'fork 出的新会话落在子 agent session 目录');
       assert.notEqual(entry.sessionFile, parentFile);
@@ -2460,6 +2462,8 @@ const PRESET_REVIEW = `name: code-review
 description: 只读 code review
 role: review
 cwd: focus
+tools: [read, grep]
+web_search: true
 exclude_tools: [write, edit]
 args:
   scope:
@@ -2514,6 +2518,8 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.equal(entry.preset, 'code-review');
       assert.equal(entry.role, 'review');
       assert.equal(entry.cwd, focus);
+      assert.deepEqual(entry.tools, ['read', 'grep']);
+      assert.equal(entry.webSearch, true);
       assert.deepEqual(entry.excludeTools, ['write', 'edit']);
       assert.equal(entry.description, '只读 code review', '未显式 description 时取 preset 的 description');
 
@@ -2533,6 +2539,13 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       const xt = argv.indexOf('--exclude-tools');
       assert.ok(xt >= 0, 'preset spawn 要传 --exclude-tools');
       assert.equal(argv[xt + 1], 'write,edit');
+      const tl = argv.indexOf('--tools');
+      assert.ok(tl >= 0, 'preset spawn 要传 --tools');
+      assert.deepEqual(
+        argv[tl + 1].split(','),
+        ['read', 'grep', ...YAM_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES],
+        '--tools 保留 preset 白名单并自动补上 subagent 协议工具；web_search=true 才补 web 工具',
+      );
 
       const childEnv = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
       const real = (p) => fs.realpathSync.native(p).toLowerCase();
@@ -2541,6 +2554,8 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
       const text = list.content[0].text;
       assert.match(text, /Presets: code-review — 只读 code review/);
+      assert.match(text, /tools=read,grep/);
+      assert.match(text, /web_search=true/);
       assert.match(text, /review-one \[done\] — 只读 code review · preset=code-review · cwd=/);
       assert.deepEqual(list.details.presets, [
         {
@@ -2548,6 +2563,8 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
           description: '只读 code review',
           role: 'review',
           cwd: 'focus',
+          tools: ['read', 'grep'],
+          webSearch: true,
           excludeTools: ['write', 'edit'],
           args: {
             scope: { required: true, description: '审查范围' },
@@ -2561,6 +2578,8 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.equal(row.preset, 'code-review');
       assert.equal(row.presetRole, 'dev');
       assert.equal(entry.presetRole, 'dev');
+      assert.deepEqual(row.tools, ['read', 'grep']);
+      assert.equal(row.webSearch, true);
       assert.deepEqual(row.excludeTools, ['write', 'edit']);
 
       const cli = execFileSync(
@@ -2630,6 +2649,9 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       const xt = argvs[1].indexOf('--exclude-tools');
       assert.ok(xt >= 0, '冷恢复仍保留 preset 的工具限制');
       assert.equal(argvs[1][xt + 1], 'write,edit');
+      const tl = argvs[1].indexOf('--tools');
+      assert.ok(tl >= 0, '冷恢复仍保留 preset 的 tools 白名单');
+      assert.deepEqual(argvs[1][tl + 1].split(','), ['read', 'grep', ...YAM_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
 
       await assert.rejects(
         () =>
@@ -2691,6 +2713,8 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
           description: '只读 code review',
           role: 'review',
           cwd: 'focus',
+          tools: ['read', 'grep'],
+          webSearch: true,
           excludeTools: ['write', 'edit'],
           args: {
             scope: { required: true, description: '审查范围' },
@@ -2705,6 +2729,63 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
   }
 });
 
+
+test('subagent：web_search 字段单独控制联网能力，false 优先于 tools', async () => {
+  const { root, home } = makeHome();
+  try {
+    writePreset(home, 'dev', 'no-web', 'name: no-web\nweb_search: false\nprompt: |\n  hi\n');
+    writePreset(home, 'dev', 'tools-no-web', 'name: tools-no-web\ntools: [read, grep]\nprompt: |\n  hi\n');
+    writePreset(
+      home,
+      'dev',
+      'tools-false',
+      'name: tools-false\ntools: [read, web_search]\nweb_search: false\nprompt: |\n  hi\n',
+    );
+    writePreset(home, 'dev', 'tools-true', 'name: tools-true\ntools: [read]\nweb_search: true\nprompt: |\n  hi\n');
+    const tools = makeTools();
+    const sid = 'sess-preset-web';
+    const tree = `session:${sid}`;
+    const argvFile = path.join(root, 'argv.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_ARGV_FILE: argvFile, YAM_SUBAGENT_IDLE_MS: '0' });
+    await withEnv(env, async () => {
+      for (const [preset, name] of [
+        ['no-web', 's1'],
+        ['tools-no-web', 's2'],
+        ['tools-false', 's3'],
+        ['tools-true', 's4'],
+      ]) {
+        await tools.get('subagent').execute('c-' + name, { preset, args: {}, name }, null, () => {}, parentCtx(sid));
+        await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === name)?.status === 'done');
+      }
+      const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.equal(argvs.length, 4);
+      const valueAfter = (argv, flag) => {
+        const i = argv.indexOf(flag);
+        return i >= 0 ? argv[i + 1] : null;
+      };
+      // 1) 没 tools 白名单，web_search: false -> 仅排除 web 工具
+      assert.equal(valueAfter(argvs[0], '--tools'), null, '空 tools 不传 --tools');
+      assert.equal(valueAfter(argvs[0], '--exclude-tools'), 'web_search,web_fetch');
+      // 2) tools 白名单，省略 web_search -> 不补也不排除 web 工具
+      assert.deepEqual(valueAfter(argvs[1], '--tools').split(','), ['read', 'grep', ...YAM_TOOL_NAMES]);
+      assert.equal(valueAfter(argvs[1], '--exclude-tools'), null);
+      // 3) tools 写了 web_search，但 web_search: false 仍强制排除
+      const allow3 = valueAfter(argvs[2], '--tools').split(',');
+      assert.ok(allow3.includes('web_search'));
+      assert.equal(allow3.includes('web_fetch'), false);
+      assert.equal(valueAfter(argvs[2], '--exclude-tools'), 'web_search,web_fetch');
+      // 4) tools + web_search: true -> 自动补 web 工具
+      assert.deepEqual(valueAfter(argvs[3], '--tools').split(','), ['read', ...YAM_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
+      assert.equal(valueAfter(argvs[3], '--exclude-tools'), null);
+
+      const [s1, s2] = listSubagents(home, 'w1', { tree });
+      assert.equal(s1.webSearch, false);
+      assert.equal(s2.webSearch, null);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
 
 test('subagent：共享 preset 对所有 role 生效，同名 role preset 覆盖共享 preset', () => {
   const { root, home } = makeHome();
@@ -2855,17 +2936,33 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     write('bad-empty', 'name: bad-empty\nprompt: "   "\n');
     write('bad-unclosed', 'name: bad-unclosed\nprompt: x {{oops\n');
     write('good', 'name: good\ndescription: ok\nargs:\n  a:\n    default: hi\nprompt: |\n  val={{a}}\n');
+    write('bad-tools-type', 'name: bad-tools-type\ntools: read\nprompt: x\n');
+    write('bad-tools-empty', 'name: bad-tools-empty\ntools: []\nprompt: x\n');
+    write('bad-tools-name', 'name: bad-tools-name\ntools: ["read write"]\nprompt: x\n');
+    write('bad-tools-comma', 'name: bad-tools-comma\ntools: ["read,grep"]\nprompt: x\n');
+    write('bad-tools-minus', 'name: bad-tools-minus\ntools: ["-write"]\nprompt: x\n');
+    write('bad-tools-plus', 'name: bad-tools-plus\ntools: ["+codemode"]\nprompt: x\n');
+    write('bad-web', 'name: bad-web\nweb_search: "yes"\nprompt: x\n');
     assert.deepEqual(listSubagentPresets(home, 'dev'), [
       {
         name: 'good',
         description: 'ok',
         role: null,
         cwd: null,
+        tools: [],
+        webSearch: null,
         excludeTools: [],
         args: { a: { required: false, default: 'hi' } },
       },
     ]);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-top', {}), /未知字段: unknown/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-type', {}), /tools 必须是字符串数组/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-empty', {}), /tools 不能为空数组/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-name', {}), /tools 含空白或逗号/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-comma', {}), /tools 含空白或逗号/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-minus', {}), /tools 不支持 \+name \/ -name 写法/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-plus', {}), /tools 不支持 \+name \/ -name 写法/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-web', {}), /web_search 必须是 true \/ false/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);

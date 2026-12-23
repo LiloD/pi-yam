@@ -23,6 +23,7 @@ import {
   marksHtml,
   subagentBarHtml,
   subagentBannerHtml,
+  subagentDetailHtml,
   quoteOf,
   composeMessage,
   sessionRows,
@@ -2239,11 +2240,19 @@ function paintSubagentChrome() {
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       banner.innerHTML = row ? subagentBannerHtml(row) : '';
       banner._sig = sig;
+      const detailBtn = banner.querySelector('#btn-subagent-detail');
+      if (detailBtn) {
+        detailBtn.onclick = () => {
+          const cur = S.view.kind === 'ws' && S.view.subagent ? subagentById(S.view.subagent) : null;
+          if (!cur) return;
+          void openModal({ title: '详细信息', html: subagentDetailHtml(cur), okText: '关闭', cancelText: null });
+        };
+      }
     }
     banner.hidden = !(onTab && row);
   }
@@ -2593,7 +2602,7 @@ function newSession() {
   document.getElementById('input')?.focus();
 }
 
-function openModal({ title, body = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null }) {
+function openModal({ title, body = '', html = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'modal';
@@ -2603,7 +2612,7 @@ function openModal({ title, body = '', value = null, placeholder = '', okText = 
           <span class="modal-title">${esc(title)}</span>
           <button type="button" class="modal-x" title="关闭">×</button>
         </div>` : ''}
-        ${body ? `<div class="modal-body">${esc(body).replace(/\n/g, '<br>')}</div>` : ''}
+        ${html ? `<div class="modal-body">${html}</div>` : body ? `<div class="modal-body">${esc(body).replace(/\n/g, '<br>')}</div>` : ''}
         ${
           value === null
             ? ''

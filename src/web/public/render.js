@@ -262,23 +262,78 @@ function subagentCtxOf(row) {
   return { tokens: num(c.tokens), contextWindow: num(c.contextWindow), percent: num(c.percent) };
 }
 
-function subagentBannerStatsHtml(row) {
-  const parts = [];
-  if (row?.model) parts.push(`model ${row.model}`);
+function subagentDetailSection(title, pairs) {
+  const rows = pairs
+    .filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '')
+    .map(
+      ([key, value]) =>
+        `<div class="subagent-detail-row"><span class="k">${esc(key)}</span><span class="v">${value}</span></div>`,
+    )
+    .join('');
+  if (!rows) return '';
+  return `<section class="subagent-detail-section"><div class="subagent-detail-title">${esc(title)}</div>${rows}</section>`;
+}
+
+export function subagentDetailHtml(row) {
+  if (!row) return '';
+  const basic = [];
+  const name = row.path || row.name || '';
+  if (name) basic.push(['名字', esc(name)]);
+  basic.push(['状态', esc(row.archived ? '已归档' : row.status || '')]);
+  if (row.role) basic.push(['role', esc(row.role)]);
+  if (row.preset) basic.push(['preset', esc(row.preset)]);
+  if (row.presetRole) basic.push(['presetRole', esc(row.presetRole)]);
+  if (row.presetSource) basic.push(['presetSource', esc(row.presetSource)]);
+  if (row.cwd) basic.push(['cwd', esc(row.cwd)]);
+  basic.push(['fork', row.fork ? '是' : '否']);
+  if (row.id) basic.push(['id', esc(row.id)]);
+  basic.push(['session', row.sessionId ? esc(row.sessionId) : '尚未创建']);
+  if (row.runs) basic.push(['runs', esc(String(row.runs))]);
+  if (row.description) basic.push(['描述', esc(String(row.description).trim())]);
+
+  const tools = [];
+  tools.push(['tools', row.tools?.length ? esc(row.tools.join(', ')) : '未限制（默认工具集）']);
+  tools.push([
+    'web_search',
+    typeof row.webSearch === 'boolean'
+      ? row.webSearch
+        ? 'true（含 web_search + web_fetch）'
+        : 'false（禁用 web_search + web_fetch）'
+      : '未设置',
+  ]);
+  tools.push(['exclude_tools', row.excludeTools?.length ? esc(row.excludeTools.join(', ')) : '（无）']);
+
+  const stats = [];
+  if (row.model) stats.push(['model', esc(row.model)]);
   const usage = subagentUsageOf(row);
   if (usage) {
-    parts.push(`tokens ${tokenText(usage.total)} (↑${tokenText(usage.input)} ↓${tokenText(usage.output)} · cache R ${tokenText(usage.cacheRead)} W ${tokenText(usage.cacheWrite)})`);
-    parts.push(`cost ${costText(usage.cost)}`);
+    stats.push([
+      'tokens',
+      esc(`总计 ${tokenText(usage.total)}（↑${tokenText(usage.input)} ↓${tokenText(usage.output)} · cache R ${tokenText(usage.cacheRead)} W ${tokenText(usage.cacheWrite)}）`),
+    ]);
+    stats.push(['cost', esc(costText(usage.cost))]);
   }
   const ctx = subagentCtxOf(row);
   if (ctx) {
     const a = ctx.tokens === null ? '?' : tokenText(ctx.tokens);
     const b = ctx.contextWindow === null ? '?' : tokenText(ctx.contextWindow);
     const p = ctx.percent === null ? '' : ` (${ctx.percent.toFixed(1)}%)`;
-    parts.push(`context ${a}/${b}${p}`);
+    stats.push(['context', esc(`${a}/${b}${p}`)]);
   }
-  if (!parts.length) return '';
-  return `<div class="subagent-banner-stats">${parts.map((x) => `<span>${esc(x)}</span>`).join('')}</div>`;
+
+  const errors = [];
+  if (row.error) errors.push(['error', esc(String(row.error).trim())]);
+  if (row.failure?.reason) {
+    const detail = row.failure.detail ? `：${row.failure.detail}` : '';
+    errors.push(['failure', esc(`${row.failure.reason}${detail}`)]);
+  }
+
+  return `<div class="subagent-detail">
+    ${subagentDetailSection('基本信息', basic)}
+    ${subagentDetailSection('工具', tools)}
+    ${subagentDetailSection('统计', stats)}
+    ${subagentDetailSection('错误', errors)}
+  </div>`;
 }
 
 export function subagentBarHtml(rows = [], { currentId = null, runningOnly = false, runningCount = 0, totalCount = 0 } = {}) {
@@ -316,22 +371,25 @@ export function subagentBarHtml(rows = [], { currentId = null, runningOnly = fal
 
 export function subagentBannerHtml(row) {
   if (!row) return '';
-  const meta = [];
-  if (row.role) meta.push(`role=${row.role}`);
-  if (row.preset) meta.push(`preset=${row.preset}`);
-  if (Array.isArray(row.excludeTools) && row.excludeTools.length) meta.push(`exclude=${row.excludeTools.join(',')}`);
-  if (row.fork) meta.push('fork');
-  if (row.id) meta.push(`id=${row.id}`);
-  meta.push(row.sessionId ? `session=${row.sessionId}` : 'session 尚未创建');
-  if (row.runs) meta.push(`runs=${row.runs}`);
   const desc = String(row.description || '').trim();
   const error = String(row.error || '').trim();
+  const ctx = subagentCtxOf(row);
+  let ctxHtml = '';
+  if (ctx) {
+    const a = ctx.tokens === null ? '?' : tokenText(ctx.tokens);
+    const b = ctx.contextWindow === null ? '?' : tokenText(ctx.contextWindow);
+    const pct = ctx.percent === null ? '?' : `${ctx.percent.toFixed(1)}%`;
+    const full = `context ${a}/${b}${ctx.percent === null ? '' : ` (${pct})`}`;
+    ctxHtml = `<span class="subagent-banner-context" title="${esc(full)}">context ${esc(pct)}</span>`;
+  }
   return `<div class="subagent-banner-main">
-      <span class="subagent-banner-meta">${meta.map((x) => esc(x)).join(' · ')}</span>
       ${desc ? `<span class="subagent-banner-desc">${esc(desc)}</span>` : ''}
-      <span class="subagent-readonly">只读</span>
+      ${ctxHtml}
+      <span class="subagent-banner-actions">
+        <span class="subagent-readonly">只读</span>
+        <button type="button" class="subagent-detail-btn" id="btn-subagent-detail" title="查看这个 subagent 的完整信息">详细信息</button>
+      </span>
     </div>
-    ${subagentBannerStatsHtml(row)}
     ${error ? `<div class="subagent-banner-error">${esc(error)}</div>` : ''}`;
 }
 

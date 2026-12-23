@@ -177,6 +177,13 @@ function sanitizeEntry(raw) {
     preset: typeof raw.preset === 'string' && raw.preset ? raw.preset : null,
     presetRole: typeof raw.presetRole === 'string' && raw.presetRole ? raw.presetRole : null,
     presetSource: raw.presetSource === 'shared' || raw.presetSource === 'role' ? raw.presetSource : null,
+    tools: Array.isArray(raw.tools)
+      ? raw.tools
+          .filter((x) => typeof x === 'string' && x.trim())
+          .map((x) => x.trim())
+          .slice(0, 50)
+      : [],
+    webSearch: typeof raw.webSearch === 'boolean' ? raw.webSearch : null,
     excludeTools: Array.isArray(raw.excludeTools)
       ? raw.excludeTools
           .filter((x) => typeof x === 'string' && x.trim())
@@ -382,6 +389,8 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     preset: entry.preset || null,
     presetRole: entry.presetRole || null,
     presetSource: entry.presetSource || null,
+    tools: [...(entry.tools || [])],
+    webSearch: typeof entry.webSearch === 'boolean' ? entry.webSearch : null,
     excludeTools: [...(entry.excludeTools || [])],
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
@@ -497,6 +506,8 @@ export function createSubagent({
   preset = null,
   presetRole = null,
   presetSource = null,
+  tools = [],
+  webSearch = null,
   excludeTools = [],
   limits = null,
 }) {
@@ -575,6 +586,10 @@ export function createSubagent({
       preset: typeof preset === 'string' && preset ? preset : null,
       presetRole: typeof presetRole === 'string' && presetRole ? presetRole : null,
       presetSource: presetSource === 'shared' || presetSource === 'role' ? presetSource : null,
+      tools: Array.isArray(tools)
+        ? [...new Set(tools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
+        : [],
+      webSearch: typeof webSearch === 'boolean' ? webSearch : null,
       excludeTools: Array.isArray(excludeTools)
         ? [...new Set(excludeTools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],

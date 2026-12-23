@@ -19,6 +19,7 @@ import {
   marksHtml,
   subagentBarHtml,
   subagentBannerHtml,
+  subagentDetailHtml,
   quoteOf,
   quotePrefix,
   unquoteQuote,
@@ -1661,50 +1662,79 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(shown, /<span class="dot archived"><\/span>[\s\S]*?<span class="subagent-chip-name">old-one<\/span>[\s\S]*?<span class="subagent-chip-status">已归档<\/span>/, '归档 chip 用虚线点 + 已归档，不再显示绿点 done');
   assert.equal(html.includes('archived'), false, '非归档 chip 不带归档样式');
 
-  const banner = subagentBannerHtml({
+  const detailRow = {
     id: 'sub-1',
     path: 'worker/checker',
     status: 'error',
     role: 'dev',
     preset: 'code-review',
+    presetRole: 'dev',
+    presetSource: 'role',
+    cwd: 'C:/tmp/focus',
+    tools: ['read', 'grep'],
+    webSearch: false,
     excludeTools: ['write', 'edit'],
     fork: true,
     sessionId: 'sess-1',
     runs: 2,
     description: '检查 <b>改动</b>',
     error: 'boom <tag>',
+    failure: { reason: 'crash', detail: 'exit 1' },
     model: 'fake/fake-1',
     usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
     contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
-  });
+  };
+  const banner = subagentBannerHtml(detailRow);
   assert.equal(banner.includes('btn-subagent-back'), false, '不再需要返回主会话按钮');
   assert.equal(banner.includes('返回主会话'), false, 'header/tab 已经能回主会话，不重复放按钮');
   assert.equal(banner.includes('subagent-banner-path'), false, 'chip 已经写了名字，banner 不重复');
   assert.equal(banner.includes('worker/checker'), false, 'banner 不再重复 subagent 名字');
   assert.equal(banner.includes('watch-phase'), false, 'chip 已经写了状态，banner 不重复');
   assert.equal(banner.includes('>error<'), false, 'banner 不再重复状态');
-  assert.match(banner, /role=dev/);
-  assert.match(banner, /preset=code-review/);
-  assert.match(banner, /exclude=write,edit/);
-  assert.equal(banner.includes('preset yaml'), false, 'banner 不再展示 preset 文件内容');
-  assert.match(banner, /fork/);
-  assert.match(banner, /id=sub-1/);
-  assert.match(banner, /session=sess-1/);
-  assert.match(banner, /runs=2/);
+  assert.match(banner, /class="subagent-banner-context" title="context 3\.6k\/128\.0k \(2\.8%\)">context 2\.8%<\/span>/);
   assert.match(banner, /class="subagent-readonly">只读/);
+  assert.match(banner, /id="btn-subagent-detail"[^>]*>详细信息/);
   assert.match(banner, /class="subagent-banner-main">[\s\S]*?class="subagent-banner-desc">检查 &lt;b&gt;改动&lt;\/b&gt;/, '描述和元信息放在同一行');
   assert.equal(banner.includes('</div>\n    检查'), false, '描述不再单独另起一行');
-  assert.match(banner, /boom &lt;tag&gt;/);
-  assert.match(banner, /class="subagent-banner-stats"/);
-  assert.match(banner, /model fake\/fake-1/);
-  assert.match(banner, /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
-  assert.match(banner, /cost \$0\.0123/);
-  assert.match(banner, /context 3\.6k\/128\.0k \(2\.8%\)/);
+  assert.match(banner, /boom &lt;tag&gt;/, '错误仍直接显示在 banner');
+  for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'exclude=', 'id=sub-1', 'session=sess-1', 'runs=', 'model ', 'tokens ', 'cost ', 'fork']) {
+    assert.equal(banner.includes(hidden), false, `精简 banner 不应展示 ${hidden}`);
+  }
+  assert.equal(banner.includes('subagent-banner-stats'), false, '统计信息移到详细信息 modal');
   assert.equal(subagentBannerHtml(null), '');
+  const noCtx = subagentBannerHtml({ id: 'sub-3', path: 'plain', status: 'done', description: '没有统计' });
+  assert.equal(noCtx.includes('subagent-banner-context'), false, '没有 context 统计时不占位');
+
+  const detail = subagentDetailHtml(detailRow);
+  assert.match(detail, /基本信息/);
+  assert.match(detail, /worker\/checker/);
+  assert.match(detail, /role/);
+  assert.match(detail, /dev/);
+  assert.match(detail, /code-review/);
+  assert.match(detail, /C:\/tmp\/focus/);
+  assert.match(detail, /fork[\s\S]*?是/, '详细信息里展示 fork');
+  assert.match(detail, /sub-1/);
+  assert.match(detail, /sess-1/);
+  assert.match(detail, /runs/);
+  assert.match(detail, /检查 &lt;b&gt;改动&lt;\/b&gt;/);
+  assert.match(detail, /read, grep/);
+  assert.match(detail, /web_search[\s\S]*?false/);
+  assert.match(detail, /write, edit/);
+  assert.match(detail, /model/);
+  assert.match(detail, /fake\/fake-1/);
+  assert.match(detail, /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)|总计 3\.6k（↑1\.0k ↓500 · cache R 2\.0k W 100）/);
+  assert.match(detail, /\$0\.0123/);
+  assert.match(detail, /3\.6k\/128\.0k \(2\.8%\)/);
+  assert.match(detail, /boom &lt;tag&gt;/);
+  assert.match(detail, /crash/);
+  assert.equal(subagentDetailHtml(null), '');
 
   const noSession = subagentBannerHtml({ id: 'sub-2', path: 'new', status: 'starting' });
-  assert.match(noSession, /session 尚未创建/);
-  assert.equal(noSession.includes('subagent-banner-stats'), false, '没有统计时不摆空 stats 行');
+  assert.equal(noSession.includes('session 尚未创建'), false, 'session 未创建也放到详细信息里');
+  const noSessionDetail = subagentDetailHtml({ id: 'sub-2', path: 'new', status: 'starting' });
+  assert.match(noSessionDetail, /session<\/span><span class="v">尚未创建/);
+  assert.match(noSessionDetail, /未限制（默认工具集）/);
+  assert.match(noSessionDetail, /web_search[\s\S]*?未设置/);
 });
 
 test('render：subagent transcript 的懒取地址用 subagent 参数，不带 session', () => {

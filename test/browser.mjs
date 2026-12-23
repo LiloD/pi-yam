@@ -3076,6 +3076,8 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       sessionId: 'sub-s1',
       sessionFile: subFile,
       preset: 'code-review',
+      tools: ['read', 'grep'],
+      webSearch: true,
       excludeTools: ['write', 'edit'],
       model: 'fake/fake-1',
       usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
@@ -3186,15 +3188,30 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
     assert.equal(await page.evaluate(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"] .dot')`), false, '已完成的 subagent 不再显示绿点');
     assert.equal(await page.evaluate(`!!document.getElementById('btn-subagent-running-only')`), false, '没有运行中的 subagent 时不显示只看运行中开关');
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /role=dev/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /preset=code-review/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /exclude=write,edit/);
+    const bannerText = await page.evaluate(`document.getElementById('subagent-banner').innerText`);
+    assert.match(bannerText, /只读/);
+    assert.match(bannerText, /详细信息/);
+    assert.match(bannerText, /context 2\.8%/);
+    for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'exclude=', 'session=', 'tokens ', 'cost ']) {
+      assert.equal(bannerText.includes(hidden), false, `精简 banner 不应直接展示 ${hidden}`);
+    }
     assert.equal(await page.evaluate(`!!document.querySelector('.subagent-preset')`), false, 'banner 不再展示 preset yaml');
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /session=sub-s1/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /tokens 3\.6k \(↑1\.0k ↓500 · cache R 2\.0k W 100\)/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /context 3\.6k\/128\.0k \(2\.8%\)/);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /cost \$0\.0123/);
+    await page.evaluate(`document.getElementById('btn-subagent-detail').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal .subagent-detail')`), '点击详细信息弹出 modal');
+    const modalText = await page.evaluate(`document.querySelector('.modal').innerText`);
+    assert.match(modalText, /详细信息/);
+    assert.match(modalText, /role\s+dev/);
+    assert.match(modalText, /preset\s+code-review/);
+    assert.match(modalText, /tools\s+read, grep/);
+    assert.match(modalText, /web_search\s+true（含 web_search \+ web_fetch）/);
+    assert.match(modalText, /exclude_tools\s+write, edit/);
+    assert.match(modalText, /session\s+sub-s1/);
+    assert.match(modalText, /model\s+fake\/fake-1/);
+    assert.match(modalText, /tokens\s+总计 3\.6k（↑1\.0k ↓500 · cache R 2\.0k W 100）/);
+    assert.match(modalText, /context\s+3\.6k\/128\.0k \(2\.8%\)/);
+    assert.match(modalText, /cost\s+\$0\.0123/);
+    await page.evaluate(`document.querySelector('.modal .modal-x').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`), 'modal 关闭按钮可用');
     assert.equal(await page.evaluate(`document.querySelector('.head').innerText`), await page.evaluate(`window.__headBefore`), 'header 切到子代理 tab 也要保持完全一致');
     assert.deepEqual(
       await page.evaluate(`(() => { const r = document.querySelector('.tabs').getBoundingClientRect(); return { top: r.top, height: r.height }; })()`),

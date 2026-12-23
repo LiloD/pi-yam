@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { spawnSpec } from '../src/spawn.mjs';
 import { init, prepareWorkspace, buildPiArgs, paths } from '../src/commands.mjs';
 import { agentEnv, roleRuntimeArgs, DEFAULT_AGENT_NAME } from '../src/runtime.mjs';
 import { PiRpc } from '../src/pi-rpc.mjs';
@@ -92,11 +93,21 @@ function sendToolCall(res, name, args) {
   res.end();
 }
 
+function piVersion(exe) {
+  const { cmd, ...spec } = spawnSpec(exe, ['--version']);
+  const res = spawnSync(cmd, spec.args, {
+    encoding: 'utf8',
+    ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  return res.status === 0 ? String(res.stdout || '').trim() : '';
+}
+
 function findPi() {
   const explicit = process.env.PI_BIN;
   if (explicit && fs.existsSync(explicit)) return explicit;
-  const probe = spawnSync('pi', ['--version'], { encoding: 'utf8' });
-  if (probe.status === 0) return 'pi';
+  for (const candidate of process.platform === 'win32' ? ['pi.cmd', 'pi'] : ['pi']) {
+    if (piVersion(candidate)) return candidate;
+  }
   return null;
 }
 
@@ -104,6 +115,8 @@ const PRESET_YAML = `name: code-review
 description: 只读 code review
 role: review
 cwd: focus
+tools: [read, bash, grep, find, ls]
+web_search: false
 exclude_tools: [write, edit]
 args:
   scope:
@@ -117,6 +130,24 @@ prompt: |
   审查范围：{{scope}}
   审查重点：{{focus}}
   上一轮：{{prior}}
+`;
+
+const PRESET_WEB_YAML = `name: web-lookup
+description: 联网检索示例
+tools: [read, grep]
+web_search: true
+args:
+  query:
+    required: true
+prompt: |
+  联网核对：{{query}}
+`;
+
+const PRESET_PLAIN_NO_WEB_YAML = `name: plain-no-web
+description: 默认工具集但关闭联网
+web_search: false
+prompt: |
+  普通任务没有联网。
 `;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-preset-e2e-'));
@@ -135,6 +166,10 @@ const state = {
   rootAck2: false,
   rootBadSent: false,
   rootBadAck: false,
+  rootWebSent: false,
+  rootWebAck: false,
+  rootPlainSent: false,
+  rootPlainAck: false,
   childRounds: 0,
   childSpawned: 0,
 };
@@ -163,7 +198,7 @@ async function main() {
     console.log('SKIP: 找不到真实 pi（安装 pi 或设置 PI_BIN 后重跑）');
     return;
   }
-  const version = spawnSync(pi, ['--version'], { encoding: 'utf8' }).stdout.trim();
+  const version = piVersion(pi);
   console.log(`real pi: ${pi} (${version})`);
 
   // Roles and workspace.
@@ -176,6 +211,8 @@ async function main() {
   writeRole('review', '你是 reviewer。');
   fs.mkdirSync(path.join(home, 'presets', 'subagents'), { recursive: true });
   fs.writeFileSync(path.join(home, 'presets', 'subagents', 'code-review.yaml'), PRESET_YAML, 'utf8');
+  fs.writeFileSync(path.join(home, 'presets', 'subagents', 'web-lookup.yaml'), PRESET_WEB_YAML, 'utf8');
+  fs.writeFileSync(path.join(home, 'presets', 'subagents', 'plain-no-web.yaml'), PRESET_PLAIN_NO_WEB_YAML, 'utf8');
   fs.mkdirSync(path.join(home, 'presets', 'prompts'), { recursive: true });
   fs.writeFileSync(path.join(home, 'presets', 'prompts', 'review-workflow.md'), '---\ndescription: 共享 review workflow\n---\n使用 code-review preset。\n', 'utf8');
   fs.writeFileSync(path.join(home, 'presets', 'prompts', 'override.md'), 'SHARED-OVERRIDE\n', 'utf8');
@@ -208,6 +245,17 @@ async function main() {
       }
       if (!isRoot) {
         const text = requestText(record);
+        if (text.includes('联网核对：')) {
+          record.kind = 'child-web';
+          state.childRounds = Math.max(state.childRounds, 1);
+          sendText(res, 'WEB-RESULT-OK');
+          return;
+        }
+        if (text.includes('普通任务没有联网。')) {
+          record.kind = 'child-plain';
+          sendText(res, 'PLAIN-RESULT-OK');
+          return;
+        }
         const round2 = text.includes('审查范围：round 2');
         record.round2 = round2;
         if (round2) state.childRounds = Math.max(state.childRounds, 2);
@@ -253,6 +301,34 @@ async function main() {
       if (text.includes('找不到 subagent preset \"missing\"') && !state.rootBadAck) {
         state.rootBadAck = true;
         sendText(res, '已收到错误');
+        return;
+      }
+      if (text.includes('测试联网开关') && !state.rootWebSent) {
+        state.rootWebSent = true;
+        sendToolCall(res, 'subagent', {
+          preset: 'web-lookup',
+          args: { query: 'yam' },
+          name: 'web-one',
+        });
+        return;
+      }
+      if (text.includes('WEB-RESULT-OK') && !state.rootWebAck) {
+        state.rootWebAck = true;
+        sendText(res, '联网用例已收到');
+        return;
+      }
+      if (text.includes('测试默认工具排除联网') && !state.rootPlainSent) {
+        state.rootPlainSent = true;
+        sendToolCall(res, 'subagent', {
+          preset: 'plain-no-web',
+          args: {},
+          name: 'plain-one',
+        });
+        return;
+      }
+      if (text.includes('PLAIN-RESULT-OK') && !state.rootPlainAck) {
+        state.rootPlainAck = true;
+        sendText(res, '默认工具用例已收到');
         return;
       }
       sendText(res, '等待结果');
@@ -358,6 +434,10 @@ async function main() {
   if (JSON.stringify(entry1.excludeTools) !== JSON.stringify(['write', 'edit'])) {
     throw new Error(`entry excludeTools 不对: ${JSON.stringify(entry1.excludeTools)}`);
   }
+  if (JSON.stringify(entry1.tools) !== JSON.stringify(['read', 'bash', 'grep', 'find', 'ls'])) {
+    throw new Error(`entry tools 不对: ${JSON.stringify(entry1.tools)}`);
+  }
+  if (entry1.webSearch !== false) throw new Error(`entry webSearch 不对: ${entry1.webSearch}`);
   const rootReq1 = requests.find((r) => r.kind === 'root');
   if (!rootReq1) throw new Error('没有 root model request');
   if (!toolNames(rootReq1).includes('write') || !toolNames(rootReq1).includes('edit')) {
@@ -365,6 +445,19 @@ async function main() {
   }
   if (toolNames(childReq1).includes('write') || toolNames(childReq1).includes('edit')) {
     throw new Error(`child 的真实 tools 里仍有 write/edit: ${toolNames(childReq1).join(',')}`);
+  }
+  for (const expected of ['read', 'bash', 'grep', 'find', 'ls', 'subagent_send', 'subagent_answer', 'subagent_list']) {
+    if (!toolNames(childReq1).includes(expected)) {
+      throw new Error(`child tools 缺少 ${expected}: ${toolNames(childReq1).join(',')}`);
+    }
+  }
+  if (toolNames(childReq1).includes('subagent')) {
+    throw new Error(`depth=1 child 不应声明 subagent: ${toolNames(childReq1).join(',')}`);
+  }
+  for (const forbidden of ['web_search', 'web_fetch']) {
+    if (toolNames(childReq1).includes(forbidden)) {
+      throw new Error(`web_search: false 但 child tools 仍有 ${forbidden}: ${toolNames(childReq1).join(',')}`);
+    }
   }
   const childText1 = requestText(childReq1);
   for (const expected of [
@@ -423,6 +516,48 @@ async function main() {
   const entriesAfterBad = listSubagents(home, 'w1', { tree: `session:${rootSessionId}` });
   if (entriesAfterBad.some((e) => e.name === 'bad-review')) throw new Error('未知 preset 不应创建 entry');
 
+  // 4. web_search: true adds extension web tools to the real --tools allowlist.
+  const webPrompt = await rootRpc.request('prompt', { message: '测试联网开关' }, { timeoutMs: 10000 });
+  if (!webPrompt.success) throw new Error(`root 联网 prompt 失败: ${webPrompt.error || ''}`);
+  const webChildReq = await waitFor(() => requests.find((r) => r.kind === 'child-web'), {
+    what: 'real child request for web-lookup preset',
+  });
+  const webTools = toolNames(webChildReq);
+  for (const expected of ['read', 'grep', 'web_search', 'web_fetch', 'subagent_send', 'subagent_list']) {
+    if (!webTools.includes(expected)) throw new Error(`web_search: true 时 child tools 缺少 ${expected}: ${webTools.join(',')}`);
+  }
+  for (const forbidden of ['write', 'edit', 'bash']) {
+    if (webTools.includes(forbidden)) throw new Error(`tools 白名单外仍声明了 ${forbidden}: ${webTools.join(',')}`);
+  }
+  await waitFor(
+    () => listSubagents(home, 'w1', { tree: `session:${rootSessionId}` }).find((e) => e.name === 'web-one')?.status === 'done',
+    { what: 'web-lookup child done' },
+  );
+  await waitFor(() => state.rootWebAck, { what: 'root Pi received web-lookup completion notice' });
+  const webEntry = listSubagents(home, 'w1', { tree: `session:${rootSessionId}` }).find((e) => e.name === 'web-one');
+  if (webEntry.webSearch !== true) throw new Error(`webEntry.webSearch 不对: ${webEntry.webSearch}`);
+
+  // 5. web_search: false without tools excludes web tools from the real default tool set.
+  const plainPrompt = await rootRpc.request('prompt', { message: '测试默认工具排除联网' }, { timeoutMs: 10000 });
+  if (!plainPrompt.success) throw new Error(`root 默认工具 prompt 失败: ${plainPrompt.error || ''}`);
+  const plainChildReq = await waitFor(() => requests.find((r) => r.kind === 'child-plain'), {
+    what: 'real child request for plain-no-web preset',
+  });
+  const plainTools = toolNames(plainChildReq);
+  for (const expected of ['read', 'write', 'edit', 'bash', 'subagent_send', 'subagent_list']) {
+    if (!plainTools.includes(expected)) throw new Error(`默认工具集缺少 ${expected}: ${plainTools.join(',')}`);
+  }
+  for (const forbidden of ['web_search', 'web_fetch']) {
+    if (plainTools.includes(forbidden)) {
+      throw new Error(`web_search: false（无 tools）时 child tools 仍有 ${forbidden}: ${plainTools.join(',')}`);
+    }
+  }
+  await waitFor(
+    () => listSubagents(home, 'w1', { tree: `session:${rootSessionId}` }).find((e) => e.name === 'plain-one')?.status === 'done',
+    { what: 'plain-no-web child done' },
+  );
+  await waitFor(() => state.rootPlainAck, { what: 'root Pi received plain-no-web completion notice' });
+
   console.log('PASS: real Pi + local mock model end-to-end');
   console.log(
     JSON.stringify(
@@ -436,6 +571,8 @@ async function main() {
         root1Tools: toolNames(rootReq1),
         child1Tools: toolNames(childReq1),
         child2Tools: toolNames(childReq2),
+        webChildTools: webTools,
+        plainChildTools: plainTools,
         rootNotice: noticeText.slice(noticeText.lastIndexOf('[yam msg]'), noticeText.lastIndexOf('[yam msg]') + 160),
       },
       null,
