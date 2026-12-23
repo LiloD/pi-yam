@@ -97,6 +97,15 @@ test('self-update：checkYamUpdate 只在远端有新提交时报告有更新', 
     const plain = path.join(base, 'plain');
     fs.mkdirSync(plain);
     await assert.rejects(() => checkYamUpdate({ root: plain }), /不是 git checkout/);
+
+    const noUpstream = path.join(base, 'no-upstream');
+    fs.mkdirSync(noUpstream);
+    git(['init', '-q'], noUpstream);
+    fs.writeFileSync(path.join(noUpstream, 'a.txt'), 'a\n', 'utf8');
+    git(['add', '.'], noUpstream);
+    git(['commit', '-qm', 'a'], noUpstream);
+    await assert.rejects(() => checkYamUpdate({ root: noUpstream }), Error);
+    await assert.rejects(() => updateYam({ root: noUpstream }), Error);
   } finally {
     removeDirSync(base);
   }

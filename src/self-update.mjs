@@ -21,6 +21,9 @@ async function runGit(root, args, { timeoutMs = 120_000 } = {}) {
     });
     return { stdout, stderr };
   } catch (err) {
+    if (err?.killed || err?.signal === 'SIGTERM' || err?.code === 'ETIMEDOUT') {
+      throw new Error(`git ${args[0]} 超时（${timeoutMs}ms）`);
+    }
     const output = [err.stderr, err.stdout].filter(Boolean).join('\n').trim();
     throw new Error(output || err.message || `git ${args[0]} 失败`);
   }

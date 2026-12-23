@@ -2878,7 +2878,7 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
   assert.equal(running.entry.name, 'worker');
 });
 
-test('web：/api/update 失败不重启，成功才重启，进行中不让重复点', async (t) => {
+test('web：/api/update 状态、失败不重启、成功才重启、更新中不让重复点', async (t) => {
   const { base, home } = makeHome();
   const sessionRoot = path.join(base, 'pi-sessions');
   let fail = true;
@@ -2914,7 +2914,10 @@ test('web：/api/update 失败不重启，成功才重启，进行中不让重�
     },
   });
   t.after(async () => {
+    release?.();
+    await srv.disconnect().catch(() => {});
     await srv.hub.stopAll().catch(() => {});
+    removeDirSync(base);
   });
   const baseUrl = `http://127.0.0.1:${srv.port}`;
   const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
@@ -2927,26 +2930,30 @@ test('web：/api/update 失败不重启，成功才重启，进行中不让重�
   assert.equal((await fetch(`${baseUrl}/api/update`)).status, 401);
 
   const none = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
-  assert.deepEqual(none, { available: false, behind: 0 });
+  assert.deepEqual(none, { available: false, behind: 0, pullable: false, instance: health.instance });
   available = true;
   const found = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
-  assert.deepEqual(found, { available: true, behind: 2 });
+  assert.deepEqual(found, { available: true, behind: 2, pullable: true, instance: health.instance });
   checkError = 'fetch 挂了';
   const broken = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
   assert.equal(broken.available, false);
+  assert.equal(broken.pullable, false);
   assert.match(broken.error, /fetch 挂了/);
   checkError = null;
 
   available = false;
   head = 'head-2';
   const stale = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
-  assert.deepEqual(stale, { available: true, behind: 0, stale: true });
+  assert.deepEqual(stale, { available: true, behind: 0, pullable: false, stale: true, instance: health.instance });
   checkError = 'fetch 挂了';
   const staleOffline = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
   assert.equal(staleOffline.available, true, '远端检查失败也要能提示重启');
   assert.equal(staleOffline.stale, true);
+  assert.equal(staleOffline.pullable, false);
   checkError = null;
 
+  head = 'head-1';
+  available = true;
   const failed = await fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
   assert.equal(failed.status, 500);
   assert.match((await failed.json()).error, /git 挂了/);
@@ -2957,6 +2964,8 @@ test('web：/api/update 失败不重启，成功才重启，进行中不让重�
   fail = false;
   const pending = fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
   await waitFor(() => started, { label: '等更新开始' });
+  const during = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
+  assert.deepEqual(during, { available: false, behind: 0, updating: true, instance: health.instance });
   const busy = await fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
   assert.equal(busy.status, 409, '更新进行中不许重复触发');
   release();
@@ -2964,8 +2973,8 @@ test('web：/api/update 失败不重启，成功才重启，进行中不让重�
   assert.equal(ok.status, 200);
   const body = await ok.json();
   assert.deepEqual(
-    { ok: body.ok, updated: body.updated, head: body.head, restarting: body.restarting, instance: body.instance },
-    { ok: true, updated: true, head: 'abc123', restarting: true, instance: health.instance },
+    { ok: body.ok, updated: body.updated, stale: body.stale, head: body.head, restarting: body.restarting, instance: body.instance },
+    { ok: true, updated: true, stale: true, head: 'abc123', restarting: true, instance: health.instance },
   );
   await waitFor(() => restarts === 1, { label: '等重启回调' });
   await waitFor(
@@ -2979,5 +2988,158 @@ test('web：/api/update 失败不重启，成功才重启，进行中不让重�
     },
     { label: '等旧 server 关掉' },
   );
+});
+
+test('web：源码已更新但不可 pull（stale）时跳过 git pull 直接重启', async (t) => {
+  const { base, home } = makeHome();
+  const sessionRoot = path.join(base, 'pi-sessions');
+  let head = 'head-1';
+  let selfUpdateCalls = 0;
+  let restarts = 0;
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot,
+    handleSignals: false,
+    quiet: true,
+    sourceHead: async () => head,
+    checkUpdate: async () => ({ available: false, behind: 0 }),
+    selfUpdate: async () => {
+      selfUpdateCalls += 1;
+      throw new Error('stale 不该 pull');
+    },
+    restart: async () => {
+      restarts += 1;
+    },
+  });
+  t.after(async () => {
+    await srv.disconnect().catch(() => {});
+    await srv.hub.stopAll().catch(() => {});
+    removeDirSync(base);
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const health = await (await fetch(`${baseUrl}/api/health`, { headers: H })).json();
+
+  head = 'head-2';
+  const stale = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
+  assert.deepEqual(stale, { available: true, behind: 0, pullable: false, stale: true, instance: health.instance });
+
+  const res = await fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(
+    { ok: body.ok, updated: body.updated, stale: body.stale, head: body.head, restarting: body.restarting },
+    { ok: true, updated: false, stale: true, head: null, restarting: true },
+  );
+  assert.equal(selfUpdateCalls, 0, '不可 fast-forward 时不要执行 git pull');
+  await waitFor(() => restarts === 1, { label: '等重启回调' });
+});
+
+test('web：客户端在 pull 期间断开，服务端仍然重启，不会卡在 updating', async (t) => {
+  const { base, home } = makeHome();
+  const sessionRoot = path.join(base, 'pi-sessions');
+  let started = false;
+  let release = null;
+  let restarts = 0;
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot,
+    handleSignals: false,
+    quiet: true,
+    sourceHead: async () => 'head-1',
+    checkUpdate: async () => ({ available: true, behind: 1 }),
+    selfUpdate: async () => {
+      started = true;
+      await new Promise((r) => {
+        release = r;
+      });
+      return { updated: true, head: 'head-2', output: '' };
+    },
+    restart: async () => {
+      restarts += 1;
+    },
+  });
+  t.after(async () => {
+    release?.();
+    await srv.disconnect().catch(() => {});
+    await srv.hub.stopAll().catch(() => {});
+    removeDirSync(base);
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+
+  const ac = new AbortController();
+  const pending = fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H, signal: ac.signal }).catch(() => null);
+  await waitFor(() => started, { label: '等 pull 开始' });
+  ac.abort();
+  await sleep(100);
+  release();
+  await pending;
+  await waitFor(() => restarts === 1, { label: '客户端断了也要重启' });
+});
+
+test('web：重启失败会恢复旧服务并复位 updating', async (t) => {
+  const { base, home } = makeHome();
+  const sessionRoot = path.join(base, 'pi-sessions');
+  let head = 'head-1';
+  let attempts = 0;
+  let selfUpdateCalls = 0;
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot,
+    handleSignals: false,
+    quiet: true,
+    sourceHead: async () => head,
+    checkUpdate: async () => ({ available: false, behind: 0 }),
+    selfUpdate: async () => {
+      selfUpdateCalls += 1;
+      return { updated: false, head: null, output: '' };
+    },
+    restart: async () => {
+      attempts += 1;
+      throw new Error('新进程起不来');
+    },
+  });
+  t.after(async () => {
+    await srv.disconnect().catch(() => {});
+    await srv.hub.stopAll().catch(() => {});
+    removeDirSync(base);
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const health = await (await fetch(`${baseUrl}/api/health`, { headers: H })).json();
+
+  head = 'head-2';
+  const res = await fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
+  assert.equal(res.status, 200);
+  await waitFor(() => attempts === 1, { label: '等重启尝试' });
+  await waitFor(
+    async () => {
+      try {
+        const r = await fetch(`${baseUrl}/api/health`, { headers: H });
+        return r.ok;
+      } catch {
+        return false;
+      }
+    },
+    { label: '等旧服务恢复' },
+  );
+  const back = await (await fetch(`${baseUrl}/api/health`, { headers: H })).json();
+  assert.equal(back.instance, health.instance, '恢复的是原来的服务实例');
+  const status = await (await fetch(`${baseUrl}/api/update`, { headers: H })).json();
+  assert.equal(status.updating, undefined, '恢复后 updating 要清掉');
+  assert.equal(status.available, true);
+  assert.equal(status.stale, true);
+  assert.equal(status.pullable, false);
+  assert.equal(selfUpdateCalls, 0);
 });
 

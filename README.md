@@ -158,7 +158,7 @@ yam web --idle 0     # 关闭空闲回收（默认 60 分钟回收 agent）
 token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
-- **更新并重启**：侧栏顶部只有在远端真有新提交（且能 fast-forward），或者 yam 源码已经比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮：点击会在 yam 源码目录执行 `git pull --ff-only`（要求工作区干净），然后重启 `yam web` 和 `agentd`。正在运行的 agent 会被中断，会话保留。
+- **更新并重启**：只有远端真有新提交（且能 fast-forward），或者 yam 源码 HEAD 已比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮（要求 yam 是 git checkout；需要 pull 时工作区必须干净）。源码已经更新时跳过 `git pull` 直接重启；其它情况先执行 `git pull --ff-only`，然后重启 `yam web`、`agentd` 及运行中的 subagent manager / watchd。正在运行的 agent 会被中断，会话保留。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（`⌂` 打开工作区概览），并能按 workspace 聚合显示未读和运行中的会话数；还能切到「活跃会话」视图；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，以及 banner 里的 role/preset/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。

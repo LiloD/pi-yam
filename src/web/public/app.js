@@ -657,7 +657,9 @@ function tickLive() {
 }
 
 let updateBusy = false;
+let updateModalOpen = false;
 let updateStale = false;
+let updatePullable = false;
 let updateBehind = 0;
 let updateCheckedAt = 0;
 let updateChecking = null;
@@ -669,11 +671,33 @@ function wireUpdate() {
 }
 
 function updateRestartOnly() {
-  return updateStale && updateBehind === 0;
+  return !updatePullable;
 }
 
 function updateButtonLabel() {
   return updateRestartOnly() ? '重启生效' : '更新并重启';
+}
+
+function applyUpdateStatus(res) {
+  const btn = document.getElementById('btn-update');
+  if (!btn || updateBusy) return;
+  if (res.updating) {
+    updateStale = false;
+    updatePullable = false;
+    updateBehind = 0;
+    btn.hidden = true;
+    return;
+  }
+  updateStale = Boolean(res.stale);
+  updatePullable = Boolean(res.pullable);
+  updateBehind = updatePullable ? Number(res.behind) || 0 : 0;
+  btn.hidden = !res.available;
+  if (!res.available) return;
+  btn.disabled = false;
+  btn.textContent = updateButtonLabel();
+  if (updateRestartOnly()) btn.title = '源码已经更新，点这里重启让它生效';
+  else if (updateBehind > 1) btn.title = `发现 ${updateBehind} 个新提交，点这里更新并重启`;
+  else btn.title = '发现新版本，点这里更新并重启';
 }
 
 function refreshUpdateBadge() {
@@ -682,17 +706,8 @@ function refreshUpdateBadge() {
   updateChecking = (async () => {
     try {
       const res = await api('/api/update');
-      const btn = document.getElementById('btn-update');
-      if (!btn || updateBusy) return;
-      updateStale = Boolean(res.stale);
-      updateBehind = Number(res.behind) || 0;
-      btn.hidden = !res.available;
-      if (res.available) {
-        btn.textContent = updateButtonLabel();
-        if (updateRestartOnly()) btn.title = '源码已经更新，点这里重启让它生效';
-        else if (updateBehind > 1) btn.title = `发现 ${updateBehind} 个新提交，点这里更新并重启`;
-        else btn.title = '发现新版本，点这里更新并重启';
-      }
+      if (updateModalOpen) return;
+      applyUpdateStatus(res);
     } catch {
       // 检查失败时保持现状，不显示错误也不弹出按钮
     } finally {
@@ -703,16 +718,25 @@ function refreshUpdateBadge() {
 }
 
 async function runUpdate(btn) {
-  if (btn.disabled || updateBusy) return;
+  if (btn.disabled || updateBusy || updateModalOpen) return;
+  updateModalOpen = true;
   const restartOnly = updateRestartOnly();
-  const ok = await confirmModal(
-    restartOnly ? '重启 yam' : '更新并重启 yam',
-    restartOnly
-      ? 'yam 源码已经更新，重启控制台和 agentd 让新代码生效。正在运行的 agent 会被中断（会话保留）。'
-      : '会先在 yam 源码目录执行 git pull 更新代码，然后重启控制台和 agentd。正在运行的 agent 会被中断（会话保留）。',
-    restartOnly ? '重启' : '更新并重启',
-  );
-  if (!ok) return;
+  let ok = false;
+  try {
+    ok = await confirmModal(
+      restartOnly ? '重启 yam' : '更新并重启 yam',
+      restartOnly
+        ? 'yam 源码已经更新，重启控制台和 agentd 让新代码生效。正在运行的 agent 会被中断（会话保留）。'
+        : '会先在 yam 源码目录执行 git pull 更新代码，然后重启控制台和 agentd。正在运行的 agent 会被中断（会话保留）。',
+      restartOnly ? '重启' : '更新并重启',
+    );
+  } finally {
+    updateModalOpen = false;
+  }
+  if (!ok) {
+    void refreshUpdateBadge();
+    return;
+  }
   updateBusy = true;
   btn.disabled = true;
   btn.textContent = '更新中…';
@@ -726,6 +750,11 @@ async function runUpdate(btn) {
     await alertModal(err.message, '更新失败');
     return;
   }
+  if (res.stale) {
+    updateStale = true;
+    updatePullable = false;
+    updateBehind = 0;
+  }
   btn.textContent = '重启中…';
   showExtensionNotice(res.updated ? '已更新代码，正在重启…' : res.stale ? '源码已更新，正在重启…' : '已是最新，正在重启…');
   await waitForRestart(res.instance);
@@ -733,10 +762,19 @@ async function runUpdate(btn) {
 
 async function waitForRestart(instance) {
   const deadline = Date.now() + 30_000;
+  let authError = false;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 300));
+    if (Date.now() >= deadline) break;
     try {
-      const res = await fetch('/api/health', { headers: { 'x-yam-token': S.token || '' } });
+      const res = await fetch('/api/health', {
+        headers: { 'x-yam-token': S.token || '' },
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.status === 401) {
+        authError = true;
+        break;
+      }
       if (!res.ok) continue;
       const data = await res.json();
       if (data.instance && data.instance !== instance) {
@@ -751,14 +789,20 @@ async function waitForRestart(instance) {
     btn.disabled = false;
     btn.textContent = updateButtonLabel();
   }
-  await alertModal('重启后 30 秒内没等到控制台回来，看一下终端里的 yam web 输出，或手动刷新页面。', '重启超时');
+  await refreshUpdateBadge();
+  await alertModal(
+    authError
+      ? '重启后 token 校验失败（401），看一下终端里的 yam web 输出，或手动刷新页面。'
+      : '重启后 30 秒内没等到控制台回来，看一下终端里的 yam web 输出，或手动刷新页面。',
+    '重启超时',
+  );
 }
 
 function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" />yam <small>· 控制台</small><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
       </aside>

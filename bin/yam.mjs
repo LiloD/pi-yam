@@ -294,10 +294,16 @@ async function main(argv) {
 
       case 'web': {
 
+        if (!process.env.YAM_WEB_WORKER) {
+          const { runWebSupervisor } = await import('../src/web/supervisor.mjs');
+          await runWebSupervisor({ argv: process.argv.slice(1) });
+          return;
+        }
         const { serve } = await import('../src/web/server.mjs');
+        const restartPort = Number(process.env.YAM_WEB_RESTART_PORT);
         await serve({
           home,
-          port: values.port ? Number(values.port) : 7777,
+          port: restartPort > 0 ? restartPort : values.port ? Number(values.port) : 7777,
           idleMs: values.idle === undefined ? 60 * 60_000 : Number(values.idle) * 60_000,
           pi: values.pi,
         });
