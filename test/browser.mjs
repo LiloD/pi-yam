@@ -4232,7 +4232,7 @@ test('web：更新重启 30 秒没等到新实例时弹超时提示并恢复按�
     head = 'head-2';
     await page.evaluate(`(() => {
       if (!window.__realNow) window.__realNow = Date.now;
-      const advance = (window.__clockAdvance || 0) + 31000;
+      const advance = (window.__clockAdvance || 0) + 41000;
       window.__clockAdvance = advance;
       Date.now = () => window.__realNow() + advance;
     })()`);
