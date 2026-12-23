@@ -661,6 +661,7 @@ let updateModalOpen = false;
 let updateStale = false;
 let updatePullable = false;
 let updateBehind = 0;
+let updateInstance = null;
 let updateCheckedAt = 0;
 let updateChecking = null;
 
@@ -680,6 +681,7 @@ function updateButtonLabel() {
 
 function applyUpdateStatus(res) {
   const btn = document.getElementById('btn-update');
+  if (res.instance) updateInstance = res.instance;
   if (!btn || updateBusy) return;
   if (res.updating) {
     updateStale = false;
@@ -705,7 +707,7 @@ function refreshUpdateBadge() {
   updateCheckedAt = Date.now();
   updateChecking = (async () => {
     try {
-      const res = await api('/api/update', { signal: AbortSignal.timeout(25_000) });
+      const res = await api('/api/update', { signal: AbortSignal.timeout(90_000) });
       if (updateModalOpen) return;
       applyUpdateStatus(res);
     } catch {
@@ -742,8 +744,15 @@ async function runUpdate(btn) {
   btn.textContent = '更新中…';
   let res;
   try {
-    res = await api('/api/update', { method: 'POST', signal: AbortSignal.timeout(130_000) });
+    res = await api('/api/update', { method: 'POST', signal: AbortSignal.timeout(600_000) });
   } catch (err) {
+    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    if (timedOut) {
+      btn.textContent = '重启中…';
+      showExtensionNotice('更新耗时较长，继续等待服务重启…');
+      await waitForRestart(updateInstance, 60_000);
+      return;
+    }
     updateBusy = false;
     btn.disabled = false;
     btn.textContent = updateButtonLabel();
@@ -760,8 +769,8 @@ async function runUpdate(btn) {
   await waitForRestart(res.instance);
 }
 
-async function waitForRestart(instance) {
-  const deadline = Date.now() + 30_000;
+async function waitForRestart(instance, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
   let authError = false;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 300));
@@ -777,7 +786,7 @@ async function waitForRestart(instance) {
       }
       if (!res.ok) continue;
       const data = await res.json();
-      if (data.instance && data.instance !== instance) {
+      if (data.instance && instance && data.instance !== instance) {
         location.reload();
         return;
       }

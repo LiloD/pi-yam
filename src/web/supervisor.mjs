@@ -12,6 +12,17 @@ export function runWebSupervisor({
   handleSignals = true,
   readyTimeoutMs = 15_000,
 } = {}) {
+  const shutdown = (code) => {
+    if (candidate) {
+      try {
+        candidate.kill();
+      } catch {}
+      candidate = null;
+    }
+    current = null;
+    exit(code);
+  };
+
   let current = null;
   let candidate = null;
 
@@ -28,7 +39,7 @@ export function runWebSupervisor({
     child.on('error', (err) => {
       if (child === current) {
         console.error(`yam web supervisor: worker 启动失败: ${err.message}`);
-        exit(1);
+        shutdown(1);
       }
     });
     return child;
@@ -117,14 +128,7 @@ export function runWebSupervisor({
   const onExit = (child, code, signal) => {
     if (child === candidate) return;
     if (child !== current) return;
-    if (candidate) {
-      try {
-        candidate.kill();
-      } catch {}
-      candidate = null;
-    }
-    current = null;
-    exit(code ?? (signal ? 1 : 0));
+    shutdown(code ?? (signal ? 1 : 0));
   };
 
   const stop = (sig) => {

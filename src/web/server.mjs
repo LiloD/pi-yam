@@ -2128,7 +2128,6 @@ export async function serve({
     updating = false;
     shuttingDown = false;
     try {
-      await connectAgentd();
       let attempts = 0;
       await new Promise((resolve, reject) => {
         const tryBind = () => {
@@ -2241,16 +2240,24 @@ export async function serve({
   async function stopUpdateDaemons() {
     try {
       await stopAgentd(root);
-    } catch {}
+    } catch (err) {
+      console.error(`yam web: 停 agentd 失败: ${err.message}`);
+    }
     try {
       await stopSubagentManager(root);
-    } catch {}
+    } catch (err) {
+      console.error(`yam web: 停 subagent manager 失败: ${err.message}`);
+    }
     try {
       if (daemonStatus(root).running) {
         await stopDaemon(root);
-        await ensureDaemon(root).catch(() => {});
+        await ensureDaemon(root).catch((err) => {
+          console.error(`yam web: 重启 watchd 失败: ${err.message}`);
+        });
       }
-    } catch {}
+    } catch (err) {
+      console.error(`yam web: 重启 watchd 失败: ${err.message}`);
+    }
   }
 
   async function restartYam() {

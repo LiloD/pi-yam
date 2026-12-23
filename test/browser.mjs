@@ -4252,6 +4252,10 @@ test('web：更新重启 30 秒没等到新实例时弹超时提示并恢复按�
       await page.waitFor(`document.getElementById('btn-update')?.textContent === '重启生效'`, { tries: 100 }),
     );
     await waitFor(() => checks > beforeChecks, { label: '等超时后刷新状态' });
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-update')?.title.includes('源码已经更新')`, { tries: 100 }),
+      '超时后的刷新要真正应用到按钮状态',
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

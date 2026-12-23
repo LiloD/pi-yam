@@ -3148,5 +3148,7 @@ test('web：重启失败会恢复旧服务并复位 updating', async (t) => {
   assert.equal(status.stale, true);
   assert.equal(status.pullable, false);
   assert.equal(selfUpdateCalls, 0);
+  const stateRes = await fetch(`${baseUrl}/api/state`, { headers: H });
+  assert.equal(stateRes.status, 200, '即使 agentd 没起来，恢复的 web 也要能提供只读接口');
 });
 
