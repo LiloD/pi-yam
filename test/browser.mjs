@@ -3835,8 +3835,36 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     })()`);
     assert.ok(await page.waitFor(`!!document.querySelector('.sess.on')`), '点会话会高亮');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '打开会话后侧栏仍只列当前 workspace 的全部会话');
+
+    // 单 workspace 视图里的 + 是在当前 workspace 下新建对话，而不是新建 workspace
+    await page.evaluate(`document.getElementById('btn-new-sess').click(), true`);
+    assert.match(
+      await page.evaluate(`document.getElementById('input')?.placeholder || ''`),
+      /新开一条会话/,
+      '+ 在当前 workspace 下开一条新会话',
+    );
+    assert.equal(await page.evaluate(`!!document.getElementById('session-name')`), false, '+ 清掉当前会话');
+    assert.equal(await page.evaluate(`document.querySelector('.head .ws')?.innerText`), 'w1', '+ 不切走 workspace');
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '+ 后仍在单个 workspace 视图');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '+ 后侧栏会话列表不变');
+    assert.equal(await page.evaluate(`!!document.querySelector('h1')?.innerText.includes('新建 workspace')`), false, '+ 不会进新建 workspace 页面');
+
+    // ⌂ 返回多 workspace 视图
     await page.evaluate(`document.getElementById('btn-ws-home').click(), true`);
-    assert.ok(await page.waitFor(`!document.querySelector('.sess.on') && !document.getElementById('session-name')`), '⌂ 回到 workspace 概览');
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '⌂ 返回多 workspace 视图');
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部', '⌂ 后下拉按钮回到「全部」');
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-ws-home')`), false, '多 workspace 视图里没有 ⌂');
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-new-ws')?.title`),
+      '新建 workspace',
+      '多 workspace 视图里的 + 仍是新建 workspace',
+    );
+
+    // 重新进单个 workspace 视图，继续测菜单
+    assert.ok(await openPicker());
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w1'`), '从多 workspace 视图重新进 w1');
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 15`), '回到 w1 单 workspace 视图');
 
     assert.ok(await openPicker());
     assert.deepEqual(
