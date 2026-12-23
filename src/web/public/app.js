@@ -1400,7 +1400,7 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
     <button type="button" class="ws-picker-btn${S.wsMenuOpen ? ' open' : ''}" id="ws-picker-btn" data-morph="ws-picker-btn"
       aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="${hint ? `${hint} · ` : ''}切换 workspace">
       <span class="ws-picker-label">${esc(current ? current.id : '全部')}</span>
-      ${wsSignalsHtml(currentStats)}
+      ${focusId ? '' : wsSignalsHtml(currentStats)}
       <span class="caret"></span>
     </button>
     ${menu}
@@ -1485,8 +1485,8 @@ function renderSidebar() {
       <div class="side-title ws-head" data-morph="ws-head">
         ${wsSwitcherHtml(ws, focusId, wsStats)}
         <span class="title-actions">
-          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}
           ${modeBtn}
+          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}
           ${
             focusId
               ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
