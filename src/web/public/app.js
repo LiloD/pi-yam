@@ -1485,9 +1485,13 @@ function renderSidebar() {
       <div class="side-title ws-head" data-morph="ws-head">
         ${wsSwitcherHtml(ws, focusId, wsStats)}
         <span class="title-actions">
-          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="打开 workspace 概览">⌂</button>` : ''}
+          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}
           ${modeBtn}
-          <button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>
+          ${
+            focusId
+              ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
+              : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
+          }
         </span>
       </div>
       ${
@@ -1613,8 +1617,17 @@ function renderSidebar() {
   if (wsHome && wsChanged)
     wsHome.onclick = (e) => {
       e.stopPropagation();
+      S.wsMenuOpen = false;
+      setSideMode('workspaces');
+    };
+  const newSessBtn = document.getElementById('btn-new-sess');
+  if (newSessBtn && wsChanged)
+    newSessBtn.onclick = (e) => {
+      e.stopPropagation();
       const id = focusWsOf(ws);
-      if (id) selectWorkspace(id);
+      if (!id) return openNewWorkspace();
+      if (S.view.kind === 'ws' && S.view.id === id) newSession();
+      else selectWorkspace(id);
     };
   if (wsChanged)
     for (const el of document.querySelectorAll('[data-side-mode]')) {
