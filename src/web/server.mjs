@@ -1534,9 +1534,15 @@ export async function serve({
           updating = true;
           let result;
           try {
-            if (updateCheckPromise) await updateCheckPromise.catch(() => {});
-            const status = await checkForUpdate({ force: true });
-            result = status.pullable
+            const status = updateCheckPromise
+              ? await updateCheckPromise.catch(() => null)
+              : await checkForUpdate({ force: true });
+            const checked = status || (await checkForUpdate({ force: true }));
+            if (checked.error && !checked.stale) {
+              updating = false;
+              return json(500, { error: checked.error });
+            }
+            result = checked.pullable
               ? await selfUpdate()
               : { updated: false, head: null, output: '' };
           } catch (err) {
@@ -2206,7 +2212,9 @@ export async function serve({
       fired = true;
       if (fallback) clearTimeout(fallback);
       setImmediate(() => {
-        void restartYam();
+        void restartYam().catch((err) => {
+          console.error(`yam web: 重启失败: ${err?.message || err}`);
+        });
       });
     };
     if (res.destroyed) {
@@ -2246,15 +2254,10 @@ export async function serve({
   }
 
   async function restartYam() {
-    await disconnect();
     try {
-      await restart({
-        home: root,
-        port: actualPort,
-        token,
-        instance: instanceId,
-        stopDaemons: stopUpdateDaemons,
-      });
+      await disconnect();
+      await stopUpdateDaemons();
+      await restart({ home: root, port: actualPort, token, instance: instanceId });
     } catch (err) {
       console.error(`yam web: 重启失败: ${err?.message || err}`);
       await resumeAfterFailedRestart();
@@ -2336,27 +2339,43 @@ function openExternal(target) {
   } catch {}
 }
 
-function restartSelf({ port, token, instance, stopDaemons } = {}) {
+function restartSelf({ port, token, instance } = {}) {
   if (typeof process.send !== 'function') {
     throw new Error('当前 web 不是由 yam web supervisor 启动的，无法自动重启');
   }
   return new Promise((resolve, reject) => {
-    const cleanup = () => process.off('message', onMessage);
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      process.off('message', onMessage);
+      process.off('disconnect', onDisconnect);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
     const onMessage = (msg) => {
       if (msg?.type === 'restart-ok') {
+        if (settled) return;
+        settled = true;
         cleanup();
-        Promise.resolve()
-          .then(() => stopDaemons?.())
-          .catch(() => {})
-          .then(() => process.exit(0));
+        process.exit(0);
         return;
       }
-      if (msg?.type === 'restart-failed') {
-        cleanup();
-        reject(new Error(msg.error || '重启新进程失败'));
-      }
+      if (msg?.type === 'restart-failed') fail(new Error(msg.error || '重启新进程失败'));
     };
+    const onDisconnect = () => fail(new Error('supervisor 连接已断开'));
     process.on('message', onMessage);
-    process.send({ type: 'restart', port, token, instance });
+    process.once('disconnect', onDisconnect);
+    timer = setTimeout(() => fail(new Error('等 supervisor 重启超时')), 20_000);
+    timer.unref?.();
+    try {
+      process.send({ type: 'restart', port, token, instance });
+    } catch (err) {
+      fail(err);
+    }
   });
 }

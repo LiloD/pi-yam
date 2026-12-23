@@ -10,6 +10,7 @@ export function runWebSupervisor({
   fetchHealth = fetch,
   exit = (code) => process.exit(code),
   handleSignals = true,
+  readyTimeoutMs = 15_000,
 } = {}) {
   let current = null;
   let candidate = null;
@@ -24,6 +25,12 @@ export function runWebSupervisor({
     });
     child.on('message', (msg) => onMessage(child, msg));
     child.on('exit', (code, signal) => onExit(child, code, signal));
+    child.on('error', (err) => {
+      if (child === current) {
+        console.error(`yam web supervisor: worker 启动失败: ${err.message}`);
+        exit(1);
+      }
+    });
     return child;
   };
 
@@ -32,6 +39,7 @@ export function runWebSupervisor({
       headers: { 'x-yam-token': token },
       signal: AbortSignal.timeout(1000),
     });
+    if (res.status === 401) return true;
     if (!res.ok) return false;
     const data = await res.json();
     return Boolean(data?.instance && data.instance !== instance);
@@ -46,16 +54,21 @@ export function runWebSupervisor({
         exited = true;
         exitDetail = signal || `exit ${code}`;
       });
-      const deadline = Date.now() + 15_000;
       const finish = (error) => {
         if (done) return;
         done = true;
         resolve(error);
       };
+      child.once('error', (err) => {
+        exited = true;
+        exitDetail = err.message;
+        finish(`新进程启动失败（${err.message}）`);
+      });
+      const deadline = Date.now() + readyTimeoutMs;
       const tick = async () => {
         if (done) return;
         if (exited) return finish(`新进程提前退出（${exitDetail}）`);
-        if (Date.now() > deadline) return finish('新进程 15 秒内没有就绪');
+        if (Date.now() > deadline) return finish(`新进程 ${readyTimeoutMs}ms 内没有就绪`);
         try {
           if (await healthMatches(info)) return finish(null);
         } catch {}
@@ -104,6 +117,12 @@ export function runWebSupervisor({
   const onExit = (child, code, signal) => {
     if (child === candidate) return;
     if (child !== current) return;
+    if (candidate) {
+      try {
+        candidate.kill();
+      } catch {}
+      candidate = null;
+    }
     current = null;
     exit(code ?? (signal ? 1 : 0));
   };

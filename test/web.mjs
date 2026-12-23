@@ -2961,6 +2961,13 @@ test('web：/api/update 状态、失败不重启、成功才重启、更新中�
   const stillAlive = await fetch(`${baseUrl}/api/health`, { headers: H });
   assert.equal(stillAlive.status, 200, '更新失败后服务要还在');
 
+  checkError = 'fetch 挂了';
+  const precheckFailed = await fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
+  assert.equal(precheckFailed.status, 500, '预检查失败不能当成没有更新去重启');
+  assert.match((await precheckFailed.json()).error, /fetch 挂了/);
+  assert.equal(restarts, 0);
+  checkError = null;
+
   fail = false;
   const pending = fetch(`${baseUrl}/api/update`, { method: 'POST', headers: H });
   await waitFor(() => started, { label: '等更新开始' });

@@ -705,7 +705,7 @@ function refreshUpdateBadge() {
   updateCheckedAt = Date.now();
   updateChecking = (async () => {
     try {
-      const res = await api('/api/update');
+      const res = await api('/api/update', { signal: AbortSignal.timeout(25_000) });
       if (updateModalOpen) return;
       applyUpdateStatus(res);
     } catch {
@@ -742,7 +742,7 @@ async function runUpdate(btn) {
   btn.textContent = '更新中…';
   let res;
   try {
-    res = await api('/api/update', { method: 'POST' });
+    res = await api('/api/update', { method: 'POST', signal: AbortSignal.timeout(130_000) });
   } catch (err) {
     updateBusy = false;
     btn.disabled = false;
@@ -783,19 +783,17 @@ async function waitForRestart(instance) {
       }
     } catch {}
   }
-  updateBusy = false;
   const btn = document.getElementById('btn-update');
+  const message = authError
+    ? '重启后 token 校验失败（401），看一下终端里的 yam web 输出，或手动刷新页面。'
+    : '重启后 30 秒内没等到控制台回来，看一下终端里的 yam web 输出，或手动刷新页面。';
+  await alertModal(message, '重启超时');
+  updateBusy = false;
   if (btn) {
     btn.disabled = false;
     btn.textContent = updateButtonLabel();
   }
-  await refreshUpdateBadge();
-  await alertModal(
-    authError
-      ? '重启后 token 校验失败（401），看一下终端里的 yam web 输出，或手动刷新页面。'
-      : '重启后 30 秒内没等到控制台回来，看一下终端里的 yam web 输出，或手动刷新页面。',
-    '重启超时',
-  );
+  void refreshUpdateBadge();
 }
 
 function build() {

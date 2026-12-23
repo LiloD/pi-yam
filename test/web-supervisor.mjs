@@ -101,3 +101,65 @@ test('web supervisor：新 worker 起不来时通知旧 worker 恢复，不切�
   old.emit('exit', 1, null);
   assert.equal(exitCode, 1);
 });
+
+test('web supervisor：候选超时会通知旧 worker 失败，已切走前退出会清掉候选', async () => {
+  const children = [];
+  let exitCode = null;
+  const sup = runWebSupervisor({
+    argv: ['bin/yam.mjs', 'web'],
+    spawnProcess: () => {
+      const c = fakeChild();
+      children.push(c);
+      return c;
+    },
+    fetchHealth: async () => ({ ok: false }),
+    exit: (code) => {
+      exitCode = code;
+    },
+    handleSignals: false,
+    readyTimeoutMs: 60,
+  });
+  const old = children[0];
+  old.emit('message', { type: 'restart', port: 7780, token: 'tok', instance: 'old' });
+  const next = children[1];
+  await waitFor(() => old.sent.some((m) => m.type === 'restart-failed'), { label: '等超时失败', timeout: 3000 });
+  assert.match(old.sent.find((m) => m.type === 'restart-failed').error, /没有就绪/);
+  assert.equal(next.killed, true);
+  assert.equal(sup.worker(), old);
+
+  old.emit('message', { type: 'restart', port: 7780, token: 'tok', instance: 'old' });
+  const candidate2 = children[2];
+  old.connected = false;
+  old.emit('exit', 1, null);
+  assert.equal(candidate2.killed, true, 'current 退出时应清掉在检验的候选');
+  assert.equal(exitCode, 1);
+});
+
+test('web supervisor：worker spawn error 不产生未捕获异常', async () => {
+  const children = [];
+  let exitCode = null;
+  const sup = runWebSupervisor({
+    argv: ['bin/yam.mjs', 'web'],
+    spawnProcess: () => {
+      const c = fakeChild();
+      children.push(c);
+      return c;
+    },
+    fetchHealth: async () => ({ ok: false }),
+    exit: (code) => {
+      exitCode = code;
+    },
+    handleSignals: false,
+    readyTimeoutMs: 2_000,
+  });
+  const old = children[0];
+  old.emit('message', { type: 'restart', port: 7780, token: 'tok', instance: 'old' });
+  const next = children[1];
+  next.emit('error', new Error('spawn EACCES'));
+  await waitFor(() => old.sent.some((m) => m.type === 'restart-failed'), { label: '等候选启动失败' });
+  assert.match(old.sent.find((m) => m.type === 'restart-failed').error, /spawn EACCES/);
+  assert.equal(sup.worker(), old);
+
+  old.emit('error', new Error('worker 崩了'));
+  assert.equal(exitCode, 1);
+});

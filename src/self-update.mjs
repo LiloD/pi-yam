@@ -12,20 +12,27 @@ export function yamSourceRoot() {
 }
 
 async function runGit(root, args, { timeoutMs = 120_000 } = {}) {
+  let timedOut = false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  timer.unref?.();
   try {
     const { stdout, stderr } = await execFileAsync('git', ['-C', root, ...args], {
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
+      signal: controller.signal,
     });
     return { stdout, stderr };
   } catch (err) {
-    if (err?.killed || err?.signal === 'SIGTERM' || err?.code === 'ETIMEDOUT') {
-      throw new Error(`git ${args[0]} 超时（${timeoutMs}ms）`);
-    }
     const output = [err.stderr, err.stdout].filter(Boolean).join('\n').trim();
+    if (timedOut) throw new Error(`git ${args[0]} 超时（${timeoutMs}ms）${output ? `\n${output}` : ''}`);
     throw new Error(output || err.message || `git ${args[0]} 失败`);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
