@@ -3825,6 +3825,11 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '不混入别的 workspace 的会话',
     );
     assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '下拉按钮停在被选 workspace');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('.title-actions > *')].map((x) => x.id)`),
+      ['btn-side-mode', 'btn-ws-home', 'btn-new-sess'],
+      '单 workspace 视图里活跃会话按钮在小房子左边',
+    );
     assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
     assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '切换 workspace 也切换主区域');
 
@@ -3955,9 +3960,9 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '运行中徽章计数正确',
     );
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .ws-picker-signals .dot.running')`),
-      true,
-      '下拉按钮上也显示运行中转圈点',
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .ws-picker-signals')`),
+      false,
+      '单 workspace 视图下拉按钮不显示圆点提示（会话列表里已有）',
     );
     assert.deepEqual(
       await page.evaluate(`(() => ({
