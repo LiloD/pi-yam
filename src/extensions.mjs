@@ -12,3 +12,48 @@ function localExtensionArgs(name) {
 export function yamExtensionArgs() {
   return [...watchExtensionArgs(), ...webSearchExtensionArgs(), ...localExtensionArgs('yam-subagent.mjs')];
 }
+
+// yam-subagent 扩展注册的工具名。preset 的 tools 会映射到 pi --tools；--tools 是整体替换，
+// 所以要把这些名字补回去，否则 tools: [read, grep] 会把 subagent 协议工具一起藏掉。
+// web_search / web_fetch 不在这里：它们由 preset 的 web_search 字段单独控制。
+export const YAM_TOOL_NAMES = [
+  'subagent',
+  'subagent_send',
+  'subagent_interrupt',
+  'subagent_answer',
+  'subagent_archive',
+  'subagent_restore',
+  'subagent_list',
+];
+
+export const YAM_WEB_TOOL_NAMES = ['web_search', 'web_fetch'];
+
+export function withYamTools(tools) {
+  const out = [];
+  const seen = new Set();
+  for (const name of [...(Array.isArray(tools) ? tools : []), ...YAM_TOOL_NAMES]) {
+    if (typeof name !== 'string' || !name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+// 子代理的工具暴露参数：
+// - tools 非空 -> --tools（白名单，自动补 subagent 协议工具；web_search=true 时再补 web 工具）
+// - web_search=false -> 把 web 工具加进 --exclude-tools（--exclude-tools 在允许列表之后生效，所以 false 优先）
+export function subagentToolArgs({ tools = [], excludeTools = [], webSearch = null } = {}) {
+  const args = [];
+  const excluded = [...(Array.isArray(excludeTools) ? excludeTools : [])];
+  if (webSearch === false) excluded.push(...YAM_WEB_TOOL_NAMES);
+  const excludeList = [...new Set(excluded)];
+  if (excludeList.length) args.push('--exclude-tools', excludeList.join(','));
+  if (Array.isArray(tools) && tools.length) {
+    const allow = withYamTools(tools);
+    if (webSearch === true) {
+      for (const name of YAM_WEB_TOOL_NAMES) if (!allow.includes(name)) allow.push(name);
+    }
+    args.push('--tools', allow.join(','));
+  }
+  return args;
+}

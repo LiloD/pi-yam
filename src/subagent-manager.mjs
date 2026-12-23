@@ -8,7 +8,7 @@ import { readJson, sleep, writeFileAtomic } from './fsutil.mjs';
 import { PiRpc } from './pi-rpc.mjs';
 import { agentEnv, roleRuntimeArgs } from './runtime.mjs';
 import { ensureRoleAgents } from './commands.mjs';
-import { yamExtensionArgs } from './extensions.mjs';
+import { yamExtensionArgs, subagentToolArgs } from './extensions.mjs';
 import { isSafePathName } from './ids.mjs';
 import { readUnread } from './inbox.mjs';
 import { agentMailboxId } from './message.mjs';
@@ -708,9 +708,13 @@ export class SubagentManager {
       if (ext.length) args.push(...ext);
       if (resume) args.push('--session', entry.sessionFile);
       else if (forkSource) args.push('--fork', forkSource);
-      if (Array.isArray(entry.excludeTools) && entry.excludeTools.length) {
-        args.push('--exclude-tools', entry.excludeTools.join(','));
-      }
+      args.push(
+        ...subagentToolArgs({
+          tools: entry.tools,
+          excludeTools: entry.excludeTools,
+          webSearch: typeof entry.webSearch === 'boolean' ? entry.webSearch : null,
+        }),
+      );
       args.push(...runtimeArgs);
       if (roleAgents && fs.existsSync(roleAgents)) args.push('--append-system-prompt', roleAgents);
 
@@ -1282,6 +1286,8 @@ export class SubagentManager {
     let role = payload.role ?? null;
     let cwd = payload.cwd ?? null;
     let presetDescription = '';
+    let tools = [];
+    let webSearch = null;
     let excludeTools = [];
     let presetRole = null;
     let presetSource = null;
@@ -1298,6 +1304,8 @@ export class SubagentManager {
       prompt = resolved.prompt;
       role = resolved.role;
       cwd = payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim() ? payload.cwd : resolved.cwd;
+      tools = resolved.tools;
+      webSearch = resolved.webSearch;
       excludeTools = resolved.excludeTools;
       presetDescription = resolved.description;
       presetRole = resolved.sourceRole || null;
@@ -1318,6 +1326,8 @@ export class SubagentManager {
       preset: presetName,
       presetRole,
       presetSource,
+      tools,
+      webSearch,
       excludeTools,
       limits,
     });

@@ -10,7 +10,7 @@ const PRESET_EXT = '.yaml';
 const ARG_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const PLACEHOLDER_RE = /\{\{([^{}]*)\}\}/g;
 const MAX_PRESET_ARG_CHARS = 8000;
-const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'exclude_tools', 'args', 'prompt']);
+const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'exclude_tools', 'args', 'prompt']);
 const ARG_FIELDS = new Set(['required', 'default', 'description']);
 
 function isPlain(value) {
@@ -73,6 +73,28 @@ function loadPresetFile(file, expectedName) {
     cwd = value || null;
   }
 
+  let tools = [];
+  if (raw.tools !== undefined && raw.tools !== null) {
+    if (!Array.isArray(raw.tools)) throw fail('tools 必须是字符串数组');
+    for (const item of raw.tools) {
+      if (typeof item !== 'string' || !item.trim()) throw fail('tools 里只能放非空字符串');
+      const name = item.trim();
+      if (/^[+-]/.test(name)) {
+        throw fail(`tools 不支持 +name / -name 写法（只能是允许列表；去掉工具请用 exclude_tools）: ${JSON.stringify(name)}`);
+      }
+      if (/[\s,]/.test(name)) throw fail(`tools 含空白或逗号: ${JSON.stringify(name)}`);
+      tools.push(name);
+    }
+    tools = [...new Set(tools)].slice(0, 50);
+    if (!tools.length) throw fail('tools 不能为空数组');
+  }
+
+  let webSearch = null;
+  if (raw.web_search !== undefined && raw.web_search !== null) {
+    if (typeof raw.web_search !== 'boolean') throw fail('web_search 必须是 true / false');
+    webSearch = raw.web_search;
+  }
+
   let excludeTools = [];
   if (raw.exclude_tools !== undefined && raw.exclude_tools !== null) {
     if (!Array.isArray(raw.exclude_tools)) throw fail('exclude_tools 必须是字符串数组');
@@ -132,6 +154,8 @@ function loadPresetFile(file, expectedName) {
     description,
     role,
     cwd,
+    tools,
+    webSearch,
     excludeTools,
     args: argDefs,
     prompt,
@@ -177,6 +201,8 @@ export function listSubagentPresets(home, role) {
         description: preset.description,
         role: preset.role || null,
         cwd: preset.cwd || null,
+        tools: preset.tools,
+        webSearch: preset.webSearch,
         excludeTools: preset.excludeTools,
         args: Object.fromEntries(
           Object.entries(preset.args).map(([key, def]) => [

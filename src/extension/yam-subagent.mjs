@@ -567,6 +567,8 @@ export default function yamSubagentExtension(pi) {
           const meta = [];
           if (p.role) meta.push(`role=${p.role}`);
           if (p.cwd) meta.push(`cwd=${p.cwd}`);
+          if (p.tools?.length) meta.push(`tools=${p.tools.join(',')}`);
+          if (typeof p.webSearch === 'boolean') meta.push(`web_search=${p.webSearch}`);
           if (p.excludeTools?.length) meta.push(`exclude=${p.excludeTools.join(',')}`);
           if (meta.length) bits.push(meta.join(' '));
           const argList = Object.entries(p.args || {});
@@ -620,6 +622,8 @@ export default function yamSubagentExtension(pi) {
           preset: row.preset || null,
           presetRole: row.presetRole || null,
           presetSource: row.presetSource || null,
+          tools: row.tools || [],
+          webSearch: typeof row.webSearch === 'boolean' ? row.webSearch : null,
           excludeTools: row.excludeTools || [],
           fork: Boolean(row.fork),
           resident: Boolean(row.resident),
