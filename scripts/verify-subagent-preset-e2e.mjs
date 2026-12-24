@@ -446,7 +446,7 @@ async function main() {
   if (toolNames(childReq1).includes('write') || toolNames(childReq1).includes('edit')) {
     throw new Error(`child 的真实 tools 里仍有 write/edit: ${toolNames(childReq1).join(',')}`);
   }
-  for (const expected of ['read', 'bash', 'grep', 'find', 'ls', 'subagent_send', 'subagent_answer', 'subagent_list']) {
+  for (const expected of ['read', 'bash', 'grep', 'find', 'ls', 'subagent_send', 'subagent_read', 'subagent_list']) {
     if (!toolNames(childReq1).includes(expected)) {
       throw new Error(`child tools 缺少 ${expected}: ${toolNames(childReq1).join(',')}`);
     }

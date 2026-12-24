@@ -8,12 +8,10 @@ import {
   deliverAgentMessage,
   resolveSubagentLimits,
   resolveSubagent,
-  updateSubagent,
   subagentListRow,
   subagentErrorSummary,
-  archivePatch,
 } from '../subagents.mjs';
-import { managerRequest, managerStatus, terminatePid } from '../subagent-manager.mjs';
+import { managerRequest, managerStatus } from '../subagent-manager.mjs';
 import { listCallerPresets } from '../subagent-presets.mjs';
 import { truncateUtf8 } from '../message.mjs';
 
@@ -83,7 +81,7 @@ export default function yamSubagentExtension(pi) {
   const reg = registrationInfo();
   const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
   const listGuideline = reg.canDelegate
-    ? '新建子 agent 或给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用；需要看归档成员时传 all: true。'
+    ? '新建子 agent 或给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用。'
     : '给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用。';
 
   if (reg.canDelegate) {
@@ -369,12 +367,12 @@ export default function yamSubagentExtension(pi) {
   }
 
   pi.registerTool({
-    name: 'subagent_answer',
-    label: 'Subagent Answer',
+    name: 'subagent_read',
+    label: 'Subagent Read',
     description:
       '只读查询一个 subagent 最近一次完成的回答；如果它还在运行，会说明仍在工作并附上当前轮的中间输出（progress，不是最终回答）。不消费消息、不启动新一轮。',
     promptSnippet: '读取子 agent 最近一次完成的回答',
-    promptGuidelines: ['报告没收到、或想知道子 agent 上次回答是什么时，用 subagent_answer 只读查询，不会打扰它或触发运行。'],
+    promptGuidelines: ['报告没收到、或想知道子 agent 上次回答是什么时，用 subagent_read 只读查询，不会打扰它或触发运行。'],
     parameters: {
       type: 'object',
       properties: {
@@ -393,7 +391,7 @@ export default function yamSubagentExtension(pi) {
         const entry = resolved.entry;
         const busy = entry.status === 'starting' || entry.status === 'running';
         const answer = entry.lastAnswer ?? (entry.status === 'done' ? entry.result : null) ?? null;
-        res = { entry, path: resolved.path, answer, busy, archived: Boolean(entry.archived), progress: null };
+        res = { entry, path: resolved.path, answer, busy, progress: null };
       }
       const entry = res.entry;
       const name = res.path || entry?.path || targetRef;
@@ -429,7 +427,6 @@ export default function yamSubagentExtension(pi) {
         agent: name,
         status: entry?.status || null,
         busy,
-        archived: Boolean(entry?.archived),
         answer,
         answerBytes,
         answerTruncated: answerBytes > Buffer.byteLength(String(answer || ''), 'utf8'),
@@ -439,88 +436,10 @@ export default function yamSubagentExtension(pi) {
     },
   });
 
-  if (reg.canDelegate) {
-    pi.registerTool({
-      name: 'subagent_archive',
-      label: 'Subagent Archive',
-      description: '停止子 agent 当前工作并从默认列表隐藏，保留会话和最近回答；之后可以用 subagent_restore 或直接 subagent_send 恢复。',
-      promptSnippet: '归档子 agent（停止并隐藏，保留会话）',
-      promptGuidelines: ['不再需要子 agent 出现在列表里但想保留会话时用 subagent_archive；恢复用 subagent_restore，或者直接 subagent_send 也会自动取消归档。'],
-      parameters: {
-        type: 'object',
-        properties: {
-          agent: { type: 'string', description: '要归档的子 agent 名字或 id' },
-        },
-        required: ['agent'],
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const c = resolveContext(ctx);
-        const targetRef = String(params?.agent || '').trim();
-        if (!targetRef) throw new Error('agent 不能为空');
-        let res = await managerIfRunning(c, 'archive', requestPayload(c, { targetRef }));
-        if (!res) {
-          const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
-          if (resolved.entry.childPid) await terminatePid(resolved.entry.childPid);
-          const updated = updateSubagent(c.home, c.workspace, resolved.entry.id, (e) => ({
-            ...e,
-            ...archivePatch(e),
-            childPid: null,
-          }));
-          res = { entry: updated, path: resolved.path, archived: true, stopped: false };
-        }
-        const entry = res.entry;
-        const name = res.path || entry?.path || targetRef;
-        return textResult(`archived subagent ${name}`, {
-          id: entry?.id || null,
-          agent: name,
-          status: entry?.status || null,
-          archived: true,
-          stopped: Boolean(res.stopped),
-        });
-      },
-    });
-
-    pi.registerTool({
-      name: 'subagent_restore',
-      label: 'Subagent Restore',
-      description: '恢复一个被归档的子 agent，让它重新出现在 subagent_list 里；不会自动启动，下次 subagent_send 时恢复会话。',
-      promptSnippet: '恢复归档的子 agent',
-      promptGuidelines: ['用 subagent_restore 把归档的子 agent 放回列表；也可以直接 subagent_send 自动恢复。'],
-      parameters: {
-        type: 'object',
-        properties: {
-          agent: { type: 'string', description: '要恢复的子 agent 名字或 id' },
-        },
-        required: ['agent'],
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const c = resolveContext(ctx);
-        const targetRef = String(params?.agent || '').trim();
-        if (!targetRef) throw new Error('agent 不能为空');
-        let res = await managerIfRunning(c, 'restore', requestPayload(c, { targetRef }));
-        if (!res) {
-          const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
-          const updated = updateSubagent(c.home, c.workspace, resolved.entry.id, (e) => ({ ...e, archived: false }));
-          res = { entry: updated, path: resolved.path, archived: false };
-        }
-        const entry = res.entry;
-        const name = res.path || entry?.path || targetRef;
-        return textResult(`restored subagent ${name}`, {
-          id: entry?.id || null,
-          agent: name,
-          status: entry?.status || null,
-          archived: false,
-        });
-      },
-    });
-  }
-
   pi.registerTool({
     name: 'subagent_list',
     label: 'Subagent List',
-    description: '列出当前 subagent 树的全部成员、状态（starting / running / done / error）和并发容量；done 只表示上一轮结束，仍可用 subagent_send 继续。默认隐藏已归档成员，all=true 可一并列出。',
+    description: '列出当前 subagent 树的全部成员、状态（starting / running / done / error）和并发容量；done 只表示上一轮结束，仍可用 subagent_send 继续。',
     promptSnippet: '查看 subagent 树成员、状态和并发容量',
     promptGuidelines: [
       listGuideline,
@@ -528,30 +447,19 @@ export default function yamSubagentExtension(pi) {
     ],
     parameters: {
       type: 'object',
-      properties: {
-        all: { type: 'boolean', description: '是否包含已归档成员（默认 false）' },
-      },
+      properties: {},
       additionalProperties: false,
     },
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const c = resolveContext(ctx);
-      const includeArchived = params?.all === true;
       let rows;
       let capacity;
-      let archivedCount = 0;
-      let liveRows = null;
-      const live = await managerIfRunning(c, 'list', requestPayload(c, { includeArchived }));
+      const live = await managerIfRunning(c, 'list', requestPayload(c));
       if (live) {
-        liveRows = live.rows || [];
+        rows = live.rows || [];
         capacity = live.capacity;
-        archivedCount = live.archivedCount || 0;
-      }
-      if (liveRows) {
-        rows = liveRows;
       } else {
-        const allRows = listSubagents(c.home, c.workspace, { tree: c.tree }).map((row) => subagentListRow(row));
-        archivedCount = allRows.filter((row) => row.archived).length;
-        rows = includeArchived ? allRows : allRows.filter((row) => !row.archived);
+        rows = listSubagents(c.home, c.workspace, { tree: c.tree }).map((row) => subagentListRow(row));
         const limits = resolveSubagentLimits(null, process.env);
         capacity = subagentCapacity(c.home, c.workspace, c.tree, { maxActive: limits.maxActive });
       }
@@ -596,20 +504,15 @@ export default function yamSubagentExtension(pi) {
       for (const row of rows) {
         const tags = [];
         if (row.resident) tags.push('resident');
-        if (row.archived) tags.push('archived');
         const tail = tags.length ? ` (${tags.join(', ')})` : '';
         const failure = row.status === 'error' && row.error ? ` — ${subagentErrorSummary(row.error)}` : '';
         const cwd = row.cwd ? ` · cwd=${row.cwd}` : '';
         const preset = row.preset ? ` · preset=${row.preset}` : '';
         lines.push(`${row.path} [${row.status}] — ${row.description}${preset}${cwd}${tail}${failure}`);
       }
-      if (!includeArchived && archivedCount > 0) {
-        lines.push(`(${archivedCount} archived; pass all=true to include)`);
-      }
       return textResult(lines.join('\n'), {
         capacity,
         root: rootAgent,
-        archivedCount,
         presets,
         agents: rows.map((row) => ({
           id: row.id,
@@ -628,7 +531,6 @@ export default function yamSubagentExtension(pi) {
           fork: Boolean(row.fork),
           resident: Boolean(row.resident),
           streaming: Boolean(row.streaming),
-          archived: Boolean(row.archived),
           queued: row.queued || 0,
           runs: row.runs || 0,
           model: row.model || null,

@@ -2609,7 +2609,7 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
   }
 });
 
-test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/跨 workspace 拒绝）', async (t) => {
+test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）', async (t) => {
   const { base, home, repo } = makeHome();
   const sessionsRoot = path.join(base, 'sessions');
   const srv = await serve({
@@ -2693,21 +2693,17 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   }));
 
   const pending = mk('pending', 'main-s1', mainFile, 'session:main-s1');
-  const archived = mk('old', 'main-s1', mainFile, 'session:main-s1');
-  updateSubagent(home, 'w1', archived.entry.id, (e) => ({ ...e, archived: true, status: 'done' }));
 
   const other = mk('other', 'main-other', otherFile, 'session:main-other');
   updateSubagent(home, 'w1', other.entry.id, (e) => ({ ...e, status: 'done' }));
 
-  // 默认隐藏归档；all=1 一并列出
-  const visible = await (await get('/api/ws/w1/subagents')).json();
+  const listed = await (await get('/api/ws/w1/subagents')).json();
   assert.deepEqual(
-    visible.agents.map((a) => a.name).sort(),
+    listed.agents.map((a) => a.name).sort(),
     ['other', 'pending', 'worker'],
-    '默认不列已归档的子 agent，但列出这个 workspace 的所有树',
+    '列出这个 workspace 的所有树的 subagent',
   );
-  const all = await (await get('/api/ws/w1/subagents?all=1')).json();
-  assert.deepEqual(all.agents.map((a) => a.name).sort(), ['old', 'other', 'pending', 'worker']);
+  const all = listed;
   const w = all.agents.find((a) => a.id === worker.entry.id);
   assert.equal(w.path, 'worker');
   assert.equal(w.rootSessionId, 'main-s1');
@@ -2726,9 +2722,8 @@ test('web：subagent 列表和只读 transcript（默认隐藏归档、越界/�
   assert.equal(w.contextUsage.percent, 2.8125);
   assert.equal('sessionFile' in w, false, '列表不直接把磁盘路径交给前端');
   assert.equal(all.agents.find((a) => a.id === other.entry.id).rootSessionId, 'main-other');
-  assert.equal(all.agents.find((a) => a.id === archived.entry.id).archived, true);
 
-  // /api/state 把每个会话正在跑的 subagent 数带出来，归档的和已结算的不算
+  // /api/state 把每个会话正在跑的 subagent 数带出来，已结算的不算
   const st = await (await get('/api/state')).json();
   const w1State = st.workspaces.find((x) => x.id === 'w1');
   assert.equal(w1State.sessions.items.find((x) => x.id === 'main-s1').subagentRunning, 1);

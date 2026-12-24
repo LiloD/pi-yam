@@ -1146,7 +1146,7 @@ export async function serve({
     if (hit && hit.key === key) return hit.counts;
     const counts = new Map();
     for (const a of subagentRowsOf(id)) {
-      if (a.archived || !a.rootSessionId) continue;
+      if (!a.rootSessionId) continue;
       if (a.status !== 'starting' && a.status !== 'running') continue;
       counts.set(a.rootSessionId, (counts.get(a.rootSessionId) || 0) + 1);
     }
@@ -1719,8 +1719,7 @@ export async function serve({
         if (req.method === 'GET' && !action) return json(200, await detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
         if (req.method === 'GET' && action === 'subagents') {
-          const all = url.searchParams.get('all') === '1';
-          const agents = subagentRowsOf(id).filter((a) => all || !a.archived);
+          const agents = subagentRowsOf(id);
           return json(200, { ws: id, agents });
         }
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));

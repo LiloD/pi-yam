@@ -20,9 +20,7 @@ export const YAM_TOOL_NAMES = [
   'subagent',
   'subagent_send',
   'subagent_interrupt',
-  'subagent_answer',
-  'subagent_archive',
-  'subagent_restore',
+  'subagent_read',
   'subagent_list',
 ];
 

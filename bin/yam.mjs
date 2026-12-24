@@ -36,8 +36,8 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam watch help                        看 watch 的完整用法（add / test / ls / log / rm / status …）
   yam agent ls [--json]                 列出常驻 agentd 托管运行中的 agent
   yam agent stop                        停掉这个 yam home 的 agentd（含所有托管 agent；web 下次操作会按需拉起）
-  yam subagent ls [<workspace>] [--all] [--json]
-                                        列出动态 subagent 树和状态（默认隐藏已归档）
+  yam subagent ls [<workspace>] [--json]
+                                        列出动态 subagent 树和状态
   yam subagent stop                     停掉这个 yam home 的 subagent manager
 
 up 的选项:
@@ -238,7 +238,7 @@ async function main(argv) {
           console.log(r.stopped ? `已停止 subagent manager（pid ${r.pid}）` : 'subagent manager 本来就没在跑');
           return;
         }
-        if (arg !== 'ls') throw new Error('用法: yam subagent ls [<workspace>] [--all] [--json] | yam subagent stop');
+        if (arg !== 'ls') throw new Error('用法: yam subagent ls [<workspace>] [--json] | yam subagent stop');
         let id = rest[0] || values.ws || workspaceNameOfEnv(process.env) || null;
         if (!id) {
           const dir = findWorkspaceDir();
@@ -253,7 +253,7 @@ async function main(argv) {
             const res = await managerRequest(
               home,
               'list',
-              { workspace: id, tree: null, includeArchived: true },
+              { workspace: id, tree: null },
               { ensure: false },
             );
             allRows = res.rows || [];
@@ -267,14 +267,13 @@ async function main(argv) {
           const limits = resolveSubagentLimits(null, process.env);
           capacity = subagentCapacity(home, id, null, { maxActive: limits.maxActive });
         }
-        const archivedCount = allRows.filter((row) => row.archived).length;
-        const rows = values.all ? allRows : allRows.filter((row) => !row.archived);
+        const rows = allRows;
         if (values.json) {
-          console.log(JSON.stringify({ workspace: id, capacity, archivedCount, rows }, null, 2));
+          console.log(JSON.stringify({ workspace: id, capacity, rows }, null, 2));
           return;
         }
         if (!rows.length) {
-          console.log(archivedCount ? `(没有活跃 subagent，${archivedCount} 个已归档；加 --all 查看)` : '(没有 subagent)');
+          console.log('(没有 subagent)');
           return;
         }
         for (const row of rows) {
@@ -282,13 +281,11 @@ async function main(argv) {
           if (row.resident) tags.push('resident');
           if (row.streaming) tags.push('streaming');
           if (row.queued) tags.push(`queued=${row.queued}`);
-          if (row.archived) tags.push('archived');
           const tail = tags.length ? `  (${tags.join(', ')})` : '';
           const failure = row.status === 'error' && row.error ? `  error: ${subagentErrorSummary(row.error)}` : '';
           const preset = row.preset ? `  preset=${row.preset}` : '';
           console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}${preset}  ${row.description || ''}${tail}${failure}`.trimEnd());
         }
-        if (!values.all && archivedCount) console.log(`(${archivedCount} archived; 加 --all 查看)`);
         return;
       }
 

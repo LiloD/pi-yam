@@ -221,15 +221,13 @@ function agentMessageHtml(m, mi = -1) {
   </details>`;
 }
 
-function subagentDotClass(status, archived = false) {
-  if (archived) return 'archived';
+function subagentDotClass(status) {
   if (status === 'starting' || status === 'running') return 'running';
   if (status === 'error') return 'err';
   return '';
 }
 
 function subagentChipRank(row) {
-  if (row?.archived) return 2;
   return row?.status === 'starting' || row?.status === 'running' ? 0 : 1;
 }
 
@@ -279,7 +277,7 @@ export function subagentDetailHtml(row) {
   const basic = [];
   const name = row.path || row.name || '';
   if (name) basic.push(['名字', esc(name)]);
-  basic.push(['状态', esc(row.archived ? '已归档' : row.status || '')]);
+  basic.push(['状态', esc(row.status || '')]);
   if (row.role) basic.push(['role', esc(row.role)]);
   if (row.preset) basic.push(['preset', esc(row.preset)]);
   if (row.presetRole) basic.push(['presetRole', esc(row.presetRole)]);
@@ -352,10 +350,9 @@ export function subagentBarHtml(rows = [], { currentId = null, runningOnly = fal
       const preset = String(row.preset || '').trim();
       const desc = String(row.description || '').replace(/\s+/g, ' ').trim();
       const title = [path, preset ? `preset=${preset}` : '', desc].filter(Boolean).join(' · ');
-      const archived = Boolean(row.archived);
-      const statusText = archived ? '已归档' : row.status || '';
-      const dot = subagentDotClass(row.status, archived);
-      return `<button type="button" class="subagent-chip${on ? ' on' : ''}${archived ? ' archived' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
+      const statusText = row.status || '';
+      const dot = subagentDotClass(row.status);
+      return `<button type="button" class="subagent-chip${on ? ' on' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
         ${dot ? `<span class="dot ${dot}"></span>` : ''}
         <span class="subagent-chip-name">${esc(path)}</span>
         ${preset ? `<span class="subagent-chip-preset">${esc(preset)}</span>` : ''}
