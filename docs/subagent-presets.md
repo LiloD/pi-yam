@@ -79,9 +79,9 @@ prompt: |                      # 必填，模板正文
 
 - 可选字符串数组，映射到 Pi 的 `--tools`：**整体替换默认工具选择**的允许列表（不是增量），支持 `*` 通配（Pi 侧语义：`*` 匹配任意字符）。
 - 校验：必须是数组；元素是非空字符串；不能含空白或逗号（因为 yam 用逗号拼给 Pi）；**不支持 `+name` / `-name` 的 modifier 写法**（这类写法在 Pi 里属于增量模式，和自动补入的协议工具名混用会被 Pi 拒绝；要减少工具请用 `exclude_tools`）；去重后上限 50；**不能写成空数组** `[]`。
-- 自动补入：yam 注入的 `yam-subagent` 扩展注册了 7 个协议工具，写 `--tools` 时 yam 会自动把它们补进允许列表，避免 `tools: [read, grep]` 把 subagent 的通信/管理能力一起藏掉：
-  `subagent`、`subagent_send`、`subagent_interrupt`、`subagent_answer`、`subagent_archive`、`subagent_restore`、`subagent_list`。
-  （深度裁剪仍然生效：例如 `maxDepth` 到达上限的子 agent 实际只注册 `subagent_send` / `subagent_answer` / `subagent_list`，允许列表里多出来的名字会被 Pi 忽略，不会报错。）
+- 自动补入：yam 注入的 `yam-subagent` 扩展注册了 5 个协议工具，写 `--tools` 时 yam 会自动把它们补进允许列表，避免 `tools: [read, grep]` 把 subagent 的通信/管理能力一起藏掉：
+  `subagent`、`subagent_send`、`subagent_interrupt`、`subagent_read`、`subagent_list`。
+  （深度裁剪仍然生效：例如 `maxDepth` 到达上限的子 agent 实际只注册 `subagent_send` / `subagent_read` / `subagent_list`，允许列表里多出来的名字会被 Pi 忽略，不会报错。）
 - `web_search` / `web_fetch` **不会**自动补入，由 `web_search` 字段单独控制（见下）。
 - 省略 `tools` 时不传 `--tools`，沿用 Pi 的默认工具选择（内置工具 + 已加载扩展的工具）。
 
@@ -150,7 +150,7 @@ prompt: |
 | `description` | 只进 yam 侧：`entry.description`、`subagent_list` / Web 展示 |
 | `role` | `entry.role`；Pi 的 `--append-system-prompt <role>/AGENTS.md`、`--prompt-template <role>/prompts`、`--skill <role>/skills`；后代默认 role |
 | `cwd` | `entry.cwd`；Pi 子进程 spawn cwd（系统提示 `<cwd>` + 从 cwd 向上加载的 `<project_context>`） |
-| `tools` | `entry.tools`；`--tools <白名单 + 自动补的 7 个协议工具>` |
+| `tools` | `entry.tools`；`--tools <白名单 + 自动补的 5 个协议工具>` |
 | `web_search` | `entry.webSearch`；`true` 往 `--tools` 补 web 工具，`false` 往 `--exclude-tools` 加 `web_search,web_fetch` |
 | `exclude_tools` | `entry.excludeTools`；`--exclude-tools <...>` |
 | `args` | 不落盘；只参与本次渲染，结果成为首条 user 消息的任务正文 |

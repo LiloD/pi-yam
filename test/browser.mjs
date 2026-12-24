@@ -3088,70 +3088,6 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       finishedAt: 20,
     }));
 
-    const writeSubTranscript = (entry, sessionId, text) => {
-      const file = path.join(entry.sessionDir, `2026-01-01T00-00-00-000Z_${sessionId}.jsonl`);
-      fs.mkdirSync(entry.sessionDir, { recursive: true });
-      fs.writeFileSync(
-        file,
-        [
-          { type: 'session', version: 3, id: sessionId, timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
-          { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '任务' }] } },
-          { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text }] } },
-        ]
-          .map((x) => JSON.stringify(x))
-          .join('\n') + '\n',
-      );
-      return file;
-    };
-    const oldEntry = createSubagent({
-      home,
-      workspace: 'w1',
-      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
-      tree: 'session:s1',
-      prompt: '旧任务',
-      name: 'old-one',
-      role: 'dev',
-      description: '旧活',
-      pi: FAKE,
-      limits,
-    }).entry;
-    const oldFile = writeSubTranscript(oldEntry, 'sub-old', '旧 subagent 的结论');
-    updateSubagent(home, 'w1', oldEntry.id, (e) => ({
-      ...e,
-      status: 'done',
-      archived: true,
-      sessionId: 'sub-old',
-      sessionFile: oldFile,
-      result: '旧 subagent 的结论',
-      lastAnswer: '旧 subagent 的结论',
-      startedAt: 10,
-      finishedAt: 20,
-    }));
-    const oldEntry2 = createSubagent({
-      home,
-      workspace: 'w1',
-      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
-      tree: 'session:s1',
-      prompt: '旧任务 2',
-      name: 'old-two',
-      role: 'dev',
-      description: '旧活 2',
-      pi: FAKE,
-      limits,
-    }).entry;
-    const oldFile2 = writeSubTranscript(oldEntry2, 'sub-old-2', '第二个归档的结论');
-    updateSubagent(home, 'w1', oldEntry2.id, (e) => ({
-      ...e,
-      status: 'done',
-      archived: true,
-      sessionId: 'sub-old-2',
-      sessionFile: oldFile2,
-      result: '第二个归档的结论',
-      lastAnswer: '第二个归档的结论',
-      startedAt: 10,
-      finishedAt: 20,
-    }));
-
     page = await openBrowser({ tag: 'subagent-view', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有主会话');
@@ -3185,7 +3121,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), false, '子代理 tab 要显示 bar');
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /code-review/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '默认隐藏归档 subagent');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 1, '子代理 tab 显示当前主会话的 subagent');
     assert.equal(await page.evaluate(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"] .dot')`), false, '已完成的 subagent 不再显示绿点');
     assert.equal(await page.evaluate(`!!document.getElementById('btn-subagent-running-only')`), false, '没有运行中的 subagent 时不显示只看运行中开关');
     const bannerText = await page.evaluate(`document.getElementById('subagent-banner').innerText`);
@@ -3306,7 +3242,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').dataset.subagentId`), runner.id, '运行中的 subagent 排在前面');
     assert.ok(await page.waitFor(`!!document.getElementById('btn-subagent-running-only')`));
     assert.match(await page.evaluate(`document.getElementById('btn-subagent-running-only').innerText`), /只看运行中 \(1\)/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '默认显示所有未归档的 subagent');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '默认显示所有 subagent');
     await page.evaluate(`document.getElementById('btn-subagent-running-only').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length === 2`), '当前选中的已结束 subagent 在只看运行中时仍保留');
     assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"].on')`));
@@ -3327,14 +3263,14 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '切回 worker 视图');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`));
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '回到主会话时归档仍然隐藏');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 2, '回到主会话时 subagent 数量不变');
 
     // 刷新后恢复同一个 subagent 只读视图
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]')`));
     assert.ok(
       await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`),
-      '归档默认隐藏时再进子代理 tab，应该选可见的 worker，而不是自动打开归档项',
+      '再进子代理 tab，应该选可见的 worker',
     );
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id="${worker.entry.id}"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`));
@@ -3380,14 +3316,6 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第二会话的回答') || false`));
     assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), true);
     assert.equal((await savedView())?.subagent, undefined, '校验失败后要清掉 last-view 里的 subagent');
-
-    // 存档里是当前选中的归档 subagent：刷新后仍恢复它的只读视图
-    await seedView({ ws: 'w1', session: mainFile, subagent: oldEntry.id });
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('旧 subagent 的结论') || false`));
-    assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '刷新恢复到子代理 tab');
-    assert.equal(await page.evaluate(`document.getElementById('subagent-banner').hidden`), false);
-    assert.match(await page.evaluate(`document.getElementById('subagent-banner').innerText`), /只读/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#subagent-bar [data-subagent-id]').length`), 3, '归档默认隐藏，但当前选中的归档仍可见');
 
     // 存档里的 subagent 已不存在：回到主会话并清掉 subagent 字段
     await seedView({ ws: 'w1', session: mainFile, subagent: 'sub-gone' });

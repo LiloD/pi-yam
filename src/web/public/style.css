@@ -3280,13 +3280,6 @@ body,
   border-color: var(--accent);
   background: #22304a;
 }
-.subagent-chip.archived {
-  border-style: dashed;
-}
-.dot.archived {
-  background: transparent;
-  border: 1px dashed var(--dim);
-}
 .subagent-chip-name {
   color: var(--text);
   overflow: hidden;

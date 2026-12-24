@@ -681,7 +681,7 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
   }
 });
 
-test('subagent：intent 区分通知和提问，subagent_answer 只读查最近完成回答', async () => {
+test('subagent：intent 区分通知和提问，subagent_read 只读查最近完成回答', async () => {
   const { root, home } = makeHome();
   try {
     const tools = makeTools();
@@ -690,7 +690,7 @@ test('subagent：intent 区分通知和提问，subagent_answer 只读查最近�
       await tools.get('subagent').execute('c1', { prompt: 'first answer', name: 'worker' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
 
-      const first = await tools.get('subagent_answer').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const first = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.equal(first.content[0].text, 'echo: first answer');
       assert.equal(first.details.answer, 'echo: first answer');
       assert.equal(first.details.busy, false);
@@ -700,7 +700,7 @@ test('subagent：intent 区分通知和提问，subagent_answer 只读查最近�
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.runs === 2;
       });
-      const during = await tools.get('subagent_answer').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const during = await tools.get('subagent_read').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.equal(during.details.busy, true);
       assert.equal(during.details.answer, 'echo: first answer', '运行中仍能读到上一次完成的回答');
       assert.match(during.content[0].text, /still working/);
@@ -708,7 +708,7 @@ test('subagent：intent 区分通知和提问，subagent_answer 只读查最近�
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done' && e.runs === 2;
       });
-      const after = await tools.get('subagent_answer').execute('a3', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const after = await tools.get('subagent_read').execute('a3', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.match(after.details.answer, /Agent main sent a message/);
       assert.match(after.details.answer, /hold:400/);
       assert.equal(after.details.busy, false);
@@ -768,65 +768,6 @@ test('subagent：intent 区分通知和提问，subagent_answer 只读查最近�
       });
       const [noteEntry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.match(noteEntry.result, /Agent main sent a note \(no reply needed\)/);
-    });
-  } finally {
-    await cleanup(root, home);
-  }
-});
-
-test('subagent：archive 停止并隐藏但保留会话，restore 或 send 恢复', async () => {
-  const { root, home } = makeHome();
-  try {
-    const tools = makeTools();
-    const sid = 'sess-parent-9';
-    await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent').execute('c1', { prompt: 'hello', name: 'keep-one' }, null, () => {}, parentCtx(sid));
-      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'keep-one')?.status === 'done');
-      await tools.get('subagent').execute('c2', { prompt: 'hold:5000', name: 'run-one' }, null, () => {}, parentCtx(sid));
-      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'run-one')?.status === 'running');
-
-      const archivedKeep = await tools.get('subagent_archive').execute('ar1', { agent: 'keep-one' }, null, () => {}, parentCtx(sid));
-      assert.match(archivedKeep.content[0].text, /archived subagent keep-one/);
-      const runningBeforeArchive = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'run-one');
-      updateSubagent(home, 'w1', runningBeforeArchive.id, (e) => ({
-        ...e,
-        queuedMessages: [{ id: 'q-archive', message: 'dropped archive', mode: 'steer' }],
-      }));
-      const archivedRun = await tools.get('subagent_archive').execute('ar2', { agent: 'run-one' }, null, () => {}, parentCtx(sid));
-      assert.equal(archivedRun.details.stopped, true);
-      assert.equal(archivedRun.details.status, 'error');
-      const archivedStored = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'run-one');
-      assert.equal(archivedStored.queuedMessages.length, 0, '归档后队列要清掉');
-      assert.equal(archivedStored.failure.reason, 'archived');
-
-      const hidden = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
-      assert.equal(hidden.details.agents.length, 0, '默认列表隐藏归档成员');
-      assert.equal(hidden.details.archivedCount, 2);
-      assert.match(hidden.content[0].text, /2 archived/);
-      const shown = await tools.get('subagent_list').execute('l2', { all: true }, null, () => {}, parentCtx(sid));
-      assert.equal(shown.details.agents.length, 2);
-      assert.equal(shown.details.agents.every((a) => a.archived === true && a.resident === false), true);
-      await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
-
-      await tools.get('subagent_restore').execute('re1', { agent: 'run-one' }, null, () => {}, parentCtx(sid));
-      const visible = await tools.get('subagent_list').execute('l3', {}, null, () => {}, parentCtx(sid));
-      assert.equal(visible.details.agents.length, 1);
-      assert.equal(visible.details.agents[0].name, 'run-one');
-      assert.equal(visible.details.agents[0].archived, false);
-
-      await tools.get('subagent_send').execute('s1', { agent: 'keep-one', message: 'auto restore' }, null, () => {}, parentCtx(sid));
-      await waitFor(() => {
-        const e = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((r) => r.name === 'keep-one');
-        return e?.status === 'done' && e.archived === false && /auto restore/.test(e.result || '');
-      });
-      await tools.get('subagent_send').execute('s2', { agent: 'run-one', message: 'after archive' }, null, () => {}, parentCtx(sid));
-      await waitFor(() => {
-        const e = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((r) => r.name === 'run-one');
-        return e?.status === 'done' && /after archive/.test(e.result || '');
-      });
-      const finalList = await tools.get('subagent_list').execute('l4', {}, null, () => {}, parentCtx(sid));
-      assert.equal(finalList.details.agents.length, 2);
-      assert.equal(finalList.details.archivedCount, 0);
     });
   } finally {
     await cleanup(root, home);
@@ -904,7 +845,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
   }
 });
 
-test('subagent：长结果完成通知会截断并提示用 subagent_answer，而不是丢失', async () => {
+test('subagent：长结果完成通知会截断并提示用 subagent_read，而不是丢失', async () => {
   const { root, home } = makeHome();
   try {
     const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
@@ -934,7 +875,7 @@ test('subagent：长结果完成通知会截断并提示用 subagent_answer，�
     const { events } = readUnread(home, agentMailboxId('w1', 'sess-long'));
     assert.equal(events.length, 1, '重复调用只读出一条；超长结果也必须落到父会话 mailbox');
     assert.ok(Buffer.byteLength(events[0].text, 'utf8') <= 64 * 1024, '通知正文不能超过消息上限');
-    assert.match(events[0].text, /subagent_answer/);
+    assert.match(events[0].text, /subagent_read/);
     assert.equal(events[0].label, 'subagent done');
     assert.equal(events[0].data.kind, 'subagent-settled');
 
@@ -1257,7 +1198,7 @@ test('subagent：CLI ls --json 输出结构化 rows/capacity，错误行显示�
       error: 'boom\nstack',
       queuedMessages: [{ id: 'q-1', message: 'later', mode: 'steer' }],
     }));
-    const archived = createSubagent({
+    const oldOne = createSubagent({
       home,
       workspace: 'w1',
       parent,
@@ -1267,7 +1208,7 @@ test('subagent：CLI ls --json 输出结构化 rows/capacity，错误行显示�
       role: 'dev',
       limits,
     });
-    updateSubagent(home, 'w1', archived.entry.id, (e) => ({ ...e, status: 'done', archived: true }));
+    updateSubagent(home, 'w1', oldOne.entry.id, (e) => ({ ...e, status: 'error', error: 'bad\nstack 2' }));
     const run = (args) =>
       execFileSync(process.execPath, [path.join(HERE, '..', 'bin', 'yam.mjs'), '--home', home, 'subagent', 'ls', ...args], {
         encoding: 'utf8',
@@ -1277,22 +1218,18 @@ test('subagent：CLI ls --json 输出结构化 rows/capacity，错误行显示�
     const data = JSON.parse(run(['w1', '--json']));
     assert.equal(data.workspace, 'w1');
     assert.deepEqual(data.capacity, { running: 0, limit: 8 });
-    assert.equal(data.archivedCount, 1);
-    assert.equal(data.rows.length, 1);
-    assert.equal(data.rows[0].name, 'bad-one');
-    assert.equal(data.rows[0].status, 'error');
-    assert.match(data.rows[0].error, /boom/);
-    assert.equal(data.rows[0].queued, 1);
-    assert.equal(data.rows[0].sessionFile, undefined, '不返回内部会话路径');
-    assert.equal(data.rows[0].childPid, undefined);
-
-    const all = JSON.parse(run(['w1', '--all', '--json']));
-    assert.equal(all.rows.length, 2);
-    assert.equal(all.rows.some((r) => r.archived === true), true);
+    assert.equal(data.archivedCount, undefined);
+    assert.equal(data.rows.length, 2);
+    const badRow = data.rows.find((r) => r.name === 'bad-one');
+    assert.equal(badRow.status, 'error');
+    assert.match(badRow.error, /boom/);
+    assert.equal(badRow.queued, 1);
+    assert.equal(badRow.sessionFile, undefined, '不返回内部会话路径');
+    assert.equal(badRow.childPid, undefined);
 
     const text = run(['w1']);
     assert.match(text, /bad-one\s+\[error\].*error: boom stack/);
-    assert.match(text, /\(1 archived/);
+    assert.match(text, /old-one\s+\[error\].*error: bad stack 2/);
   } finally {
     removeDirSync(root);
   }
@@ -1347,7 +1284,7 @@ test('subagent：notifyParentSettled 在传入 droppedQueued 时提示并保留�
   }
 });
 
-test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与 subagent_answer 带路径', async () => {
+test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与 subagent_read 带路径', async () => {
   const { root, home } = makeHome();
   try {
     const tools = makeTools();
@@ -1375,7 +1312,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer', '上一轮 artifact 不被覆盖');
       assert.match(fs.readFileSync(secondPath, 'utf8'), /second answer/);
 
-      const small = await tools.get('subagent_answer').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const small = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.equal(small.details.answerTruncated, false);
       assert.equal(small.details.answerPath, secondPath);
       assert.doesNotMatch(small.content[0].text, /result-2\.md/);
@@ -1402,14 +1339,10 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       assert.ok(Buffer.byteLength(bigNotice.text, 'utf8') <= 64 * 1024);
       assert.ok(bigNotice.text.includes(bigPath), '截断通知要给出完整回答的文件路径');
 
-      const bigAnswer = await tools.get('subagent_answer').execute('a2', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
+      const bigAnswer = await tools.get('subagent_read').execute('a2', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
       assert.equal(bigAnswer.details.answerTruncated, true);
       assert.equal(bigAnswer.details.answerPath, bigPath);
-      assert.ok(bigAnswer.content[0].text.includes(bigPath), 'subagent_answer 截断时也要给出路径');
-
-      const archived = await tools.get('subagent_archive').execute('ar1', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
-      assert.equal(archived.details.archived, true);
-      assert.equal(fs.existsSync(bigPath), true, '归档不删 artifact');
+      assert.ok(bigAnswer.content[0].text.includes(bigPath), 'subagent_read 截断时也要给出路径');
     });
   } finally {
     await cleanup(root, home);
@@ -1444,7 +1377,7 @@ test('subagent：失败结算通知不指向上一轮成功的 artifact', () => 
     assert.equal(ev.data.answerPath, undefined, '失败通知 data 不带旧 artifact');
     assert.equal(ev.text.includes(oldArtifact), false, '失败通知正文不指向旧 artifact');
     assert.match(ev.text, /输出过大/);
-    assert.match(ev.text, /subagent_answer/);
+    assert.match(ev.text, /subagent_read/);
 
     updateSubagent(home, 'w1', created.entry.id, (e) => ({ ...e, error: '小错误', finishedAt: (e.finishedAt || 0) + 1 }));
     const smallEntry = listSubagents(home, 'w1', { tree: 'session:sess-fail-artifact' })[0];
@@ -1456,7 +1389,7 @@ test('subagent：失败结算通知不指向上一轮成功的 artifact', () => 
   }
 });
 
-test('subagent：运行中 subagent_answer 返回当前进展并标注不是最终回答', async () => {
+test('subagent：运行中 subagent_read 返回当前进展并标注不是最终回答', async () => {
   const { root, home } = makeHome();
   try {
     const tools = makeTools();
@@ -1469,7 +1402,7 @@ test('subagent：运行中 subagent_answer 返回当前进展并标注不是最�
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       let during = null;
       await waitFor(async () => {
-        during = await tools.get('subagent_answer').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+        during = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
         return Boolean(during.details.progress);
       });
       assert.equal(during.details.busy, true);
@@ -1484,7 +1417,7 @@ test('subagent：运行中 subagent_answer 返回当前进展并标注不是最�
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done';
       });
-      const after = await tools.get('subagent_answer').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const after = await tools.get('subagent_read').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.equal(after.details.busy, false);
       assert.equal(after.details.progress, null);
       assert.match(after.details.answer, /echo: progress:600:正在检查生命周期/);
@@ -1773,7 +1706,7 @@ test('subagent：queuedMessages 的 id 经过 store 读取后保留', () => {
 test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时环境', () => {
   const { root, home } = makeHome();
   try {
-    const all = ['subagent', 'subagent_answer', 'subagent_archive', 'subagent_interrupt', 'subagent_list', 'subagent_restore', 'subagent_send'];
+    const all = ['subagent', 'subagent_interrupt', 'subagent_list', 'subagent_read', 'subagent_send'];
     const mainTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '2', YAM_SUBAGENT_MAX_ACTIVE: '3' }));
     assert.deepEqual([...mainTools.keys()].sort(), all);
     const spawnGuidelines = mainTools.get('subagent').promptGuidelines.join('\n');
@@ -1787,12 +1720,12 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(mainTools.get('subagent_list').promptGuidelines.join('\n'), /不要反复轮询 subagent_list/);
 
     const noDelegateTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '0' }));
-    assert.deepEqual([...noDelegateTools.keys()].sort(), ['subagent_answer', 'subagent_list', 'subagent_send']);
+    assert.deepEqual([...noDelegateTools.keys()].sort(), ['subagent_list', 'subagent_read', 'subagent_send']);
 
     const maxChildTools = makeTools(
       baseEnv(home, { YAM_SUBAGENT_ID: 'sub-child', YAM_SUBAGENT_DEPTH: '1', YAM_SUBAGENT_MAX_DEPTH: '1' }),
     );
-    assert.deepEqual([...maxChildTools.keys()].sort(), ['subagent_answer', 'subagent_list', 'subagent_send']);
+    assert.deepEqual([...maxChildTools.keys()].sort(), ['subagent_list', 'subagent_read', 'subagent_send']);
     assert.match(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /给已有成员发消息前/);
     assert.doesNotMatch(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /新建子 agent/);
 
@@ -1867,7 +1800,7 @@ test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信�
   assert.match(forked, /父 agent 看不到你本轮新增的完整会话/);
 });
 
-test('subagent：finishRun 的 await 窗口内 send/archive 不能覆盖新状态或发错通知', async () => {
+test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖新状态或发错通知', async () => {
   const { root, home } = makeHome();
   try {
     const sid = 'sess-finish-race';
@@ -1925,34 +1858,6 @@ test('subagent：finishRun 的 await 窗口内 send/archive 不能覆盖新状�
         const notices = readUnread(home, agentMailboxId('w1', sid)).events;
         assert.ok(notices.some((e) => String(e.data?.answerPath || '').endsWith('result-1.md')));
         assert.ok(notices.some((e) => String(e.data?.answerPath || '').endsWith('result-2.md')));
-
-        const arc = createSubagent({
-          home,
-          workspace: 'w1',
-          parent: { agent: 'main', sessionId: sid, sessionFile: null },
-          tree,
-          prompt: 'hold:100',
-          name: 'arc-one',
-          role: 'dev',
-          pi: FAKE,
-          limits,
-        });
-        await manager.kickStart('w1', arc.entry.id, limits);
-        const arcRuntime = manager.runtimes.get(manager.key('w1', arc.entry.id));
-        await waitFor(() => arcRuntime && arcRuntime.runActive && listSubagents(home, 'w1', { tree }).find((r) => r.id === arc.entry.id)?.status === 'running');
-        delayId = arc.entry.id;
-        await waitFor(() => arcRuntime && !arcRuntime.runActive && delayId !== arc.entry.id);
-        await manager.archive({ workspace: 'w1', tree, targetRef: 'arc-one' });
-        await sleep(260);
-        const archived = listSubagents(home, 'w1', { tree }).find((r) => r.id === arc.entry.id);
-        assert.equal(archived.archived, true);
-        assert.equal(archived.status, 'error');
-        assert.equal(archived.error, 'subagent 已归档');
-        assert.equal(
-          readUnread(home, agentMailboxId('w1', sid)).events.some((e) => e.from?.agent === 'arc-one'),
-          false,
-          '归档后不能收到结算通知',
-        );
 
         const stopEntry = createSubagent({
           home,
@@ -2413,50 +2318,6 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
     await cleanup(root, home);
   }
 });
-
-test('subagent：manager 未运行时 subagent_archive 兜底写 failure 并清 inputs', async () => {
-  const { root, home } = makeHome();
-  try {
-    const tools = makeTools();
-    const sid = 'sess-arc-fallback';
-    const tree = `session:${sid}`;
-    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 1000, managerIdleMs: 1000 };
-    const created = createSubagent({
-      home,
-      workspace: 'w1',
-      parent: { agent: 'main', sessionId: sid, sessionFile: null },
-      tree,
-      prompt: 'x',
-      name: 'arc-one',
-      role: 'dev',
-      pi: FAKE,
-      limits,
-    });
-    updateSubagent(home, 'w1', created.entry.id, (e) => ({
-      ...e,
-      status: 'running',
-      pendingInput: { id: 'p-1', mode: 'start', preview: 'p' },
-      runInputs: [{ id: 'old-in', mode: 'start', preview: 'old' }],
-    }));
-    await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
-      assert.equal(managerStatus(home).running, false);
-      const archived = await tools
-        .get('subagent_archive')
-        .execute('a1', { agent: 'arc-one' }, null, () => {}, parentCtx(sid));
-      assert.match(archived.content[0].text, /archived subagent arc-one/);
-      const [entry] = listSubagents(home, 'w1', { tree });
-      assert.equal(entry.archived, true);
-      assert.equal(entry.status, 'error');
-      assert.equal(entry.failure.reason, 'archived');
-      assert.equal(entry.pendingInput, null);
-      assert.equal(entry.runInputs.length, 0);
-      assert.equal(entry.queuedMessages.length, 0);
-    });
-  } finally {
-    await cleanup(root, home);
-  }
-});
-
 
 const PRESET_REVIEW = `name: code-review
 description: 只读 code review
@@ -2974,6 +2835,41 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.match(good.prompt, /\n$/);
     assert.throws(() => renderPresetPrompt(good, { a: 'x'.repeat(8001) }), /太长/);
     assert.throws(() => renderPresetPrompt(good, { a: 1 }), /必须是字符串/);
+  } finally {
+    removeDirSync(root);
+  }
+});
+
+
+test('subagent：旧 store 里 archived 的条目读时忽略，下次写盘清掉', () => {
+  const { root, home } = makeHome();
+  try {
+    const storeFile = path.join(home, 'subagents', 'w1.json');
+    fs.mkdirSync(path.dirname(storeFile), { recursive: true });
+    fs.writeFileSync(
+      storeFile,
+      JSON.stringify({
+        v: 1,
+        entries: {
+          'sub-keep': { id: 'sub-keep', name: 'keep', status: 'done', tree: 'session:s1' },
+          'sub-old-err': {
+            id: 'sub-old-err',
+            name: 'old-err',
+            status: 'error',
+            error: 'subagent 已归档',
+            failure: { reason: 'archived' },
+            archived: true,
+            tree: 'session:s1',
+          },
+          'sub-old-done': { id: 'sub-old-done', name: 'old-done', status: 'done', archived: true, tree: 'session:s1' },
+        },
+      }),
+      'utf8',
+    );
+    assert.deepEqual(listSubagents(home, 'w1').map((r) => r.id), ['sub-keep']);
+    updateSubagent(home, 'w1', 'sub-keep', (e) => ({ ...e, description: 'x' }));
+    const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+    assert.deepEqual(Object.keys(stored.entries), ['sub-keep'], '下一次写盘把旧归档条目清掉');
   } finally {
     removeDirSync(root);
   }

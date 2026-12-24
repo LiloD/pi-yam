@@ -1647,20 +1647,13 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.equal(
     subagentBarHtml([], { runningOnly: true, runningCount: 0, totalCount: 0 }).includes('btn-subagent-running-only'),
     false,
-    '没有任何未归档成员时不再保留开关',
+    '没有任何成员时不再保留开关',
   );
 
   const doneOnly = subagentBarHtml([{ id: 'sub-2', path: 'worker/checker', status: 'done' }]);
   assert.match(doneOnly, /data-subagent-id="sub-2"/);
   assert.equal(doneOnly.includes('<span class="dot'), false, 'done 的 chip 不画状态点');
   assert.match(doneOnly, /<span class="subagent-chip-status">done<\/span>/);
-
-  const archivedRow = { id: 'sub-9', path: 'old-one', status: 'done', archived: true };
-  const shown = subagentBarHtml([archivedRow], { currentId: null, runningCount: 0, totalCount: 1 });
-  assert.match(shown, /data-subagent-id="sub-9"/);
-  assert.match(shown, /class="subagent-chip archived" data-subagent-id="sub-9"/, '归档 chip 要和普通 chip 区分开');
-  assert.match(shown, /<span class="dot archived"><\/span>[\s\S]*?<span class="subagent-chip-name">old-one<\/span>[\s\S]*?<span class="subagent-chip-status">已归档<\/span>/, '归档 chip 用虚线点 + 已归档，不再显示绿点 done');
-  assert.equal(html.includes('archived'), false, '非归档 chip 不带归档样式');
 
   const detailRow = {
     id: 'sub-1',

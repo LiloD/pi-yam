@@ -2169,7 +2169,6 @@ function isRunningSubagent(row) {
 function currentSubagentRows() {
   if (S.view.kind !== 'ws' || !S.view.session) return [];
   return subagentRowsOfRoot(currentMainSessionId()).filter((r) => {
-    if (r.archived) return r.id === S.view.subagent;
     if (S.subagentRunningOnly) return isRunningSubagent(r) || r.id === S.view.subagent;
     return true;
   });
@@ -2177,7 +2176,7 @@ function currentSubagentRows() {
 
 function runningSubagentSig(rows) {
   return (rows || [])
-    .filter((r) => !r.archived && isRunningSubagent(r))
+    .filter((r) => isRunningSubagent(r))
     .map((r) => `${r.id}:${r.status}`)
     .join(',');
 }
@@ -2185,7 +2184,7 @@ function runningSubagentSig(rows) {
 function currentSubagentRunning() {
   const rootId = currentMainSessionId();
   if (!rootId) return 0;
-  return subagentRowsOfRoot(rootId).filter((r) => !r.archived && isRunningSubagent(r)).length;
+  return subagentRowsOfRoot(rootId).filter((r) => isRunningSubagent(r)).length;
 }
 
 function paintSubagentChrome() {
@@ -2196,14 +2195,14 @@ function paintSubagentChrome() {
   const rows = active ? currentSubagentRows() : [];
   const error = active && S.subagents.error ? String(S.subagents.error) : '';
   const rootId = active ? currentMainSessionId() : null;
-  const activeRows = rootId ? subagentRowsOfRoot(rootId).filter((r) => !r.archived) : [];
+  const activeRows = rootId ? subagentRowsOfRoot(rootId) : [];
   const runningCount = activeRows.filter(isRunningSubagent).length;
   const totalCount = activeRows.length;
   const runningOnly = Boolean(S.subagentRunningOnly);
   const showToggle = (runningOnly && totalCount > 0) || (runningCount > 0 && totalCount > runningCount);
   if (bar) {
     const sig = active
-      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.archived, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${runningOnly ? '1' : '0'}\u0003${runningCount}\u0003${totalCount}`
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${runningOnly ? '1' : '0'}\u0003${runningCount}\u0003${totalCount}`
       : '';
     if (bar._sig !== sig) {
       const focusedId =
@@ -2240,7 +2239,7 @@ function paintSubagentChrome() {
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.archived, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       banner.innerHTML = row ? subagentBannerHtml(row) : '';
@@ -2276,7 +2275,7 @@ async function loadSubagents({ quiet = false } = {}) {
   S.subagents.loading = true;
   let activeChanged = false;
   try {
-    const r = await api(`/api/ws/${encodeURIComponent(ws)}/subagents?all=1`);
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/subagents`);
     if (seq !== S.subagents.seq || S.view.kind !== 'ws' || S.view.id !== ws) return;
     const rows = Array.isArray(r.agents) ? r.agents : [];
     const nextSig = runningSubagentSig(rows);
@@ -5292,19 +5291,16 @@ function setPaneTab(tab) {
 
 function subagentEmptyHtml() {
   const rows = subagentRowsOfRoot(currentMainSessionId());
-  const active = rows.filter((r) => !r.archived);
-  const text = S.subagentRunningOnly && active.length
+  const text = S.subagentRunningOnly && rows.length
     ? '当前没有运行中的 subagent；点「显示全部」查看。'
-    : rows.some((r) => r.archived)
-      ? '归档的 subagent 已隐藏。'
-      : '这个会话还没有 subagent。';
+    : '这个会话还没有 subagent。';
   return `<div class="empty">${text}</div>`;
 }
 
 function ensureSubagentSelected() {
   if (S.view.subagent) return;
   const rootId = currentMainSessionId();
-  const active = subagentRowsOfRoot(rootId).filter((r) => !r.archived);
+  const active = subagentRowsOfRoot(rootId);
   const visible = S.subagentRunningOnly ? active.filter(isRunningSubagent) : active;
   const remembered = subagentById(S.pane.subagent);
   const pick =

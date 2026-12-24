@@ -146,28 +146,6 @@ export function appendRunInput(inputs, input) {
   return [...kept, input].slice(-RUN_INPUTS_LIMIT);
 }
 
-export function archivePatch(entry, { active = false } = {}) {
-  const wasActive = active || entry.status === 'starting' || entry.status === 'running';
-  return {
-    archived: true,
-    queuedMessages: [],
-    pendingInput: null,
-    runInputs: [],
-    ...(wasActive
-      ? {
-          status: 'error',
-          finishedAt: Date.now(),
-          currentPrompt: null,
-          pendingPrompt: null,
-          pendingResume: false,
-          result: null,
-          error: 'subagent 已归档',
-          failure: failureOf('archived', 'subagent 已归档'),
-        }
-      : {}),
-  };
-}
-
 function sanitizeEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id || typeof raw.name !== 'string' || !raw.name) return null;
@@ -235,7 +213,6 @@ function sanitizeEntry(raw) {
     model: typeof raw.model === 'string' && raw.model ? raw.model : null,
     usage: sanitizeUsage(raw.usage),
     contextUsage: sanitizeContextUsage(raw.contextUsage),
-    archived: raw.archived === true,
     runs: Number.isInteger(raw.runs) && raw.runs >= 0 ? raw.runs : 0,
     result: typeof raw.result === 'string' ? raw.result : null,
     lastAnswer: typeof raw.lastAnswer === 'string' ? raw.lastAnswer : null,
@@ -252,6 +229,8 @@ export function readSubagentStore(home, workspace) {
   if (raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
     for (const [id, value] of Object.entries(raw.entries)) {
       if (id === '__proto__' || id === 'prototype' || id === 'constructor') continue;
+      // 旧版还支持归档时写入的条目在新模型里不再存在，读时跳过，下次写盘自然清掉。
+      if (value && typeof value === 'object' && value.archived === true) continue;
       const entry = sanitizeEntry(value);
       if (entry && entry.id === id) entries[id] = entry;
     }
@@ -396,7 +375,6 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     description: String(entry.description || '').slice(0, 2000),
     status: entry.status,
     failure: entry.failure ? sanitizeFailure(entry.failure) : null,
-    archived: Boolean(entry.archived),
     sessionId: entry.sessionId || null,
     runs: entry.runs || 0,
     model: entry.model || null,
@@ -614,7 +592,6 @@ export function createSubagent({
       model: null,
       usage: null,
       contextUsage: null,
-      archived: false,
       runs: 0,
       result: null,
       lastAnswer: null,
@@ -802,8 +779,8 @@ export function notifyParentSettled(
   let text = rawText + droppedNote;
   if (Buffer.byteLength(text, 'utf8') > MESSAGE_TEXT_MAX) {
     const where = artifact
-      ? `完整内容在 ${artifact}（也可用 subagent_answer 查看）`
-      : '完整内容用 subagent_answer 查看';
+      ? `完整内容在 ${artifact}（也可用 subagent_read 查看）`
+      : '完整内容用 subagent_read 查看';
     const suffix = `\n\n[输出过大（${rawBytes} 字节），已截断；${where}]${droppedNote}`;
     const body = truncateUtf8(rawText, Math.max(0, MESSAGE_TEXT_MAX - Buffer.byteLength(suffix, 'utf8')), '');
     text = truncateUtf8(`${body}${suffix}`, MESSAGE_TEXT_MAX, '');

@@ -28,7 +28,6 @@ import {
   wrapSubagentPrompt,
   clipSingleLine,
   failureOf,
-  archivePatch,
   appendRunInput,
   INPUT_PREVIEW_CHARS,
 } from './subagents.mjs';
@@ -404,7 +403,6 @@ export class SubagentManager {
             ...e,
             status: 'running',
             finishedAt: null,
-            archived: false,
             error: null,
             failure: null,
             runInputs: appendRunInput(e.runInputs, input),
@@ -414,7 +412,7 @@ export class SubagentManager {
           outcome = 'attached';
           return { ...e, runInputs: appendRunInput(e.runInputs, input) };
         }
-        if (!active && !e.archived && !e.pendingInput) {
+        if (!active && !e.pendingInput) {
           outcome = 'pending';
           return { ...e, pendingInput: input };
         }
@@ -595,7 +593,6 @@ export class SubagentManager {
     if (this.closing) return;
     const store = readSubagentStore(this.home, ws);
     for (const entry of Object.values(store.entries)) {
-      if (entry.archived) continue;
       if (entry.status !== 'starting' && entry.status !== 'running') continue;
       const key = this.key(ws, entry.id);
       if (this.runtimes.has(key) || this.starts.has(key)) continue;
@@ -656,7 +653,6 @@ export class SubagentManager {
     }
     const entry = getSubagent(this.home, ws, id);
     if (!entry) throw new Error('找不到 subagent: ' + id);
-    if (entry.archived) throw new Error('subagent 已归档');
     if (this.runtimes.has(key)) return;
 
     const effective = resolveSubagentLimits(limits, this.env);
@@ -797,7 +793,7 @@ export class SubagentManager {
         return;
       }
       const latest = getSubagent(this.home, ws, id);
-      if (!latest || latest.archived) {
+      if (!latest) {
         await this.shutdownRuntime(runtime, { abort: true });
         return;
       }
@@ -878,7 +874,6 @@ export class SubagentManager {
         pendingInput: null,
         runInputs,
         currentPrompt: prompt,
-        archived: false,
         error: null,
         failure: null,
         result: null,
@@ -1025,7 +1020,7 @@ export class SubagentManager {
     runtime.lastActiveAt = now;
     this.crashes.delete(this.key(ws, id));
     const before = getSubagent(this.home, ws, id);
-    if (!before || before.archived || this.stoppingWorkspaces.has(ws)) {
+    if (!before || this.stoppingWorkspaces.has(ws)) {
       runtime.droppedMessages = [];
       return before || null;
     }
@@ -1042,7 +1037,7 @@ export class SubagentManager {
       return getSubagent(this.home, ws, id);
     }
     const latest = getSubagent(this.home, ws, id);
-    if (!latest || latest.archived || this.stoppingWorkspaces.has(ws)) {
+    if (!latest || this.stoppingWorkspaces.has(ws)) {
       runtime.droppedMessages = [];
       return latest || null;
     }
@@ -1084,7 +1079,7 @@ export class SubagentManager {
     let applied = true;
     try {
       updated = updateSubagent(this.home, ws, id, (e) => {
-        if (e.archived || (e.runs || 0) !== runNumber) {
+        if ((e.runs || 0) !== runNumber) {
           applied = false;
           return e;
         }
@@ -1189,7 +1184,7 @@ export class SubagentManager {
     this.touch();
     if (this.stoppingWorkspaces.has(ws)) return;
     const parent = getSubagent(this.home, ws, entry.parentId);
-    if (!parent || parent.archived) return;
+    if (!parent) return;
     if (parent.status === 'starting' || parent.status === 'running') return;
     const key = this.key(ws, parent.id);
     if (this.runtimes.has(key) || this.starts.has(key)) return;
@@ -1513,7 +1508,6 @@ export class SubagentManager {
       ...e,
       status: 'starting',
       finishedAt: null,
-      archived: false,
       error: null,
       failure: null,
       pendingPrompt: message,
@@ -1629,40 +1623,12 @@ export class SubagentManager {
       role: entry.role,
       depth: entry.depth,
       description: String(entry.description || '').slice(0, 2000),
-      archived: Boolean(entry.archived),
       sessionId: entry.sessionId || null,
       answerPath: entry.answerPath || null,
       fork: Boolean(entry.forkParentSessionFile),
       runs: entry.runs || 0,
     };
-    return { entry: safeEntry, path: entry.path, answer, busy, archived: Boolean(entry.archived), progress };
-  }
-
-  async archive(payload) {
-    this.touch();
-    const ws = payload.workspace;
-    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
-    const entry = resolved.entry;
-    const key = this.key(ws, entry.id);
-    const runtime = this.runtimes.get(key);
-    this.clearRetry(ws, entry.id);
-    let stopped = false;
-    if (runtime) {
-      stopped = true;
-      runtime.suppressFinish = true;
-      const job = this.shutdownRuntime(runtime, { abort: true });
-      await job;
-    }
-    const wasActive = entry.status === 'starting' || entry.status === 'running';
-    const updated = updateSubagent(this.home, ws, entry.id, (e) => ({ ...e, ...archivePatch(e, { active: wasActive }) }));
-    return { entry: updated, path: resolved.path, archived: true, stopped };
-  }
-  restore(payload) {
-    this.touch();
-    const ws = payload.workspace;
-    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
-    const updated = updateSubagent(this.home, ws, resolved.entry.id, (e) => ({ ...e, archived: false }));
-    return { entry: updated, path: resolved.path, archived: false };
+    return { entry: safeEntry, path: entry.path, answer, busy, progress };
   }
 
   list(payload) {
@@ -1670,21 +1636,16 @@ export class SubagentManager {
     const ws = payload.workspace;
     const tree = payload.tree || null;
     const limits = resolveSubagentLimits(payload.limits, this.env);
-    const all = listSubagents(this.home, ws, { tree });
-    const archivedCount = all.filter((row) => row.archived).length;
-    const rows = all
-      .filter((row) => payload.includeArchived === true || !row.archived)
-      .map((row) => {
-        const runtime = this.runtimes.get(this.key(ws, row.id));
-        return subagentListRow(row, {
-          resident: Boolean(runtime),
-          streaming: Boolean(runtime?.streaming),
-          queued: runtime ? runtime.queue.length : null,
-        });
+    const rows = listSubagents(this.home, ws, { tree }).map((row) => {
+      const runtime = this.runtimes.get(this.key(ws, row.id));
+      return subagentListRow(row, {
+        resident: Boolean(runtime),
+        streaming: Boolean(runtime?.streaming),
+        queued: runtime ? runtime.queue.length : null,
       });
+    });
     return {
       rows,
-      archivedCount,
       capacity: subagentCapacity(this.home, ws, tree, { maxActive: limits.maxActive }),
     };
   }
@@ -1771,7 +1732,7 @@ export class SubagentManager {
         continue;
       }
       for (const entry of Object.values(store.entries)) {
-        if (entry.archived || !entry.sessionId || !entry.sessionFile) continue;
+        if (!entry.sessionId || !entry.sessionFile) continue;
         if (entry.status !== 'done' && entry.status !== 'error') continue;
         const key = this.key(ws, entry.id);
         if (this.runtimes.has(key) || this.starts.has(key)) continue;
@@ -1922,8 +1883,6 @@ export async function runSubagentDaemon({ home, env = process.env } = {}) {
           else if (action === 'send') result = await manager.send(payload);
           else if (action === 'interrupt') result = await manager.interrupt(payload);
           else if (action === 'answer') result = manager.answer(payload);
-          else if (action === 'archive') result = await manager.archive(payload);
-          else if (action === 'restore') result = manager.restore(payload);
           else if (action === 'list') result = manager.list(payload);
           else if (action === 'stopWorkspace') result = await manager.stopWorkspace(payload);
           else throw new Error(`未知 action: ${action}`);
