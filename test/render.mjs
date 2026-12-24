@@ -516,7 +516,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
         {
           type: 'toolCall',
           id: 's1',
-          name: 'subagent',
+          name: 'subagent_create',
           arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
         },
       ],
@@ -526,7 +526,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
     {
       role: 'toolResult',
       toolCallId: 's1',
-      toolName: 'subagent',
+      toolName: 'subagent_create',
       content: [{ type: 'text', text: 'started subagent review-cache' }],
       timestamp: t0 + 300,
     },
@@ -564,8 +564,8 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
           {
             type: 'toolCall',
             id: 's2',
-            name: 'subagent',
-            arguments: { prompt: '帮我看看并发问题', name: 'review-pending', fork: true },
+            name: 'subagent_create',
+            arguments: { prompt: '帮我看看并发问题', name: 'review-pending' },
           },
         ],
         { timestamp: t0 + 100, durationMs: 0 },
@@ -578,7 +578,6 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
   const pendingSpawn = pending.children.find((c) => c.startsWith('<div class="subagent-spawn"'));
   assert.ok(pendingSpawn, '没有结果时也单独显示创建块');
   assert.match(pendingSpawn, /review-pending/);
-  assert.match(pendingSpawn, /fork<\/span>=true/);
   assert.match(pendingSpawn, /帮我看看并发问题/);
   assert.match(pendingSpawn, /&quot;prompt&quot;: &quot;帮我看看并发问题&quot;/);
   assert.equal(pending.children.some((c) => c.includes('class="actions"')), false, '只有创建调用时不额外造折叠组');
@@ -1667,7 +1666,6 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     tools: ['read', 'grep'],
     webSearch: false,
     excludeTools: ['write', 'edit'],
-    fork: true,
     sessionId: 'sess-1',
     runs: 2,
     description: '检查 <b>改动</b>',
@@ -1705,7 +1703,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(detail, /dev/);
   assert.match(detail, /code-review/);
   assert.match(detail, /C:\/tmp\/focus/);
-  assert.match(detail, /fork[\s\S]*?是/, '详细信息里展示 fork');
+  assert.doesNotMatch(detail, />fork</, '详细信息不再展示已移除的 subagent fork');
   assert.match(detail, /sub-1/);
   assert.match(detail, /sess-1/);
   assert.match(detail, /runs/);

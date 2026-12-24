@@ -2100,7 +2100,7 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
         {
           type: 'toolCall',
           id: 's1',
-          name: 'subagent',
+          name: 'subagent_create',
           arguments: { preset: 'code-review', args: { scope: 'src/cache.js' }, name: 'review-cache' },
         },
         {
@@ -2113,7 +2113,7 @@ test('timeline：长正文只留预览，展开再取；已配结果的 toolCall
     },
     { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: longText }] },
     { role: 'toolResult', toolCallId: 'c9', toolName: 'bash', content: [short] },
-    { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', content: [{ type: 'text', text: 'started subagent review-cache' }] },
+    { role: 'toolResult', toolCallId: 's1', toolName: 'subagent_create', content: [{ type: 'text', text: 'started subagent review-cache' }] },
     { role: 'toolResult', toolCallId: 's2', toolName: 'subagent_send', content: [{ type: 'text', text: 'message delivered to agent review-cache' }] },
   ];
 

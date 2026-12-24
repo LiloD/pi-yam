@@ -14,6 +14,7 @@ import {
 import { managerRequest, managerStatus } from '../subagent-manager.mjs';
 import { listCallerPresets } from '../subagent-presets.mjs';
 import { truncateUtf8 } from '../message.mjs';
+import { validateCreateParams, validateSendParams } from '../subagent-params.mjs';
 
 function resolveContext(ctx) {
   const home = homeFrom({}, process.env);
@@ -36,6 +37,16 @@ function resolveContext(ctx) {
   const rootAgent = DEFAULT_AGENT_NAME;
   const tree = process.env.YAM_SUBAGENT_TREE || (rootSessionId ? `session:${rootSessionId}` : 'session:unknown');
   return { home, workspace, agent, sessionId, sessionFile, subagentId, name, rootSessionId, rootAgent, tree };
+}
+
+function parentPayload(c) {
+  return {
+    agent: c.agent,
+    sessionId: c.sessionId,
+    sessionFile: c.sessionFile,
+    subagentId: c.subagentId,
+    rootSessionId: c.rootSessionId,
+  };
 }
 
 const textResult = (text, details = {}) => ({
@@ -77,94 +88,98 @@ function registrationInfo() {
   };
 }
 
+// subagent_send 的模型可见文本必须准确反映 manager/Pi 返回的 disposition。
+export function sendResultText(disposition, name) {
+  if (disposition === 'dropped') return `message dropped for agent ${name}（subagent 被中断，消息未投递）`;
+  if (disposition === 'queued') return `message queued for agent ${name}`;
+  if (disposition === 'handled') return `message handled for agent ${name} (no new run)`;
+  if (disposition === 'started') return `message delivered to agent ${name} (new run started)`;
+  return `message delivered to agent ${name}`;
+}
+
+function rootAgentNameError(targetRef) {
+  if (targetRef === DEFAULT_AGENT_NAME) return new Error('main 是根 agent，不是 subagent');
+  return null;
+}
+
 export default function yamSubagentExtension(pi) {
   const reg = registrationInfo();
   const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
   const listGuideline = reg.canDelegate
-    ? '新建子 agent 或给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用。'
-    : '给已有成员发消息前，先用 subagent_list 查路径、状态和容量；done 成员可用 subagent_send 复用。';
+    ? '新建子 agent、复用已有成员或查看可用 preset 时，先用 subagent_list 查成员/状态/容量/presets。'
+    : '给已有成员发消息或查看可用 preset 前，先用 subagent_list 查成员/状态/容量/presets。';
+  const sendGuidelines = reg.canDelegate
+    ? [
+        '续做、复审或补充指令用 subagent_send：done/空闲目标会恢复原会话开始新一轮，结果仍回到它的创建者。',
+        '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。',
+      ]
+    : [
+        '需要通知父 agent（目标 main）或同树成员时用 subagent_send。',
+        '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
+      ];
+
+  // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
+  if (reg.depth === 0 && reg.limits.maxDepth <= 0) return;
 
   if (reg.canDelegate) {
     pi.registerTool({
-      name: 'subagent',
-      label: 'Subagent',
+      name: 'subagent_create',
+      label: 'Subagent Create',
       description:
-        '派一个动态子 agent 去做独立、自包含的任务。默认全新上下文（看不到当前对话）；传 fork: true 会 fork 当前父会话的会话文件作为起点（复制 fork 时刻父会话已落盘的全部条目，可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，不包含之后才产生的结果）；默认继承你的 role，也可以用 role 换成另一个 role。' +
-        '调用会立刻返回子 agent 的名字，不会同步等待；完成后结果会作为 yam msg 消息自动送回。' +
-        '如果是在续做已有工作或让同一职责的 reviewer 复审，先用 subagent_list 查已有成员，优先用 subagent_send 复用而不是重复新建。',
+        '派一个动态 subagent 执行独立任务；默认 fresh 上下文（看不到当前对话），完成后结果作为 yam msg 自动送回。' +
+        '用 prompt 或 preset（可带 args）指定任务；cwd 可指定工作目录；调用立刻返回，不等待完成。',
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
       promptGuidelines: [
-        '需要并行处理相互独立的任务、隔离上下文，或需要独立复核时，用 subagent 派子 agent；默认 fresh，prompt 要写成完整自包含的说明，因为它看不到当前对话。需要子 agent 延续父会话已落盘的历史时传 fork: true（复制父会话文件在 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的部分）。',
-        '新建子 agent 前先用 subagent_list 查看同树已有成员；同一职责的续做、复审（例如修复后让原 reviewer 复核）优先用 subagent_send 复用已有子 agent，保留其会话上下文；只有需要全新独立视角或新的并行范围时才用 subagent 新建。',
-        'subagent 是异步的：调用后继续自己的事，不要轮询或 sleep 等待；只剩等结果时直接结束本轮，结果会作为 yam msg 自动唤醒新的一轮。子 agent 默认继承当前 role，可用 role 指定其他 role；' + limitLine,
-        '需要子 agent 只专注某个子目录或独立目录时，用 cwd 指定工作目录（相对当前调用方的工作目录，主 agent 是 workspace 目录、子 agent 是自己的 cwd；也可用绝对路径；必须是已存在的目录，省略则沿用调用方目录）。',
-        '需要复用固定委派标准时用 preset + args：preset 可来自当前 role 的 subagents/ 或 yam 共享目录 ~/.yam/presets/subagents/（同名 role preset 覆盖共享 preset）；preset 会固定 role/工具并渲染任务模板，此时不要再传 prompt/role/fork；cwd 可以传，会覆盖 preset 的 cwd。可用 preset 见 subagent_list 的 presets。',
-        '主 agent 和子 agent 共享同一个 workspace 文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
+        '需要并行处理相互独立的任务、隔离上下文或独立复核时，用 subagent_create 派子 agent；prompt 要写成完整自包含的说明。',
+        '只有需要全新独立视角或新的并行范围时才新建子 agent。',
+        limitLine,
+        '需要固定委派标准时用 preset（可带 args）。',
+        '子 agent 与主 agent 共享同一个 workspace 文件系统：并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
       ],
       parameters: {
         type: 'object',
         properties: {
-          prompt: { type: 'string', description: '完整的自包含任务说明；默认 fresh 子 agent 看不到当前对话（fork: true 会继承父会话已落盘的历史）' },
+          prompt: { type: 'string', description: '自由任务文本；与 preset 二选一' },
           description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示；省略时取 prompt 摘要' },
           name: {
             type: 'string',
-            description: '可选短名（小写字母开头，小写字母/数字/连字符，最多 32 字符，兄弟间唯一；不能叫 lead/main）',
+            description: '可选短名（小写字母开头，小写字母/数字/连字符，最多 32 字符，兄弟间唯一；不能叫 main）',
           },
           role: { type: 'string', description: '可选 role 名；省略时继承当前 role' },
-          fork: {
-            type: 'boolean',
-            description: '可选：true 时 fork 当前父会话的会话文件作为起点（复制 fork 时刻已落盘的条目，可能包含父当前 turn 已落盘的 user/assistant 工具调用）；默认 false 为全新上下文',
-          },
           cwd: {
             type: 'string',
-            description: '可选工作目录：子 agent 的 Pi 进程及其工具在这个目录下运行（相对当前调用方的工作目录，或绝对路径；必须是已存在的目录）；省略时沿用调用方目录',
+            description: '可选工作目录：子 agent 的 Pi 进程及其工具在这个目录下运行（相对当前调用方工作目录，或绝对路径；必须存在）；显式传时覆盖 preset 的 cwd，省略沿用 preset/调用方 cwd',
           },
           preset: {
             type: 'string',
-            description: '可选：具名 subagent preset（当前 role 的 subagents/ 或共享 ~/.yam/presets/subagents/）；会固定 role/工具并渲染任务模板，传 preset 时不要再传 prompt/role/fork；cwd 可覆盖 preset 的 cwd',
+            description: '可选：具名 subagent preset（当前 role 的 subagents/ 或共享 ~/.yam/presets/subagents/）；固定 role/tools 并渲染任务模板；与 prompt 二选一',
           },
           args: {
             type: 'object',
             additionalProperties: { type: 'string' },
-            description: 'preset 模板参数（值是字符串）；具体可用参数见 preset 定义',
+            description: 'preset 模板参数（值是字符串）；仅配合 preset 使用',
           },
         },
+        anyOf: [{ required: ['prompt'] }, { required: ['preset'] }],
+        not: { required: ['prompt', 'preset'] },
+        if: { required: ['preset'] },
+        then: { not: { required: ['role'] } },
+        dependentRequired: { args: ['preset'] },
         additionalProperties: false,
       },
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const c = resolveContext(ctx);
         if (!c.sessionId) throw new Error('缺少当前 Pi 会话信息（需要 PI_SESSION_ID）');
-        const preset = typeof params?.preset === 'string' ? params.preset.trim() : '';
-        const hasArgs = (() => {
-          const a = params?.args;
-          if (a === undefined || a === null) return false;
-          if (typeof a === 'object' && !Array.isArray(a)) return Object.keys(a).length > 0;
-          return true;
-        })();
-        if (preset) {
-          if (typeof params?.prompt === 'string' && params.prompt.trim()) throw new Error('使用 preset 时不能同时传 prompt');
-          if (typeof params?.role === 'string' && params.role.trim()) throw new Error('使用 preset 时不能同时传 role');
-          if (params?.fork === true) throw new Error('使用 preset 时不能同时传 fork');
-        } else {
-          if (typeof params?.prompt !== 'string' || !params.prompt.trim()) throw new Error('prompt 不能为空');
-          if (hasArgs) throw new Error('使用 args 需要同时传 preset');
-        }
+        const { preset } = validateCreateParams(params);
         const res = await managerRequest(
           c.home,
           'spawn',
           requestPayload(c, {
-            parent: {
-              agent: c.agent,
-              sessionId: c.sessionId,
-              sessionFile: c.sessionFile,
-              subagentId: c.subagentId,
-              rootSessionId: c.rootSessionId,
-            },
+            parent: parentPayload(c),
             prompt: params?.prompt,
             name: params?.name,
             role: params?.role,
             description: params?.description,
-            fork: params?.fork === true,
             cwd: params?.cwd,
             preset: preset || undefined,
             args: params?.args,
@@ -172,14 +187,18 @@ export default function yamSubagentExtension(pi) {
         );
         const entry = res.entry;
         const name = res.path || entry.path || entry.name;
-        return textResult(`started subagent ${name}`, {
+        const meta = [];
+        if (entry.role) meta.push(`role=${entry.role}`);
+        if (entry.preset) meta.push(`preset=${entry.preset}`);
+        if (entry.cwd) meta.push(`cwd=${entry.cwd}`);
+        const suffix = meta.length ? ` (${meta.join(', ')})` : '';
+        return textResult(`started subagent ${name}${suffix}`, {
           id: entry.id,
           name,
           role: entry.role,
           cwd: entry.cwd || null,
           preset: entry.preset || null,
           status: entry.status,
-          fork: Boolean(entry.forkParentSessionFile),
           messageId: res.messageId || null,
         });
       },
@@ -190,26 +209,19 @@ export default function yamSubagentExtension(pi) {
     name: 'subagent_send',
     label: 'Subagent Send',
     description:
-      '给同一棵 subagent 树里的成员发消息或继续对话：目标可以是子 agent（按 subagent_list 里的名字、路径或 id），也可以是根 agent（lead 或根 agent 名）。' +
-      '发给子 agent：done/空闲时恢复原会话开始新一轮（适合让同一 reviewer 在修复后复审，保留上下文）；starting 时排队；运行中默认 steer 插话，也可以 followUp 排在当前轮之后。' +
-      '发给根 agent 会作为一条 yam msg 消息投递。intent 用来区分普通通知和需要对方回复的问题。' +
-      '消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，也不要回复 intent=note；需要回复才用 intent=question。',
+      '给同一棵 subagent 树里的成员发消息或继续对话：目标是子 agent 的名字/路径/id，或根 agent main。' +
+      '消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，不要回复 note。',
     promptSnippet: '给 subagent 树里的成员发消息或复用已有子 agent 续做',
-    promptGuidelines: [
-      '用 subagent_list 查已有成员和路径；续做、复审或补充指令用 subagent_send：done/空闲目标会恢复原会话开始新一轮，结果仍回到它的创建者。',
-      '给运行中的子 agent 发消息，默认 mode: "steer" 立刻插话，也可 mode: "followUp" 排队到当前轮之后；starting 目标会先排队。',
-      '需要对方回答时传 intent: "question"，收到方会用 subagent_send 回复；只是通知或同步进展传 intent: "note"（无需回复）。',
-      '消息只在有助于推进工作时发；不要发确认/感谢，不要回复 note；question 才需要回复。发给子 agent 后不要轮询或 sleep，继续自己的事或结束本轮等 yam msg。',
-    ],
+    promptGuidelines: sendGuidelines,
     parameters: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: '目标名字/完整路径（subagent_list 里的名字或路径）、subagent id，或根的 lead / 根 agent 名' },
-        message: { type: 'string', description: '要发送的消息或续做/复审任务' },
+        agent: { type: 'string', description: '目标：子 agent 名字/完整路径/id，或根 agent main' },
+        message: { type: 'string', description: '要发送的消息或续做/复审任务；与 preset 二选一' },
         mode: {
           type: 'string',
           enum: ['steer', 'followUp'],
-          description: '目标正在运行时的投递方式：steer 立刻插话（默认），followUp 排队到当前轮之后',
+          description: '目标运行中时的投递方式：steer 立刻插话（默认），followUp 排在当前轮之后',
         },
         intent: {
           type: 'string',
@@ -218,35 +230,26 @@ export default function yamSubagentExtension(pi) {
         },
         preset: {
           type: 'string',
-          description: '可选：用与目标相同的 preset 重新渲染续发/复审消息；此时不要再传 message',
+          description: '可选：目标创建时的同名 preset，重新渲染续发/复审消息；不能与 message 同用',
         },
         args: {
           type: 'object',
           additionalProperties: { type: 'string' },
-          description: 'preset 模板参数（值是字符串）',
+          description: 'preset 模板参数（值是字符串）；仅配合 preset 使用',
         },
       },
       required: ['agent'],
+      anyOf: [{ required: ['message'] }, { required: ['preset'] }],
+      not: { required: ['message', 'preset'] },
+      dependentRequired: { args: ['preset'] },
       additionalProperties: false,
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const c = resolveContext(ctx);
       const targetRef = String(params?.agent || '').trim();
       if (!targetRef) throw new Error('agent 不能为空');
-      const preset = typeof params?.preset === 'string' ? params.preset.trim() : '';
+      const { preset } = validateSendParams(params);
       const message = params?.message;
-      const hasArgs = (() => {
-        const a = params?.args;
-        if (a === undefined || a === null) return false;
-        if (typeof a === 'object' && !Array.isArray(a)) return Object.keys(a).length > 0;
-        return true;
-      })();
-      if (preset) {
-        if (typeof message === 'string' && message.trim()) throw new Error('使用 preset 时不能同时传 message');
-      } else {
-        if (typeof message !== 'string' || !message.trim()) throw new Error('message 不能为空');
-        if (hasArgs) throw new Error('使用 args 需要同时传 preset');
-      }
 
       const sender = c.name || c.agent;
       const intent = params?.intent === 'question' ? 'question' : params?.intent === 'note' ? 'note' : null;
@@ -254,7 +257,7 @@ export default function yamSubagentExtension(pi) {
         intent === 'question' ? 'subagent question（需要回复）' : intent === 'note' ? 'subagent note（无需回复）' : 'subagent 消息';
       const rows = listSubagents(c.home, c.workspace, { tree: c.tree });
       const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
-      if (targetRef === 'lead' || targetRef === rootAgent) {
+      if (targetRef === rootAgent) {
         if (preset) throw new Error('preset 只能用于 subagent_send 给子 agent 发送');
         if (!c.subagentId && c.sessionId && (c.rootSessionId || c.sessionId) === c.sessionId) {
           throw new Error('不能给自己发消息');
@@ -292,13 +295,7 @@ export default function yamSubagentExtension(pi) {
           from: sender,
           intent,
           mode: params?.mode === 'followUp' ? 'followUp' : 'steer',
-          parent: {
-            agent: c.agent,
-            sessionId: c.sessionId,
-            sessionFile: c.sessionFile,
-            subagentId: c.subagentId,
-            rootSessionId: c.rootSessionId,
-          },
+          parent: parentPayload(c),
           preset: preset || undefined,
           args: params?.args,
         }),
@@ -306,11 +303,7 @@ export default function yamSubagentExtension(pi) {
       const entry = res.entry;
       const name = res.path || entry.path || entry.name;
       const disposition = res.disposition || null;
-      const text =
-        disposition === 'dropped'
-          ? `message dropped for agent ${name}（subagent 被中断，消息未投递）`
-          : `message delivered to agent ${name}`;
-      return textResult(text, {
+      return textResult(sendResultText(disposition, name), {
         id: entry.id,
         agent: name,
         status: entry.status,
@@ -327,14 +320,14 @@ export default function yamSubagentExtension(pi) {
       name: 'subagent_interrupt',
       label: 'Subagent Interrupt',
       description:
-        '中断一个正在运行的子 agent：清空队列并 abort 当前运行。每轮结算后子进程默认会被回收（会话保留）；可选 stop=true 立刻停掉当前常驻 Pi 子进程。',
+        '中断一个正在运行的子 agent：清空队列并 abort 当前运行。结算后子进程默认会被回收（会话保留），stop=true 立刻停掉当前常驻 Pi 子进程。根 agent 可中断树内任意子 agent，子 agent 只能中断自己派生的后代。',
       promptSnippet: '中断运行中的子 agent',
-      promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它；只想立刻停掉常驻进程就加 stop=true（默认结算后也会回收，会话保留）。'],
+      promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它。'],
       parameters: {
         type: 'object',
         properties: {
-          agent: { type: 'string', description: '要中断的子 agent 名字或 id' },
-          stop: { type: 'boolean', description: '是否顺便立刻停掉常驻 Pi 子进程（会话保留；结算后默认也会回收，下次 subagent_send 恢复）' },
+          agent: { type: 'string', description: '要中断的子 agent 名字/路径或 id' },
+          stop: { type: 'boolean', description: '立刻停掉常驻 Pi 子进程（会话保留，下次 subagent_send 恢复）' },
         },
         required: ['agent'],
         additionalProperties: false,
@@ -343,10 +336,12 @@ export default function yamSubagentExtension(pi) {
         const c = resolveContext(ctx);
         const targetRef = String(params?.agent || '').trim();
         if (!targetRef) throw new Error('agent 不能为空');
+        const rootError = rootAgentNameError(targetRef);
+        if (rootError) throw rootError;
         const res = await managerRequest(
           c.home,
           'interrupt',
-          requestPayload(c, { targetRef, stop: params?.stop === true }),
+          requestPayload(c, { targetRef, stop: params?.stop === true, parent: parentPayload(c) }),
         );
         const entry = res.entry;
         const name = res.path || entry?.path || targetRef;
@@ -372,11 +367,11 @@ export default function yamSubagentExtension(pi) {
     description:
       '只读查询一个 subagent 最近一次完成的回答；如果它还在运行，会说明仍在工作并附上当前轮的中间输出（progress，不是最终回答）。不消费消息、不启动新一轮。',
     promptSnippet: '读取子 agent 最近一次完成的回答',
-    promptGuidelines: ['报告没收到、或想知道子 agent 上次回答是什么时，用 subagent_read 只读查询，不会打扰它或触发运行。'],
+    promptGuidelines: ['报告没收到或想知道子 agent 上次回答时，用 subagent_read 只读查询。'],
     parameters: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: '子 agent 名字或 id' },
+        agent: { type: 'string', description: '子 agent 名字/路径或 id' },
       },
       required: ['agent'],
       additionalProperties: false,
@@ -385,6 +380,8 @@ export default function yamSubagentExtension(pi) {
       const c = resolveContext(ctx);
       const targetRef = String(params?.agent || '').trim();
       if (!targetRef) throw new Error('agent 不能为空');
+      const rootError = rootAgentNameError(targetRef);
+      if (rootError) throw rootError;
       let res = await managerIfRunning(c, 'answer', requestPayload(c, { targetRef }));
       if (!res) {
         const resolved = resolveSubagent(c.home, c.workspace, c.tree, targetRef);
@@ -439,12 +436,10 @@ export default function yamSubagentExtension(pi) {
   pi.registerTool({
     name: 'subagent_list',
     label: 'Subagent List',
-    description: '列出当前 subagent 树的全部成员、状态（starting / running / done / error）和并发容量；done 只表示上一轮结束，仍可用 subagent_send 继续。',
+    description:
+      '列出当前 subagent 树的全部成员、状态（starting / running / done / error）、是否 resident 和并发容量，以及当前 role 可用的 preset 与参数定义。',
     promptSnippet: '查看 subagent 树成员、状态和并发容量',
-    promptGuidelines: [
-      listGuideline,
-      '不要反复轮询 subagent_list 等结果；子 agent 完成会自动以 yam msg 通知。',
-    ],
+    promptGuidelines: [listGuideline, '不要反复轮询 subagent_list；完成会自动以 yam msg 通知。'],
     parameters: {
       type: 'object',
       properties: {},
@@ -523,22 +518,6 @@ export default function yamSubagentExtension(pi) {
           depth: row.depth,
           cwd: row.cwd || null,
           preset: row.preset || null,
-          presetRole: row.presetRole || null,
-          presetSource: row.presetSource || null,
-          tools: row.tools || [],
-          webSearch: typeof row.webSearch === 'boolean' ? row.webSearch : null,
-          excludeTools: row.excludeTools || [],
-          fork: Boolean(row.fork),
-          resident: Boolean(row.resident),
-          streaming: Boolean(row.streaming),
-          queued: row.queued || 0,
-          runs: row.runs || 0,
-          model: row.model || null,
-          usage: row.usage || null,
-          contextUsage: row.contextUsage || null,
-          error: row.error || null,
-          failure: row.failure || null,
-          finishedAt: row.finishedAt || null,
         })),
       });
     },

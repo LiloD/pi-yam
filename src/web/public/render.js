@@ -283,7 +283,6 @@ export function subagentDetailHtml(row) {
   if (row.presetRole) basic.push(['presetRole', esc(row.presetRole)]);
   if (row.presetSource) basic.push(['presetSource', esc(row.presetSource)]);
   if (row.cwd) basic.push(['cwd', esc(row.cwd)]);
-  basic.push(['fork', row.fork ? '是' : '否']);
   if (row.id) basic.push(['id', esc(row.id)]);
   basic.push(['session', row.sessionId ? esc(row.sessionId) : '尚未创建']);
   if (row.runs) basic.push(['runs', esc(String(row.runs))]);
@@ -455,7 +454,7 @@ function extendSegCache(c, messages) {
             name: b.name || 'tool',
             brief: briefOfToolCall(b),
             at: Number(m.timestamp) || 0,
-            ...(b.name === 'subagent' || b.name === 'subagent_send' ? { args: rawArgs ?? null } : {}),
+            ...(b.name === 'subagent_create' || b.name === 'subagent_send' ? { args: rawArgs ?? null } : {}),
           });
         }
       }
@@ -653,8 +652,8 @@ function toolPart(m, ctx, ti, mi = -1) {
   const call = ctx.calls.get(m.toolCallId);
   const name = m.toolName || call?.name || 'tool';
   const brief = call?.brief || '';
-  const at = name === 'subagent' || name === 'subagent_send' ? call?.at || resultAt : resultAt;
-  if (name === 'subagent') {
+  const at = name === 'subagent_create' || name === 'subagent_send' ? call?.at || resultAt : resultAt;
+  if (name === 'subagent_create') {
     return {
       kind: 'subagent',
       sub: 'tool',
@@ -1315,7 +1314,6 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
   const name = obj?.name ? String(obj.name) : '';
   const tags = [];
   if (obj?.role) tags.push(['role', String(obj.role)]);
-  if (obj?.fork === true) tags.push(['fork', 'true']);
   if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   if (obj?.description) tags.push(['description', String(obj.description)]);
   tags.push(...presetArgTags(obj));
@@ -1438,7 +1436,7 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
       if (b.id && ctx.answered.has(b.id)) return;
       const arg = b.arguments ?? b.input ?? {};
       const brief = briefOfToolCall(b);
-      if (b.name === 'subagent' || b.name === 'subagent_send') {
+      if (b.name === 'subagent_create' || b.name === 'subagent_send') {
         const rawAt = m.timestamp || Date.now();
         const isSend = b.name === 'subagent_send';
         const opts = {

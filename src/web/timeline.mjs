@@ -101,7 +101,7 @@ export function slimMessage(message, answered) {
     if (message.role === 'assistant' && b.type === 'toolCall' && b.id && answered.has(b.id)) {
       if (b.arguments === undefined && b.input === undefined && typeof b.brief === 'string') return b;
       const brief = briefOfToolCall(b);
-      if (b.name === 'subagent' || b.name === 'subagent_send') {
+      if (b.name === 'subagent_create' || b.name === 'subagent_send') {
         if (b.brief === brief) return b;
         hit = true;
         return { ...b, brief };

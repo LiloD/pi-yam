@@ -19,6 +19,7 @@ import {
   getSubagent,
   listSubagents,
   resolveSubagent,
+  isSubagentDescendant,
   createSubagent,
   updateSubagent,
   subagentCapacity,
@@ -31,6 +32,7 @@ import {
   appendRunInput,
   INPUT_PREVIEW_CHARS,
 } from './subagents.mjs';
+import { validateCreateParams, validateSendParams } from './subagent-params.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'yam.mjs');
 const LOCK_NAME = 'daemon.lock';
@@ -233,12 +235,6 @@ function inputFromItem(item) {
         ? item.preview
         : clipSingleLine(item.message, INPUT_PREVIEW_CHARS),
   };
-}
-
-function hasPresetArgs(args) {
-  if (args === undefined || args === null) return false;
-  if (typeof args === 'object' && !Array.isArray(args)) return Object.keys(args).length > 0;
-  return true;
 }
 
 function dedupeDropped(list) {
@@ -684,13 +680,7 @@ export class SubagentManager {
     this.runtimes.set(key, runtime);
 
     let rpc = null;
-    const forkSource = !resume && !entry.sessionFile && entry.forkParentSessionFile ? entry.forkParentSessionFile : null;
     try {
-      if (forkSource && !fs.existsSync(forkSource)) {
-        const err = new Error(`fork 失败：找不到父会话文件: ${forkSource}`);
-        err.startupMessage = err.message;
-        throw err;
-      }
       const roleAgents = ensureRoleAgents(this.home, entry.role);
       const runtimeArgs = roleRuntimeArgs({
         home: this.home,
@@ -703,7 +693,6 @@ export class SubagentManager {
       const ext = yamExtensionArgs();
       if (ext.length) args.push(...ext);
       if (resume) args.push('--session', entry.sessionFile);
-      else if (forkSource) args.push('--fork', forkSource);
       args.push(
         ...subagentToolArgs({
           tools: entry.tools,
@@ -1276,7 +1265,7 @@ export class SubagentManager {
     const ws = payload.workspace;
     if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
     const limits = resolveSubagentLimits(payload.limits, this.env);
-    const presetName = typeof payload.preset === 'string' && payload.preset.trim() ? payload.preset.trim() : null;
+    const { preset: presetName } = validateCreateParams(payload);
     let prompt = payload.prompt;
     let role = payload.role ?? null;
     let cwd = payload.cwd ?? null;
@@ -1286,15 +1275,7 @@ export class SubagentManager {
     let excludeTools = [];
     let presetRole = null;
     let presetSource = null;
-    if (!presetName && hasPresetArgs(payload.args)) throw new Error('使用 args 需要同时传 preset');
     if (presetName) {
-      if (payload.prompt !== undefined && payload.prompt !== null && String(payload.prompt).trim()) {
-        throw new Error('使用 preset 时不能同时传 prompt');
-      }
-      if (payload.role !== undefined && payload.role !== null && String(payload.role).trim()) {
-        throw new Error('使用 preset 时不能同时传 role');
-      }
-      if (payload.fork === true) throw new Error('使用 preset 时不能同时传 fork');
       const resolved = resolveCallerPreset(this.home, payload.workspace, payload.parent || {}, presetName, payload.args);
       prompt = resolved.prompt;
       role = resolved.role;
@@ -1316,7 +1297,6 @@ export class SubagentManager {
       role,
       description: payload.description || presetDescription || '',
       pi: payload.pi || 'pi',
-      fork: payload.fork === true,
       cwd,
       preset: presetName,
       presetRole,
@@ -1345,15 +1325,7 @@ export class SubagentManager {
     this.touch();
     const limits = resolveSubagentLimits(payload.limits, this.env);
     const ws = payload.workspace;
-    const presetName = typeof payload.preset === 'string' && payload.preset.trim() ? payload.preset.trim() : null;
-    if (presetName) {
-      if (typeof payload.message === 'string' && payload.message.trim()) {
-        throw new Error('使用 preset 时不能同时传 message');
-      }
-    } else {
-      if (typeof payload.message !== 'string' || !payload.message.trim()) throw new Error('message 不能为空');
-      if (hasPresetArgs(payload.args)) throw new Error('使用 args 需要同时传 preset');
-    }
+    const { preset: presetName } = validateSendParams(payload);
     let rawMessage = presetName ? '' : payload.message;
     let entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
     let key = this.key(ws, entry.id);
@@ -1524,6 +1496,10 @@ export class SubagentManager {
     const ws = payload.workspace;
     const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
     const entry = resolved.entry;
+    const callerId = payload.parent?.subagentId || null;
+    if (callerId && !isSubagentDescendant(this.home, ws, callerId, entry.id)) {
+      throw new Error('只能中断自己派生的子 agent');
+    }
     const key = this.key(ws, entry.id);
     const runtime = this.runtimes.get(key);
     const stop = payload.stop === true;
@@ -1625,7 +1601,6 @@ export class SubagentManager {
       description: String(entry.description || '').slice(0, 2000),
       sessionId: entry.sessionId || null,
       answerPath: entry.answerPath || null,
-      fork: Boolean(entry.forkParentSessionFile),
       runs: entry.runs || 0,
     };
     return { entry: safeEntry, path: entry.path, answer, busy, progress };

@@ -2999,7 +2999,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
           {
             type: 'toolCall',
             id: 'spawn-1',
-            name: 'subagent',
+            name: 'subagent_create',
             arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
           },
         ],
@@ -3007,7 +3007,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       {
         role: 'toolResult',
         toolCallId: 'spawn-1',
-        toolName: 'subagent',
+        toolName: 'subagent_create',
         timestamp: 3,
         content: [{ type: 'text', text: 'started subagent review-cache' }],
       },

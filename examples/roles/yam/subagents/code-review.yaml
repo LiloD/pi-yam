@@ -5,7 +5,7 @@
 #   - 共享级：~/.yam/presets/subagents/code-review.yaml（对所有 role 可用，同名时 role 级覆盖共享）
 #
 # 父 agent 用法：
-#   首次：subagent({ preset: "code-review", args: { scope: "git diff main...HEAD" }, name: "review-one" })
+#   首次：subagent_create({ preset: "code-review", args: { scope: "git diff main...HEAD" }, name: "review-one" })
 #   复审：subagent_send({ agent: "review-one", preset: "code-review", args: { scope: "...", prior: "上一轮 findings" } })
 #
 # 字段参考：docs/subagent-presets.md
@@ -23,12 +23,12 @@ description: 只读 code review，只报有代码证据的真实问题
 # role: reviewer
 
 # 可选：省略时沿用调用方 cwd；相对路径按调用方 cwd 解析，必须是已存在目录。
-# 显式在 subagent 调用里传 cwd 可以覆盖这里写的值。
+# 显式在 subagent_create 调用里传 cwd 可以覆盖这里写的值。
 # cwd: focus
 
 # 可选：工具白名单，映射到 Pi --tools（整体替换默认工具集，支持 * 通配，不能为空数组）。
-# yam 会自动把 subagent 协议工具（subagent / subagent_send / subagent_interrupt /
-# subagent_read / subagent_list）补进白名单，
+# yam 会自动把通信/查询协议工具（subagent_send / subagent_read / subagent_list）补进白名单；
+# 需要再委派或管理时在 tools 里显式写 subagent_create / subagent_interrupt，
 # 所以这里只写业务工具即可；web 工具不自动补，由下面的 web_search 单独控制。
 tools: [read, bash, grep, find, ls]
 
