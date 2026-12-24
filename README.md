@@ -238,6 +238,8 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 ## 开发
 
+设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)
+
 ```bash
 npm test                  # 全量：逻辑 + HTTP + 真浏览器
 npm run test:browser      # 只跑浏览器测试
