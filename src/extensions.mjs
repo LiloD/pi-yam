@@ -13,23 +13,20 @@ export function yamExtensionArgs() {
   return [...watchExtensionArgs(), ...webSearchExtensionArgs(), ...localExtensionArgs('yam-subagent.mjs')];
 }
 
-// yam-subagent 扩展注册的工具名。preset 的 tools 会映射到 pi --tools；--tools 是整体替换，
-// 所以要把这些名字补回去，否则 tools: [read, grep] 会把 subagent 协议工具一起藏掉。
-// web_search / web_fetch 不在这里：它们由 preset 的 web_search 字段单独控制。
-export const YAM_TOOL_NAMES = [
-  'subagent',
-  'subagent_send',
-  'subagent_interrupt',
-  'subagent_read',
-  'subagent_list',
-];
+// yam-subagent 扩展注册的全部工具名（用于文档/测试和工具枚举）。
+export const YAM_PROTOCOL_TOOL_NAMES = ['subagent_send', 'subagent_read', 'subagent_list'];
+export const YAM_MANAGEMENT_TOOL_NAMES = ['subagent_create', 'subagent_interrupt'];
+export const YAM_TOOL_NAMES = ['subagent_create', 'subagent_send', 'subagent_interrupt', 'subagent_read', 'subagent_list'];
 
+// preset 的 tools 会映射到 pi --tools（白名单，整体替换）。自动补入的只应该是通信/查询协议工具，
+// 让只读 preset 也能回复父 agent 或查看成员；subagent_create / subagent_interrupt 属于委派/管理能力，
+// 只有 preset 的 tools 明确列出时才会加入白名单。
 export const YAM_WEB_TOOL_NAMES = ['web_search', 'web_fetch'];
 
 export function withYamTools(tools) {
   const out = [];
   const seen = new Set();
-  for (const name of [...(Array.isArray(tools) ? tools : []), ...YAM_TOOL_NAMES]) {
+  for (const name of [...(Array.isArray(tools) ? tools : []), ...YAM_PROTOCOL_TOOL_NAMES]) {
     if (typeof name !== 'string' || !name || seen.has(name)) continue;
     seen.add(name);
     out.push(name);
@@ -38,7 +35,7 @@ export function withYamTools(tools) {
 }
 
 // 子代理的工具暴露参数：
-// - tools 非空 -> --tools（白名单，自动补 subagent 协议工具；web_search=true 时再补 web 工具）
+// - tools 非空 -> --tools（白名单，自动补通信/查询协议工具；web_search=true 时再补 web 工具）
 // - web_search=false -> 把 web 工具加进 --exclude-tools（--exclude-tools 在允许列表之后生效，所以 false 优先）
 export function subagentToolArgs({ tools = [], excludeTools = [], webSearch = null } = {}) {
   const args = [];

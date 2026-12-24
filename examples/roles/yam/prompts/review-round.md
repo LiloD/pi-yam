@@ -9,8 +9,8 @@ argument-hint: "[review 范围或重点；空则默认看当前相对 main 的�
 流程：
 
 1. 先用 `subagent_list` 查看当前 subagent 树里已有的成员和可用 preset。
-   - 如果 role 配了 `code-review` preset（`subagents/code-review.yaml`），首次 review 用 `subagent({ preset: "code-review", args: { scope, focus }, name: "review-*" })`；复审用 `subagent_send({ agent: "review-*", preset: "code-review", args: { scope, prior: "上一轮 findings" } })`，不要手写规则。
-   - 首次 review（无 preset 时）：用 `subagent` 新建 reviewer（按模块拆成少量并行 reviewer，名字用 `review-*`）。
+   - 如果 role 配了 `code-review` preset（`subagents/code-review.yaml`），首次 review 用 `subagent_create({ preset: "code-review", args: { scope, focus }, name: "review-*" })`；复审用 `subagent_send({ agent: "review-*", preset: "code-review", args: { scope, prior: "上一轮 findings" } })`，不要手写规则。
+   - 首次 review（无 preset 时）：用 `subagent_create` 新建 reviewer（按模块拆成少量并行 reviewer，名字用 `review-*`）。
    - 修复后复审：如果已有同职责 reviewer（如 `review-lifecycle`、`review-web`），用 `subagent_send` 给它们发复审任务；**不要**把同一职责新建成 `review2-*`、`review3-*`。
    - 只有确实需要全新独立视角，或出现了全新的审查范围时，才新建 reviewer。
 2. 没有 preset 时，每个 reviewer 的 prompt 必须写清：

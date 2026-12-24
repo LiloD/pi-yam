@@ -236,7 +236,7 @@ async function main() {
       } catch {}
       const record = { url: req.url, method: req.method, body };
       const names = toolNames(record);
-      const isRoot = names.includes('subagent');
+      const isRoot = names.includes('subagent_create');
       record.kind = isRoot ? 'root' : 'child';
       requests.push(record);
       if (req.method !== 'POST' || !body) {
@@ -266,7 +266,7 @@ async function main() {
       const text = requestText(record);
       if (!state.rootSpawnSent) {
         state.rootSpawnSent = true;
-        sendToolCall(res, 'subagent', {
+        sendToolCall(res, 'subagent_create', {
           preset: 'code-review',
           args: { scope: 'round 1', focus: '并发安全' },
           name: 'real-review',
@@ -295,7 +295,7 @@ async function main() {
       }
       if (text.includes('测试错误预设') && !state.rootBadSent) {
         state.rootBadSent = true;
-        sendToolCall(res, 'subagent', { preset: 'missing', args: {}, name: 'bad-review' });
+        sendToolCall(res, 'subagent_create', { preset: 'missing', args: {}, name: 'bad-review' });
         return;
       }
       if (text.includes('找不到 subagent preset \"missing\"') && !state.rootBadAck) {
@@ -305,7 +305,7 @@ async function main() {
       }
       if (text.includes('测试联网开关') && !state.rootWebSent) {
         state.rootWebSent = true;
-        sendToolCall(res, 'subagent', {
+        sendToolCall(res, 'subagent_create', {
           preset: 'web-lookup',
           args: { query: 'yam' },
           name: 'web-one',
@@ -319,7 +319,7 @@ async function main() {
       }
       if (text.includes('测试默认工具排除联网') && !state.rootPlainSent) {
         state.rootPlainSent = true;
-        sendToolCall(res, 'subagent', {
+        sendToolCall(res, 'subagent_create', {
           preset: 'plain-no-web',
           args: {},
           name: 'plain-one',
@@ -451,8 +451,8 @@ async function main() {
       throw new Error(`child tools 缺少 ${expected}: ${toolNames(childReq1).join(',')}`);
     }
   }
-  if (toolNames(childReq1).includes('subagent')) {
-    throw new Error(`depth=1 child 不应声明 subagent: ${toolNames(childReq1).join(',')}`);
+  if (toolNames(childReq1).includes('subagent_create')) {
+    throw new Error(`depth=1 child 不应声明 subagent_create: ${toolNames(childReq1).join(',')}`);
   }
   for (const forbidden of ['web_search', 'web_fetch']) {
     if (toolNames(childReq1).includes(forbidden)) {

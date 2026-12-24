@@ -172,9 +172,6 @@ function sanitizeEntry(raw) {
     parentId: typeof raw.parentId === 'string' && raw.parentId ? raw.parentId : null,
     parentAgent: typeof raw.parentAgent === 'string' ? raw.parentAgent : null,
     parentSessionId: typeof raw.parentSessionId === 'string' ? raw.parentSessionId : null,
-    parentSessionFile: typeof raw.parentSessionFile === 'string' ? raw.parentSessionFile : null,
-    forkParentSessionFile:
-      typeof raw.forkParentSessionFile === 'string' && raw.forkParentSessionFile ? raw.forkParentSessionFile : null,
     rootSessionId: typeof raw.rootSessionId === 'string' ? raw.rootSessionId : null,
     tree: typeof raw.tree === 'string' && raw.tree ? raw.tree : null,
     rootAgent: typeof raw.rootAgent === 'string' ? raw.rootAgent : DEFAULT_AGENT_NAME,
@@ -385,7 +382,6 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     updatedAt: entry.updatedAt || null,
     startedAt: entry.startedAt || null,
     finishedAt: entry.finishedAt || null,
-    fork: Boolean(entry.forkParentSessionFile),
     resident: Boolean(resident),
     streaming: Boolean(streaming),
     queued: Number.isInteger(queued) ? queued : entry.queuedMessages?.length || 0,
@@ -436,6 +432,20 @@ export function getSubagent(home, workspace, id) {
   return withPath(store, store.entries[id]);
 }
 
+export function isSubagentDescendant(home, workspace, ancestorId, entryId) {
+  if (!ancestorId || !entryId) return false;
+  const store = readSubagentStore(home, workspace);
+  const seen = new Set();
+  let cur = store.entries[entryId] || null;
+  while (cur?.parentId) {
+    if (seen.has(cur.parentId)) return false;
+    seen.add(cur.parentId);
+    if (cur.parentId === ancestorId) return true;
+    cur = store.entries[cur.parentId] || null;
+  }
+  return false;
+}
+
 export function resolveSubagent(home, workspace, tree, ref) {
   const store = readSubagentStore(home, workspace);
   const rows = treeEntries(store, tree);
@@ -479,7 +489,6 @@ export function createSubagent({
   role = null,
   description = '',
   pi = 'pi',
-  fork = false,
   cwd = null,
   preset = null,
   presetRole = null,
@@ -526,7 +535,7 @@ export function createSubagent({
     let finalName = name;
     if (finalName !== null && finalName !== undefined && finalName !== '') {
       if (!isSubagentName(finalName)) {
-        throw new Error(`subagent 名不合法: ${JSON.stringify(finalName)}（小写字母开头，小写字母/数字/连字符，最多 32 字符，不能用 lead/main）`);
+        throw new Error(`subagent 名不合法: ${JSON.stringify(finalName)}（小写字母开头，小写字母/数字/连字符，最多 32 字符，不能用保留名）`);
       }
       if (siblings.some((e) => e.name === finalName)) throw new Error(`subagent 名已存在: ${finalName}`);
     } else {
@@ -538,13 +547,6 @@ export function createSubagent({
       id = `sub-${randomSuffix(8)}`;
       if (!store.entries[id]) break;
     }
-    const forkSource = fork ? parentEntry?.sessionFile || parent.sessionFile || null : null;
-    if (fork) {
-      if (!forkSource) {
-        throw new Error('fork 需要父会话文件，但当前环境拿不到父会话路径（缺少 PI_SESSION_FILE）');
-      }
-      if (!fs.existsSync(forkSource)) throw new Error(`fork 失败：找不到父会话文件: ${forkSource}`);
-    }
     const sessionDir = path.join(path.resolve(home), 'sessions', workspace, id);
     fs.mkdirSync(sessionDir, { recursive: true });
     const now = Date.now();
@@ -554,8 +556,6 @@ export function createSubagent({
       parentId: parentEntry?.id || null,
       parentAgent: parentPath || parent.agent || DEFAULT_AGENT_NAME,
       parentSessionId: parent.sessionId || null,
-      parentSessionFile: parent.sessionFile || null,
-      forkParentSessionFile: forkSource,
       rootSessionId,
       tree,
       rootAgent: parentEntry?.rootAgent || DEFAULT_AGENT_NAME,
@@ -632,26 +632,15 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = n
     ...(entry.cwd ? [`cwd=${entry.cwd}`] : []),
     ...(entry.role ? [`role=${entry.role}`] : []),
     `depth=${depth}`,
-    ...(entry.forkParentSessionFile ? [`fork=${entry.forkParentSessionFile}`] : []),
   ].join(' · ');
   const remaining = lim.maxDepth - depth;
-  const forkSource = entry.forkParentSessionFile || null;
-  const replyRule = forkSource
-    ? '- 你的最终回答会自动投递给父 agent。父 agent 看不到你本轮新增的完整会话、工具输出和 reasoning（它只看得到 fork 前已落盘的历史），所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。'
-    : '- 你的最终回答会自动投递给父 agent。父 agent 看不到你的完整会话、工具输出和 reasoning，所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。';
   const lines = [
     '[yam subagent runtime]',
     `你是由父 agent 派生的 subagent（${meta}）。`,
-    ...(forkSource
-      ? [
-          '你的会话 fork 自父 agent 的会话文件：复制了 fork 时刻父会话已落盘的全部条目（可能包含父当前 turn 已落盘的 user / assistant 工具调用消息，但不包含之后才产生的结果）。',
-        ]
-      : []),
     '',
     '返回与通信：',
-    replyRule,
-    '- 收到其他 agent 的消息会以 "Agent <name> ..." 开头。需要提问或同步进展时可以用 subagent_send（intent: "question" 需要回复；"note" 无需回复）。',
-    '- 消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，不要回复 note；只有 question 才需要回复。',
+    '- 你的最终回答会自动投递给父 agent。父 agent 看不到你的完整会话、工具输出和 reasoning，所以最终回答必须自包含：结论、证据、文件路径/行号、未覆盖点。',
+    '- 收到其他 agent 的消息会以 "Agent <name> ..." 开头。需要提问或同步进展时可以用 subagent_send。',
     '- 同一 workspace 共享文件系统；并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
     '- 不需要再手动把最终回答重复发给父 agent；本轮结束时会自动回传。',
     '',

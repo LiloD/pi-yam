@@ -2239,7 +2239,7 @@ function paintSubagentChrome() {
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.fork, row.sessionId, row.runs, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.sessionId, row.runs, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       banner.innerHTML = row ? subagentBannerHtml(row) : '';

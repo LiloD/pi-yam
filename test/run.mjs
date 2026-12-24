@@ -150,6 +150,7 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     assert.match(wsmd, /worktree add/);
     assert.match(wsmd, /`tmp\/`/);
     assert.match(wsmd, /用完就清/);
+    assert.doesNotMatch(wsmd, /subagent/i, 'workspace AGENTS.md 不再提 subagent');
     assert.doesNotMatch(wsmd, /repoA|repoB|docs/);
 
     assert.deepEqual(fs.readdirSync(ws).sort(), ['.yam.json', 'AGENTS.md']);
