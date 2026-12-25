@@ -2801,13 +2801,36 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
 
   const worker = mk('worker', 'main-s1', mainFile, 'session:main-s1');
   const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-w1.jsonl');
+  const subPlan = {
+    goal: '子任务目标',
+    items: [
+      { id: '1', title: '已完成', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '正在做', status: 'in_progress' },
+      { id: '3', title: '等外部', status: 'blocked', note: '等接口' },
+    ],
+  };
   fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
   fs.writeFileSync(
     subFile,
     [
       { type: 'session', version: 3, id: 'sub-w1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
       { type: 'message', id: 'm1', parentId: null, timestamp: 2, message: { role: 'user', timestamp: 2, content: [{ type: 'text', text: '子 agent 在干活' }] } },
-      { type: 'message', id: 'm2', parentId: 'm1', timestamp: 3, message: { role: 'assistant', timestamp: 3, content: [{ type: 'text', text: '子 agent 完成了' }] } },
+      {
+        type: 'message',
+        id: 'm2',
+        parentId: 'm1',
+        timestamp: 3,
+        message: {
+          role: 'toolResult',
+          toolCallId: 'sp1',
+          toolName: 'progress_write',
+          timestamp: 3,
+          isError: false,
+          details: { progress: subPlan },
+          content: [{ type: 'text', text: '进度已更新' }],
+        },
+      },
+      { type: 'message', id: 'm3', parentId: 'm2', timestamp: 4, message: { role: 'assistant', timestamp: 4, content: [{ type: 'text', text: '子 agent 完成了' }] } },
     ]
       .map((x) => JSON.stringify(x))
       .join('\n') + '\n',
@@ -2855,6 +2878,22 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   assert.equal(w.contextUsage.contextWindow, 128000);
   assert.equal(w.contextUsage.percent, 2.8125);
   assert.equal('sessionFile' in w, false, '列表不直接把磁盘路径交给前端');
+  assert.deepEqual(w.progress, {
+    goal: '子任务目标',
+    updatedAt: 3,
+    total: 3,
+    done: 1,
+    passed: 1,
+    failed: 0,
+    skipped: 0,
+    inProgress: 1,
+    blocked: 1,
+    pending: 0,
+    current: { id: '2', title: '正在做' },
+    next: null,
+  });
+  assert.equal(all.agents.find((a) => a.id === pending.entry.id).progress, null, '没有会话文件时 progress 为 null');
+  assert.equal(all.agents.find((a) => a.id === other.entry.id).progress, null, '没有进度清单时 progress 为 null');
   assert.equal(all.agents.find((a) => a.id === other.entry.id).rootSessionId, 'main-other');
 
   // /api/state 把每个会话正在跑的 subagent 数带出来，已结算的不算
@@ -2865,14 +2904,78 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
 
   // 只读 transcript + 版本缓存
   const tr = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
-  assert.deepEqual(tr.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.deepEqual(tr.messages.map((m) => m.role), ['user', 'toolResult', 'assistant']);
   assert.equal(tr.messages[0].content[0].text, '子 agent 在干活');
-  assert.equal(tr.messages[1].content[0].text, '子 agent 完成了');
+  assert.equal(tr.messages[2].content[0].text, '子 agent 完成了');
   const v = tr.version;
   const unchanged = await (
     await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}&v=${encodeURIComponent(v)}`)
   ).json();
   assert.equal(unchanged.unchanged, true);
+
+  // 子 agent 会话文件追加/半行/分叉写入后，/subagents 的 progress 跟着更新（增量热路径 + 半行 + 分叉回退）
+  const linearPlan = {
+    goal: '线性追加进度',
+    items: [{ id: '1', title: '线性项', status: 'in_progress' }],
+  };
+  fs.appendFileSync(
+    subFile,
+    JSON.stringify({
+      type: 'message',
+      id: 'm4',
+      parentId: 'm3',
+      timestamp: 4,
+      message: {
+        role: 'toolResult',
+        toolCallId: 'sp-linear',
+        toolName: 'progress_write',
+        timestamp: 4,
+        isError: false,
+        details: { progress: linearPlan },
+        content: [{ type: 'text', text: '进度已更新' }],
+      },
+    }) + '\n',
+  );
+  const afterLinear = await (await get('/api/ws/w1/subagents')).json();
+  const linearRow = afterLinear.agents.find((a) => a.id === worker.entry.id);
+  assert.equal(linearRow.progress.goal, '线性追加进度');
+  assert.equal(linearRow.progress.inProgress, 1);
+  assert.deepEqual(linearRow.progress.current, { id: '1', title: '线性项' });
+
+  const forkedPlan = {
+    goal: '分叉后的进度',
+    items: [{ id: '1', title: '分叉项', status: 'pending' }],
+  };
+  const forkLine = JSON.stringify({
+    type: 'message',
+    id: 'm5',
+    parentId: 'm1',
+    timestamp: 5,
+    message: {
+      role: 'toolResult',
+      toolCallId: 'sp2',
+      toolName: 'progress_write',
+      timestamp: 5,
+      isError: false,
+      details: { progress: forkedPlan },
+      content: [{ type: 'text', text: '进度已更新' }],
+    },
+  });
+  const half = Math.floor(forkLine.length / 2);
+  fs.appendFileSync(subFile, forkLine.slice(0, half));
+  const afterHalf = await (await get('/api/ws/w1/subagents')).json();
+  assert.equal(
+    afterHalf.agents.find((a) => a.id === worker.entry.id).progress.goal,
+    '线性追加进度',
+    '半行写入还不能解析时保持上一版 progress',
+  );
+  fs.appendFileSync(subFile, forkLine.slice(half) + '\n');
+  const afterFork = await (await get('/api/ws/w1/subagents')).json();
+  const forkedRow = afterFork.agents.find((a) => a.id === worker.entry.id);
+  assert.equal(forkedRow.progress.goal, '分叉后的进度');
+  assert.equal(forkedRow.progress.total, 1);
+  assert.equal(forkedRow.progress.pending, 1);
+  assert.deepEqual(forkedRow.progress.next, { id: '1', title: '分叉项' });
 
   // 还没会话文件的条目返回 pending，不报错
   const noSession = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(pending.entry.id)}`)).json();
@@ -2882,12 +2985,12 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   // 懒取正文也支持 subagent
   const text = await (
     await get(
-      `/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=3&block=0`,
+      `/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=4&block=0`,
     )
   ).json();
   assert.equal(text.text, '子 agent 完成了');
   assert.equal(
-    (await get(`/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=3`)).status,
+    (await get(`/api/ws/w1/session-text?subagent=${encodeURIComponent(worker.entry.id)}&role=assistant&ts=4`)).status,
     200,
   );
 

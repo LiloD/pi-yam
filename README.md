@@ -17,7 +17,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
 - **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
-- **长任务进度（Progress Ledger）**：agent 用 `progress_write` 维护整表替换的进度清单（目标 + 可验证条目 + 验证结果）；Web 会话顶部有常驻 Plan strip，折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
+- **长任务进度（Progress Ledger）**：agent 用 `progress_write` 维护整表替换的进度清单（目标 + 可验证条目 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
 ## 安装
@@ -155,8 +155,10 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **工具**：`progress_write({ goal, items })`，每次提交完整列表（整表替换，`items: []` 清空）。条目是 `{ id, title, status, verification?, note? }`：`status` 为 `pending / in_progress / done / blocked`，最多一个 `in_progress`；`done` 必须带 `verification: { state: passed|skipped, command?, summary }`（不止「做完」，还要写验证结果）；`blocked` 必须在 `note` 写原因和下一步。具体规则和错误文案见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
 - **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），不另外建 yam store；子 agent 各自维护自己的清单。
 - **Web**：有进度时对话顶部出现固定 Plan strip（目标、完成计数、当前项，可展开看全部条目/验证/备注）；折叠的动作组摘要显示 `已完成 3/3 项 · 验证 3/3 通过 · 用时 …`，运行中显示 `进行中 1/3 · 当前 … · 已用时 …`，历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
+- **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有进度清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）。展开 Plan strip 的「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
+- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，连续 10 条 assistant message 没有 `progress_write` 更新会在下一次请求前注入紧凑提醒（请求级，不落盘）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；被 abort/error 不强制续轮。
 - **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
-- **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `progress_write`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`）。多步骤/长任务建议用，短任务可不用；第 2 期才会做的 reminder、waiting 状态等见设计文档「不做」一节。
+- **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `progress_write`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
 
 ## Web 控制台
 
@@ -247,11 +249,11 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 主 agent 会话在 `~/.pi/agent/sessions/`；关掉 `yam web` 只断开浏览器入口，agentd 和正在跑的 agent 继续运行，不删任何文件（`yam agent stop` 才会停掉 agentd 及其托管 agent）。`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
-进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`；压缩后的上下文注入是请求级临时消息，不落盘。
+进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`；压缩后的上下文注入与陈旧清单提醒是请求级临时消息，不落盘；收尾对账会追加一条 `display: false` 的隐藏 `custom_message` 作为续轮提醒与去重标记（不进 Web 时间线，也不是进度状态源）。
 
 ## 开发
 
-设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务进度清单第 1 期设计：[`docs/progress-ledger.md`](docs/progress-ledger.md)。
+设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务进度清单设计（第 1 期 + 第 2 期）：[`docs/progress-ledger.md`](docs/progress-ledger.md)。
 
 ```bash
 npm test                  # 全量：逻辑 + HTTP + 真浏览器

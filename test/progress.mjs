@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 
 import {
   PROGRESS_CONTEXT_TYPE,
+  PROGRESS_REMINDER_INTERVAL,
+  PROGRESS_REMINDER_TYPE,
+  PROGRESS_SETTLE_MAX_PER_RUN,
+  PROGRESS_SETTLE_TYPE,
   PROGRESS_TOOL_NAME,
   modelSummaryText,
+  planHasActionableWork,
   planStats,
+  progressBrief,
   progressContextText,
   progressFromMessage,
   progressHeadline,
   progressPoints,
+  progressReminderText,
+  progressSettleText,
   samePlan,
   shortText,
   validateProgressInput,
@@ -288,6 +296,15 @@ test('progress：progressHeadline 覆盖全通过/部分/运行中', () => {
   const partial = samplePlan();
   assert.equal(progressHeadline(partial), '已完成 2/5 项 · 验证通过 1 · 跳过 1 · 验证失败 1 · 阻塞 1');
   assert.equal(progressHeadline(partial, { running: true }), '进行中 2/5 · 当前 3 接入 Web · 阻塞 1');
+  assert.equal(
+    progressHeadline(partial, { running: true, waiting: '等待子 agent（review-core）' }),
+    '进行中 2/5 · 当前 3 接入 Web · 阻塞 1 · 等待子 agent（review-core）',
+  );
+  assert.equal(
+    progressHeadline(partial, { waiting: '等待子 agent（review-core）' }),
+    '已完成 2/5 项 · 验证通过 1 · 跳过 1 · 验证失败 1 · 阻塞 1',
+    '非运行态（历史轮次）不显示派生等待态',
+  );
 
   const runningNoCurrent = normalize({
     goal: 'g',
@@ -538,6 +555,596 @@ test('progress 扩展：分支切换后按新分支状态注入', async () => {
   const outB = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: 'x' }] }, ext.ctx);
   assert.match(outB.messages.at(-1).content, /目标：B/);
   assert.match(outB.messages.at(-1).content, /- 2 \[进行中\] 乙/);
+});
+
+test('progress：二期文本与 brief 辅助函数', () => {
+  const plan = samplePlan();
+  assert.equal(planHasActionableWork(plan), true);
+  assert.equal(planHasActionableWork({ goal: 'g', items: [] }), false);
+  assert.equal(
+    planHasActionableWork(normalize({ goal: 'g', items: [{ id: '1', title: 'A', status: 'blocked', note: '等外部' }] })),
+    false,
+    '只有 blocked 不算待推进，避免对等待外部条件的清单反复提醒',
+  );
+  assert.equal(
+    planHasActionableWork(normalize({ goal: 'g', items: [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }] })),
+    false,
+  );
+  assert.equal(progressBrief({ goal: '', items: [] }), null);
+  const brief = progressBrief(plan, 12345);
+  assert.equal(brief.goal, plan.goal);
+  assert.equal(brief.updatedAt, 12345);
+  assert.equal(brief.total, 5);
+  assert.equal(brief.done, 2);
+  assert.equal(brief.inProgress, 1);
+  assert.equal(brief.blocked, 1);
+  assert.equal(brief.pending, 1);
+  assert.deepEqual(brief.current, { id: '3', title: '接入 Web' });
+  assert.deepEqual(brief.next, { id: '5', title: '写文档' });
+
+  const reminder = progressReminderText(plan);
+  assert.match(reminder, /^\[进度提醒 · 自动注入\]/);
+  assert.match(reminder, /目标：给 yam Web 加进度清单/);
+  assert.match(reminder, /2\/5 完成（验证通过 1）/);
+  assert.match(reminder, /下一步 5 写文档/);
+  assert.match(reminder, /progress_write 提交完整列表/);
+  assert.ok([...reminder].length <= 1200);
+  assert.equal(progressReminderText({ goal: '', items: [] }), '');
+
+  const settle = progressSettleText(plan);
+  assert.match(settle, /^\[收尾对账 · 自动注入\]/);
+  assert.match(settle, /还有 2 项待办\/进行中/);
+  assert.match(settle, /不要.*原样复述/);
+  assert.equal(progressSettleText(null), '');
+});
+
+const assistantTurn = (text = '继续') => ({
+  role: 'assistant',
+  content: [{ type: 'text', text }],
+  timestamp: 1700000000000,
+  durationMs: 1,
+});
+
+const withAssistants = (ext, count, text = '干活') => {
+  const base = ext.state.branch.length;
+  for (let i = 0; i < count; i++) {
+    ext.state.branch = [
+      ...ext.state.branch,
+      {
+        type: 'message',
+        id: `a${base}-${i}`,
+        parentId: ext.state.branch.at(-1)?.id || null,
+        timestamp: new Date(1700000000000 + (base + i) * 1000).toISOString(),
+        message: assistantTurn(text),
+      },
+    ];
+  }
+};
+
+test('progress 扩展：陈旧清单按 10 条 assistant message 提醒并重复，progress_write 后重置', async () => {
+  const plan = samplePlan();
+  const ext = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+  const visible = [progressMessage(plan)];
+  withAssistants(ext, PROGRESS_REMINDER_INTERVAL - 1);
+  assert.equal(await ext.emit('context', { type: 'context', messages: visible }, ext.ctx), undefined);
+
+  withAssistants(ext, 1);
+  const messages = [...visible];
+  const first = await ext.emit('context', { type: 'context', messages }, ext.ctx);
+  assert.equal(messages.length, 1, '不能原地改 event.messages');
+  const reminder = first.messages.find((m) => m.customType === PROGRESS_REMINDER_TYPE);
+  assert.ok(reminder);
+  assert.equal(reminder.role, 'custom');
+  assert.equal(reminder.display, false);
+  assert.match(reminder.content, /\[进度提醒 · 自动注入\]/);
+  assert.match(reminder.content, /给 yam Web 加进度清单/);
+
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: visible }, ext.ctx),
+    undefined,
+    '同一请求重复触发不能连续注入',
+  );
+  withAssistants(ext, PROGRESS_REMINDER_INTERVAL - 1);
+  assert.equal(await ext.emit('context', { type: 'context', messages: visible }, ext.ctx), undefined);
+  withAssistants(ext, 1);
+  const second = await ext.emit('context', { type: 'context', messages: visible }, ext.ctx);
+  assert.equal(second.messages.filter((m) => m.customType === PROGRESS_REMINDER_TYPE).length, 1);
+
+  const updated = normalize({
+    goal: '新目标',
+    items: [{ id: '1', title: '只剩 pending', status: 'pending' }],
+  });
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'p-new',
+      parentId: ext.state.branch.at(-1)?.id || null,
+      timestamp: new Date().toISOString(),
+      message: progressMessage(updated, { timestamp: 1700009999000 }),
+    },
+  ];
+  const freshVisible = [progressMessage(updated)];
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: freshVisible }, ext.ctx),
+    undefined,
+    'progress_write 之后计数归零',
+  );
+  withAssistants(ext, PROGRESS_REMINDER_INTERVAL - 1);
+  assert.equal(await ext.emit('context', { type: 'context', messages: freshVisible }, ext.ctx), undefined);
+  withAssistants(ext, 1);
+  const afterUpdate = await ext.emit('context', { type: 'context', messages: freshVisible }, ext.ctx);
+  assert.match(afterUpdate.messages.at(-1).content, /新目标/);
+});
+
+test('progress 扩展：全部完成/只有 blocked/工具未激活都不发提醒', async () => {
+  const done = normalize({
+    goal: '已做完',
+    items: [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  });
+  const doneExt = makeExtension({ branch: branchEntries([progressMessage(done)]) });
+  withAssistants(doneExt, PROGRESS_REMINDER_INTERVAL + 2);
+  assert.equal(
+    await doneExt.emit('context', { type: 'context', messages: [progressMessage(done)] }, doneExt.ctx),
+    undefined,
+  );
+
+  const blocked = normalize({
+    goal: '等外部',
+    items: [{ id: '1', title: '等 CI', status: 'blocked', note: '等流水线' }],
+  });
+  const blockedExt = makeExtension({ branch: branchEntries([progressMessage(blocked)]) });
+  withAssistants(blockedExt, PROGRESS_REMINDER_INTERVAL + 2);
+  assert.equal(
+    await blockedExt.emit('context', { type: 'context', messages: [progressMessage(blocked)] }, blockedExt.ctx),
+    undefined,
+  );
+
+  const inactive = makeExtension({ active: ['read'], branch: branchEntries([progressMessage(samplePlan())]) });
+  withAssistants(inactive, PROGRESS_REMINDER_INTERVAL + 2);
+  assert.equal(
+    await inactive.emit('context', { type: 'context', messages: [] }, inactive.ctx),
+    undefined,
+  );
+});
+
+test('progress 扩展：旧 reminder 会被清理，不累积', async () => {
+  const plan = samplePlan();
+  const ext = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+  const oldReminder = {
+    role: 'custom',
+    customType: PROGRESS_REMINDER_TYPE,
+    content: '旧的提醒',
+    display: false,
+    timestamp: 1,
+  };
+  const out = await ext.emit('context', { type: 'context', messages: [progressMessage(plan), oldReminder] }, ext.ctx);
+  assert.equal(out.messages.length, 1);
+  assert.equal(out.messages[0].customType, undefined);
+});
+
+test('progress 扩展：agent_before_settle 对未完成清单续轮一次，同快照不重复', async () => {
+  const plan = samplePlan();
+  const entries = branchEntries([
+    { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+    progressMessage(plan, { timestamp: 2000 }),
+    assistantTurn('做完了'),
+  ]);
+  const ext = makeExtension({ branch: entries });
+  const existing = { type: 'custom', customType: 'other', data: { ok: true } };
+  const event = {
+    type: 'agent_before_settle',
+    outcome: 'completed',
+    entries: [existing],
+    context: { pendingMessages: [] },
+  };
+  const out = await ext.emit('agent_before_settle', event, ext.ctx);
+  assert.ok(out);
+  assert.equal(out.continue, true);
+  assert.equal(out.entries.length, 2);
+  assert.equal(out.entries[0], existing);
+  const draft = out.entries[1];
+  assert.equal(draft.type, 'custom_message');
+  assert.equal(draft.customType, PROGRESS_SETTLE_TYPE);
+  assert.equal(draft.display, false);
+  assert.match(draft.content, /\[收尾对账 · 自动注入\]/);
+  assert.match(draft.content, /还有 2 项待办\/进行中/);
+  assert.deepEqual(draft.details.progress, plan);
+  assert.equal(event.entries.length, 1, '不能原地改 event.entries');
+
+  ext.state.branch = [
+    ...entries,
+    {
+      type: 'custom_message',
+      id: 'settle-1',
+      parentId: entries.at(-1).id,
+      timestamp: new Date(1700000005000).toISOString(),
+      customType: PROGRESS_SETTLE_TYPE,
+      content: draft.content,
+      display: false,
+      details: draft.details,
+    },
+  ];
+  assert.equal(
+    await ext.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, ext.ctx),
+    undefined,
+    '同一快照已经在本次 run 提醒过就不再续轮',
+  );
+
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'p-same',
+      parentId: ext.state.branch.at(-1).id,
+      timestamp: new Date(1700000006000).toISOString(),
+      message: progressMessage(plan, { timestamp: 1700000006000 }),
+    },
+  ];
+  assert.equal(
+    await ext.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, ext.ctx),
+    undefined,
+    '重写完全相同的快照不算新快照',
+  );
+
+  const nextPlan = normalize({
+    goal: plan.goal,
+    items: [
+      {
+        id: '1',
+        title: '实现共享模块',
+        status: 'done',
+        verification: { state: 'passed', summary: 'ok' },
+      },
+      {
+        id: '2',
+        title: '实现扩展',
+        status: 'done',
+        verification: { state: 'skipped', summary: '跳过' },
+      },
+      {
+        id: '3',
+        title: '接入 Web',
+        status: 'done',
+        verification: { state: 'passed', summary: 'ok' },
+      },
+      { id: '4', title: '等 CI', status: 'blocked', note: '等流水线通过' },
+      { id: '5', title: '写文档', status: 'pending' },
+    ],
+  });
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'p-next',
+      parentId: ext.state.branch.at(-1).id,
+      timestamp: new Date(1700000007000).toISOString(),
+      message: progressMessage(nextPlan, { timestamp: 1700000007000 }),
+    },
+  ];
+  const second = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  assert.ok(second?.continue);
+  assert.deepEqual(second.entries[0].details.progress, nextPlan);
+
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'u-new',
+      parentId: ext.state.branch.at(-1).id,
+      timestamp: new Date(1700000008000).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '继续' }], timestamp: 1700000008000 },
+    },
+  ];
+  const newRun = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  assert.ok(newRun?.continue, '新的用户消息开始新一轮，同一快照可以再提醒一次');
+});
+
+test('progress 扩展：收尾对账写回的隐藏消息在后续新用户轮次不再进入模型上下文', async () => {
+  const plan = samplePlan();
+  const entries = branchEntries([
+    { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+    progressMessage(plan, { timestamp: 2000 }),
+    assistantTurn('停下'),
+  ]);
+  const ext = makeExtension({ branch: entries });
+  const settle = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  const draft = settle.entries[0];
+  const settleEntry = {
+    type: 'custom_message',
+    id: 'settle-old',
+    parentId: entries.at(-1).id,
+    timestamp: new Date(1700000005000).toISOString(),
+    customType: PROGRESS_SETTLE_TYPE,
+    content: draft.content,
+    display: false,
+    details: draft.details,
+  };
+  const settleMessage = {
+    role: 'custom',
+    customType: PROGRESS_SETTLE_TYPE,
+    content: draft.content,
+    display: false,
+    timestamp: 1700000005000,
+  };
+  ext.state.branch = [...entries, settleEntry];
+  const kept = await ext.emit(
+    'context',
+    { type: 'context', messages: [progressMessage(plan), settleMessage] },
+    ext.ctx,
+  );
+  assert.equal(kept, undefined, '当前续轮请求已带的唯一 settle 消息保持不变');
+
+  const oldSettle = { ...settleMessage, content: '旧的收尾提醒', timestamp: 1700000004000 };
+  const mixed = await ext.emit(
+    'context',
+    { type: 'context', messages: [progressMessage(plan), oldSettle, settleMessage] },
+    ext.ctx,
+  );
+  assert.equal(mixed.messages.length, 2);
+  assert.equal(mixed.messages.filter((m) => m.customType === PROGRESS_SETTLE_TYPE).length, 1);
+  assert.equal(mixed.messages.at(-1).content, draft.content);
+
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'u-next',
+      parentId: settleEntry.id,
+      timestamp: new Date(1700000006000).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '下一轮' }], timestamp: 1700000006000 },
+    },
+  ];
+  const userMessage = { role: 'user', content: [{ type: 'text', text: '下一轮' }], timestamp: 6000 };
+  const nextTurn = await ext.emit(
+    'context',
+    { type: 'context', messages: [progressMessage(plan), settleMessage, userMessage] },
+    ext.ctx,
+  );
+  assert.ok(nextTurn);
+  assert.equal(nextTurn.messages.some((m) => m.customType === PROGRESS_SETTLE_TYPE), false, '旧轮次的 settle 消息要从模型请求里去掉');
+  assert.equal(nextTurn.messages.at(-1), userMessage);
+});
+
+test('progress 扩展：连续两轮同一快照时保留当前轮 settle 消息，不保留上一轮的旧消息', async () => {
+  const plan = samplePlan();
+  const entries = branchEntries([
+    { role: 'user', content: [{ type: 'text', text: '第一轮' }], timestamp: 1000 },
+    progressMessage(plan, { timestamp: 2000 }),
+    assistantTurn('第一轮结束'),
+  ]);
+  const ext = makeExtension({ branch: entries });
+  const first = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  const s1 = {
+    type: 'custom_message',
+    id: 'settle-1',
+    parentId: entries.at(-1).id,
+    timestamp: new Date(1700000005000).toISOString(),
+    customType: PROGRESS_SETTLE_TYPE,
+    content: first.entries[0].content,
+    display: false,
+    details: first.entries[0].details,
+  };
+  ext.state.branch = [
+    ...entries,
+    s1,
+    {
+      type: 'message',
+      id: 'u2',
+      parentId: 'settle-1',
+      timestamp: new Date(1700000006000).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '第二轮' }], timestamp: 1700000006000 },
+    },
+    {
+      type: 'message',
+      id: 'a2',
+      parentId: 'u2',
+      timestamp: new Date(1700000007000).toISOString(),
+      message: assistantTurn('第二轮结束'),
+    },
+  ];
+  const second = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  assert.ok(second?.continue);
+  assert.equal(second.entries[0].content, first.entries[0].content, '同一快照文本相同');
+  const s2 = {
+    type: 'custom_message',
+    id: 'settle-2',
+    parentId: 'a2',
+    timestamp: new Date(1700000008000).toISOString(),
+    customType: PROGRESS_SETTLE_TYPE,
+    content: second.entries[0].content,
+    display: false,
+    details: second.entries[0].details,
+  };
+  ext.state.branch = [...ext.state.branch, s2];
+  const s1Message = { role: 'custom', customType: PROGRESS_SETTLE_TYPE, content: s1.content, display: false, timestamp: 1700000005000 };
+  const s2Message = { role: 'custom', customType: PROGRESS_SETTLE_TYPE, content: s2.content, display: false, timestamp: 1700000008000 };
+  const u2Message = { role: 'user', content: [{ type: 'text', text: '第二轮' }], timestamp: 1700000006000 };
+  const a2Message = assistantTurn('第二轮结束');
+  const out = await ext.emit(
+    'context',
+    { type: 'context', messages: [progressMessage(plan), s1Message, u2Message, a2Message, s2Message] },
+    ext.ctx,
+  );
+  assert.ok(out);
+  const kept = out.messages.filter((m) => m.customType === PROGRESS_SETTLE_TYPE);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0], s2Message, '必须保留当前轮新追加的 settle，而不是上一轮同文本的旧 settle');
+  assert.equal(out.messages.at(-1), s2Message);
+  assert.notEqual(out.messages.at(-1).role, 'assistant');
+});
+
+test('progress 扩展：同一轮 run 内收尾续轮有总次数上限，不同快照也不能无限续轮', async () => {
+  const planOf = (title) => ({ goal: 'g', items: [{ id: '1', title, status: 'pending' }] });
+  const entries = branchEntries([
+    { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+    progressMessage(planOf('A'), { timestamp: 2000 }),
+    assistantTurn('停下'),
+  ]);
+  const ext = makeExtension({ branch: entries });
+  const marker = (id, plan, result) => ({
+    type: 'custom_message',
+    id,
+    parentId: 'x',
+    timestamp: new Date(1700000005000).toISOString(),
+    customType: PROGRESS_SETTLE_TYPE,
+    content: result.entries[0].content,
+    display: false,
+    details: result.entries[0].details,
+  });
+  const progressEntry = (id, plan) => ({
+    type: 'message',
+    id,
+    parentId: 'x',
+    timestamp: new Date(1700000006000).toISOString(),
+    message: progressMessage(plan, { timestamp: 1700000006000 }),
+  });
+  const settleEvent = { type: 'agent_before_settle', outcome: 'completed', entries: [] };
+
+  const first = await ext.emit('agent_before_settle', settleEvent, ext.ctx);
+  assert.equal(first.continue, true);
+  ext.state.branch = [...ext.state.branch, marker('s1', planOf('A'), first)];
+
+  const planB = planOf('B');
+  ext.state.branch = [...ext.state.branch, progressEntry('p-b', planB)];
+  const second = await ext.emit('agent_before_settle', settleEvent, ext.ctx);
+  assert.equal(second.continue, true, '新快照在总次数上限内还有一次机会');
+  assert.equal(PROGRESS_SETTLE_MAX_PER_RUN, 2);
+  ext.state.branch = [...ext.state.branch, marker('s2', planB, second)];
+
+  const planC = planOf('C');
+  ext.state.branch = [...ext.state.branch, progressEntry('p-c', planC)];
+  assert.equal(
+    await ext.emit('agent_before_settle', settleEvent, ext.ctx),
+    undefined,
+    '达到每轮 run 的续轮上限后，即使快照继续变化也不再续轮',
+  );
+});
+
+test('progress 扩展：分支切换后 assistant 计数变小会调整基准，A→B→A 来回切不重复提醒', async () => {
+  const plan = samplePlan();
+  const progressEntry = branchEntries([progressMessage(plan)], 'shared')[0];
+  const mkAssistant = (id, n) => ({
+    type: 'message',
+    id,
+    parentId: progressEntry.id,
+    timestamp: new Date(1700000000000 + n * 1000).toISOString(),
+    message: assistantTurn(`步 ${n}`),
+  });
+  const branchA = [progressEntry, ...Array.from({ length: PROGRESS_REMINDER_INTERVAL }, (_, i) => mkAssistant(`a${i}`, i))];
+  const ext = makeExtension({ branch: branchA });
+  const visible = [progressMessage(plan)];
+  const first = await ext.emit('context', { type: 'context', messages: visible }, ext.ctx);
+  assert.ok(first?.messages.some((m) => m.customType === PROGRESS_REMINDER_TYPE));
+
+  const branchB = [progressEntry, ...Array.from({ length: PROGRESS_REMINDER_INTERVAL - 1 }, (_, i) => mkAssistant(`b${i}`, i))];
+  ext.state.branch = branchB;
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: visible }, ext.ctx),
+    undefined,
+    '新分支计数 9 还不到 10 条时不提醒',
+  );
+  ext.state.branch = branchA;
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: visible }, ext.ctx),
+    undefined,
+    '切回已提醒过的分支不重复提醒',
+  );
+  ext.state.branch = branchB;
+  for (let i = PROGRESS_REMINDER_INTERVAL - 1; i < PROGRESS_REMINDER_INTERVAL * 2 - 2; i++) {
+    ext.state.branch = [...ext.state.branch, mkAssistant(`b-more-${i}`, i + 10)];
+  }
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: visible }, ext.ctx),
+    undefined,
+    '切换基准后还差 1 条时仍不提醒',
+  );
+  ext.state.branch = [...ext.state.branch, mkAssistant('b-last', 99)];
+  const again = await ext.emit('context', { type: 'context', messages: visible }, ext.ctx);
+  assert.ok(again?.messages.some((m) => m.customType === PROGRESS_REMINDER_TYPE));
+});
+
+test('progress 扩展：收尾对账跳过 aborted/error、已排队、已完成/仅 blocked 与工具未激活', async () => {
+  const pending = samplePlan();
+  const base = () =>
+    makeExtension({
+      branch: branchEntries([
+        { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+        progressMessage(pending, { timestamp: 2000 }),
+        assistantTurn('停下'),
+      ]),
+    });
+  for (const outcome of ['aborted', 'error']) {
+    const ext = base();
+    assert.equal(
+      await ext.emit('agent_before_settle', { type: 'agent_before_settle', outcome, entries: [] }, ext.ctx),
+      undefined,
+    );
+  }
+  const queued = base();
+  assert.equal(
+    await queued.emit(
+      'agent_before_settle',
+      { type: 'agent_before_settle', outcome: 'completed', entries: [], context: { pendingMessages: [{}] } },
+      queued.ctx,
+    ),
+    undefined,
+  );
+  const inactive = makeExtension({
+    active: ['read'],
+    branch: branchEntries([
+      { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+      progressMessage(pending, { timestamp: 2000 }),
+    ]),
+  });
+  assert.equal(
+    await inactive.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, inactive.ctx),
+    undefined,
+  );
+
+  const done = normalize({
+    goal: '都做完了',
+    items: [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  });
+  const doneExt = makeExtension({ branch: branchEntries([progressMessage(done)]) });
+  assert.equal(
+    await doneExt.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, doneExt.ctx),
+    undefined,
+  );
+  const blocked = normalize({
+    goal: '等外部',
+    items: [{ id: '1', title: '等 CI', status: 'blocked', note: '等流水线' }],
+  });
+  const blockedExt = makeExtension({ branch: branchEntries([progressMessage(blocked)]) });
+  assert.equal(
+    await blockedExt.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, blockedExt.ctx),
+    undefined,
+  );
+  const noPlan = makeExtension({ branch: branchEntries([assistantTurn('没有清单')]) });
+  assert.equal(
+    await noPlan.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, noPlan.ctx),
+    undefined,
+  );
 });
 
 test('progress：preset 工具白名单自动补 progress_write 且不补管理工具', () => {
