@@ -1,3 +1,5 @@
+import { PROGRESS_TOOL_NAME } from './progress.mjs';
+
 export function isVisibleCustomMessage(m) {
   return Boolean(m) && m.display !== false && (m.customType === 'yam-watch' || m.customType === 'yam-msg');
 }
@@ -11,6 +13,11 @@ export function inTimelineMessage(m) {
 export function briefOfToolCall(block) {
   if (typeof block?.brief === 'string') return block.brief;
   const arg = block?.arguments ?? block?.input ?? {};
+  if (block?.name === PROGRESS_TOOL_NAME && arg && typeof arg === 'object') {
+    const goal = typeof arg.goal === 'string' ? arg.goal.trim() : '';
+    if (goal) return [...goal].length > 80 ? `${[...goal].slice(0, 79).join('')}…` : goal;
+    return `${Array.isArray(arg.items) ? arg.items.length : 0} 项`;
+  }
   const brief = typeof arg === 'string' ? arg : arg.command ?? arg.path ?? arg.pattern ?? JSON.stringify(arg);
   return String(brief).slice(0, 160);
 }

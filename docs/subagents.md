@@ -85,7 +85,7 @@ role: reviewer
 # 可选；相对调用方 cwd 解析，必须是已存在目录
 cwd: focus
 # 可选；映射到 Pi --tools（白名单，整体替换默认工具集）；yam 会自动补上通信/查询协议工具名
-# （subagent_send / subagent_read / subagent_list），所以只写需要的读写/检索工具即可；
+# （subagent_send / subagent_read / subagent_list）和无副作用的 progress_write，所以只写需要的读写/检索工具即可；
 # 需要子代理再委派或管理时，在 tools 里显式写 subagent_create / subagent_interrupt
 tools: [read, bash, grep, find, ls]
 # 可选；true / false，单独控制是否给联网搜索能力（web_search + web_fetch）
@@ -117,7 +117,7 @@ prompt: |
 - `prompt` 只是自由文本模板，yam 核心不规定也不校验输出格式/结构化输出；固定规则和输出格式由 preset 作者写在模板里。
 - `subagent_create` 用 preset 时固定 `role`/`tools`/`web_search`/`excludeTools`，`cwd` 按「显式 cwd > preset.cwd > 调用方 cwd」解析并写入 entry；`subagent_send` 用同 preset 时只重新渲染消息，目标 preset 不同会报错；不传 preset 的普通续发仍可给 preset 子代理发送自由消息。
 - entry 持久化 `preset`、`presetRole`、`presetSource`、`tools`、`webSearch` 与 `excludeTools`；`presetSource` 是 `role` 或 `shared`，`presetRole` 是 role 来源时的 role 目录名。后续 `subagent_send` 按创建来源解析同名 preset：共享来源固定读 `~/.yam/presets/subagents/`，role 来源固定读创建时的 role 目录（不回退共享），避免调用方 role 变化、之后出现同名 role 覆盖或共享文件变化时渲染错模板（旧 entry 缺 `presetSource` 时保持原逻辑：有 `presetRole` 按 role 解析，否则退回当前调用方 role）。子进程启动/冷恢复都会带 `--tools` / `--exclude-tools`；`subagent_list` / `yam subagent ls` 会显示 preset，未知 preset 的错误会列出可选项。
-- `tools` 映射到 Pi `--tools`（整体替换默认工具集的允许列表，可写 `*` 通配，不能为空数组）：传 `--tools` 时 yam 会自动把通信/查询协议工具名补进允许列表（`subagent_send` / `subagent_read` / `subagent_list`），避免写成 `tools: [read, grep]` 时连回复/查看工具也被藏掉；`subagent_create` / `subagent_interrupt` 属于委派/管理能力，只有 `tools` 显式列出才加入白名单；web 工具不自动补，由 `web_search` 控制；`exclude_tools` 仍然在允许列表之后生效（所以想去掉自动补入的某个工具，写进 `exclude_tools` 即可）。`tools` / `web_search` / `exclude_tools` 只作用于工具暴露层，不是 shell 沙箱，也不自动继承给后代。
+- `tools` 映射到 Pi `--tools`（整体替换默认工具集的允许列表，可写 `*` 通配，不能为空数组）：传 `--tools` 时 yam 会自动把通信/查询协议工具名（`subagent_send` / `subagent_read` / `subagent_list`）和无副作用的 `progress_write` 补进允许列表，避免写成 `tools: [read, grep]` 时连回复/查看工具和进度清单也被藏掉；`subagent_create` / `subagent_interrupt` 属于委派/管理能力，只有 `tools` 显式列出才加入白名单；web 工具不自动补，由 `web_search` 控制；`exclude_tools` 仍然在允许列表之后生效（所以想去掉自动补入的某个工具，写进 `exclude_tools` 即可）。`tools` / `web_search` / `exclude_tools` 只作用于工具暴露层，不是 shell 沙箱，也不自动继承给后代。
 - `web_search` 是可选布尔值（`true` / `false`），单独控制是否给子代理 `web_search` + `web_fetch` 两个工具：`true` 时（配了 `tools` 白名单的话）把两者补进 `--tools`；`false` 时把两者加进 `--exclude-tools`（Pi 的排除在允许列表之后生效，所以 `false` 优先级高于 `tools`）；省略时跟默认工具选择走（没配 `tools` 默认就有 web 工具，配了 `tools` 白名单就不包含）。
 - preset 文件更新只影响之后的新渲染（`subagent_create` 新条目或 `subagent_send` 的新消息）；已创建条目的 `role`/`cwd`/`tools`/`webSearch`/`excludeTools` 不变。`tools` / `web_search` / `exclude_tools` 只做工具暴露层限制，`bash` 内是否只读仍靠模板约定，不是 shell 沙箱；它们也不自动继承给后代——默认 `maxDepth=1` 子 agent 不能再委派，调大 `YAM_SUBAGENT_MAX_DEPTH` 时如果 preset 显式列出 `subagent_create`，子 agent 可以再派一个未限制的后代，需要后续做权限继承/限制。
 

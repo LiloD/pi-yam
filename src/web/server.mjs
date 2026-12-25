@@ -29,6 +29,7 @@ import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
+const SHARED_ASSETS = new Map([['progress.mjs', path.join(HERE, '..', 'progress.mjs')]]);
 
 const MAX_VIEW_BYTES = 64 * 1024 * 1024;
 
@@ -2018,9 +2019,10 @@ export async function serve({
   }
 
   function sendFile(res, name) {
-    const file = path.join(PUBLIC, name);
+    const shared = SHARED_ASSETS.get(name) || null;
+    const file = shared || path.join(PUBLIC, name);
     const rel = path.relative(PUBLIC, file);
-    if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(file)) {
+    if ((!shared && (rel.startsWith('..') || path.isAbsolute(rel))) || !fs.existsSync(file)) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end('not found');
     }

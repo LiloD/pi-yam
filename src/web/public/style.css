@@ -3432,6 +3432,128 @@ body,
   overflow-wrap: anywhere;
 }
 
+.plan-strip-host {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.plan-strip-host[hidden] {
+  display: none;
+}
+.plan-strip {
+  font-size: 12px;
+}
+.plan-strip > summary.plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 18px;
+  cursor: pointer;
+  list-style: none;
+}
+.plan-strip > summary.plan-head::-webkit-details-marker {
+  display: none;
+}
+.plan-strip > summary.plan-head::before {
+  content: '▸';
+  color: var(--dim);
+  font-size: 10px;
+}
+.plan-strip[open] > summary.plan-head::before {
+  content: '▾';
+}
+.plan-goal {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.plan-counts {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.plan-updated {
+  margin-left: auto;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.plan-items {
+  margin: 0;
+  padding: 4px 18px 10px 34px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.plan-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.5;
+}
+.plan-id {
+  font-family: var(--mono);
+  color: var(--dim);
+  font-size: 11px;
+}
+.plan-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.plan-item.status-in_progress .plan-status {
+  color: var(--wait);
+  border-color: rgba(34, 211, 238, 0.4);
+}
+.plan-item.status-done .plan-status {
+  color: var(--ok);
+  border-color: rgba(108, 195, 138, 0.4);
+}
+.plan-item.status-blocked .plan-status {
+  color: var(--warn);
+  border-color: rgba(224, 175, 104, 0.4);
+}
+.plan-title {
+  overflow-wrap: anywhere;
+}
+.plan-verify {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.plan-verify.passed {
+  color: var(--ok);
+}
+.plan-verify.failed {
+  color: var(--err);
+}
+.plan-verify.skipped {
+  color: var(--warn);
+}
+.plan-verify.none {
+  color: var(--dim);
+}
+.plan-verify code {
+  font-family: var(--mono);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.plan-note {
+  color: var(--dim);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .subagent-banner-context {
   margin-left: auto;
   padding: 1px 6px;

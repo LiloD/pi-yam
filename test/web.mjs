@@ -1840,6 +1840,140 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
 });
 
+test('web：transcript 保留 progress_write 的 details.progress（压缩前和 subagent 都不丢）', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const alias = await get('/progress.mjs');
+  assert.equal(alias.status, 200, '浏览器静态别名 /progress.mjs 要能拿到 core 模块');
+  assert.match(await alias.text(), /PROGRESS_TOOL_NAME/);
+  assert.equal((await get('/constructor')).status, 404, '静态别名表不能查到对象原型链上的键');
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const wsDir = created.workspace;
+  const plan = {
+    goal: '目标',
+    items: [
+      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', command: 'node t.mjs', summary: 'ok' } },
+      { id: '2', title: '做 B', status: 'blocked', note: '等接口' },
+    ],
+  };
+  const longText = '进度结果'.repeat(100);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '开始' }] } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: {
+        role: 'assistant',
+        timestamp: 2,
+        content: [{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: { goal: plan.goal, items: plan.items } }],
+      },
+    },
+    {
+      type: 'message',
+      id: 'm3',
+      parentId: 'm2',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: {
+        role: 'toolResult',
+        toolCallId: 'c1',
+        toolName: 'progress_write',
+        timestamp: 3,
+        isError: false,
+        details: { progress: plan },
+        content: [{ type: 'text', text: longText }],
+      },
+    },
+    {
+      type: 'compaction',
+      id: 'c1-entry',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      summary: '压缩摘要',
+      firstKeptEntryId: 'm4',
+      tokensBefore: 120000,
+    },
+    { type: 'message', id: 'm4', parentId: 'c1-entry', timestamp: '2026-01-01T00:00:05.000Z', message: { role: 'user', timestamp: 5, content: [{ type: 'text', text: '继续' }] } },
+  ]);
+
+  const tr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(file)}`)).json();
+  assert.deepEqual(tr.messages.map((m) => m.role), ['user', 'assistant', 'toolResult', 'compactionSummary', 'user']);
+  const result = tr.messages[2];
+  assert.deepEqual(result.details.progress, plan, '压缩前的进度快照不能丢');
+  assert.equal(result.content[0].truncated, true, '正文按 PREVIEW_CHARS 截断');
+
+  const mainFile = writeSession(
+    sessionsRoot,
+    wsDir,
+    [
+      { type: 'session', version: 3, id: 'main-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', timestamp: 1, message: { role: 'user', content: [{ type: 'text', text: '派个 worker' }] } },
+    ],
+    'main',
+  );
+  const worker = createSubagent({
+    home,
+    workspace: 'w1',
+    parent: { agent: 'main', sessionId: 'main-s1', sessionFile: mainFile },
+    tree: 'session:main-s1',
+    prompt: '做点事',
+    name: 'worker',
+    role: 'dev',
+    description: '子任务',
+    pi: FAKE,
+    limits: { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 },
+  });
+  const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-w1.jsonl');
+  fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+  fs.writeFileSync(
+    subFile,
+    [
+      { type: 'session', version: 3, id: 'sub-w1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      {
+        type: 'message',
+        id: 's1',
+        parentId: null,
+        timestamp: '2026-01-01T00:00:01.000Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'sc1',
+          toolName: 'progress_write',
+          timestamp: 11,
+          isError: false,
+          details: { progress: plan },
+          content: [{ type: 'text', text: '进度已更新' }],
+        },
+      },
+    ]
+      .map((x) => JSON.stringify(x))
+      .join('\n') + '\n',
+  );
+  updateSubagent(home, 'w1', worker.entry.id, (e) => ({ ...e, status: 'done', sessionId: 'sub-w1', sessionFile: subFile }));
+  const subTr = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
+  assert.deepEqual(subTr.messages[0].details.progress, plan, 'subagent transcript 也保留进度快照');
+});
+
 test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和体积', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');

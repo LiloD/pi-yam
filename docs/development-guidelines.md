@@ -186,7 +186,7 @@
 - **彻底删除而不是隐藏**：移除 archive/restore 时同步清掉 manager action、store 字段、CLI/Web、文档和测试，避免留下不可达的死代码；旧 store 的 `archived: true` 在读取时忽略即可。
 - **准确反馈**：`subagent_send` 对排队状态也返回 “message delivered” 是模型可见的错误信息；改为按 `disposition` 返回 `started/queued/handled/dropped`。
 - **schema 与共享校验**：`prompt`/`preset` 二选一、`preset` 不能带 `role`、`args` 只能配 `preset`，既写进 JSON Schema，也由共享校验函数在 extension/manager 两侧统一执行。
-- **最小权限**：preset 白名单曾把 `subagent_create` / `subagent_interrupt` 自动补回，等于绕过 preset 的只读意图；改为只自动补通信/查询协议工具。
+- **最小权限**：preset 白名单曾把 `subagent_create` / `subagent_interrupt` 自动补回，等于绕过 preset 的只读意图；改为只自动补通信/查询协议工具和无副作用的基础能力（`progress_write`）。
 - **死工具**：`maxDepth=0` 时根 agent 仍看到 send/read/list；应完全隐藏，已存在的子进程才保留收尾工具。
 - **名称语义**：工具改名后，schema 里残留旧的 `lead` 目标/保留名文案会让模型尝试不存在的用法；对模型可见的文本必须与真实契约一致。
 - **context 去重**：实际探针发现 root rules 里 `subagent_list` 指导出现 3 次、一条异步规则重复、参数说明和 guideline 互相复述；清理并分层后，三个场景实际 system context 分别缩短约 10.5% / 4.4% / 5.2%。

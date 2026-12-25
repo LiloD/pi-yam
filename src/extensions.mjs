@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { watchExtensionArgs } from './watch.mjs';
 import { webSearchExtensionArgs } from './web-search.mjs';
+import { PROGRESS_TOOL_NAME } from './progress.mjs';
 
 function localExtensionArgs(name) {
   const ext = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'extension', name);
@@ -10,23 +11,30 @@ function localExtensionArgs(name) {
 }
 
 export function yamExtensionArgs() {
-  return [...watchExtensionArgs(), ...webSearchExtensionArgs(), ...localExtensionArgs('yam-subagent.mjs')];
+  return [
+    ...watchExtensionArgs(),
+    ...webSearchExtensionArgs(),
+    ...localExtensionArgs('yam-progress.mjs'),
+    ...localExtensionArgs('yam-subagent.mjs'),
+  ];
 }
 
 // yam-subagent 扩展注册的全部工具名（用于文档/测试和工具枚举）。
 export const YAM_PROTOCOL_TOOL_NAMES = ['subagent_send', 'subagent_read', 'subagent_list'];
 export const YAM_MANAGEMENT_TOOL_NAMES = ['subagent_create', 'subagent_interrupt'];
 export const YAM_TOOL_NAMES = ['subagent_create', 'subagent_send', 'subagent_interrupt', 'subagent_read', 'subagent_list'];
+// 自动补进 preset --tools 白名单的基础能力：通信/查询协议工具 + 无副作用的进度清单工具。
+export const YAM_BASE_TOOL_NAMES = [...YAM_PROTOCOL_TOOL_NAMES, PROGRESS_TOOL_NAME];
 
-// preset 的 tools 会映射到 pi --tools（白名单，整体替换）。自动补入的只应该是通信/查询协议工具，
-// 让只读 preset 也能回复父 agent 或查看成员；subagent_create / subagent_interrupt 属于委派/管理能力，
-// 只有 preset 的 tools 明确列出时才会加入白名单。
+// preset 的 tools 会映射到 pi --tools（白名单，整体替换）。自动补入的只应该是通信/查询协议工具和
+// 无副作用的基础能力，让只读 preset 也能回复父 agent 或查看成员、维护进度；
+// subagent_create / subagent_interrupt 属于委派/管理能力，只有 preset 的 tools 明确列出时才会加入白名单。
 export const YAM_WEB_TOOL_NAMES = ['web_search', 'web_fetch'];
 
 export function withYamTools(tools) {
   const out = [];
   const seen = new Set();
-  for (const name of [...(Array.isArray(tools) ? tools : []), ...YAM_PROTOCOL_TOOL_NAMES]) {
+  for (const name of [...(Array.isArray(tools) ? tools : []), ...YAM_BASE_TOOL_NAMES]) {
     if (typeof name !== 'string' || !name || seen.has(name)) continue;
     seen.add(name);
     out.push(name);

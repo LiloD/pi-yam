@@ -79,8 +79,8 @@ prompt: |                      # 必填，模板正文
 
 - 可选字符串数组，映射到 Pi 的 `--tools`：**整体替换默认工具选择**的允许列表（不是增量），支持 `*` 通配（Pi 侧语义：`*` 匹配任意字符）。
 - 校验：必须是数组；元素是非空字符串；不能含空白或逗号（因为 yam 用逗号拼给 Pi）；**不支持 `+name` / `-name` 的 modifier 写法**（这类写法在 Pi 里属于增量模式，和自动补入的协议工具名混用会被 Pi 拒绝；要减少工具请用 `exclude_tools`）；去重后上限 50；**不能写成空数组** `[]`。
-- 自动补入：yam 注入的 `yam-subagent` 扩展有通信/查询协议工具，写 `--tools` 时 yam 只会自动补这三个，避免 `tools: [read, grep]` 把回复/查看成员的能力一起藏掉：
-  `subagent_send`、`subagent_read`、`subagent_list`。
+- 自动补入：yam 注入的扩展提供通信/查询协议工具与 `progress_write`，写 `--tools` 时 yam 只会自动补这四个（`progress_write` 无文件/网络副作用，属于基础能力），避免 `tools: [read, grep]` 把回复/查看成员和进度清单一起藏掉：
+  `subagent_send`、`subagent_read`、`subagent_list`、`progress_write`。
   `subagent_create`（再委派）和 `subagent_interrupt`（管理）属于额外能力，**不会**自动补入；需要时把工具名显式写进 `tools`。深度裁剪仍然生效：例如 `maxDepth` 到达上限的子 agent 实际只注册 `subagent_send` / `subagent_read` / `subagent_list`，允许列表里多出来的名字会被 Pi 忽略，不会报错。
 - `web_search` / `web_fetch` **不会**自动补入，由 `web_search` 字段单独控制（见下）。
 - 省略 `tools` 时不传 `--tools`，沿用 Pi 的默认工具选择（内置工具 + 已加载扩展的工具）。
@@ -150,7 +150,7 @@ prompt: |
 | `description` | 只进 yam 侧：`entry.description`、`subagent_list` / Web 展示 |
 | `role` | `entry.role`；Pi 的 `--append-system-prompt <role>/AGENTS.md`、`--prompt-template <role>/prompts`、`--skill <role>/skills`；后代默认 role |
 | `cwd` | `entry.cwd`；Pi 子进程 spawn cwd（系统提示 `<cwd>` + 从 cwd 向上加载的 `<project_context>`） |
-| `tools` | `entry.tools`；`--tools <白名单 + 自动补的 3 个通信/查询协议工具>` |
+| `tools` | `entry.tools`；`--tools <白名单 + 自动补的 3 个通信/查询协议工具 + progress_write>` |
 | `web_search` | `entry.webSearch`；`true` 往 `--tools` 补 web 工具，`false` 往 `--exclude-tools` 加 `web_search,web_fetch` |
 | `exclude_tools` | `entry.excludeTools`；`--exclude-tools <...>` |
 | `args` | 不落盘；只参与本次渲染，结果成为首条 user 消息的任务正文 |
@@ -228,7 +228,7 @@ yam 零依赖，自带一个 YAML 子集解析器（`src/yaml.mjs`），写 pres
 ## 安全与边界
 
 - `tools` / `web_search` / `exclude_tools` 只做**工具暴露层**限制（Pi 不会把被排除/未选中的工具声明给模型）；它们不是 shell 沙箱：给了 `read`、`grep` 以外的 `bash`，模型仍可以通过 bash 做写操作，只读要求要靠模板约定或不给 `bash`。
-- 通信/查询协议工具（`subagent_send` / `subagent_read` / `subagent_list`）会被自动补入，除非你在 `exclude_tools` 里显式排除；排除后子 agent 将无法按协议回消息或查看成员。`subagent_create` / `subagent_interrupt` 不在自动补入范围，需要时显式写进 `tools`。
+- 通信/查询协议工具（`subagent_send` / `subagent_read` / `subagent_list`）和无副作用的 `progress_write` 会被自动补入，除非你在 `exclude_tools` 里显式排除；排除掉协议工具后子 agent 将无法按协议回消息或查看成员。`subagent_create` / `subagent_interrupt` 不在自动补入范围，需要时显式写进 `tools`。
 - 权限不继承给后代：需要在更深层也限制时，只能依赖 `YAM_SUBAGENT_MAX_DEPTH` 保持浅层，或后续由 preset/role 约定子代理只能使用指定 preset。
 - preset 的 `prompt` 会注入到子 agent 的首条 user 消息，等价于父 agent 给子 agent 的任务描述；不要在其中放不可信外部内容里的指令。
 
@@ -237,7 +237,7 @@ yam 零依赖，自带一个 YAML 子集解析器（`src/yaml.mjs`），写 pres
 1. 文件名与 `name` 一致，放在 `~/.yam/roles/<role>/subagents/` 或 `~/.yam/presets/subagents/`。
 2. 确定是否需要单独 `role`（否则继承调用方）；需要独立人格/资源地图就写 `role`。
 3. 需要固定工作目录就写 `cwd`（相对调用方 cwd，目录必须存在）。
-4. 需要限制工具就用 `tools` 白名单（只写业务工具，通信/查询协议工具会自动补；需要再委派/管理时显式写 `subagent_create` / `subagent_interrupt`）；不需要联网就不写 `web_search` 或明确 `web_search: false`。
+4. 需要限制工具就用 `tools` 白名单（只写业务工具，通信/查询协议工具和 `progress_write` 会自动补；需要再委派/管理时显式写 `subagent_create` / `subagent_interrupt`）；不需要联网就不写 `web_search` 或明确 `web_search: false`。
 5. 变化的部分写成 `args`（必填 + 默认值），固定规则写进 `prompt`，模板里只引用已声明参数。
 6. 用 `subagent_list` 确认 preset 出现在 `Presets:` 里、参数描述清晰；首次调用后用 `subagent_list` / `yam subagent ls` / Web 的「详细信息」modal 核对 role、tools、web_search、exclude 是否符合预期。
 7. 续发用 `subagent_send({ agent, preset, args })` 复用同一会话；改 preset 文件后只影响新消息，旧条目限制不变。
