@@ -40,7 +40,9 @@ import {
   setAttachmentRoot,
   setImageToken,
   stripAttachmentPaths,
+  planStripHtml,
 } from './render.js';
+import { progressPoints } from './progress.mjs';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import {
   MARK_TEXT_MAX,
@@ -184,6 +186,10 @@ const S = {
   agentStarts: new Map(),
 
   openDetails: new Set(),
+  planCache: null,
+  planViewKey: '',
+  planSig: '',
+  planOpen: false,
   agentKey: null,
   pendingConnect: false,
   subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
@@ -654,7 +660,10 @@ function tickLive() {
   if (!start) return;
   const total = document.getElementById('live-total');
 
-  if (total) total.textContent = `正在运行中，用时 ${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
+  if (total) {
+    const head = total.dataset.head || '正在运行中，用时 ';
+    total.textContent = `${head}${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
+  }
 }
 
 let updateBusy = false;
@@ -4675,6 +4684,7 @@ function renderWorkspaceShell(loading) {
     <section class="pane" data-pane="chat" id="pane-chat" role="tabpanel" aria-labelledby="tab-chat" ${S.pane.tab === 'chat' ? '' : 'hidden'}>
       <div class="subagent-bar" id="subagent-bar" hidden></div>
       <div class="subagent-banner" id="subagent-banner" hidden></div>
+      <div class="plan-strip-host" id="plan-strip-host" hidden></div>
       <div class="timeline" id="timeline"></div>
     </section>
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
@@ -5845,10 +5855,57 @@ function loadEarlier() {
   paintMarks();
 }
 
+function progressOfMessages() {
+  const msgs = S.messages || [];
+  const last = msgs.length ? msgs[msgs.length - 1] : null;
+  const cached = S.planCache;
+  if (cached && cached.messages === msgs && cached.len === msgs.length && cached.last === last) return cached.points;
+  const points = progressPoints(msgs);
+  S.planCache = { messages: msgs, len: msgs.length, last, points };
+  return points;
+}
+
+function paintPlanStrip(points) {
+  const host = document.getElementById('plan-strip-host');
+  if (!host) return;
+  const viewKey =
+    S.view.kind === 'ws' ? `${S.view.id}|${S.view.session || ''}|${S.view.subagent || ''}` : '';
+  if (S.planViewKey !== viewKey) {
+    S.planViewKey = viewKey;
+    S.planSig = '';
+    S.planOpen = false;
+  }
+  const latest = points?.latest || null;
+  const plan = latest?.progress?.items?.length ? latest.progress : null;
+  const cardView = S.view.kind === 'ws' && S.view.session && !(S.pane.tab === 'subagents' && !S.view.subagent);
+  if (!plan || !cardView) {
+    if (!host.hidden || host.innerHTML) {
+      host.hidden = true;
+      host.innerHTML = '';
+      S.planSig = '';
+    }
+    return;
+  }
+  const sig = `${latest.index}|${latest.timestamp}|${JSON.stringify(plan)}`;
+  host.hidden = false;
+  if (S.planSig === sig && host.querySelector('details.plan-strip')) return;
+  S.planSig = sig;
+  host.innerHTML = planStripHtml(plan, latest.timestamp);
+  const details = host.querySelector('details.plan-strip');
+  if (details) {
+    details.open = Boolean(S.planOpen);
+    details.addEventListener('toggle', () => {
+      S.planOpen = details.open;
+    });
+  }
+}
+
 function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
+  const points = progressOfMessages();
+  paintPlanStrip(points);
 
   if (S.pane.tab === 'subagents' && !S.view.subagent) {
     box.innerHTML = subagentEmptyHtml();
@@ -5877,13 +5934,13 @@ function paintTimeline() {
   const fork = !S.view.subagent;
   let turns;
   if (S.windowFrom == null) {
-    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork });
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points });
     S.windowFrom = turns.hidden ? turns.firstIndex : 0;
   } else {
-    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork });
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, progress: points });
     if (!turns.length && S.messages.length) {
 
-      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork });
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points });
       S.windowFrom = turns.hidden ? turns.firstIndex : 0;
     } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
 
@@ -6000,8 +6057,8 @@ function overviewSessions() {
   return withUnread(w?.sessions?.items || S.detail?.sessionsList || []);
 }
 
-const LIVE_ELAPSED = /正在运行中，用时 [^<]*/;
-const timelineSig = (html) => stripDelay(html).replace(LIVE_ELAPSED, '正在运行中，用时');
+const LIVE_ELAPSED = /(<span class="sum-act" id="live-total"[^>]*>)[^<]*(<\/span>)/;
+const timelineSig = (html) => stripDelay(html).replace(LIVE_ELAPSED, '$1$2');
 const ACTION_BODY_HTML = new WeakMap();
 const LOADED_TOOL_DETAILS = new WeakSet();
 

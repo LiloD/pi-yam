@@ -17,6 +17,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
 - **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
+- **长任务进度（Progress Ledger）**：agent 用 `progress_write` 维护整表替换的进度清单（目标 + 可验证条目 + 验证结果）；Web 会话顶部有常驻 Plan strip，折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
 ## 安装
@@ -147,6 +148,16 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 
 完整生命周期、数据布局和边界见 [`docs/subagents.md`](docs/subagents.md)。
 
+## 长任务进度（Progress Ledger）
+
+长任务里 agent 可以在运行中维护一份结构化进度清单，用户和 agent 看同一份事实：
+
+- **工具**：`progress_write({ goal, items })`，每次提交完整列表（整表替换，`items: []` 清空）。条目是 `{ id, title, status, verification?, note? }`：`status` 为 `pending / in_progress / done / blocked`，最多一个 `in_progress`；`done` 必须带 `verification: { state: passed|skipped, command?, summary }`（不止「做完」，还要写验证结果）；`blocked` 必须在 `note` 写原因和下一步。具体规则和错误文案见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
+- **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），不另外建 yam store；子 agent 各自维护自己的清单。
+- **Web**：有进度时对话顶部出现固定 Plan strip（目标、完成计数、当前项，可展开看全部条目/验证/备注）；折叠的动作组摘要显示 `已完成 3/3 项 · 验证 3/3 通过 · 用时 …`，运行中显示 `进行中 1/3 · 当前 … · 已用时 …`，历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
+- **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
+- **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `progress_write`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`）。多步骤/长任务建议用，短任务可不用；第 2 期才会做的 reminder、waiting 状态等见设计文档「不做」一节。
+
 ## Web 控制台
 
 ```bash
@@ -161,7 +172,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **更新并重启**：只有远端真有新提交（且能 fast-forward），或者 yam 源码 HEAD 已比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮（要求 yam 是 git checkout；需要 pull 时工作区必须干净）。源码已经更新时跳过 `git pull` 直接重启；其它情况先执行 `git pull --ff-only`，然后重启 `yam web`、`agentd` 及运行中的 subagent manager / watchd。正在运行的 agent 会被中断，会话保留。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读和运行中的会话数；还能切到「活跃会话」视图；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
-- **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；草稿、高亮标记、上次停留位置都会保留。
+- **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有进度清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
 - **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
@@ -236,9 +247,11 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 主 agent 会话在 `~/.pi/agent/sessions/`；关掉 `yam web` 只断开浏览器入口，agentd 和正在跑的 agent 继续运行，不删任何文件（`yam agent stop` 才会停掉 agentd 及其托管 agent）。`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
+进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`；压缩后的上下文注入是请求级临时消息，不落盘。
+
 ## 开发
 
-设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)
+设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务进度清单第 1 期设计：[`docs/progress-ledger.md`](docs/progress-ledger.md)。
 
 ```bash
 npm test                  # 全量：逻辑 + HTTP + 真浏览器

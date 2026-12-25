@@ -1,6 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
+import { planStats, progressHeadline, progressPoints, shortText } from './progress.mjs';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -576,6 +577,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     startBlock = segs.length - opts.tail;
   }
   const visible = segs.slice(startBlock);
+  const progress = opts.progress ?? progressPoints(messages);
 
   const out = visible.map((s) => {
     if (s.kind === 'user') {
@@ -587,7 +589,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'agentMsg') return { html: agentMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
-    return turnHtml(s, ctx, live, md, msgIndex);
+    return turnHtml(s, ctx, live, md, msgIndex, progress);
   });
   Object.defineProperty(out, 'hidden', { value: startBlock });
   Object.defineProperty(out, 'firstIndex', { value: visible.length ? segStart(visible[0], msgIndex) : 0 });
@@ -599,7 +601,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
 
 const anchorAttr = (mi, block) => (mi >= 0 ? ` data-hl="${mi}:${block}"` : '');
 
-function turnHtml(turn, ctx, live, md, msgIndex) {
+function turnHtml(turn, ctx, live, md, msgIndex, progress = null) {
   const lastMsg = turn.msgs[turn.msgs.length - 1];
 
   const startMi = msgIndex.get(turn.msgs[0]) ?? -1;
@@ -618,7 +620,7 @@ function turnHtml(turn, ctx, live, md, msgIndex) {
     else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti);
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, progress);
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -703,7 +705,19 @@ function toolPart(m, ctx, ti, mi = -1) {
   };
 }
 
-function renderTurn(parts, turn = {}, ti = 0) {
+function planAt(progress, index, running) {
+  const latest = progress?.latest?.progress || null;
+  if (!latest) return null;
+  if (running || !Number.isInteger(index)) return latest;
+  let found = null;
+  for (const checkpoint of progress.checkpoints) {
+    if (checkpoint.index > index) break;
+    found = checkpoint.progress;
+  }
+  return found;
+}
+
+function renderTurn(parts, turn = {}, ti = 0, progress = null) {
   const out = [];
   let actions = [];
   let gi = 0;
@@ -712,14 +726,17 @@ function renderTurn(parts, turn = {}, ti = 0) {
     if (!actions.length) return;
 
     const start = actions[0].at || turn.start;
+    const mis = [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))];
+    const endMi = mis.length ? mis[mis.length - 1] : -1;
+    const plan = planAt(progress, endMi, running);
 
     const key = `act:${ti}:${gi++}`;
 
     ACTION_BODIES.set(key, {
       html: actions.map((a) => a.html).join(''),
-      mis: [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))],
+      mis,
     });
-    out.push(`<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running })}</details>`);
+    out.push(`<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan)}</details>`);
     actions = [];
   };
   for (const p of parts) {
@@ -735,21 +752,68 @@ function renderTurn(parts, turn = {}, ti = 0) {
   return out;
 }
 
-function summaryHtml(turn) {
+function summaryHtml(turn, plan = null) {
   const start = turn.start || 0;
   const mark = '<span class="mark"></span>';
+  const headline = plan && plan.items?.length ? progressHeadline(plan, { running: turn.running }) : '';
 
   if (turn.running) {
-
     const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
+    const head = headline ? `${headline} · 已用时 ` : '正在运行中，用时 ';
     return `<summary id="live-summary" data-start="${start}">
-      <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total">正在运行中，用时 ${formatDuration(elapsed)}</span></span>
+      <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total" data-head="${esc(head)}">${esc(head)}${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
   const total = start ? Math.max(0, Math.ceil((end - start) / 1000)) : 0;
-  return `<summary><span class="sum-row">${mark}<span class="sum-act">已完成，用时 ${formatDuration(total)}</span></span></summary>`;
+  const text = headline ? `${headline} · 用时 ${formatDuration(total)}` : `已完成，用时 ${formatDuration(total)}`;
+  return `<summary><span class="sum-row">${mark}<span class="sum-act">${esc(text)}</span></span></summary>`;
+}
+
+const PLAN_STATUS_TEXT = { pending: '待办', in_progress: '进行中', done: '已完成', blocked: '阻塞' };
+const pad2 = (n) => String(n).padStart(2, '0');
+
+function planUpdateTime(timestamp) {
+  const n = Number(timestamp);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n);
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function planVerifyHtml(item) {
+  const v = item.verification;
+  if (!v || v.state === 'not_run') return '<span class="plan-verify none">未验证</span>';
+  const label = v.state === 'passed' ? '验证通过' : v.state === 'failed' ? '验证失败' : '验证跳过';
+  const bits = [esc(label)];
+  if (v.command) bits.push(`<code>${esc(v.command)}</code>`);
+  if (v.summary) bits.push(esc(v.summary));
+  return `<span class="plan-verify ${esc(v.state)}">${bits.join(' · ')}</span>`;
+}
+
+export function planStripHtml(plan, updatedAt = 0) {
+  const items = Array.isArray(plan?.items) ? plan.items : [];
+  if (!items.length) return '';
+  const stats = planStats(plan);
+  const counts = [`${stats.done}/${stats.total} 完成`];
+  if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
+  if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
+  const when = planUpdateTime(updatedAt);
+  const rows = items
+    .map((item) => {
+      const status = PLAN_STATUS_TEXT[item.status] || item.status;
+      const note = item.note ? `<span class="plan-note">${esc(item.note)}</span>` : '';
+      return `<li class="plan-item status-${esc(item.status)}" data-status="${esc(item.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(item.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(item.title)}</span>${planVerifyHtml(item)}${note}</li>`;
+    })
+    .join('');
+  return `<details class="plan-strip">
+    <summary class="plan-head">
+      <span class="plan-goal">目标：${esc(plan.goal)}</span>
+      <span class="plan-counts">${esc(counts.join(' · '))}</span>
+      ${when ? `<span class="plan-updated">更新于 ${esc(when)}</span>` : ''}
+    </summary>
+    <ol class="plan-items">${rows}</ol>
+  </details>`;
 }
 
 const SPIN_CYCLE = 0.9;

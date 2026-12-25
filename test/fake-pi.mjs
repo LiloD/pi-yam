@@ -584,6 +584,77 @@ function handle(cmd) {
         return;
       }
 
+      if (task === 'plan') {
+        streaming = true;
+        const emitAssistant = (content, stopReason = 'toolUse') => {
+          const msg = { role: 'assistant', content, stopReason, timestamp: Date.now() };
+          out({ type: 'message_start', message: { ...msg, content: [] } });
+          out({ type: 'message_end', message: msg });
+          messages = messages.concat(msg);
+        };
+        const emitResult = (id, plan) => {
+          const msg = {
+            role: 'toolResult',
+            toolCallId: id,
+            toolName: 'progress_write',
+            content: [{ type: 'text', text: '进度已更新' }],
+            details: { progress: plan },
+            isError: false,
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_start', message: msg });
+          out({ type: 'message_end', message: msg });
+          messages = messages.concat(msg);
+        };
+        const plan1 = {
+          goal: '给 yam 加进度清单',
+          items: [
+            {
+              id: '1',
+              title: '实现共享模块',
+              status: 'done',
+              verification: { state: 'passed', command: 'node scripts/test.mjs test/progress.mjs', summary: '18 pass' },
+            },
+            { id: '2', title: '接入 Web', status: 'in_progress' },
+            { id: '3', title: '写文档', status: 'pending' },
+          ],
+        };
+        const plan2 = {
+          goal: plan1.goal,
+          items: [
+            plan1.items[0],
+            {
+              id: '2',
+              title: '接入 Web',
+              status: 'done',
+              verification: { state: 'passed', command: 'node scripts/test.mjs test/browser.mjs', summary: 'ok' },
+            },
+            { id: '3', title: '写文档', status: 'done', verification: { state: 'skipped', summary: '已在 README 覆盖' } },
+          ],
+        };
+        emitAssistant([{ type: 'toolCall', id: 'p1', name: 'progress_write', arguments: { goal: plan1.goal, items: plan1.items } }]);
+        emitResult('p1', plan1);
+        const holdMs = Math.max(1, Number(process.env.FAKE_PI_PLAN_HOLD_MS || 2000));
+        setTimeout(() => {
+          emitAssistant([{ type: 'toolCall', id: 'p2', name: 'progress_write', arguments: { goal: plan2.goal, items: plan2.items } }]);
+          emitResult('p2', plan2);
+          streaming = false;
+          const final = {
+            role: 'assistant',
+            content: [{ type: 'text', text: '进度清单做完了' }],
+            stopReason: 'stop',
+            usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_start', message: { ...final, content: [] } });
+          out({ type: 'message_end', message: final });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(final);
+        }, holdMs);
+        return;
+      }
+
       if (task === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });

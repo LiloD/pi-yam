@@ -27,7 +27,7 @@ import {
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension, { sendResultText } from '../src/extension/yam-subagent.mjs';
 import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset, resolvePresetForRole } from '../src/subagent-presets.mjs';
-import { YAM_PROTOCOL_TOOL_NAMES, YAM_WEB_TOOL_NAMES, subagentToolArgs } from '../src/extensions.mjs';
+import { YAM_BASE_TOOL_NAMES, YAM_PROTOCOL_TOOL_NAMES, YAM_WEB_TOOL_NAMES, subagentToolArgs } from '../src/extensions.mjs';
 
 import { removeDirSync, sleep, waitFor } from './helpers.mjs';
 
@@ -192,16 +192,17 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
   }
 });
 
-test('subagent：preset 工具白名单只自动补通信/查询协议工具', () => {
+test('subagent：preset 工具白名单只自动补协议工具和进度清单工具', () => {
   assert.deepEqual(subagentToolArgs({ tools: ['read', 'grep'] }), [
     '--tools',
-    ['read', 'grep', ...YAM_PROTOCOL_TOOL_NAMES].join(','),
+    ['read', 'grep', ...YAM_BASE_TOOL_NAMES].join(','),
   ]);
+  assert.ok(YAM_BASE_TOOL_NAMES.includes('progress_write'));
   assert.equal(YAM_PROTOCOL_TOOL_NAMES.includes('subagent_create'), false);
   assert.equal(YAM_PROTOCOL_TOOL_NAMES.includes('subagent_interrupt'), false);
   assert.deepEqual(
     subagentToolArgs({ tools: ['read', 'subagent_create', 'subagent_interrupt'] }),
-    ['--tools', ['read', 'subagent_create', 'subagent_interrupt', ...YAM_PROTOCOL_TOOL_NAMES].join(',')],
+    ['--tools', ['read', 'subagent_create', 'subagent_interrupt', ...YAM_BASE_TOOL_NAMES].join(',')],
   );
   assert.deepEqual(subagentToolArgs({}), []);
 });
@@ -2360,7 +2361,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.ok(tl >= 0, 'preset spawn 要传 --tools');
       assert.deepEqual(
         argv[tl + 1].split(','),
-        ['read', 'grep', ...YAM_PROTOCOL_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES],
+        ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES],
         '--tools 保留 preset 白名单并自动补上 subagent 协议工具；web_search=true 才补 web 工具',
       );
 
@@ -2471,7 +2472,7 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       assert.equal(argvs[1][xt + 1], 'write,edit');
       const tl = argvs[1].indexOf('--tools');
       assert.ok(tl >= 0, '冷恢复仍保留 preset 的 tools 白名单');
-      assert.deepEqual(argvs[1][tl + 1].split(','), ['read', 'grep', ...YAM_PROTOCOL_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
+      assert.deepEqual(argvs[1][tl + 1].split(','), ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
 
       await assert.rejects(
         () =>
@@ -2586,7 +2587,7 @@ test('subagent：web_search 字段单独控制联网能力，false 优先于 too
       assert.equal(valueAfter(argvs[0], '--tools'), null, '空 tools 不传 --tools');
       assert.equal(valueAfter(argvs[0], '--exclude-tools'), 'web_search,web_fetch');
       // 2) tools 白名单，省略 web_search -> 不补也不排除 web 工具
-      assert.deepEqual(valueAfter(argvs[1], '--tools').split(','), ['read', 'grep', ...YAM_PROTOCOL_TOOL_NAMES]);
+      assert.deepEqual(valueAfter(argvs[1], '--tools').split(','), ['read', 'grep', ...YAM_BASE_TOOL_NAMES]);
       assert.equal(valueAfter(argvs[1], '--exclude-tools'), null);
       // 3) tools 写了 web_search，但 web_search: false 仍强制排除
       const allow3 = valueAfter(argvs[2], '--tools').split(',');
@@ -2594,7 +2595,7 @@ test('subagent：web_search 字段单独控制联网能力，false 优先于 too
       assert.equal(allow3.includes('web_fetch'), false);
       assert.equal(valueAfter(argvs[2], '--exclude-tools'), 'web_search,web_fetch');
       // 4) tools + web_search: true -> 自动补 web 工具
-      assert.deepEqual(valueAfter(argvs[3], '--tools').split(','), ['read', ...YAM_PROTOCOL_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
+      assert.deepEqual(valueAfter(argvs[3], '--tools').split(','), ['read', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
       assert.equal(valueAfter(argvs[3], '--exclude-tools'), null);
 
       const [s1, s2] = listSubagents(home, 'w1', { tree });

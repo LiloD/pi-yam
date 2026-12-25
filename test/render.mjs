@@ -47,7 +47,9 @@ import {
   stripAttachmentPaths,
   fmtTokens,
   msgTime,
+  planStripHtml,
 } from '../src/web/public/render.js';
+import { briefOfToolCall } from '../src/web/public/messages.mjs';
 
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
 
@@ -1726,6 +1728,120 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(noSessionDetail, /session<\/span><span class="v">尚未创建/);
   assert.match(noSessionDetail, /未限制（默认工具集）/);
   assert.match(noSessionDetail, /web_search[\s\S]*?未设置/);
+});
+
+const progressResult = (toolCallId, plan, timestamp = 3000, extra = {}) => ({
+  role: 'toolResult',
+  toolCallId,
+  toolName: 'progress_write',
+  content: [{ type: 'text', text: 'ok' }],
+  details: { progress: plan },
+  isError: false,
+  timestamp,
+  ...extra,
+});
+
+const planOf = (items, goal = '给 yam 加进度清单') => ({ goal, items });
+
+test('render：有进度时折叠摘要按当时快照显示，运行中用最新', () => {
+  const plan1 = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'in_progress' },
+  ]);
+  const plan2 = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+  ]);
+  const msgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: { goal: plan1.goal, items: plan1.items } }], {
+      timestamp: 2000,
+      durationMs: 100,
+    }),
+    progressResult('c1', plan1, 3000),
+    assistantMsg([{ type: 'text', text: '第一轮' }], { timestamp: 4000, durationMs: 0 }),
+    userMsg('继续', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'progress_write', arguments: { goal: plan2.goal, items: plan2.items } }], {
+      timestamp: 6000,
+      durationMs: 100,
+    }),
+    progressResult('c2', plan2, 7000),
+    assistantMsg([{ type: 'text', text: '第二轮' }], { timestamp: 8000, durationMs: 0 }),
+  ];
+  const turns = buildTurns(msgs, null, false, md).filter((t) => t.children);
+  assert.equal(turns.length, 2);
+  const first = turns[0].children.find((c) => c.includes('class="actions"'));
+  assert.match(first, /已完成 1\/2 项 · 验证通过 1 · 用时 [^<]+/);
+  assert.doesNotMatch(first, /2\/2 通过/, '第一轮不能被后面的快照污染');
+  const second = turns[1].children.find((c) => c.includes('class="actions"'));
+  assert.match(second, /已完成 2\/2 项 · 验证 2\/2 通过 · 用时 [^<]+/);
+
+  const runningMsgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', plan1, 3000),
+  ];
+  const running = buildTurns(runningMsgs, null, true, md).find((t) => t.children).children[0];
+  assert.match(running, /进行中 1\/2 · 当前 2 做 B · 已用时 [^<]+/);
+  assert.doesNotMatch(running, /正在运行中/);
+  assert.match(running, /data-head="进行中 1\/2 · 当前 2 做 B · 已用时 "/);
+
+  const clearedMsgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', { goal: '', items: [] }, 3000),
+  ];
+  const cleared = buildTurns(clearedMsgs, null, false, md).find((t) => t.children).children[0];
+  assert.match(cleared, /已完成，用时 [^<]+/);
+  assert.doesNotMatch(cleared, /完成\d/, '清空后回退到旧文案');
+});
+
+test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转义 HTML', () => {
+  assert.equal(planStripHtml({ goal: '', items: [] }), '');
+  assert.equal(planStripHtml(null), '');
+  const ts = new Date(2024, 0, 1, 12, 34).getTime();
+  const plan = planOf(
+    [
+      {
+        id: '1',
+        title: '做 <script>alert(1)</script> & 事',
+        status: 'done',
+        verification: { state: 'passed', command: 'node "a&b".mjs', summary: '通过 <b>ok</b>' },
+        note: '备注 <i>x</i>',
+      },
+      { id: '2', title: '正在做', status: 'in_progress', verification: { state: 'failed', summary: '失败' } },
+      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+      { id: '4', title: '等外部', status: 'blocked', note: '等 CI <tags>' },
+      { id: '5', title: '待办', status: 'pending' },
+    ],
+    '目标 <script>x</script>',
+  );
+  const html = planStripHtml(plan, ts);
+  assert.match(html, /class="plan-strip"/);
+  assert.match(html, /目标：目标 &lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(html, /2\/5 完成 · 当前 2 正在做 · 阻塞 1/);
+  assert.match(html, /更新于 01-01 12:34/);
+  assert.match(html, /data-status="done"[^>]*>.*?<span class="plan-status">已完成<\/span>.*?验证通过.*node &quot;a&amp;b&quot;\.mjs.*通过 &lt;b&gt;ok&lt;\/b&gt;/);
+  assert.match(html, /data-status="in_progress"[^>]*>.*?进行中.*?验证失败.*失败/);
+  assert.match(html, /data-status="done"[^>]*>.*?验证跳过.*不需要/);
+  assert.match(html, /data-status="blocked"[^>]*>.*?阻塞.*?备注：?等 CI|等 CI &lt;tags&gt;/);
+  assert.match(html, /data-status="pending"[^>]*>.*?待办.*?未验证/);
+  assert.ok(!html.includes('<script>'), '不能把 HTML 原样插进页面');
+  assert.ok(!html.includes('<b>ok</b>'));
+  assert.ok(!html.includes('<tags>'));
+
+  const noTime = planStripHtml(plan, 0);
+  assert.ok(!noTime.includes('更新于'));
+});
+
+test('render：progress_write 的工具 brief 取 goal，空 goal 取条数', () => {
+  assert.equal(
+    briefOfToolCall({ name: 'progress_write', arguments: { goal: '  实现进度清单  ', items: [{}, {}] } }),
+    '实现进度清单',
+  );
+  const longGoal = 'x'.repeat(100);
+  assert.equal(briefOfToolCall({ name: 'progress_write', arguments: { goal: longGoal } }), `${'x'.repeat(79)}…`);
+  assert.equal(briefOfToolCall({ name: 'progress_write', arguments: { goal: '', items: [{}, {}] } }), '2 项');
 });
 
 test('render：subagent transcript 的懒取地址用 subagent 参数，不带 session', () => {

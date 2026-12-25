@@ -27,7 +27,7 @@ description: 只读 code review，只报有代码证据的真实问题
 # cwd: focus
 
 # 可选：工具白名单，映射到 Pi --tools（整体替换默认工具集，支持 * 通配，不能为空数组）。
-# yam 会自动把通信/查询协议工具（subagent_send / subagent_read / subagent_list）补进白名单；
+# yam 会自动把通信/查询协议工具（subagent_send / subagent_read / subagent_list）和无副作用的 progress_write 补进白名单；
 # 需要再委派或管理时在 tools 里显式写 subagent_create / subagent_interrupt，
 # 所以这里只写业务工具即可；web 工具不自动补，由下面的 web_search 单独控制。
 tools: [read, bash, grep, find, ls]
