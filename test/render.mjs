@@ -48,6 +48,7 @@ import {
   fmtTokens,
   msgTime,
   planStripHtml,
+  waitingStripHtml,
 } from '../src/web/public/render.js';
 import { briefOfToolCall } from '../src/web/public/messages.mjs';
 
@@ -1794,6 +1795,114 @@ test('render：有进度时折叠摘要按当时快照显示，运行中用最�
   const cleared = buildTurns(clearedMsgs, null, false, md).find((t) => t.children).children[0];
   assert.match(cleared, /已完成，用时 [^<]+/);
   assert.doesNotMatch(cleared, /完成\d/, '清空后回退到旧文案');
+});
+
+test('render：运行中摘要显示派生等待态，历史轮次不受等待态影响', () => {
+  const plan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'in_progress' },
+  ]);
+  const msgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', plan, 3000),
+  ];
+  const waiting = { subagents: ['review-core'], watches: ['pr-81'] };
+  const running = buildTurns(msgs, null, true, md, { waiting })
+    .find((t) => t.children)
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(
+    running,
+    /进行中 1\/2 · 当前 2 做 B · 等待子 agent（review-core） · 等待外部（pr-81） · 已用时 [^<]+/,
+  );
+  assert.match(
+    running,
+    /data-head="进行中 1\/2 · 当前 2 做 B · 等待子 agent（review-core） · 等待外部（pr-81） · 已用时 "/,
+  );
+
+  const finished = buildTurns(
+    [...msgs, assistantMsg([{ type: 'text', text: '做完了' }], { timestamp: 4000, durationMs: 0 })],
+    null,
+    false,
+    md,
+    { waiting },
+  )
+    .find((t) => t.children)
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(finished, /已完成 1\/2 项 · 验证通过 1 · 用时/);
+  assert.doesNotMatch(finished, /等待子 agent/);
+});
+
+test('render：没有进度清单时等待态也能显示（最小等待条 + 运行中摘要 fallback）', () => {
+  assert.equal(waitingStripHtml(null), '');
+  assert.equal(waitingStripHtml({}), '');
+  const strip = waitingStripHtml({ subagents: ['<b>worker</b>'], watches: ['ci-<1>'] });
+  assert.match(strip, /class="plan-strip plan-strip-waiting"/);
+  assert.match(strip, /等待子 agent（&lt;b&gt;worker&lt;\/b&gt;）/);
+  assert.match(strip, /等待外部（ci-&lt;1&gt;）/);
+  assert.ok(!strip.includes('<b>worker</b>'));
+
+  const msgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'sleep' } }], {
+      timestamp: 2000,
+      durationMs: 100,
+    }),
+  ];
+  const running = buildTurns(msgs, null, true, md, { waiting: { subagents: ['worker'] } })
+    .find((t) => t.children)
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(running, /等待子 agent（worker） · 已用时 [^<]+/);
+  assert.doesNotMatch(running, /正在运行中/);
+  const plainRunning = buildTurns(msgs, null, true, md)
+    .find((t) => t.children)
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(plainRunning, /正在运行中，用时 /);
+});
+
+test('render：planStripHtml 展示派生等待态与子任务进度并转义 HTML', () => {
+  const ts = new Date(2024, 0, 1, 12, 34).getTime();
+  const plan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'in_progress' },
+  ]);
+  const html = planStripHtml(plan, ts, {
+    waiting: { subagents: ['review-core', '<b>worker</b>', 'third'], watches: ['pr-81', 'ci-2'] },
+    subagents: [
+      {
+        id: 'sub-1',
+        name: 'review-core',
+        status: 'running',
+        progress: {
+          goal: '目标 <b>A</b>',
+          total: 3,
+          done: 1,
+          passed: 1,
+          blocked: 0,
+          pending: 2,
+          current: { id: '2', title: '<i>接入</i>' },
+        },
+      },
+      { id: 'sub-2', name: 'writer', status: 'error', progress: null },
+      {
+        id: 'sub-3',
+        name: 'done-worker',
+        status: 'done',
+        progress: { goal: '收尾', total: 2, done: 2, passed: 2, blocked: 0, pending: 0, current: null },
+      },
+    ],
+  });
+  assert.match(html, /class="plan-waiting"/);
+  assert.match(html, /等待子 agent（review-core、&lt;b&gt;worker&lt;\/b&gt; 等 3 个）/);
+  assert.match(html, /等待外部（pr-81、ci-2）/);
+  assert.match(html, /class="plan-subagents"/);
+  assert.match(html, /<div class="plan-subagents-title">子任务<\/div>/);
+  assert.match(html, /data-subagent-id="sub-1"[\s\S]*?review-core[\s\S]*?运行中[\s\S]*?目标：目标 &lt;b&gt;A&lt;\/b&gt;[\s\S]*?1\/3 完成 · 验证通过 1 · 当前 2 &lt;i&gt;接入&lt;\/i&gt;/);
+  assert.match(html, /data-subagent-id="sub-2"[\s\S]*?writer[\s\S]*?失败[\s\S]*?没有进度清单/);
+  assert.match(html, /data-subagent-id="sub-3"[\s\S]*?done-worker[\s\S]*?已完成[\s\S]*?2\/2 完成/);
+  assert.ok(!html.includes('<b>A</b>'));
+  assert.ok(!html.includes('<i>接入</i>'));
+  assert.ok(!html.includes('<b>worker</b>'));
 });
 
 test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转义 HTML', () => {

@@ -21,6 +21,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
+import { progressBrief, progressFromMessage, progressPoints } from '../progress.mjs';
 import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
 import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
 import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager.mjs';
@@ -1133,6 +1134,7 @@ export async function serve({
   }
 
   const subagentRunningCache = new Map();
+  const subagentProgressCache = new Map();
 
   function subagentRunningByRoot(id) {
     let st;
@@ -1156,10 +1158,102 @@ export async function serve({
     return counts;
   }
 
-  function subagentRowsOf(id) {
+  function putSubagentProgress(real, rec) {
+    subagentProgressCache.delete(real);
+    if (subagentProgressCache.size >= 256) subagentProgressCache.delete(subagentProgressCache.keys().next().value);
+    subagentProgressCache.set(real, rec);
+  }
+
+  function trackProgressEntry(entry, state) {
+    state.parsed += 1;
+    if (!entry || typeof entry !== 'object' || entry.type === 'session') return;
+    if (entry.id !== undefined) {
+      if (state.seen && entry.parentId !== state.lastId) state.forked = true;
+      state.seen = true;
+      state.lastId = entry.id;
+    }
+    if (entry.type !== 'message' || !entry.message) return;
+    const plan = progressFromMessage(entry.message);
+    if (plan) state.progress = progressBrief(plan, entry.message.timestamp);
+  }
+
+  function progressFromFullFile(real, st, previous) {
+    let buf;
+    try {
+      buf = fs.readFileSync(real);
+    } catch {
+      return previous ? previous.progress : null;
+    }
+    try {
+      const entries = [];
+      forEachJsonLine(buf, 0, (entry) => entries.push(entry));
+      const latest = progressPoints(foldEntries(entries)).latest;
+      const progress = latest ? progressBrief(latest.progress, latest.timestamp) : null;
+      let lastId = null;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry?.type !== 'session' && entry?.id !== undefined) {
+          lastId = entry.id;
+          break;
+        }
+      }
+      putSubagentProgress(real, { ino: st.ino, offset: consumedLineBytes(buf), mtime: st.mtimeMs, lastId, progress });
+      return progress;
+    } catch {
+      return previous ? previous.progress : null;
+    }
+  }
+
+  function progressOfSessionFile(real) {
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      subagentProgressCache.delete(real);
+      return null;
+    }
+    const hit = subagentProgressCache.get(real);
+    if (hit && hit.ino === st.ino) {
+      if (st.size === hit.offset && st.mtimeMs === hit.mtime) return hit.progress;
+      if (st.size > hit.offset) {
+        let delta;
+        try {
+          delta = readFileRange(real, hit.offset, st.size - hit.offset);
+        } catch {
+          return hit.progress;
+        }
+        const used = consumedLineBytes(delta);
+        if (used === 0) return hit.progress;
+        const tracker = { seen: hit.lastId !== null && hit.lastId !== undefined, lastId: hit.lastId ?? null, progress: hit.progress, forked: false, parsed: 0 };
+        forEachJsonLine(delta.subarray(0, used), hit.offset, (entry) => trackProgressEntry(entry, tracker));
+        if (!tracker.forked && tracker.parsed > 0) {
+          const rec = { ino: st.ino, offset: hit.offset + used, mtime: st.mtimeMs, lastId: tracker.lastId, progress: tracker.progress };
+          putSubagentProgress(real, rec);
+          return rec.progress;
+        }
+      }
+    }
+    return progressFromFullFile(real, st, hit);
+  }
+
+  function subagentProgressOfEntry(id, entry) {
+    try {
+      const src = sessionPathOfEntry(id, entry);
+      if (!src.file) return null;
+      return progressOfSessionFile(src.file);
+    } catch {
+      return null;
+    }
+  }
+
+  function subagentRowsOf(id, { progress = false } = {}) {
     if (!fs.existsSync(wsDir(id))) return [];
     try {
-      return listSubagents(root, id).map(subagentRowOf);
+      const entries = listSubagents(root, id);
+      const rows = entries.map(subagentRowOf);
+      return progress
+        ? rows.map((row, index) => ({ ...row, progress: subagentProgressOfEntry(id, entries[index]) }))
+        : rows;
     } catch {
       return [];
     }
@@ -1192,7 +1286,10 @@ export async function serve({
   }
 
   function subagentSessionPathOf(id, agentId) {
-    const entry = subagentOf(id, agentId);
+    return sessionPathOfEntry(id, subagentOf(id, agentId));
+  }
+
+  function sessionPathOfEntry(id, entry) {
     if (!entry.sessionFile) return { entry, file: null, pending: true };
     if (!path.isAbsolute(entry.sessionFile) || path.extname(entry.sessionFile).toLowerCase() !== '.jsonl') {
       throw subagentPathError();
@@ -1706,6 +1803,9 @@ export async function serve({
           forgetDir(sessionDir(wsDir(id)));
           const subPrefix = realish(path.join(root, 'sessions', id)) + path.sep;
           dropCachedSessions((key) => fold(realish(key)).startsWith(fold(subPrefix)));
+          for (const key of subagentProgressCache.keys()) {
+            if (fold(realish(key)).startsWith(fold(subPrefix))) subagentProgressCache.delete(key);
+          }
           forgetArchivedWorkspace(id);
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
@@ -1720,7 +1820,7 @@ export async function serve({
         if (req.method === 'GET' && !action) return json(200, await detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
         if (req.method === 'GET' && action === 'subagents') {
-          const agents = subagentRowsOf(id);
+          const agents = subagentRowsOf(id, { progress: true });
           return json(200, { ws: id, agents });
         }
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));

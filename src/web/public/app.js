@@ -41,6 +41,7 @@ import {
   setImageToken,
   stripAttachmentPaths,
   planStripHtml,
+  waitingStripHtml,
 } from './render.js';
 import { progressPoints } from './progress.mjs';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
@@ -190,6 +191,7 @@ const S = {
   planViewKey: '',
   planSig: '',
   planOpen: false,
+  runtimeSig: '',
   agentKey: null,
   pendingConnect: false,
   subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
@@ -1863,6 +1865,7 @@ async function selectWorkspace(id, session, subagent = null) {
   S.subTranscriptSeq++;
   S.subagents = { ws: id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
   S.subagentRunningOnly = false;
+  S.runtimeSig = '';
   resetViewFlags();
   S.windowFrom = null;
   S.pendingPrepend = null;
@@ -2307,6 +2310,7 @@ async function loadSubagents({ quiet = false } = {}) {
     paintStatus();
     refreshSidebarOnly(ws).catch(() => {});
   }
+  refreshRuntimeDisplay();
   if (S.view.kind === 'ws' && S.view.subagent) {
     let res = null;
     try {
@@ -5718,6 +5722,7 @@ async function loadWatches() {
   if (gen === paneGen && S.view.id === ws) {
     syncTabs();
     if (S.pane.tab === 'watch') renderPane();
+    else refreshRuntimeDisplay();
   }
 }
 
@@ -5865,6 +5870,74 @@ function progressOfMessages() {
   return points;
 }
 
+function activeSessionWatches() {
+  if (S.view.kind !== 'ws' || S.view.subagent) return [];
+  const data = S.pane.watchData;
+  if (!data || data.ws !== S.view.id) return [];
+  const rootId = currentMainSessionId();
+  const sessionFile = S.view.session;
+  return (Array.isArray(data.watches) ? data.watches : []).filter((w) => {
+    if (w?.state?.phase !== 'active') return false;
+    if (rootId && w.owner?.sessionId && w.owner.sessionId === rootId) return true;
+    return Boolean(sessionFile && w.owner?.sessionFile && sameLoose(w.owner.sessionFile, sessionFile));
+  });
+}
+
+function rootSubagentRows() {
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent) return [];
+  const rootId = currentMainSessionId();
+  return rootId ? subagentRowsOfRoot(rootId) : [];
+}
+
+function runtimeSubagentRows() {
+  return rootSubagentRows()
+    .filter((r) => isRunningSubagent(r) || r.progress || r.status === 'error')
+    .map((r) => ({
+      id: r.id,
+      name: r.path || r.name || r.id,
+      status: r.status,
+      progress: r.progress || null,
+    }));
+}
+
+function currentWaitingState() {
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent) return null;
+  const subagents = rootSubagentRows()
+    .filter(isRunningSubagent)
+    .map((r) => r.path || r.name || r.id);
+  const watches = activeSessionWatches().map((w) => w.id);
+  if (!subagents.length && !watches.length) return null;
+  return { subagents, watches };
+}
+
+function runtimeDisplaySig() {
+  const rootId = currentMainSessionId() || '';
+  const subs = rootSubagentRows()
+    .filter((r) => isRunningSubagent(r) || r.progress || r.status === 'error')
+    .map((r) => [
+      r.id,
+      r.status,
+      r.progress?.updatedAt || 0,
+      r.progress?.goal || '',
+      r.progress?.done ?? '',
+      r.progress?.total ?? '',
+      r.progress?.passed ?? '',
+      r.progress?.blocked ?? '',
+      r.progress?.current?.id || '',
+    ]);
+  const watches = activeSessionWatches().map((w) => w.id);
+  return JSON.stringify({ rootId, subs, watches });
+}
+
+function refreshRuntimeDisplay() {
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent) return;
+  const sig = runtimeDisplaySig();
+  if (S.runtimeSig === sig) return;
+  S.runtimeSig = sig;
+  if (timelineRunning()) paintTimeline();
+  else paintPlanStrip(progressOfMessages());
+}
+
 function paintPlanStrip(points) {
   const host = document.getElementById('plan-strip-host');
   if (!host) return;
@@ -5878,7 +5951,8 @@ function paintPlanStrip(points) {
   const latest = points?.latest || null;
   const plan = latest?.progress?.items?.length ? latest.progress : null;
   const cardView = S.view.kind === 'ws' && S.view.session && !(S.pane.tab === 'subagents' && !S.view.subagent);
-  if (!plan || !cardView) {
+  const waiting = currentWaitingState();
+  if (!cardView || (!plan && !waiting)) {
     if (!host.hidden || host.innerHTML) {
       host.hidden = true;
       host.innerHTML = '';
@@ -5886,11 +5960,16 @@ function paintPlanStrip(points) {
     }
     return;
   }
-  const sig = `${latest.index}|${latest.timestamp}|${JSON.stringify(plan)}`;
+  const subagents = runtimeSubagentRows();
+  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}`;
   host.hidden = false;
-  if (S.planSig === sig && host.querySelector('details.plan-strip')) return;
+  if (S.planSig === sig && host.innerHTML) return;
   S.planSig = sig;
-  host.innerHTML = planStripHtml(plan, latest.timestamp);
+  if (!plan) {
+    host.innerHTML = waitingStripHtml(waiting);
+    return;
+  }
+  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents });
   const details = host.querySelector('details.plan-strip');
   if (details) {
     details.open = Boolean(S.planOpen);
@@ -5906,6 +5985,7 @@ function paintTimeline() {
   hideQuoteMenu();
   const points = progressOfMessages();
   paintPlanStrip(points);
+  S.runtimeSig = runtimeDisplaySig();
 
   if (S.pane.tab === 'subagents' && !S.view.subagent) {
     box.innerHTML = subagentEmptyHtml();
@@ -5932,15 +6012,16 @@ function paintTimeline() {
 
   const running = timelineRunning();
   const fork = !S.view.subagent;
+  const waiting = currentWaitingState();
   let turns;
   if (S.windowFrom == null) {
-    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points });
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points, waiting });
     S.windowFrom = turns.hidden ? turns.firstIndex : 0;
   } else {
-    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, progress: points });
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, progress: points, waiting });
     if (!turns.length && S.messages.length) {
 
-      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points });
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points, waiting });
       S.windowFrom = turns.hidden ? turns.firstIndex : 0;
     } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
 

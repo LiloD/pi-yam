@@ -3443,6 +3443,9 @@ body,
 .plan-strip {
   font-size: 12px;
 }
+.plan-strip-waiting {
+  padding: 6px 18px;
+}
 .plan-strip > summary.plan-head {
   display: flex;
   flex-wrap: wrap;
@@ -3471,6 +3474,12 @@ body,
   color: var(--dim);
   font-family: var(--mono);
   font-size: 11.5px;
+}
+.plan-waiting {
+  color: var(--wait);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
 }
 .plan-updated {
   margin-left: auto;
@@ -3550,6 +3559,70 @@ body,
 }
 .plan-note {
   color: var(--dim);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.plan-subagents {
+  margin: 0 18px 10px 34px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.plan-subagents-title {
+  color: var(--dim);
+  font-size: 11px;
+}
+.plan-subagent-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.plan-subagent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.5;
+}
+.plan-subagent-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+.plan-subagent-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.plan-subagent.status-starting .plan-subagent-status,
+.plan-subagent.status-running .plan-subagent-status {
+  color: var(--wait);
+  border-color: rgba(34, 211, 238, 0.4);
+}
+.plan-subagent.status-done .plan-subagent-status {
+  color: var(--ok);
+  border-color: rgba(108, 195, 138, 0.4);
+}
+.plan-subagent.status-error .plan-subagent-status {
+  color: var(--err);
+  border-color: rgba(240, 113, 120, 0.4);
+}
+.plan-subagent-goal {
+  color: var(--text);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.plan-subagent-counts {
+  color: var(--dim);
+  font-family: var(--mono);
   font-size: 11px;
   overflow-wrap: anywhere;
 }

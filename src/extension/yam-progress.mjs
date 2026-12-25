@@ -1,11 +1,17 @@
 import {
   PROGRESS_CONTEXT_TYPE,
   PROGRESS_LIMITS,
+  PROGRESS_REMINDER_INTERVAL,
+  PROGRESS_REMINDER_TYPE,
+  PROGRESS_SETTLE_MAX_PER_RUN,
+  PROGRESS_SETTLE_TYPE,
   PROGRESS_TOOL_NAME,
   modelSummaryText,
+  planHasActionableWork,
   progressContextText,
   progressFromMessage,
-  progressPoints,
+  progressReminderText,
+  progressSettleText,
   samePlan,
   validateProgressInput,
 } from '../progress.mjs';
@@ -70,27 +76,86 @@ const PROMPT_GUIDELINES = [
   '最终回复按 progress_write 的进度清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数。',
 ];
 
-const branchMessages = (ctx) => {
-  const entries = ctx?.sessionManager?.getBranch?.();
-  if (!Array.isArray(entries)) return [];
-  const messages = [];
-  for (const entry of entries) {
-    if (entry?.type === 'message' && entry.message) messages.push(entry.message);
+const isRunBoundary = (entry) =>
+  (entry?.type === 'message' && entry.message?.role === 'user') ||
+  (entry?.type === 'custom_message' && entry.customType !== PROGRESS_SETTLE_TYPE);
+
+const contentText = (content) => {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+};
+
+const runBoundaryIndex = (entries) => {
+  let boundary = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (isRunBoundary(entries[i])) boundary = i;
   }
-  return messages;
+  return boundary;
+};
+
+const currentRunSettleEntries = (entries) => {
+  const boundary = runBoundaryIndex(entries);
+  const out = [];
+  for (let i = boundary + 1; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry?.type === 'custom_message' && entry.customType === PROGRESS_SETTLE_TYPE) out.push(entry);
+  }
+  return out;
+};
+
+const settleAlreadyNudged = (entries, drafts, plan) => {
+  const all = [...entries, ...drafts];
+  const boundary = runBoundaryIndex(all);
+  let count = 0;
+  let sameSnapshot = false;
+  for (let i = boundary + 1; i < all.length; i++) {
+    const entry = all[i];
+    if (entry?.type !== 'custom_message' || entry.customType !== PROGRESS_SETTLE_TYPE) continue;
+    count += 1;
+    if (samePlan(entry.details?.progress, plan)) sameSnapshot = true;
+  }
+  return sameSnapshot || count >= PROGRESS_SETTLE_MAX_PER_RUN;
 };
 
 export default function yamProgressExtension(pi) {
-  let cached = { key: null, latest: null };
+  let cached = { key: null, state: null };
+  let reminderState = { sessionId: '', anchor: '', lastCount: 0 };
 
-  const latestProgress = (ctx) => {
+  const progressToolActive = () => {
+    const active = typeof pi.getActiveTools === 'function' ? pi.getActiveTools() : null;
+    return !active || active.includes(PROGRESS_TOOL_NAME);
+  };
+
+  const progressState = (ctx) => {
     const entries = ctx?.sessionManager?.getBranch?.() || [];
+    const sessionId = ctx?.sessionManager?.getSessionId?.() || '';
     const last = entries.length ? entries[entries.length - 1] : null;
-    const key = `${ctx?.sessionManager?.getSessionId?.() || ''}:${entries.length}:${last?.id || ''}`;
-    if (cached.key === key) return cached.latest;
-    const latest = progressPoints(branchMessages(ctx)).latest;
-    cached = { key, latest };
-    return latest;
+    const key = `${sessionId}:${entries.length}:${last?.id || ''}`;
+    if (cached.key === key) return cached.state;
+    const messages = [];
+    let latest = null;
+    let progressEntryId = '';
+    for (const entry of entries) {
+      if (entry?.type !== 'message' || !entry.message) continue;
+      const message = entry.message;
+      const index = messages.length;
+      messages.push(message);
+      const progress = progressFromMessage(message);
+      if (!progress) continue;
+      latest = { index, timestamp: Number(message.timestamp) || 0, progress };
+      progressEntryId = entry.id || `m${index}`;
+    }
+    const assistantCount = latest
+      ? messages.slice(latest.index + 1).filter((message) => message?.role === 'assistant').length
+      : 0;
+    const anchor = latest ? `${sessionId}:${progressEntryId}` : '';
+    const state = { entries, messages, latest, assistantCount, anchor };
+    cached = { key, state };
+    return state;
   };
 
   pi.registerTool({
@@ -111,38 +176,103 @@ export default function yamProgressExtension(pi) {
   });
 
   pi.on('context', async (event, ctx) => {
-    const active = typeof pi.getActiveTools === 'function' ? pi.getActiveTools() : null;
-    if (active && !active.includes(PROGRESS_TOOL_NAME)) return undefined;
+    if (!progressToolActive()) return undefined;
 
     const messages = Array.isArray(event?.messages) ? event.messages : [];
-    const stripped = messages.filter(
-      (message) => !(message?.role === 'custom' && message.customType === PROGRESS_CONTEXT_TYPE),
-    );
-    const plan = latestProgress(ctx)?.progress;
-    if (!plan || !plan.items.length) {
-      return stripped.length === messages.length ? undefined : { messages: stripped };
+    const state = progressState(ctx);
+    const settles = currentRunSettleEntries(state.entries);
+    const activeSettle = settles.length ? settles[settles.length - 1] : null;
+    const activeSettleTs = activeSettle ? Date.parse(activeSettle.timestamp || '') : NaN;
+    const activeSettleText = activeSettle ? contentText(activeSettle.content) : '';
+    const isActiveSettleMessage = (message) => {
+      if (!activeSettle || message?.role !== 'custom' || message.customType !== PROGRESS_SETTLE_TYPE) return false;
+      if (Number.isFinite(activeSettleTs)) return Number(message.timestamp) === activeSettleTs;
+      return contentText(message.content) === activeSettleText;
+    };
+    let keepSettleIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (isActiveSettleMessage(messages[i])) {
+        keepSettleIndex = i;
+        break;
+      }
     }
-
-    const visible = stripped.some((message) => {
-      if (message?.role !== 'toolResult' || message.toolName !== PROGRESS_TOOL_NAME) return false;
-      const snapshot = progressFromMessage(message);
-      return snapshot !== null && samePlan(snapshot, plan);
+    const stripped = messages.filter((message, index) => {
+      if (message?.role !== 'custom') return true;
+      if (message.customType === PROGRESS_CONTEXT_TYPE || message.customType === PROGRESS_REMINDER_TYPE) return false;
+      if (message.customType === PROGRESS_SETTLE_TYPE) return index === keepSettleIndex;
+      return true;
     });
-    if (visible) {
-      return stripped.length === messages.length ? undefined : { messages: stripped };
+    let next = stripped;
+    let changed = stripped.length !== messages.length;
+    const plan = state.latest?.progress;
+    if (plan && plan.items.length) {
+      const visible = stripped.some((message) => {
+        if (message?.role !== 'toolResult' || message.toolName !== PROGRESS_TOOL_NAME) return false;
+        const snapshot = progressFromMessage(message);
+        return snapshot !== null && samePlan(snapshot, plan);
+      });
+      if (!visible) {
+        next = [
+          ...next,
+          {
+            role: 'custom',
+            customType: PROGRESS_CONTEXT_TYPE,
+            content: progressContextText(plan),
+            display: false,
+            timestamp: Date.now(),
+          },
+        ];
+        changed = true;
+      }
+      if (planHasActionableWork(plan)) {
+        const sessionId = ctx?.sessionManager?.getSessionId?.() || '';
+        if (reminderState.sessionId !== sessionId || reminderState.anchor !== state.anchor) {
+          reminderState = { sessionId, anchor: state.anchor, lastCount: 0 };
+        } else if (state.assistantCount < reminderState.lastCount) {
+          reminderState = { ...reminderState, lastCount: state.assistantCount };
+        }
+        if (state.assistantCount - reminderState.lastCount >= PROGRESS_REMINDER_INTERVAL) {
+          next = [
+            ...next,
+            {
+              role: 'custom',
+              customType: PROGRESS_REMINDER_TYPE,
+              content: progressReminderText(plan),
+              display: false,
+              timestamp: Date.now(),
+            },
+          ];
+          reminderState.lastCount = state.assistantCount;
+          changed = true;
+        }
+      }
     }
+    return changed ? { messages: next } : undefined;
+  });
 
+  pi.on('agent_before_settle', async (event, ctx) => {
+    if (event?.outcome === 'aborted' || event?.outcome === 'error') return undefined;
+    if (Array.isArray(event?.context?.pendingMessages) && event.context.pendingMessages.length) return undefined;
+    if (!progressToolActive()) return undefined;
+    const state = progressState(ctx);
+    const plan = state.latest?.progress;
+    if (!plan || !plan.items.length || !planHasActionableWork(plan)) return undefined;
+    const drafts = Array.isArray(event?.entries) ? event.entries : [];
+    if (settleAlreadyNudged(state.entries, drafts, plan)) return undefined;
+    const content = progressSettleText(plan);
+    if (!content) return undefined;
     return {
-      messages: [
-        ...stripped,
+      entries: [
+        ...drafts,
         {
-          role: 'custom',
-          customType: PROGRESS_CONTEXT_TYPE,
-          content: progressContextText(plan),
+          type: 'custom_message',
+          customType: PROGRESS_SETTLE_TYPE,
+          content,
           display: false,
-          timestamp: Date.now(),
+          details: { progress: plan },
         },
       ],
+      continue: true,
     };
   });
 }

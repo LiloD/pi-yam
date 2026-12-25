@@ -1,6 +1,6 @@
-# 长任务进度清单（Progress Ledger）第 1 期设计
+# 长任务进度清单（Progress Ledger）设计
 
-> 范围：只覆盖第 1 期（MVP）。目标、非目标、工具契约、状态来源、上下文注入、Web 投影、测试与实施顺序都在本文定死；第 2 期的 reminder、waiting 状态、子 agent 聚合等只在「非目标」里列出，不在本期实现。
+> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12。第 1 期「不做」里与第 2 期重叠的内容以 §12 为准。
 
 ## 1. 问题与目标
 
@@ -409,3 +409,52 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 - 多个 `in_progress` 不支持（子任务并行请用 subagent，各自的清单独立）。
 - 注入是请求级的：压缩后没产生新的 `progress_write` 结果前，每次模型调用都会带同一份摘要（≤4000 字符，多数清单远小于此），换取重启/压缩后模型能可靠地整表重发。
 - Preset 白名单会自动补 `progress_write`；如果确实要排除，用 `exclude_tools`（工具不在 active set 时扩展也不注入摘要）。
+
+## 12. 第 2 期设计（已定范围）
+
+第 1 期解决「有结构化进度、能活过压缩、用户能看到验证状态」；第 2 期只补两个仍未闭环的缺口：
+
+1. 模型长时间不更新清单，或者准备带着未完成项提前结束时，有轻量兜底；
+2. root 会话能看出当前是否在等子 agent / 等外部，以及各子任务做到哪。
+
+不在第 2 期做：给进度条目增加 `waiting` 状态、用户编辑进度、`/progress` 命令、TUI、历史版本、耗时分解、验证证据 artifact/完整日志跳转、旧会话迁移、阈值配置。
+
+### 12.1 陈旧清单提醒
+
+- 只对「可推进的未完成」触发：`pending` 或 `in_progress` 数量大于 0；清单全完成、清空、或只剩 `blocked`（已在等外部/等用户）时不提醒。
+- 计数单位是 **assistant message**（一条模型回复算一步；同一条回复里并行多个 tool call 仍算一步）。
+- 阈值固定为 10 条 assistant message（`PROGRESS_REMINDER_INTERVAL`），暂不做配置项。
+- 触发时在 `context` hook 中追加请求级自定义消息 `role: "custom"`、`customType: "yam-progress-reminder"`、`display: false`，内容由 `progressReminderText(plan)` 生成（目标、计数、当前项/下一步、整表替换与 verification/blocked 要求，≤ 紧凑上限）；它是临时消息，不落盘、不进 Web。
+- 只建议，不自动改清单，不强制调用工具。
+- 重置规则：最新成功 `progress_write` 的 entry 变化，或上一次提醒已投递后重新计数；同一请求重复触发不会连续追加。分支切换时若新分支在最新 progress entry 后的 assistant 计数更小，则以切到该分支时的当前计数为基准（最多再累计 10 条提醒），避免来回切换重复提醒。
+- 计数只在扩展进程内存里按 `sessionId + 最新 progress entry id` 维护；进程重启只会让下一次提醒最多提前一次，不影响状态来源。
+- 工具不在 `pi.getActiveTools()` 中时不注入。
+
+### 12.2 收尾对账
+
+- 使用 Pi 的 `agent_before_settle` 边界；`outcome` 为 `aborted` / `error`、有 `context.pendingMessages` 已排队、或工具未激活时跳过。
+- 最新清单仍有 `pending` / `in_progress`（同上，仅 `blocked` 不触发）时，追加一条隐藏 `custom_message`（`customType: "yam-progress-settle"`、`display: false`、`details.progress` 保存当前快照）并返回 `continue: true`，让模型最多再跑一轮收尾对账。
+- 同一轮 run（最后一次 user message 或非 settle 的 custom_message 之后）里，同一份进度快照最多续轮一次；快照按 `samePlan` 规范化比较，重写完全相同的快照不算新快照；新的用户输入开始新一轮，可以再提醒一次；清单真正更新成新快照后，新快照可以在总次数上限内再获得机会。
+- 同一轮 run 内收尾续轮有硬上限 `PROGRESS_SETTLE_MAX_PER_RUN = 2`（不因快照变化重新放开），防止模型每次微调清单导致无限续轮。
+- 这条隐藏消息只为续轮提供模型可见上下文并去重，不是第二份进度状态；`context` hook 只保留当前 run 的 settle 消息，进入新的一轮用户输入后会从发给模型的 `event.messages` 中清掉旧 settle 消息（session branch 里的 entry 仍保留用于去重）；Web 的 transcript 折叠会忽略 `display: false` 的自定义消息，不显示、不污染时间线。进度状态唯一事实来源仍是最后一个成功 `progress_write` toolResult 的 `details.progress`。
+- 被用户中止或模型报错时不会强制续轮；结束后 Plan strip 和折叠摘要继续按最新快照显示未完成/阻塞计数。
+
+### 12.3 等待态与 root 子 agent 只读聚合
+
+- 不扩展 `ProgressPlan` / `ProgressItem` schema，不增加 `waiting` 条目状态；等待态从真实运行状态派生，避免模型乱标。
+- root 会话的 Plan strip 与运行中折叠摘要显示：
+  - 有 `starting` / `running` 子 agent → `等待子 agent（名称…）`；
+  - 当前会话 owner 存在 `phase: active` 的 watch → `等待外部（watch id…）`；
+  - `blocked` 条目仍按清单里的 note 展示；历史轮次的折叠摘要不显示派生等待态；
+  - 即使 root 没有进度清单，只要有等待态也会显示最小等待条，运行中摘要 fallback 也带等待文案。
+- `/api/ws/:id/subagents` 为每个 subagent row 增加 `progress` 字段：从子 agent 会话 JSONL 的最后一个成功 `progress_write` 快照取 `progressBrief`（`goal`、`updatedAt`、`total`、`done`、`passed`、`failed`、`skipped`、`inProgress`、`blocked`、`pending`、`current`、`next`）；每次请求只读一次 store；按文件 `ino/offset/mtime` 增量缓存（文件只增长时只读新增行，分叉/重写/换 inode 时回退全量重解析，读失败不缓存），pending/无进度/校验失败时为 `null`；删除 workspace 时清掉其下缓存。
+- root Plan strip 展开后增加「子任务」只读区：列出有进度、正在运行或失败的子 agent（名称、状态、目标、完成/验证计数、当前项、阻塞数）。不合并进 root 的 items，不共享写权限；子 agent 自己的只读视图仍然只显示它自己的清单。
+- 子 agent 进度或 watch 状态变化时，前端按运行时签名重绘 Plan strip；如有运行中的折叠摘要也同步重绘，没有变化不重复渲染。
+
+### 12.4 测试与验证
+
+- `test/progress.mjs`：提醒文本、brief、10 步计数/重置/重复提醒、分支切换计数变小、全完成/仅 blocked/工具未激活跳过、收尾续轮与每轮总次数上限、同快照去重、旧 settle 消息在新用户轮次从模型上下文清理、新用户轮次/新快照、aborted/error/已排队跳过。
+- `test/render.mjs`：运行中摘要等待态、历史轮次不受等待态影响、Plan strip 等待态与子任务 HTML 转义、无清单时最小等待条与运行中摘要 fallback。
+- `test/web.mjs`：`/api/ws/:id/subagents` 返回子 agent progress brief，pending/无进度为 null，transcript 保留进度详情。
+- `test/browser.mjs`：root Plan strip 聚合子任务、等待子 agent/等待外部展示、无进度清单时的最小等待条、子 agent 进度文件与状态变化后刷新；运行中折叠摘要显示等待态。
+- 真实 Pi probe 验证提醒注入频率、同快照不重复续轮且不循环；全量 `npm test`、`npm run verify:perf` 通过。

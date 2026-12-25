@@ -4494,6 +4494,17 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
     assert.match(itemsText, /备注 <u>x<\/u>/);
     assert.match(itemsText, /待办/);
     assert.equal(await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-item').length`), 3);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-subagents')`),
+      '主会话 Plan strip 聚合显示子任务',
+    );
+    const subTasksText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    assert.match(subTasksText, /子任务/);
+    assert.match(subTasksText, /worker/);
+    assert.match(subTasksText, /已完成/);
+    assert.match(subTasksText, /目标：子任务目标/);
+    assert.match(subTasksText, /1\/2 完成/);
+    assert.match(subTasksText, /阻塞 1/);
 
     const sumText = await page.evaluate(`[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText).join('\\n')`);
     assert.match(sumText, /已完成 2\/3 项 · 验证通过 2 · 用时/);
@@ -4521,6 +4532,11 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
     assert.match(subHead, /1\/2 完成/);
     assert.match(subHead, /阻塞 1/);
     assert.equal(subHead.includes('引号'), false, '不显示主会话的进度');
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#plan-strip-host .plan-subagents')`),
+      false,
+      '子 agent 只读视图只显示自己的计划，不再聚合子任务',
+    );
     await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`));
     const subItems = await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`);
@@ -4558,17 +4574,38 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
     const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
 
     const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
-    writeSession(sessionsRoot, created.workspace, [
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
       { role: 'user', timestamp: Date.now() - 5000, content: [{ type: 'text', text: '准备' }] },
       { role: 'assistant', timestamp: Date.now() - 4000, content: [{ type: 'text', text: 'ready' }] },
     ]);
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const liveWorker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'live-worker',
+      role: 'dev',
+      description: '运行中的子任务',
+      pi: FAKE,
+      limits,
+    });
+    updateSubagent(home, 'w1', liveWorker.entry.id, (e) => ({ ...e, status: 'running', startedAt: 10 }));
 
     page = await openBrowser({ tag: 'plan-live', width: 1000, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('ready') || false`), '会话渲染出来');
-    assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '没有进度时不显示 Plan strip');
+    assert.ok(await page.waitFor(`!!document.getElementById('tab-subagents')`), '加载到运行中的子 agent');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#plan-strip-host .plan-strip-waiting')?.innerText.includes('等待子 agent（live-worker）') || false`,
+      ),
+      '没有进度但等子 agent 时显示最小等待条',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#plan-strip-host details.plan-strip')`), false, '无进度时不显示进度详情');
 
     process.env.FAKE_PI_PLAN_HOLD_MS = '3500';
     await page.evaluate(
@@ -4587,8 +4624,14 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
       '运行中 Plan strip 显示当前项',
     );
     assert.ok(
-      await page.waitFor(`document.getElementById('live-total')?.textContent.startsWith('进行中 1/3 · 当前 2 接入 Web · 已用时 ') || false`),
-      '运行中的折叠摘要显示完成计数和当前项',
+      await page.waitFor(`document.querySelector('#plan-strip-host .plan-waiting')?.innerText.includes('等待子 agent（live-worker）') || false`),
+      '运行中 Plan strip 显示等待子 agent',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('live-total')?.textContent.startsWith('进行中 1/3 · 当前 2 接入 Web · 等待子 agent（live-worker） · 已用时 ') || false`,
+      ),
+      '运行中的折叠摘要显示完成计数、当前项与等待子 agent',
     );
     assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('正在运行中')`), false, '有进度时不再只显示正在运行中');
 
@@ -4607,6 +4650,268 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
   } finally {
     if (savedHold === undefined) delete process.env.FAKE_PI_PLAN_HOLD_MS;
     else process.env.FAKE_PI_PLAN_HOLD_MS = savedHold;
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent/watch 状态刷新（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const rootPlan = {
+      goal: '主目标',
+      items: [
+        { id: '1', title: '主任务一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', title: '主任务二', status: 'in_progress' },
+      ],
+    };
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '开始干活' }] },
+      {
+        role: 'assistant',
+        timestamp: 2000,
+        durationMs: 100,
+        content: [{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: { goal: rootPlan.goal, items: rootPlan.items } }],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'c1',
+        toolName: 'progress_write',
+        timestamp: 3000,
+        isError: false,
+        details: { progress: rootPlan },
+        content: [{ type: 'text', text: '进度已更新' }],
+      },
+      { role: 'assistant', timestamp: 4000, durationMs: 0, content: [{ type: 'text', text: '阶段汇报' }] },
+    ]);
+
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '子任务',
+      pi: FAKE,
+      limits,
+    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    const writeChild = (plan, stamp) =>
+      fs.writeFileSync(
+        subFile,
+        [
+          { type: 'session', version: 3, id: 'sub-1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+          { type: 'message', id: 'm1', parentId: null, timestamp: stamp, message: { role: 'user', timestamp: stamp, content: [{ type: 'text', text: '子 agent 收到的任务' }] } },
+          {
+            type: 'message',
+            id: 'm2',
+            parentId: 'm1',
+            timestamp: stamp + 1,
+            message: {
+              role: 'toolResult',
+              toolCallId: `sp-${stamp}`,
+              toolName: 'progress_write',
+              timestamp: stamp + 1,
+              isError: false,
+              details: { progress: plan },
+              content: [{ type: 'text', text: '进度已更新' }],
+            },
+          },
+          {
+            type: 'message',
+            id: 'm3',
+            parentId: 'm2',
+            timestamp: stamp + 2,
+            message: { role: 'assistant', timestamp: stamp + 2, content: [{ type: 'text', text: `子 agent 更新 ${stamp}` }] },
+          },
+        ]
+          .map((x) => JSON.stringify(x))
+          .join('\n') + '\n',
+      );
+    const childPlan1 = {
+      goal: '<b>子目标</b>',
+      items: [
+        { id: 's1', title: '子项一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: 's2', title: '<i>子项二</i>', status: 'in_progress' },
+      ],
+    };
+    writeChild(childPlan1, 10);
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'running',
+      sessionId: 'sub-1',
+      sessionFile: subFile,
+      startedAt: 10,
+      updatedAt: 20,
+    }));
+
+    addWatch({
+      home,
+      id: 'ci-1',
+      note: '等 CI',
+      owner: { sessionId: 's1', sessionFile: mainFile, workspaceId: 'w1', workspaceDir: created.workspace },
+      check: {
+        argv: [process.execPath, '-e', 'process.stdout.write("ok")'],
+        everyMs: 60_000,
+        timeoutMs: 5000,
+        mode: 'each',
+        ttlMs: 3_600_000,
+      },
+      deferFirstTick: true,
+      now: 1000,
+    });
+
+    const secondFile = path.join(path.dirname(mainFile), '2026-01-01T00-00-01-000Z_second.jsonl');
+    fs.writeFileSync(
+      secondFile,
+      [
+        { type: 'session', version: 3, id: 's2', timestamp: '2026-01-01T00:00:01.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: 1, message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '没有清单的会话' }] } },
+        { type: 'message', id: 'm2', parentId: 'm1', timestamp: 2, message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '没有清单的回答' }] } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n',
+    );
+    addWatch({
+      home,
+      id: 'ci-2',
+      note: '等另一个 CI',
+      owner: { sessionId: 's2', sessionFile: secondFile, workspaceId: 'w1', workspaceDir: created.workspace },
+      check: {
+        argv: [process.execPath, '-e', 'process.stdout.write("ok")'],
+        everyMs: 60_000,
+        timeoutMs: 5000,
+        mode: 'each',
+        ttlMs: 3_600_000,
+      },
+      deferFirstTick: true,
+      now: 1001,
+    });
+
+    page = await openBrowser({ tag: 'plan-waiting', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('阶段汇报') || false`), '主会话渲染出来');
+    assert.ok(
+      await page.waitFor(
+        `(() => { const el = document.querySelector('#plan-strip-host .plan-waiting'); return !!el && el.innerText.includes('等待子 agent（worker）') && el.innerText.includes('等待外部（ci-1）'); })()`,
+        { tries: 150 },
+      ),
+      'Plan strip 显示派生的等待子 agent 和等待外部状态',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '默认收起');
+    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`), '点击展开');
+    assert.ok(
+      await page.waitFor(
+        `(() => { const el = document.querySelector('#plan-strip-host .plan-subagents'); return !!el && el.innerText.includes('<b>子目标</b>') && el.innerText.includes('1/2 完成'); })()`,
+      ),
+      '展开后只读聚合子任务进度',
+    );
+    const subText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    assert.match(subText, /子任务/);
+    assert.match(subText, /worker/);
+    assert.match(subText, /运行中/);
+    assert.match(subText, /目标：<b>子目标<\/b>/);
+    assert.match(subText, /1\/2 完成 · 验证通过 1 · 当前 s2 <i>子项二<\/i>/);
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-subagents script, #plan-strip-host .plan-subagents b, #plan-strip-host .plan-subagents i').length`),
+      0,
+      '子任务目标/标题里的 HTML 只能当文本',
+    );
+
+    const childPlan2 = {
+      goal: childPlan1.goal,
+      items: [
+        childPlan1.items[0],
+        {
+          id: 's2',
+          title: childPlan1.items[1].title,
+          status: 'done',
+          verification: { state: 'passed', summary: 'ok' },
+        },
+        { id: 's3', title: '子项三', status: 'in_progress' },
+      ],
+    };
+    writeChild(childPlan2, 20);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#plan-strip-host .plan-subagents')?.innerText.includes('2/3 完成') || false`,
+        { tries: 150 },
+      ),
+      '子 agent 进度文件更新后 root Plan strip 跟着刷新',
+    );
+
+    const childPlan3 = {
+      goal: childPlan1.goal,
+      items: [
+        childPlan1.items[0],
+        childPlan2.items[1],
+        { id: 's3', title: '子项三', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      ],
+    };
+    writeChild(childPlan3, 30);
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      result: '子任务完成',
+      lastAnswer: '子任务完成',
+      updatedAt: 40,
+      finishedAt: 40,
+    }));
+    assert.ok(
+      await page.waitFor(
+        `(() => { const box = document.querySelector('#plan-strip-host .plan-subagents'); if (!box || !box.innerText.includes('3/3 完成')) return false; const w = document.querySelector('#plan-strip-host .plan-waiting')?.innerText || ''; return !w.includes('等待子 agent') && w.includes('等待外部（ci-1）'); })()`,
+        { tries: 150 },
+      ),
+      '子 agent 结束后不再显示等待子 agent，子任务显示完成',
+    );
+    const doneText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    assert.match(doneText, /已完成/);
+    assert.match(doneText, /3\/3 完成 · 验证通过 3/);
+
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(secondFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('没有清单的回答') || false`), '切到没有进度清单的会话');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#plan-strip-host .plan-strip-waiting')?.innerText.includes('等待外部（ci-2）') || false`,
+        { tries: 150 },
+      ),
+      '没有进度清单时也能看到最小等待条',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#plan-strip-host details.plan-strip')`), false, '无清单时不显示进度详情');
+  } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
     await new Promise((r) => srv.server.close(r));

@@ -589,7 +589,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'agentMsg') return { html: agentMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
-    return turnHtml(s, ctx, live, md, msgIndex, progress);
+    return turnHtml(s, ctx, live, md, msgIndex, progress, opts.waiting || null);
   });
   Object.defineProperty(out, 'hidden', { value: startBlock });
   Object.defineProperty(out, 'firstIndex', { value: visible.length ? segStart(visible[0], msgIndex) : 0 });
@@ -601,7 +601,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
 
 const anchorAttr = (mi, block) => (mi >= 0 ? ` data-hl="${mi}:${block}"` : '');
 
-function turnHtml(turn, ctx, live, md, msgIndex, progress = null) {
+function turnHtml(turn, ctx, live, md, msgIndex, progress = null, waiting = null) {
   const lastMsg = turn.msgs[turn.msgs.length - 1];
 
   const startMi = msgIndex.get(turn.msgs[0]) ?? -1;
@@ -620,7 +620,7 @@ function turnHtml(turn, ctx, live, md, msgIndex, progress = null) {
     else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, progress);
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, progress, waiting);
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -717,7 +717,7 @@ function planAt(progress, index, running) {
   return found;
 }
 
-function renderTurn(parts, turn = {}, ti = 0, progress = null) {
+function renderTurn(parts, turn = {}, ti = 0, progress = null, waiting = null) {
   const out = [];
   let actions = [];
   let gi = 0;
@@ -736,7 +736,9 @@ function renderTurn(parts, turn = {}, ti = 0, progress = null) {
       html: actions.map((a) => a.html).join(''),
       mis,
     });
-    out.push(`<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan)}</details>`);
+    out.push(
+      `<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan, running ? waiting : null)}</details>`,
+    );
     actions = [];
   };
   for (const p of parts) {
@@ -752,10 +754,13 @@ function renderTurn(parts, turn = {}, ti = 0, progress = null) {
   return out;
 }
 
-function summaryHtml(turn, plan = null) {
+function summaryHtml(turn, plan = null, waiting = null) {
   const start = turn.start || 0;
   const mark = '<span class="mark"></span>';
-  const headline = plan && plan.items?.length ? progressHeadline(plan, { running: turn.running }) : '';
+  const waitingTextValue = turn.running ? waitingText(waiting) : '';
+  const planHeadline =
+    plan && plan.items?.length ? progressHeadline(plan, { running: turn.running, waiting: waitingTextValue }) : '';
+  const headline = planHeadline || (turn.running ? waitingTextValue : '');
 
   if (turn.running) {
     const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
@@ -791,13 +796,70 @@ function planVerifyHtml(item) {
   return `<span class="plan-verify ${esc(v.state)}">${bits.join(' · ')}</span>`;
 }
 
-export function planStripHtml(plan, updatedAt = 0) {
+const SUBAGENT_PLAN_STATUS = {
+  starting: '启动中',
+  running: '运行中',
+  done: '已完成',
+  error: '失败',
+};
+
+function waitingText(waiting) {
+  const parts = [];
+  const subs = (Array.isArray(waiting?.subagents) ? waiting.subagents : []).filter(Boolean);
+  if (subs.length) {
+    const names = subs.slice(0, 2).map((name) => shortText(String(name), 24));
+    const more = subs.length > 2 ? ` 等 ${subs.length} 个` : '';
+    parts.push(`等待子 agent（${names.join('、')}${more}）`);
+  }
+  const watches = (Array.isArray(waiting?.watches) ? waiting.watches : []).filter(Boolean);
+  if (watches.length) {
+    const ids = watches.slice(0, 2).map((id) => shortText(String(id), 24));
+    const more = watches.length > 2 ? ` 等 ${watches.length} 个` : '';
+    parts.push(`等待外部（${ids.join('、')}${more}）`);
+  }
+  return parts.join(' · ');
+}
+
+function planSubagentHtml(row) {
+  const status = String(row?.status || '');
+  const label = SUBAGENT_PLAN_STATUS[status] || status || '未知';
+  const name = String(row?.name || row?.id || '').trim() || '子任务';
+  const p = row?.progress;
+  const bits = [];
+  let goal = '';
+  if (p && p.total) {
+    goal = `<span class="plan-subagent-goal">目标：${esc(p.goal)}</span>`;
+    bits.push(`${Number(p.done) || 0}/${Number(p.total) || 0} 完成`);
+    if (Number(p.passed) > 0) bits.push(`验证通过 ${Number(p.passed)}`);
+    if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.title, 24)}`);
+    if (Number(p.blocked) > 0) bits.push(`阻塞 ${Number(p.blocked)}`);
+  } else if (status === 'starting' || status === 'running') {
+    bits.push('还没有进度清单');
+  } else if (status !== 'done') {
+    bits.push('没有进度清单');
+  }
+  return `<li class="plan-subagent status-${esc(status)}" data-subagent-id="${esc(row?.id || '')}">
+      <span class="plan-subagent-name">${esc(name)}</span>
+      <span class="plan-subagent-status">${esc(label)}</span>
+      ${goal}
+      ${bits.length ? `<span class="plan-subagent-counts">${esc(bits.join(' · '))}</span>` : ''}
+    </li>`;
+}
+
+export function waitingStripHtml(waiting) {
+  const text = waitingText(waiting);
+  if (!text) return '';
+  return `<div class="plan-strip plan-strip-waiting"><span class="plan-waiting">${esc(text)}</span></div>`;
+}
+
+export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
   if (!items.length) return '';
   const stats = planStats(plan);
   const counts = [`${stats.done}/${stats.total} 完成`];
   if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
   if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
+  const waiting = waitingText(opts.waiting);
   const when = planUpdateTime(updatedAt);
   const rows = items
     .map((item) => {
@@ -806,13 +868,17 @@ export function planStripHtml(plan, updatedAt = 0) {
       return `<li class="plan-item status-${esc(item.status)}" data-status="${esc(item.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(item.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(item.title)}</span>${planVerifyHtml(item)}${note}</li>`;
     })
     .join('');
+  const subagents = (Array.isArray(opts.subagents) ? opts.subagents : []).filter(Boolean);
+  const subagentRows = subagents.map(planSubagentHtml).join('');
   return `<details class="plan-strip">
     <summary class="plan-head">
       <span class="plan-goal">目标：${esc(plan.goal)}</span>
       <span class="plan-counts">${esc(counts.join(' · '))}</span>
+      ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}
       ${when ? `<span class="plan-updated">更新于 ${esc(when)}</span>` : ''}
     </summary>
     <ol class="plan-items">${rows}</ol>
+    ${subagentRows ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>` : ''}
   </details>`;
 }
 

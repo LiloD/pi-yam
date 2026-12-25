@@ -1,5 +1,9 @@
 export const PROGRESS_TOOL_NAME = 'progress_write';
 export const PROGRESS_CONTEXT_TYPE = 'yam-progress-context';
+export const PROGRESS_REMINDER_TYPE = 'yam-progress-reminder';
+export const PROGRESS_SETTLE_TYPE = 'yam-progress-settle';
+export const PROGRESS_REMINDER_INTERVAL = 10;
+export const PROGRESS_SETTLE_MAX_PER_RUN = 2;
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
 const STATUSES = new Set(['pending', 'in_progress', 'done', 'blocked']);
@@ -205,6 +209,31 @@ export function shortText(text, max) {
   return `${chars.slice(0, Math.max(0, Math.floor(max) - 1)).join('')}…`;
 }
 
+export function planHasActionableWork(plan) {
+  const stats = planStats(plan);
+  return stats.pending > 0 || stats.inProgress > 0;
+}
+
+export function progressBrief(plan, updatedAt = 0) {
+  const items = Array.isArray(plan?.items) ? plan.items : [];
+  if (!items.length) return null;
+  const stats = planStats(plan);
+  return {
+    goal: String(plan?.goal ?? ''),
+    updatedAt: Number(updatedAt) || 0,
+    total: stats.total,
+    done: stats.done,
+    passed: stats.passed,
+    failed: stats.failed,
+    skipped: stats.skipped,
+    inProgress: stats.inProgress,
+    blocked: stats.blocked,
+    pending: stats.pending,
+    current: stats.current,
+    next: stats.next,
+  };
+}
+
 export function modelSummaryText(plan) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
   if (!items.length) return '进度已清空。';
@@ -217,7 +246,7 @@ export function modelSummaryText(plan) {
   return lines.join('\n');
 }
 
-export function progressHeadline(plan, { running = false } = {}) {
+export function progressHeadline(plan, { running = false, waiting = '' } = {}) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
   if (!items.length) return '';
   const stats = planStats(plan);
@@ -225,6 +254,7 @@ export function progressHeadline(plan, { running = false } = {}) {
     const parts = [`进行中 ${stats.done}/${stats.total}`];
     if (stats.current) parts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
     if (stats.blocked > 0) parts.push(`阻塞 ${stats.blocked}`);
+    if (waiting) parts.push(waiting);
     return parts.join(' · ');
   }
   if (stats.done === stats.total && stats.passed === stats.total) {
@@ -261,6 +291,37 @@ const contextItemLine = (item) => {
 };
 
 const omittedDoneWarning = (count) => `⚠ 已省略较早的 ${count} 个已完成项；无法确认时请保留你知道的条目，不要虚构`;
+
+const summaryCountsLine = (stats, current, next = null) => {
+  const currentText = current ? `（${current.id} ${shortText(current.title, 40)}）` : '';
+  const nextText = next ? `；下一步 ${next.id} ${shortText(next.title, 40)}` : '';
+  return `进度：${stats.done}/${stats.total} 完成（验证通过 ${stats.passed}） · 进行中 ${stats.inProgress}${currentText} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}${nextText}`;
+};
+
+export function progressReminderText(plan) {
+  const items = Array.isArray(plan?.items) ? plan.items : [];
+  if (!items.length) return '';
+  const stats = planStats(plan);
+  return [
+    '[进度提醒 · 自动注入]',
+    `目标：${plan.goal}`,
+    summaryCountsLine(stats, stats.current, stats.next),
+    '清单已有一段时间没有更新。继续推进前请按实际进度核对：需要更新时用 progress_write 提交完整列表（含所有已完成项及其 verification），done 必须带验证结果，做不了或要等外部条件时标 blocked 并在 note 写明原因和下一步；如清单已无价值可传 items: [] 清空。不要把这条提醒原样告诉用户。',
+  ].join('\n');
+}
+
+export function progressSettleText(plan) {
+  const items = Array.isArray(plan?.items) ? plan.items : [];
+  if (!items.length) return '';
+  const stats = planStats(plan);
+  const actionable = stats.pending + stats.inProgress;
+  return [
+    '[收尾对账 · 自动注入]',
+    `目标：${plan.goal}`,
+    summaryCountsLine(stats, stats.current, stats.next),
+    `你准备结束，但清单还有 ${actionable} 项待办/进行中。结束前请按清单逐项对账：能补完的继续完成并更新 progress_write；确实做不了或要等外部条件就标 blocked 并在 note 写清原因和下一步；清单已无用可传 items: [] 清空。最终回复按清单逐项说明（完成并验证 / 跳过 / 阻塞 / 未做），不要把这条提醒原样复述给用户。`,
+  ].join('\n');
+}
 
 export function progressContextText(plan) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
