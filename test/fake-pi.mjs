@@ -670,6 +670,84 @@ function handle(cmd) {
         return;
       }
 
+      if (task === 'staleplan') {
+        streaming = true;
+        const usage = { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } };
+        const plan = {
+          goal: '旧轮次清单',
+          items: [
+            { id: '1', title: '已完成项', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+          ],
+        };
+        const call = {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'sp1', name: 'progress_write', arguments: { goal: plan.goal, items: plan.items } }],
+          stopReason: 'toolUse',
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: { ...call, content: [] } });
+        out({ type: 'message_end', message: call });
+        messages = messages.concat(call);
+        const result = {
+          role: 'toolResult',
+          toolCallId: 'sp1',
+          toolName: 'progress_write',
+          content: [{ type: 'text', text: '进度已更新' }],
+          details: { progress: plan },
+          isError: false,
+          timestamp: Date.now(),
+        };
+        out({ type: 'message_start', message: result });
+        out({ type: 'message_end', message: result });
+        messages = messages.concat(result);
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });
+        out({ type: 'message_update', usage: {}, assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: '等外部变化' } });
+        const goFile = process.env.FAKE_PI_STALEPLAN_GO_FILE || null;
+        const phase2 = () => {
+          if (goFile && !fs.existsSync(goFile)) {
+            setTimeout(phase2, 20);
+            return;
+          }
+          streaming = false;
+          const first = {
+            role: 'assistant',
+            content: [{ type: 'text', text: '第一轮结束' }],
+            stopReason: 'stop',
+            usage,
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_end', message: first });
+          messages = messages.concat(first);
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          const watch = {
+            role: 'custom',
+            customType: 'yam-watch',
+            content: '[yam watch pr-1 触发 · 第 1 次]\n\n等了 1 分钟',
+            display: true,
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_end', message: watch });
+          messages = messages.concat(watch);
+          out({ type: 'agent_start' });
+          const second = {
+            role: 'assistant',
+            content: [{ type: 'text', text: '第二轮结束' }],
+            stopReason: 'stop',
+            usage,
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_start', message: { ...second, content: [] } });
+          out({ type: 'message_end', message: second });
+          messages = messages.concat(second);
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          out({ type: 'extension_ui_request', id: 'sp-done', method: 'notify', message: 'staleplan-done', notifyType: 'info' });
+        };
+        setTimeout(phase2, 0);
+        return;
+      }
+
       if (task === 'slow') {
         streaming = true;
         out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } });

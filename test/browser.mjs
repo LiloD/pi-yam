@@ -4980,6 +4980,77 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
   }
 });
 
+test('web：新分段追加后旧动作组摘要不能卡在运行中（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const goFile = path.join(base, 'staleplan.go');
+  const savedGo = process.env.FAKE_PI_STALEPLAN_GO_FILE;
+  process.env.FAKE_PI_STALEPLAN_GO_FILE = goFile;
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'stale-summary', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+    await page.evaluate(`(() => {
+      window.__rafQ = [];
+      window.requestAnimationFrame = (cb) => { window.__rafQ.push(cb); return window.__rafQ.length; };
+      window.__flushRaf = () => { const q = window.__rafQ.splice(0); for (const cb of q) cb(performance.now()); return q.length; };
+    })()`);
+    await page.evaluate(
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'staleplan';
+                el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    );
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `(() => { window.__flushRaf(); return document.querySelector('#timeline details.actions summary#live-summary')?.innerText.includes('正在运行中') || false; })()`,
+      ),
+      '第一轮先画成运行中的动作组',
+    );
+    fs.writeFileSync(goFile, 'go', 'utf8');
+    assert.ok(
+      await page.waitFor(`document.body.innerText.includes('staleplan-done') || false`),
+      '第二轮消息与 watch 事件都到了浏览器',
+    );
+    assert.ok(
+      await page.waitFor(`(() => { window.__flushRaf(); return !document.querySelector('#timeline summary#live-summary'); })()`),
+      '统一重绘后旧动作组不能还留着运行中摘要',
+    );
+    const summaries = await page.evaluate(`[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText)`);
+    assert.equal(summaries.length, 1, '旧轮次的动作组还在');
+    assert.match(summaries[0], /已完成 1\/1 项 · 验证 1\/1 通过 · 用时/, '旧轮次要显示完成后的摘要');
+    assert.equal(summaries.some((s) => s.includes('正在运行中')), false, '旧轮次不能继续转圈');
+    const text = await page.evaluate(`document.getElementById('timeline').innerText`);
+    assert.match(text, /第二轮结束/);
+    assert.match(text, /pr-1 触发/);
+  } finally {
+    if (savedGo === undefined) delete process.env.FAKE_PI_STALEPLAN_GO_FILE;
+    else process.env.FAKE_PI_STALEPLAN_GO_FILE = savedGo;
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent/watch 状态刷新（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
