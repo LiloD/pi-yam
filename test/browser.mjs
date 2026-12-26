@@ -4591,6 +4591,87 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
   }
 });
 
+test('web：codemode 嵌套 progress_write 也展示 Plan strip 与折叠摘要（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const plan = {
+      goal: '用 codemode 记进度',
+      items: [
+        { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', title: '做 B', status: 'in_progress' },
+      ],
+    };
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '开始干活' }] },
+      {
+        role: 'assistant',
+        timestamp: 2000,
+        durationMs: 100,
+        content: [{ type: 'toolCall', id: 'cm1', name: 'codemode', arguments: { code: 'await tools.progress_write({...})' } }],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'cm1',
+        toolName: 'codemode',
+        timestamp: 3000,
+        isError: false,
+        content: [{ type: 'text', text: 'Script completed' }],
+        details: { calls: [{ id: 'cm1/1', name: 'progress_write', args: '{"goal":"用 codemode…', status: 'ok' }] },
+        nestedCalls: {
+          complete: true,
+          calls: [
+            { id: 'cm1/1', name: 'progress_write', status: 'ok', arguments: { goal: plan.goal, items: plan.items } },
+          ],
+        },
+      },
+      { role: 'assistant', timestamp: 4000, durationMs: 0, content: [{ type: 'text', text: 'codemode 的回复' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'plan-strip-codemode', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('codemode 的回复') || false`), '会话渲染出来');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip') && !document.getElementById('plan-strip-host').hidden`),
+      'codemode 里的进度也显示 Plan strip',
+    );
+    const headText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.match(headText, /目标：用 codemode 记进度/);
+    assert.match(headText, /1\/2 完成/);
+    const sumText = await page.evaluate(
+      `[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText).join('\\n')`,
+    );
+    assert.match(sumText, /已完成 1\/2 项 · 验证通过 1 · 用时/);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 

@@ -51,6 +51,7 @@ import {
   waitingStripHtml,
 } from '../src/web/public/render.js';
 import { briefOfToolCall } from '../src/web/public/messages.mjs';
+import { progressPoints } from '../src/progress.mjs';
 
 const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'track']);
 
@@ -1798,6 +1799,50 @@ test('render：有进度时折叠摘要按当时快照显示，运行中用最�
   const cleared = buildTurns(clearedMsgs, null, false, md).find((t) => t.children).children[0];
   assert.match(cleared, /已完成，用时 [^<]+/);
   assert.doesNotMatch(cleared, /完成\d/, '清空后回退到旧文案');
+});
+
+test('render：codemode 嵌套 progress_write 快照也用于折叠摘要与 Plan strip', () => {
+  const plan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'in_progress' },
+  ]);
+  const codemodeResult = {
+    role: 'toolResult',
+    toolCallId: 'cm1',
+    toolName: 'codemode',
+    content: [{ type: 'text', text: 'Script completed' }],
+    details: { calls: [{ id: 'cm1/1', name: 'progress_write', args: '...', status: 'ok' }] },
+    isError: false,
+    timestamp: 3000,
+    nestedCalls: {
+      complete: true,
+      calls: [
+        {
+          id: 'cm1/1',
+          name: 'progress_write',
+          status: 'ok',
+          arguments: { goal: plan.goal, items: plan.items },
+        },
+      ],
+    },
+  };
+  const msgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'cm1', name: 'codemode', arguments: { code: 'await tools.progress_write(...)' } }], {
+      timestamp: 2000,
+      durationMs: 100,
+    }),
+    codemodeResult,
+    assistantMsg([{ type: 'text', text: '第一轮' }], { timestamp: 4000, durationMs: 0 }),
+  ];
+  const turns = buildTurns(msgs, null, false, md).filter((t) => t.children);
+  const summary = turns[0].children.find((c) => c.includes('class="actions"'));
+  assert.match(summary, /已完成 1\/2 项 · 验证通过 1 · 用时 [^<]+/);
+
+  const points = progressPoints(msgs);
+  assert.equal(points.latest.progress.goal, plan.goal);
+  assert.equal(points.latest.timestamp, 3000);
+  assert.match(planStripHtml(points.latest.progress, points.latest.timestamp), /目标：给 yam 加进度清单/);
 });
 
 test('render：运行中摘要显示派生等待态，历史轮次不受等待态影响', () => {
