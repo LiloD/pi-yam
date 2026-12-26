@@ -12,6 +12,7 @@ import {
   planHasActionableWork,
   progressContextText,
   progressFromMessage,
+  progressListFromMessage,
   progressReminderText,
   progressSettleText,
   samePlan,
@@ -159,11 +160,11 @@ export default function yamProgressExtension(pi) {
       const message = entry.message;
       const index = messages.length;
       messages.push(message);
-      const progress = progressFromMessage(message);
-      if (!progress) continue;
-      latest = { index, timestamp: Number(message.timestamp) || 0, progress };
-      progressEntryId = entry.id || `m${index}`;
-      progressEntryIndex = entryIndex;
+      for (const progress of progressListFromMessage(message)) {
+        latest = { index, timestamp: Number(message.timestamp) || 0, progress };
+        progressEntryId = entry.id || `m${index}`;
+        progressEntryIndex = entryIndex;
+      }
     }
     let assistantCount = 0;
     for (let i = progressEntryIndex + 1; i < entries.length; i++) {
@@ -177,6 +178,46 @@ export default function yamProgressExtension(pi) {
     cached = { key, state };
     return state;
   };
+
+  // 嵌套调用（例如 codemode 脚本里的 tools.progress_write）的结果不落盘；把成功快照暂存到外层
+  // tool result 上（details.yamProgress），让大计划不受 Pi nestedCalls 参数大小限制影响。
+  const nestedProgress = new Map();
+  const stashNestedProgress = (parentToolCallId, plan) => {
+    if (!parentToolCallId) return;
+    if (nestedProgress.size >= 64 && !nestedProgress.has(parentToolCallId)) {
+      nestedProgress.delete(nestedProgress.keys().next().value);
+    }
+    const list = nestedProgress.get(parentToolCallId) || [];
+    list.push(plan);
+    nestedProgress.set(parentToolCallId, list);
+  };
+
+  pi.on('tool_result', async (event) => {
+    if (!event || typeof event !== 'object') return undefined;
+    if (event.toolName === PROGRESS_TOOL_NAME) {
+      if (event.isError || !event.parentToolCallId) return undefined;
+      let plan = null;
+      try {
+        plan = validateProgressInput(event.input);
+      } catch {}
+      if (plan) stashNestedProgress(event.parentToolCallId, plan);
+      return undefined;
+    }
+    const plans = event.toolCallId ? nestedProgress.get(event.toolCallId) : null;
+    if (!plans || !plans.length) return undefined;
+    nestedProgress.delete(event.toolCallId);
+    if (event.parentToolCallId) {
+      for (const plan of plans) stashNestedProgress(event.parentToolCallId, plan);
+      return undefined;
+    }
+    const details =
+      event.details && typeof event.details === 'object' && !Array.isArray(event.details) ? event.details : {};
+    return { details: { ...details, yamProgress: plans } };
+  });
+
+  pi.on('session_shutdown', async () => {
+    nestedProgress.clear();
+  });
 
   pi.registerTool({
     name: PROGRESS_TOOL_NAME,
@@ -247,9 +288,8 @@ export default function yamProgressExtension(pi) {
     const plan = state.latest?.progress;
     if (plan && plan.items.length) {
       const visible = stripped.some((message) => {
-        if (message?.role !== 'toolResult' || message.toolName !== PROGRESS_TOOL_NAME) return false;
-        const snapshot = progressFromMessage(message);
-        return snapshot !== null && samePlan(snapshot, plan);
+        if (message?.role !== 'toolResult') return false;
+        return progressListFromMessage(message).some((snapshot) => samePlan(snapshot, plan));
       });
       if (!visible) {
         next = [

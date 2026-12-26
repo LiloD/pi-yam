@@ -154,7 +154,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 长任务里 agent 可以在运行中维护一份结构化进度清单，用户和 agent 看同一份事实：
 
 - **工具**：`progress_write({ goal, items })`，每次提交完整列表（整表替换，`items: []` 清空）。条目是 `{ id, title, status, verification?, note? }`：`status` 为 `pending / in_progress / done / blocked`，最多一个 `in_progress`；`done` 必须带 `verification: { state: passed|skipped, command?, summary }`（不止「做完」，还要写验证结果）；`blocked` 必须在 `note` 写原因和下一步。修改 goal、同 id 的 title、删除已有条目或降级完成/验证状态不会被拒绝，但工具返回会追加中性的「计划变更记录」（兼容用户要求调整计划），提醒模型确认或恢复并在最终回复说明；旧计划全部完成后的新计划不会按旧 id 误报变更（重开保留的旧条目或验证降级仍会提示）。具体规则和错误文案见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
-- **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），不另外建 yam store；子 agent 各自维护自己的清单。
+- **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），也兼容 Pi `codemode` 脚本里的嵌套 `tools.progress_write`（快照挂在外层 toolResult 的 `details.yamProgress`，历史会话回退读取 `nestedCalls`），不另外建 yam store；子 agent 各自维护自己的清单。
 - **Web**：有进度时对话顶部出现固定 Plan strip（目标、完成计数、当前项，可展开看全部条目/验证/备注、最近计划变更）；折叠的动作组摘要显示 `已完成 3/3 项 · 验证 3/3 通过 · 用时 …`，运行中有可推进项时显示 `进行中 1/3 · 当前 … · 已用时 …`（旧清单已完成或仅剩阻塞时回退为等待态/正在运行中），历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
 - **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有进度清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）；清单全部完成时 Plan strip 不再显示派生等待态，活跃 watch 仍可在 Watch 面板查看。展开 Plan strip 的「计划 / 最近变更」tab 可切换查看当前条目与变更记录，「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
 - **变更展示**：最新快照包含需要提示的变更（改 goal / 标题、删条目、完成或验证状态降级）时，Plan strip 头部显示 `计划变更 N`，展开区列出最近 5 次变更（时间、是否发生在有新用户消息之后、具体变更），普通状态推进不刷屏。
@@ -251,7 +251,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 主 agent 会话在 `~/.pi/agent/sessions/`；关掉 `yam web` 只断开浏览器入口，agentd 和正在跑的 agent 继续运行，不删任何文件（`yam agent stop` 才会停掉 agentd 及其托管 agent）。`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
-进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`；压缩后的上下文注入与陈旧清单提醒是请求级临时消息，不落盘；收尾对账会追加一条 `display: false` 的隐藏 `custom_message` 作为续轮提醒与去重标记（不进 Web 时间线，也不是进度状态源）。
+进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`（经 `codemode` 嵌套调用时挂在外层 toolResult 的 `details.yamProgress`）；压缩后的上下文注入与陈旧清单提醒是请求级临时消息，不落盘；收尾对账会追加一条 `display: false` 的隐藏 `custom_message` 作为续轮提醒与去重标记（不进 Web 时间线，也不是进度状态源）。
 
 ## 开发
 

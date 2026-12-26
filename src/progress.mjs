@@ -120,25 +120,58 @@ export function validateProgressInput(params) {
   return { goal, items };
 }
 
-export function progressFromMessage(message) {
-  if (!message || message.role !== 'toolResult') return null;
-  if (message.toolName !== PROGRESS_TOOL_NAME || message.isError === true) return null;
-  const raw = message.details?.progress;
-  if (!raw) return null;
+const tryValidateProgress = (raw) => {
   try {
     return validateProgressInput(raw);
   } catch {
     return null;
   }
+};
+
+/**
+ * 一条 toolResult 里的全部进度快照（按发生顺序）。
+ * 直接调用 progress_write 时取 details.progress；经 codemode 等工具的嵌套调用时，
+ * 优先取 yam-progress 扩展挂在外层 details.yamProgress 上的完整快照，回退到 Pi 记录的 nestedCalls 参数。
+ */
+export function progressListFromMessage(message) {
+  if (!message || message.role !== 'toolResult') return [];
+  const out = [];
+  if (message.toolName === PROGRESS_TOOL_NAME) {
+    if (message.isError === true) return out;
+    const plan = message.details?.progress === undefined ? null : tryValidateProgress(message.details.progress);
+    if (plan) out.push(plan);
+    return out;
+  }
+  const carried = message.details?.yamProgress;
+  if (Array.isArray(carried)) {
+    for (const raw of carried) {
+      const plan = tryValidateProgress(raw);
+      if (plan) out.push(plan);
+    }
+    if (out.length) return out;
+  }
+  const calls = Array.isArray(message.nestedCalls?.calls) ? message.nestedCalls.calls : [];
+  for (const call of calls) {
+    if (call?.name !== PROGRESS_TOOL_NAME || call.status !== 'ok' || !isObject(call.arguments)) continue;
+    const plan = tryValidateProgress(call.arguments);
+    if (plan) out.push(plan);
+  }
+  return out;
+}
+
+export function progressFromMessage(message) {
+  const list = progressListFromMessage(message);
+  return list.length ? list[list.length - 1] : null;
 }
 
 export function progressPoints(messages) {
   const list = Array.isArray(messages) ? messages : [];
   const checkpoints = [];
   for (let index = 0; index < list.length; index++) {
-    const progress = progressFromMessage(list[index]);
-    if (!progress) continue;
-    checkpoints.push({ index, timestamp: Number(list[index].timestamp) || 0, progress });
+    const timestamp = Number(list[index]?.timestamp) || 0;
+    for (const progress of progressListFromMessage(list[index])) {
+      checkpoints.push({ index, timestamp, progress });
+    }
   }
   return { latest: checkpoints.length ? checkpoints[checkpoints.length - 1] : null, checkpoints };
 }
@@ -347,13 +380,55 @@ export function planChangeNoticeText(changes, { hasNewUserMessage = true } = {})
   return lines.join('\n');
 }
 
-export function progressHistory(messages, { points = null, limit = 5 } = {}) {
+/**
+ * 浏览器增量扫描：复用上一次已扫过的前缀（按已扫末条消息的引用校验），只扫尾部新消息。
+ * 消息数组被整体替换但共享同一前缀对象时也能复用；数组变短或已扫末条消息被替换时从头重扫。
+ * 约定消息列表只追加（Web 里唯一的中间原地替换是用户回显消息，不影响进度快照）。
+ * 没有新消息可扫时返回同一个 scan 对象，方便调用方用引用相等判断是否需要重算派生结果。
+ */
+export function extendProgressScan(previous, messages) {
   const list = Array.isArray(messages) ? messages : [];
-  const pts = points && Array.isArray(points.checkpoints) ? points : progressPoints(list);
-  const out = [];
-  for (let i = 1; i < pts.checkpoints.length; i++) {
-    const prev = pts.checkpoints[i - 1];
-    const curr = pts.checkpoints[i];
+  const reusable =
+    previous &&
+    Array.isArray(previous.checkpoints) &&
+    Number.isInteger(previous.scanned) &&
+    previous.scanned <= list.length &&
+    (previous.scanned === 0 || list[previous.scanned - 1] === previous.last);
+  if (reusable && previous.scanned === list.length) return previous;
+  const from = reusable ? previous.scanned : 0;
+  const checkpoints = reusable ? previous.checkpoints.slice() : [];
+  for (let index = from; index < list.length; index++) {
+    const timestamp = Number(list[index]?.timestamp) || 0;
+    for (const progress of progressListFromMessage(list[index])) {
+      checkpoints.push({ index, timestamp, progress });
+    }
+  }
+  return { scanned: list.length, last: list.length ? list[list.length - 1] : null, checkpoints };
+}
+
+export function progressPointsFromScan(scan) {
+  const checkpoints = Array.isArray(scan?.checkpoints) ? scan.checkpoints : [];
+  return { latest: checkpoints.length ? checkpoints[checkpoints.length - 1] : null, checkpoints };
+}
+
+/**
+ * 计划变更历史的增量计算状态：记住已处理到第几个 checkpoint，只对新 checkpoint 算相邻 diff。
+ * 没有新 checkpoint 时返回同一个 state 对象；checkpoint 列表被重建或变短时从头重算。
+ */
+export function extendProgressHistory(previous, points, messages) {
+  const checkpoints = Array.isArray(points?.checkpoints) ? points.checkpoints : [];
+  const reusable =
+    previous &&
+    Array.isArray(previous.entries) &&
+    Number.isInteger(previous.water) &&
+    previous.water <= checkpoints.length &&
+    (previous.water === 0 || checkpoints[previous.water - 1] === previous.prev);
+  if (reusable && previous.water === checkpoints.length) return previous;
+  const list = Array.isArray(messages) ? messages : [];
+  const entries = reusable ? previous.entries.slice() : [];
+  for (let i = Math.max(1, reusable ? previous.water : 0); i < checkpoints.length; i++) {
+    const prev = checkpoints[i - 1];
+    const curr = checkpoints[i];
     if (!curr.progress?.items?.length) continue;
     const { changes } = diffProgressPlans(prev.progress, curr.progress);
     const notices = changes.filter((change) => change.severity === 'notice');
@@ -365,18 +440,42 @@ export function progressHistory(messages, { points = null, limit = 5 } = {}) {
         break;
       }
     }
-    out.push({
+    entries.push({
       index: curr.index,
       timestamp: curr.timestamp,
       changes: notices,
       hasNewUserMessage,
-      latest: Boolean(pts.latest && curr.index === pts.latest.index),
+      checkpoint: i,
     });
   }
+  return {
+    water: checkpoints.length,
+    prev: checkpoints.length ? checkpoints[checkpoints.length - 1] : null,
+    entries,
+  };
+}
+
+export function progressHistoryFromState(state, points, { limit = 5 } = {}) {
   const rawLimit = Number(limit);
   const max = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 5;
   if (max === 0) return [];
-  return out.slice(-max);
+  const checkpoints = Array.isArray(points?.checkpoints) ? points.checkpoints : [];
+  const lastCheckpoint = checkpoints.length - 1;
+  const entries = Array.isArray(state?.entries) ? state.entries.slice(-max) : [];
+  return entries.map((entry) => ({
+    index: entry.index,
+    timestamp: entry.timestamp,
+    changes: entry.changes,
+    hasNewUserMessage: entry.hasNewUserMessage,
+    latest: entry.checkpoint === lastCheckpoint,
+  }));
+}
+
+export function progressHistory(messages, { points = null, limit = 5 } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const pts = points && Array.isArray(points.checkpoints) ? points : progressPoints(list);
+  const state = extendProgressHistory(null, pts, list);
+  return progressHistoryFromState(state, pts, { limit });
 }
 
 export function planHasActionableWork(plan) {

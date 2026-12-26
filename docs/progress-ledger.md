@@ -203,7 +203,8 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 ## 6. 状态来源与生命周期
 
 - 当前进度 = 当前分支上最后一个满足下列条件的 message：
-  `role === "toolResult" && toolName === "progress_write" && isError !== true && details.progress` 可规范化为合法快照。
+  `role === "toolResult" && toolName === "progress_write" && isError !== true && details.progress` 可规范化为合法快照；
+  或经 `codemode` 等工具嵌套调用 `progress_write` 成功时，外层 toolResult 携带的快照（见 §14）。
 - 成功结果即快照（整表替换，last-write-wins）；失败结果忽略；`items: []` 是合法的「已清空」快照。
 - **不再写别的地方**：不写 `~/.yam` store、不 `pi.appendEntry`、不写 custom message。branch/fork/tree 切换后按分支上的 message 自动得到正确状态。
 - **压缩安全**：扩展用 `ctx.sessionManager.getBranch()`（含 compaction 之前的全部 entry）重建当前进度；Web 的 file transcript（`foldEntries(entries, leafId)`）和 live snapshot（rpc `get_entries` + `foldEntries`）也基于全量 branch，compaction 不会丢状态。
@@ -216,7 +217,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 
 1. 若 `progress_write` 不在 `pi.getActiveTools()` 中，返回 `undefined`（工具被显式排除时不注入）。
 2. 从当前分支重建最新快照（按最后 entry id + entry 数缓存，避免每次重复扫描）；无快照或 `items` 为空时不注入。
-3. 检查 `event.messages` 中是否已有一条 `progress_write` 成功 toolResult，其快照与最新快照相同（规范化 JSON 比较）。**有则不再注入**——正常对话里模型已经看得到最近一次更新。
+3. 检查 `event.messages` 中是否已有一条 `progress_write` 成功 toolResult（含经 `codemode` 嵌套调用成功的外层 toolResult），其快照与最新快照相同（规范化 JSON 比较）。**有则不再注入**——正常对话里模型已经看得到最近一次更新。
 4. 否则（典型场景：compaction 把旧 toolResult 压掉了、或恢复的会话上下文里没有该结果）：先移除 `event.messages` 里已有的 `customType === "yam-progress-context"` 消息，再在末尾追加一条临时消息：
    ```js
    {
@@ -258,8 +259,10 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 
 - `PROGRESS_TOOL_NAME`、`PROGRESS_CONTEXT_TYPE`
 - `validateProgressInput(params)` → 规范化 `ProgressPlan`（§5.4）
-- `progressFromMessage(message)` → 规范化快照或 `null`（防御性校验 `details.progress`，坏数据忽略）
-- `progressPoints(messages)` → `{ latest, checkpoints }`：按消息下标顺序扫描；每个成功 `progress_write` toolResult 产生 `{ index, timestamp, progress }`；`latest` 是最后一个 checkpoint 或 `null`
+- `progressListFromMessage(message)` → 该 toolResult 里的全部规范化快照（按发生顺序，可能为空数组）：直接 `progress_write` 取 `details.progress`；嵌套调用优先取 `details.yamProgress`，回退到 Pi 的 `nestedCalls` 记录
+- `progressFromMessage(message)` → 上一条的最后一个快照或 `null`（防御性校验，坏数据忽略）
+- `progressPoints(messages)` → `{ latest, checkpoints }`：按消息下标顺序扫描；每条成功快照（一条消息里可能有多个）产生 `{ index, timestamp, progress }`；`latest` 是最后一个 checkpoint 或 `null`
+- 增量扫描辅助函数（供 Web 前端复用）：`extendProgressScan(prev, messages)` 按已扫前缀消息引用校验、只扫尾部新消息并返回 `{ scanned, last, checkpoints }`；`progressPointsFromScan(scan)` 派生 `{ latest, checkpoints }`；`extendProgressHistory(prev, points, messages)` / `progressHistoryFromState(state, points, { limit })` 只对新增 checkpoint 算 diff（`progressHistory` 内部也走这套）
 - `planStats(plan)` → §4 的派生统计
 - `samePlan(a, b)` → 规范化 JSON 等值比较
 - `shortText(text, max)` → 按 Unicode 码点截断并加 `…`
@@ -295,7 +298,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
   - 更新时间取 `latest.timestamp`（toolResult 的 `message.timestamp`），格式为本地 `MM-DD HH:MM`（跨年也无歧义），不显示假精确 ETA。
 - 交互与刷新（`app.js`）：
   - `S.messages` 变化（file transcript 重载、live snapshot attach、SSE `message_end` 推入 `progress_write` 的 toolResult、切换 session/subagent）都触发重绘；流式期间新结果立即更新；切换视图时默认收起，同一视图内重绘保留用户当前的展开/收起状态；
-  - 用 `progressPoints` 的结果按 `S.messages` 引用/长度/末条消息缓存，流式文本增量（只改 `S.live`）不重复全量扫描；
+  - 增量扫描：`S.planCache` 保存 `extendProgressScan` 的 scan 状态，追加消息时只扫尾部新消息（共享前缀的数组替换也能复用，前缀变化/变短/尾部消息被替换时从头重扫）；`S.planHistoryCache` 用 `extendProgressHistory` 只对新增 checkpoint 算 diff；scan/state 引用不变时直接复用之前结果，流式文本增量（只改 `S.live`）不触发扫描；
   - 历史只读预览（未连接 agent）同样显示。
 - 样式加在 `src/web/public/style.css`，与现有配色/圆角一致，窄屏不溢出（目标/标题可省略号，展开面板可滚动）。
 
@@ -576,3 +579,17 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 - **完成计划后新计划被误报为计划变更**：旧计划 6/6 全部完成后，模型直接 `progress_write` 新计划（复用 id 1..6 且改了 goal/标题/状态），`diffProgressPlans` 按 id 逐项比较产生 19 条 notice，工具追加「计划变更记录」，Plan strip 显示 `计划变更 19`。现在 `diffProgressPlans` 先判断新计划边界（旧快照全部 `done` + 新快照非空且至少有一个新 id/改标题条目 + 没有同 id/title 保留条目被重开或验证降级）并跳过该次比较；新旧都全 `done` 的新计划同样适用；重开旧条目、改已完成条目验证状态或只改旧计划 goal 等仍正常提示。
 - **全部完成清单仍显示派生等待态**：清单 7/7 已完成但仍有当前会话的活跃 watch（如提 PR 后的 `pr-85`）时，Plan strip 头部显示 `等待外部（pr-85）`，与下方全部完成的步骤列表不一致。现在 `planStripHtml` 仅在清单仍有未完成项（`done < total`）时显示派生等待态；没有清单时的最小等待条、未完成清单的等待子 agent/外部提示以及运行中折叠摘要 fallback 保持不变，活跃 watch 仍可在 Watch 面板查看。
 - 测试：`test/progress.mjs` 覆盖新计划边界（改 goal/全新 id/同 id 全改标题均不产生 notice、重开旧条目仍提示、execute 不追加提示、progressHistory 不记录）；`test/render.mjs` 与真浏览器用例覆盖全部完成清单隐藏等待态、未完成清单/无清单继续显示等待态。
+
+## 14. 第 3 期补丁：`codemode` 嵌套调用 `progress_write`
+
+真实使用中发现：Pi 开启 `codemode` 后，模型有时会在脚本里用 `await tools.progress_write({...})` 写计划；这类嵌套调用不在会话里产生独立的 `progress_write` toolResult，所以 Web 的 Plan strip / 折叠摘要看不到进度。修复：
+
+- **状态识别（`src/progress.mjs`）**：新增 `progressListFromMessage(message)`。直接 `progress_write` toolResult 逻辑不变；对经 `codemode` 等工具嵌套调用的外层 toolResult：
+  - 优先取外层 `details.yamProgress`（由 yam-progress 扩展写入，完整无截断）；
+  - 否则回退扫描 Pi 记录的 `nestedCalls.calls`：只接受 `name === "progress_write"`、`status === "ok"` 且 `arguments` 为对象的调用，逐条规范化（`arguments` 因 Pi 的 8 KiB/次、32 KiB/总大小限制被省略时跳过）。
+  - 嵌套调用成功即算数：外层 `codemode` 结果本身是 `isError: true`（脚本后续报错）也不影响已执行成功的 `progress_write`（Pi 语义：工具调用是真实副作用）。
+  - `progressFromMessage` 返回最后一个快照；`progressPoints` 为一条消息里的多个快照按顺序各产生一个 checkpoint（同消息下标、同时间戳）。
+- **大计划不丢（`src/extension/yam-progress.mjs`）**：监听 `tool_result`，把成功嵌套 `progress_write` 的规范化快照按 `parentToolCallId` 暂存，等外层 toolResult 的 `tool_result` hook 触发时合并进 `details.yamProgress` 并保留原 `details`（如 codemode 的 `calls`）；中间嵌套调用会继续向父调用传递。最终随外层 toolResult 的 `details` 落盘，仍不新增 custom entry，分支/压缩回放与单源事实保持不变。
+- **扩展侧读取**：`progressState`、`context` 可见性判断（避免重复注入进度摘要）、提醒/收尾对账都改走 `progressListFromMessage`；`details.yamProgress` 优先于 `nestedCalls`，历史会话没有 `yamProgress` 也能凭 `nestedCalls` 显示。
+- **Web / 子 agent**：`src/web/server.mjs` 与浏览器 `progressPoints` 沿用共享模块，故 Plan strip、折叠摘要、计划变更历史、子 agent 进度 brief 自动识别嵌套快照；`slimMessage` 只截断内容块，不动 `details` / `nestedCalls`。
+- **测试**：`test/progress.mjs` 覆盖嵌套快照识别（成功/失败/参数被省略/外层失败/`yamProgress` 优先/清空）、扩展 `context` 可见性与 `tool_result` 传递；`test/render.mjs` 覆盖嵌套快照进入折叠摘要与 Plan strip；`test/browser.mjs` 真浏览器访问带 `nestedCalls` 的静态会话验证 Plan strip 与折叠摘要；全量 `npm test` 通过。

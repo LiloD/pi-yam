@@ -22,6 +22,11 @@ import {
   progressFromMessage,
   progressHeadline,
   progressHistory,
+  progressListFromMessage,
+  extendProgressScan,
+  progressPointsFromScan,
+  extendProgressHistory,
+  progressHistoryFromState,
   progressPoints,
   progressReminderText,
   progressSettleText,
@@ -225,6 +230,155 @@ test('progress：progressPoints 按顺序取最后一个成功快照，失败结
   assert.deepEqual(points.latest.progress, { goal: '', items: [] });
   assert.deepEqual(progressPoints([]), { latest: null, checkpoints: [] });
   assert.deepEqual(progressPoints(null), { latest: null, checkpoints: [] });
+});
+
+test('progress：codemode 嵌套 progress_write 快照也会被识别', () => {
+  const a = normalize({ goal: 'A', items: [{ id: '1', title: '甲', status: 'in_progress' }] });
+  const b = normalize({
+    goal: 'B',
+    items: [{ id: '1', title: '甲', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  });
+  const codemodeMessage = {
+    role: 'toolResult',
+    toolCallId: 'call-code',
+    toolName: 'codemode',
+    content: [{ type: 'text', text: 'Script completed' }],
+    details: { calls: [{ id: 'call-code/1', name: 'progress_write', args: '...', status: 'ok' }] },
+    isError: false,
+    timestamp: 500,
+    nestedCalls: {
+      complete: true,
+      calls: [
+        { id: 'call-code/1', name: 'progress_write', status: 'ok', arguments: a },
+        { id: 'call-code/2', name: 'bash', status: 'ok', arguments: { command: 'ls' } },
+        { id: 'call-code/3', name: 'progress_write', status: 'error', arguments: b },
+        { id: 'call-code/4', name: 'progress_write', status: 'ok', arguments: b },
+      ],
+    },
+  };
+  assert.deepEqual(progressListFromMessage(codemodeMessage), [a, b]);
+  assert.deepEqual(progressFromMessage(codemodeMessage), b);
+  const points = progressPoints([codemodeMessage]);
+  assert.equal(points.checkpoints.length, 2);
+  assert.deepEqual(
+    points.checkpoints.map((p) => [p.index, p.timestamp, p.progress.goal]),
+    [
+      [0, 500, 'A'],
+      [0, 500, 'B'],
+    ],
+  );
+  assert.equal(points.latest.progress.goal, 'B');
+
+  const failedOuter = { ...codemodeMessage, isError: true, details: {} };
+  assert.deepEqual(progressFromMessage(failedOuter), b, '外层 codemode 失败不影响已成功的嵌套调用');
+
+  const dropped = {
+    role: 'toolResult',
+    toolName: 'codemode',
+    isError: false,
+    nestedCalls: { complete: false, calls: [{ id: 'x/1', name: 'progress_write', status: 'ok', argumentsBytes: 9000 }] },
+  };
+  assert.equal(progressFromMessage(dropped), null, 'Pi 省略参数时跳过而不是崩');
+
+  const carried = {
+    ...codemodeMessage,
+    details: { calls: [], yamProgress: [a, b] },
+    isError: true,
+    nestedCalls: { complete: false, calls: [] },
+  };
+  assert.deepEqual(progressListFromMessage(carried), [a, b], 'details.yamProgress 的完整快照优先');
+  assert.deepEqual(progressFromMessage(carried), b);
+
+  const cleared = normalize({ goal: '', items: [] });
+  const clearedCarried = { ...carried, details: { yamProgress: [cleared] }, nestedCalls: null };
+  assert.deepEqual(progressListFromMessage(clearedCarried), [cleared]);
+  assert.deepEqual(progressFromMessage(clearedCarried), { goal: '', items: [] });
+});
+
+test('progress：增量扫描只扫尾部，未变时复用同一 scan，旧 scan 不被改写', () => {
+  const planA = normalize({ goal: 'A', items: [{ id: '1', title: '甲', status: 'in_progress' }] });
+  const planB = normalize({ goal: 'B', items: [{ id: '1', title: '甲', status: 'done', verification: { state: 'passed', summary: 'ok' } }] });
+  const codemode = (plan) => ({
+    role: 'toolResult',
+    toolName: 'codemode',
+    isError: false,
+    timestamp: 2,
+    nestedCalls: { complete: true, calls: [{ id: 'cm/1', name: 'progress_write', status: 'ok', arguments: plan }] },
+  });
+  const user = { role: 'user', content: '继续', timestamp: 3 };
+  const base = [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'cm', name: 'codemode', arguments: {} }], timestamp: 1 },
+    codemode(planA),
+    user,
+  ];
+  const scan1 = extendProgressScan(null, base);
+  assert.deepEqual(progressPointsFromScan(scan1), progressPoints(base));
+  assert.equal(scan1.scanned, 3);
+  assert.equal(extendProgressScan(scan1, base), scan1, '没有新消息时返回同一个 scan');
+
+  const longer = [...base, codemode(planB)];
+  const scan2 = extendProgressScan(scan1, longer);
+  assert.notEqual(scan2, scan1);
+  assert.equal(scan2.scanned, 4);
+  assert.equal(scan1.checkpoints.length, 1, '追加时复制 checkpoints，不改旧 scan');
+  assert.equal(scan2.checkpoints.length, 2);
+  assert.deepEqual(progressPointsFromScan(scan2), progressPoints(longer));
+
+  const sliced = base.slice();
+  sliced.push(codemode(planB));
+  const scan3 = extendProgressScan(scan1, sliced);
+  assert.equal(scan3.scanned, 4, '共享前缀的新数组也能复用');
+  assert.deepEqual(progressPointsFromScan(scan3), progressPoints(sliced));
+
+  const replacedTail = [...base.slice(0, 2), codemode(planB)];
+  const scan4 = extendProgressScan(scan1, replacedTail);
+  assert.deepEqual(progressPointsFromScan(scan4), progressPoints(replacedTail));
+
+  const shortened = base.slice(0, 1);
+  const scan5 = extendProgressScan(scan1, shortened);
+  assert.equal(scan5.scanned, 1);
+  assert.equal(progressPointsFromScan(scan5).latest, null);
+});
+
+test('progress：增量历史只对新 checkpoint 算 diff，latest 随最新 checkpoint 移动', () => {
+  const planA = normalize({ goal: 'A', items: [{ id: '1', title: '甲', status: 'in_progress' }] });
+  const planB = normalize({ goal: 'B', items: [{ id: '1', title: '甲', status: 'in_progress' }] });
+  const planC = normalize({ goal: 'C', items: [{ id: '1', title: '甲', status: 'pending' }] });
+  const progressMsg = (plan, timestamp) => ({
+    role: 'toolResult',
+    toolName: 'progress_write',
+    isError: false,
+    details: { progress: plan },
+    timestamp,
+  });
+  const msgs1 = [{ role: 'user', content: '开始', timestamp: 1 }, progressMsg(planA, 2), progressMsg(planB, 3)];
+  const scan1 = extendProgressScan(null, msgs1);
+  const points1 = progressPointsFromScan(scan1);
+  const state1 = extendProgressHistory(null, points1, msgs1);
+  const history1 = progressHistoryFromState(state1, points1);
+  assert.deepEqual(history1, progressHistory(msgs1));
+  assert.equal(history1.length, 1);
+  assert.equal(history1[0].latest, true);
+  assert.equal(extendProgressHistory(state1, points1, msgs1), state1, '没有新 checkpoint 时复用 state');
+
+  const msgs2 = [...msgs1, { role: 'user', content: '改一下', timestamp: 4 }, progressMsg(planC, 5)];
+  const scan2 = extendProgressScan(scan1, msgs2);
+  const points2 = progressPointsFromScan(scan2);
+  const state2 = extendProgressHistory(state1, points2, msgs2);
+  const history2 = progressHistoryFromState(state2, points2);
+  assert.deepEqual(history2, progressHistory(msgs2));
+  assert.equal(history2.length, 2);
+  assert.equal(history2[0].latest, false, '旧的 latest 标记要让位给新 checkpoint');
+  assert.equal(history2[1].latest, true);
+  assert.equal(history2[1].hasNewUserMessage, true);
+
+  const limited = progressHistoryFromState(state2, points2, { limit: 1 });
+  assert.equal(limited.length, 1);
+  assert.equal(limited[0].latest, true);
+  assert.deepEqual(progressHistoryFromState(state2, points2, { limit: 0 }), []);
+
+  const resetState = extendProgressHistory(state2, progressPoints(msgs1), msgs1);
+  assert.deepEqual(progressHistoryFromState(resetState, progressPoints(msgs1)), progressHistory(msgs1));
 });
 
 test('progress：planStats 统计状态与当前/下一项', () => {
@@ -909,6 +1063,106 @@ test('progress 扩展：context 只在模型看不到当前快照时注入，且
   );
   assert.equal(stale.messages.length, 2);
   assert.equal(stale.messages.filter((m) => m.customType === PROGRESS_CONTEXT_TYPE).length, 1);
+});
+
+test('progress 扩展：context 识别 codemode 结果里的嵌套快照，不重复注入', async () => {
+  const plan = samplePlan();
+  const nestedMessage = {
+    role: 'toolResult',
+    toolCallId: 'call-code',
+    toolName: 'codemode',
+    content: [{ type: 'text', text: 'Script completed' }],
+    details: { calls: [] },
+    isError: false,
+    timestamp: 1000,
+    nestedCalls: {
+      complete: true,
+      calls: [{ id: 'call-code/1', name: PROGRESS_TOOL_NAME, status: 'ok', arguments: plan }],
+    },
+  };
+  const ext = makeExtension({ branch: branchEntries([nestedMessage]) });
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: [nestedMessage] }, ext.ctx),
+    undefined,
+    'codemode 结果在模型上下文里时不再注入',
+  );
+  const out = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: '继续' }] }, ext.ctx);
+  assert.match(out.messages.at(-1).content, /\[进度摘要 · 自动注入\]/);
+  assert.match(out.messages.at(-1).content, /- 3 \[进行中\] 接入 Web/);
+});
+
+test('progress 扩展：嵌套 progress_write 的成功快照挂到外层 toolResult 的 details.yamProgress', async () => {
+  const plan = normalize({ goal: '大计划', items: [{ id: '1', title: '做 A', status: 'in_progress' }] });
+  const ext = makeExtension();
+  const toolResultEvent = (over) => ({
+    type: 'tool_result',
+    toolName: PROGRESS_TOOL_NAME,
+    input: plan,
+    isError: false,
+    content: [],
+    ...over,
+  });
+
+  await ext.emit(
+    'tool_result',
+    toolResultEvent({ toolCallId: 'code/1', parentToolCallId: 'code', input: { goal: 'g', items: [] }, isError: true }),
+  );
+  assert.equal(
+    await ext.emit(
+      'tool_result',
+      toolResultEvent({
+        toolName: 'codemode',
+        toolCallId: 'code',
+        input: {},
+        details: { calls: [{ id: 'code/2', name: 'bash' }] },
+      }),
+    ),
+    undefined,
+    '嵌套失败不记录',
+  );
+
+  await ext.emit('tool_result', toolResultEvent({ toolCallId: 'code/2', parentToolCallId: 'code' }));
+  const outer = await ext.emit(
+    'tool_result',
+    toolResultEvent({
+      toolName: 'codemode',
+      toolCallId: 'code',
+      input: {},
+      isError: true,
+      details: { calls: [{ id: 'code/2', name: 'progress_write' }] },
+    }),
+  );
+  assert.deepEqual(outer, {
+    details: { calls: [{ id: 'code/2', name: 'progress_write' }], yamProgress: [plan] },
+  });
+  assert.equal(
+    await ext.emit(
+      'tool_result',
+      toolResultEvent({ toolName: 'codemode', toolCallId: 'code', input: {}, details: {} }),
+    ),
+    undefined,
+    '已消费后不重复挂',
+  );
+
+  await ext.emit('tool_result', toolResultEvent({ toolCallId: 'mid/1', parentToolCallId: 'mid' }));
+  assert.equal(
+    await ext.emit(
+      'tool_result',
+      toolResultEvent({
+        toolName: 'other',
+        toolCallId: 'mid',
+        parentToolCallId: 'code',
+        input: {},
+      }),
+    ),
+    undefined,
+    '中间嵌套调用继续向父调用传递',
+  );
+  const nestedOuter = await ext.emit(
+    'tool_result',
+    toolResultEvent({ toolName: 'codemode', toolCallId: 'code', input: {}, details: {} }),
+  );
+  assert.deepEqual(nestedOuter, { details: { yamProgress: [plan] } });
 });
 
 test('progress 扩展：旧注入被替换，不累积', async () => {

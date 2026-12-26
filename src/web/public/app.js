@@ -43,7 +43,7 @@ import {
   planStripHtml,
   waitingStripHtml,
 } from './render.js';
-import { progressHistory, progressPoints } from './progress.mjs';
+import { extendProgressHistory, extendProgressScan, progressHistoryFromState, progressPointsFromScan } from './progress.mjs';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import {
   MARK_TEXT_MAX,
@@ -5849,22 +5849,22 @@ function loadEarlier() {
 
 function progressOfMessages() {
   const msgs = S.messages || [];
-  const last = msgs.length ? msgs[msgs.length - 1] : null;
   const cached = S.planCache;
-  if (cached && cached.messages === msgs && cached.len === msgs.length && cached.last === last) return cached.points;
-  const points = progressPoints(msgs);
-  S.planCache = { messages: msgs, len: msgs.length, last, points };
+  const scan = extendProgressScan(cached?.scan || null, msgs);
+  if (cached && cached.scan === scan) return cached.points;
+  const points = progressPointsFromScan(scan);
+  S.planCache = { scan, points };
   return points;
 }
 
 function progressHistoryOfMessages(points) {
   const msgs = S.messages || [];
+  const scan = S.planCache?.scan || null;
   const cached = S.planHistoryCache;
-  if (cached && cached.points === points && cached.messages === msgs && cached.len === msgs.length) {
-    return cached.history;
-  }
-  const history = progressHistory(msgs, { points });
-  S.planHistoryCache = { points, messages: msgs, len: msgs.length, history };
+  const state = extendProgressHistory(cached?.state || null, points, msgs);
+  if (cached && cached.state === state && cached.scan === scan) return cached.history;
+  const history = progressHistoryFromState(state, points);
+  S.planHistoryCache = { state, scan, history };
   return history;
 }
 
