@@ -1363,14 +1363,9 @@ function wsBadgesHtml(stats) {
 }
 
 function wsSignalsHtml(stats) {
-  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0 } = stats || {};
-  if (!unread && !running) return '';
-  const runCls = runDotClass(stats);
+  const { unread = 0 } = stats || {};
+  if (!unread) return '';
   return `<span class="ws-picker-signals">${
-    running
-      ? `<span class="dot ${runCls}" title="${runningTitle(running, subagentWaiting)}"></span>`
-      : ''
-  }${
     unread
       ? `<span class="ws-picker-unread" title="${unread} 条会话有新回复未读"><span class="dot"></span></span>`
       : ''

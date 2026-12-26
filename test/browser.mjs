@@ -3918,6 +3918,19 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       { open: true, same: true, pick: 'w2' },
       '状态刷新后菜单和焦点都保持，不被整体重建',
     );
+
+    // 全部视图下拉按钮同样不显示运行中/等待状态动画（只在菜单项和会话列表里体现）
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '切回全部视图');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#ws-picker-btn .ws-picker-unread .dot')`),
+      '全部视图下拉按钮仍显示未读圆点',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot.running, #ws-picker-btn .dot.waiting')`),
+      false,
+      '全部视图下拉按钮不显示运行中/等待状态符号和动画',
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
