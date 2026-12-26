@@ -15,6 +15,7 @@ import {
   samePlan,
   validateProgressInput,
 } from '../progress.mjs';
+import { activeWaitForProgress } from '../progress-wait.mjs';
 
 const PARAMETERS = {
   type: 'object',
@@ -74,7 +75,11 @@ const PROMPT_GUIDELINES = [
   'progress_write 每次提交完整列表，同一时间最多一个条目 in_progress。',
   'progress_write 的 status=done 必须带 verification：state 为 passed 或 skipped 且 summary 非空（做过的给命令和结果摘要，跳过的写原因）；没验证过不要标 done。做不了或要等外部条件时标 blocked 并在 note 写清原因和下一步。',
   '最终回复按 progress_write 的进度清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数。',
+  '收到子 agent 完成通知（yam msg）后，按结果用 progress_write 更新你的清单：完成项写 verification，仍有后续步骤再更新状态；等待子 agent 或外部 watch 时，把等待项标 blocked 并在 note 写明在等什么。',
 ];
+
+const isProgressSettleEntry = (entry) =>
+  entry?.type === 'custom_message' && entry.customType === PROGRESS_SETTLE_TYPE;
 
 const isRunBoundary = (entry) =>
   (entry?.type === 'message' && entry.message?.role === 'user') ||
@@ -102,7 +107,7 @@ const currentRunSettleEntries = (entries) => {
   const out = [];
   for (let i = boundary + 1; i < entries.length; i++) {
     const entry = entries[i];
-    if (entry?.type === 'custom_message' && entry.customType === PROGRESS_SETTLE_TYPE) out.push(entry);
+    if (isProgressSettleEntry(entry)) out.push(entry);
   }
   return out;
 };
@@ -112,11 +117,16 @@ const settleAlreadyNudged = (entries, drafts, plan) => {
   const boundary = runBoundaryIndex(all);
   let count = 0;
   let sameSnapshot = false;
-  for (let i = boundary + 1; i < all.length; i++) {
+  for (let i = 0; i < all.length; i++) {
     const entry = all[i];
-    if (entry?.type !== 'custom_message' || entry.customType !== PROGRESS_SETTLE_TYPE) continue;
-    count += 1;
-    if (samePlan(entry.details?.progress, plan)) sameSnapshot = true;
+    if (isProgressSettleEntry(entry)) {
+      if (i > boundary) count += 1;
+      if (samePlan(entry.details?.progress, plan)) sameSnapshot = true;
+      continue;
+    }
+    if (entry?.type !== 'message' || !entry.message) continue;
+    const snapshot = progressFromMessage(entry.message);
+    if (snapshot && !samePlan(snapshot, plan)) sameSnapshot = false;
   }
   return sameSnapshot || count >= PROGRESS_SETTLE_MAX_PER_RUN;
 };
@@ -139,7 +149,9 @@ export default function yamProgressExtension(pi) {
     const messages = [];
     let latest = null;
     let progressEntryId = '';
-    for (const entry of entries) {
+    let progressEntryIndex = -1;
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+      const entry = entries[entryIndex];
       if (entry?.type !== 'message' || !entry.message) continue;
       const message = entry.message;
       const index = messages.length;
@@ -148,10 +160,15 @@ export default function yamProgressExtension(pi) {
       if (!progress) continue;
       latest = { index, timestamp: Number(message.timestamp) || 0, progress };
       progressEntryId = entry.id || `m${index}`;
+      progressEntryIndex = entryIndex;
     }
-    const assistantCount = latest
-      ? messages.slice(latest.index + 1).filter((message) => message?.role === 'assistant').length
-      : 0;
+    let assistantCount = 0;
+    for (let i = progressEntryIndex + 1; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry?.type !== 'message' || entry.message?.role !== 'assistant') continue;
+      if (isProgressSettleEntry(entries[i - 1])) continue;
+      assistantCount += 1;
+    }
     const anchor = latest ? `${sessionId}:${progressEntryId}` : '';
     const state = { entries, messages, latest, assistantCount, anchor };
     cached = { key, state };
@@ -257,6 +274,8 @@ export default function yamProgressExtension(pi) {
     const state = progressState(ctx);
     const plan = state.latest?.progress;
     if (!plan || !plan.items.length || !planHasActionableWork(plan)) return undefined;
+    const waits = activeWaitForProgress(ctx);
+    if (waits.watches.length || waits.subagents.length) return undefined;
     const drafts = Array.isArray(event?.entries) ? event.entries : [];
     if (settleAlreadyNudged(state.entries, drafts, plan)) return undefined;
     const content = progressSettleText(plan);
@@ -274,5 +293,22 @@ export default function yamProgressExtension(pi) {
       ],
       continue: true,
     };
+  });
+
+  pi.on('session_before_compact', async (event) => {
+    const preparation = event?.preparation;
+    if (!preparation) return undefined;
+    for (const key of ['messagesToSummarize', 'turnPrefixMessages']) {
+      const messages = preparation[key];
+      if (!Array.isArray(messages)) continue;
+      const kept = messages.filter(
+        (message) => !(message?.role === 'custom' && message.customType === PROGRESS_SETTLE_TYPE),
+      );
+      if (kept.length !== messages.length) {
+        // Pi 在 hook 返回后把同一个 preparation 交给默认摘要生成；就地过滤隐藏 settle，避免摘要输入被污染。
+        preparation[key] = kept;
+      }
+    }
+    return undefined;
   });
 }

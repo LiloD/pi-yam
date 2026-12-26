@@ -422,20 +422,21 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 ### 12.1 陈旧清单提醒
 
 - 只对「可推进的未完成」触发：`pending` 或 `in_progress` 数量大于 0；清单全完成、清空、或只剩 `blocked`（已在等外部/等用户）时不提醒。
-- 计数单位是 **assistant message**（一条模型回复算一步；同一条回复里并行多个 tool call 仍算一步）。
+- 计数单位是 **assistant message**（一条模型回复算一步；同一条回复里并行多个 tool call 仍算一步）；紧跟在隐藏 `yam-progress-settle` 后的收尾续轮 assistant message 不计入步数，避免短交互下提醒间隔被续轮折半。
 - 阈值固定为 10 条 assistant message（`PROGRESS_REMINDER_INTERVAL`），暂不做配置项。
 - 触发时在 `context` hook 中追加请求级自定义消息 `role: "custom"`、`customType: "yam-progress-reminder"`、`display: false`，内容由 `progressReminderText(plan)` 生成（目标、计数、当前项/下一步、整表替换与 verification/blocked 要求，≤ 紧凑上限）；它是临时消息，不落盘、不进 Web。
 - 只建议，不自动改清单，不强制调用工具。
-- 重置规则：最新成功 `progress_write` 的 entry 变化，或上一次提醒已投递后重新计数；同一请求重复触发不会连续追加。分支切换时若新分支在最新 progress entry 后的 assistant 计数更小，则以切到该分支时的当前计数为基准（最多再累计 10 条提醒），避免来回切换重复提醒。
+- 重置规则：最新成功 `progress_write` 的 entry 变化，或上一次提醒已投递后重新计数；同一请求重复触发不会连续追加。分支切换时若新分支在最新 progress entry 后的 assistant 计数更小，则以切到该分支时的当前计数为基准（最多再累计 10 条提醒），避免立即重复提醒；计数只在进程内保留单槽状态，不记录每个分支历史，计数差达到 10 的 A→B→A 切回时仍可能再提醒一次。
 - 计数只在扩展进程内存里按 `sessionId + 最新 progress entry id` 维护；进程重启只会让下一次提醒最多提前一次，不影响状态来源。
 - 工具不在 `pi.getActiveTools()` 中时不注入。
 
 ### 12.2 收尾对账
 
-- 使用 Pi 的 `agent_before_settle` 边界；`outcome` 为 `aborted` / `error`、有 `context.pendingMessages` 已排队、或工具未激活时跳过。
+- 使用 Pi 的 `agent_before_settle` 边界；`outcome` 为 `aborted` / `error`、有 `context.pendingMessages` 已排队、工具未激活，或当前会话存在活跃 watch / 运行中子 agent（`starting` / `running`）时跳过。等待态按会话归属匹配：watch 看 owner 的 `sessionId` / `sessionFile`，子 agent 看 `parentSessionId` / `rootSessionId`；状态结束或 watch 完成后恢复。
 - 最新清单仍有 `pending` / `in_progress`（同上，仅 `blocked` 不触发）时，追加一条隐藏 `custom_message`（`customType: "yam-progress-settle"`、`display: false`、`details.progress` 保存当前快照）并返回 `continue: true`，让模型最多再跑一轮收尾对账。
-- 同一轮 run（最后一次 user message 或非 settle 的 custom_message 之后）里，同一份进度快照最多续轮一次；快照按 `samePlan` 规范化比较，重写完全相同的快照不算新快照；新的用户输入开始新一轮，可以再提醒一次；清单真正更新成新快照后，新快照可以在总次数上限内再获得机会。
+- 同一份进度快照最多续轮一次，跨用户轮也不重复；快照按 `samePlan` 规范化比较，重写完全相同的快照不算新快照；中间出现不同的成功快照（例如清空后重建）会解除旧快照的抑制，新快照可以在总次数上限内再获得机会。
 - 同一轮 run 内收尾续轮有硬上限 `PROGRESS_SETTLE_MAX_PER_RUN = 2`（不因快照变化重新放开），防止模型每次微调清单导致无限续轮。
+- `session_before_compact` 在默认摘要生成前从 `messagesToSummarize` / `turnPrefixMessages` 过滤掉 `yam-progress-settle` 隐藏消息，避免旧 settle 文本污染压缩摘要或增加 token。
 - 这条隐藏消息只为续轮提供模型可见上下文并去重，不是第二份进度状态；`context` hook 只保留当前 run 的 settle 消息，进入新的一轮用户输入后会从发给模型的 `event.messages` 中清掉旧 settle 消息（session branch 里的 entry 仍保留用于去重）；Web 的 transcript 折叠会忽略 `display: false` 的自定义消息，不显示、不污染时间线。进度状态唯一事实来源仍是最后一个成功 `progress_write` toolResult 的 `details.progress`。
 - 被用户中止或模型报错时不会强制续轮；结束后 Plan strip 和折叠摘要继续按最新快照显示未完成/阻塞计数。
 
@@ -453,8 +454,24 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 
 ### 12.4 测试与验证
 
-- `test/progress.mjs`：提醒文本、brief、10 步计数/重置/重复提醒、分支切换计数变小、全完成/仅 blocked/工具未激活跳过、收尾续轮与每轮总次数上限、同快照去重、旧 settle 消息在新用户轮次从模型上下文清理、新用户轮次/新快照、aborted/error/已排队跳过。
+- `test/progress.mjs`：提醒文本、brief、10 步计数/重置/重复提醒（排除 settle 续轮 assistant message）、分支切换计数变小、全完成/仅 blocked/工具未激活跳过、收尾续轮与每轮总次数上限、同快照去重（含跨用户轮不重复、清空后重建可再续）、活跃 watch / 运行中子 agent 跳过与结束后恢复、旧 settle 消息在新用户轮次从模型上下文清理、compaction 摘要过滤隐藏 settle、aborted/error/已排队跳过。
 - `test/render.mjs`：运行中摘要等待态、历史轮次不受等待态影响、Plan strip 等待态与子任务 HTML 转义、无清单时最小等待条与运行中摘要 fallback。
 - `test/web.mjs`：`/api/ws/:id/subagents` 返回子 agent progress brief，pending/无进度为 null，transcript 保留进度详情。
 - `test/browser.mjs`：root Plan strip 聚合子任务、等待子 agent/等待外部展示、无进度清单时的最小等待条、子 agent 进度文件与状态变化后刷新；运行中折叠摘要显示等待态。
-- 真实 Pi probe 验证提醒注入频率、同快照不重复续轮且不循环；全量 `npm test`、`npm run verify:perf` 通过。
+- 真实 Pi probe 验证提醒注入频率、同快照不重复续轮且不循环；真实模型 token 测试对比调优前后请求数/token；全量 `npm test`、`npm run verify:perf` 通过。
+
+
+### 12.5 第 2 期 dogfooding 调优
+
+真实 Pi + 真实模型 dogfooding 发现 4 个噪声/污染点，已并入第 2 期：
+
+1. **等待态跳过 settle**：会话有活跃 watch 或运行中子 agent 时，`agent_before_settle` 直接跳过，不再在每轮等待/对话后追加隐藏续轮。
+2. **同快照跨用户轮只续一次 + 提醒计数排除 settle 续轮**：同一份快照不再随每个新用户轮重复续轮（快照真正变化或清空重建才恢复机会）；紧跟 settle entry 的 assistant message 不计入 10 步提醒。
+3. **compaction 输入过滤隐藏 settle**：`session_before_compact` 过滤 `messagesToSummarize` / `turnPrefixMessages` 中的 `yam-progress-settle`，摘要不再复述隐藏提醒文本。
+4. **子任务完成更新清单引导**：进度 prompt guidelines 明确收到子 agent 完成通知（`yam msg`）后按结果用 `progress_write` 更新清单，等待子 agent / watch 时把等待项标 `blocked` 并写 note。
+
+真实 Pi + `deepseek-flash` 调优前后 token 对比（同 prompt 场景）：
+- 短对话 10 轮（清单保持未完成）：请求 `23 → 13`，settle entry `11 → 1`，total tokens `144,927 → 78,406`（-46%），cost `$0.00476 → $0.00300`。
+- 活跃 watch 期间建表：请求 `3 → 2`，settle entry `1 → 0`，total tokens `17,537 → 11,701`（-33%）。
+- 压缩摘要：摘要请求输入不再包含 `[收尾对账 · 自动注入]`（有 → 无），摘要请求 total tokens `2,823 → 2,125`（-25%），整场 total tokens `58,935 → 38,666`（-34%）。
+- 真实子任务完成流程：root 建表并派出子 agent 时不再触发 settle；收到 `yam msg` 后 root 将清单从 `1 done / 2 blocked` 更新为 `2/2 done` 并写 verification。

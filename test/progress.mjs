@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
   PROGRESS_CONTEXT_TYPE,
@@ -23,7 +26,10 @@ import {
   validateProgressInput,
 } from '../src/progress.mjs';
 import yamProgressExtension from '../src/extension/yam-progress.mjs';
+import { activeWaitForProgress, waitForSession } from '../src/progress-wait.mjs';
+import { addWatch, removeWatch } from '../src/watch.mjs';
 import { subagentToolArgs, withYamTools } from '../src/extensions.mjs';
+import { removeDirSync } from './helpers.mjs';
 
 const chars = (n, ch = '字') => ch.repeat(n);
 
@@ -430,7 +436,9 @@ test('progress 扩展：注册工具、描述与 guidelines、execute 返回 det
   assert.ok(def);
   assert.match(def.description, /整体替换上一份清单/);
   assert.match(def.promptSnippet, /进度清单/);
-  assert.equal(def.promptGuidelines.length, 4);
+  assert.equal(def.promptGuidelines.length, 5);
+  assert.match(def.promptGuidelines[4], /子 agent 完成通知（yam msg）/);
+  assert.match(def.promptGuidelines[4], /blocked/);
   for (const line of def.promptGuidelines) assert.match(line, /progress_write/);
   assert.deepEqual(def.parameters.required, ['goal', 'items']);
   assert.equal(def.parameters.additionalProperties, false);
@@ -833,19 +841,52 @@ test('progress 扩展：agent_before_settle 对未完成清单续轮一次，同
   ext.state.branch = [
     ...ext.state.branch,
     {
-      type: 'message',
-      id: 'u-new',
+      type: 'custom_message',
+      id: 'settle-next',
       parentId: ext.state.branch.at(-1).id,
       timestamp: new Date(1700000008000).toISOString(),
-      message: { role: 'user', content: [{ type: 'text', text: '继续' }], timestamp: 1700000008000 },
+      customType: PROGRESS_SETTLE_TYPE,
+      content: second.entries[0].content,
+      display: false,
+      details: second.entries[0].details,
     },
   ];
-  const newRun = await ext.emit(
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'u-new',
+      parentId: 'settle-next',
+      timestamp: new Date(1700000009000).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: '继续' }], timestamp: 1700000009000 },
+    },
+  ];
+  assert.equal(
+    await ext.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, ext.ctx),
+    undefined,
+    '同一份快照跨新用户轮也只续轮一次',
+  );
+
+  const afterNewTurnPlan = normalize({
+    goal: '新目标',
+    items: [{ id: '1', title: '新步骤', status: 'pending' }],
+  });
+  ext.state.branch = [
+    ...ext.state.branch,
+    {
+      type: 'message',
+      id: 'p-after-new-turn',
+      parentId: 'u-new',
+      timestamp: new Date(1700000010000).toISOString(),
+      message: progressMessage(afterNewTurnPlan, { timestamp: 1700000010000 }),
+    },
+  ];
+  const afterNewPlan = await ext.emit(
     'agent_before_settle',
     { type: 'agent_before_settle', outcome: 'completed', entries: [] },
     ext.ctx,
   );
-  assert.ok(newRun?.continue, '新的用户消息开始新一轮，同一快照可以再提醒一次');
+  assert.ok(afterNewPlan?.continue, '新用户轮后的新快照仍可续轮一次');
 });
 
 test('progress 扩展：收尾对账写回的隐藏消息在后续新用户轮次不再进入模型上下文', async () => {
@@ -964,17 +1005,16 @@ test('progress 扩展：连续两轮同一快照时保留当前轮 settle 消息
     { type: 'agent_before_settle', outcome: 'completed', entries: [] },
     ext.ctx,
   );
-  assert.ok(second?.continue);
-  assert.equal(second.entries[0].content, first.entries[0].content, '同一快照文本相同');
+  assert.equal(second, undefined, '同一份快照跨轮不再追加第二次 settle');
   const s2 = {
     type: 'custom_message',
     id: 'settle-2',
     parentId: 'a2',
     timestamp: new Date(1700000008000).toISOString(),
     customType: PROGRESS_SETTLE_TYPE,
-    content: second.entries[0].content,
+    content: first.entries[0].content,
     display: false,
-    details: second.entries[0].details,
+    details: first.entries[0].details,
   };
   ext.state.branch = [...ext.state.branch, s2];
   const s1Message = { role: 'custom', customType: PROGRESS_SETTLE_TYPE, content: s1.content, display: false, timestamp: 1700000005000 };
@@ -992,6 +1032,39 @@ test('progress 扩展：连续两轮同一快照时保留当前轮 settle 消息
   assert.equal(kept[0], s2Message, '必须保留当前轮新追加的 settle，而不是上一轮同文本的旧 settle');
   assert.equal(out.messages.at(-1), s2Message);
   assert.notEqual(out.messages.at(-1).role, 'assistant');
+});
+
+test('progress 扩展：清空后重建同一份快照仍可获得一次收尾对账', async () => {
+  const plan = normalize({ goal: '重复任务', items: [{ id: '1', title: '步骤', status: 'pending' }] });
+  const mkEntry = (id, message) => ({
+    type: 'message',
+    id,
+    parentId: null,
+    timestamp: new Date(1700000001000).toISOString(),
+    message,
+  });
+  const entries = [
+    mkEntry('p1', progressMessage(plan, { timestamp: 1000 })),
+    {
+      type: 'custom_message',
+      id: 's-old',
+      parentId: 'p1',
+      timestamp: new Date(1700000002000).toISOString(),
+      customType: PROGRESS_SETTLE_TYPE,
+      content: progressSettleText(plan),
+      display: false,
+      details: { progress: plan },
+    },
+    mkEntry('p-clear', progressMessage({ goal: '', items: [] }, { timestamp: 3000 })),
+    mkEntry('p2', progressMessage(plan, { timestamp: 4000 })),
+  ];
+  const ext = makeExtension({ branch: entries });
+  const out = await ext.emit(
+    'agent_before_settle',
+    { type: 'agent_before_settle', outcome: 'completed', entries: [] },
+    ext.ctx,
+  );
+  assert.ok(out?.continue, '中间清空过清单，旧快照的 settle 不应压制新快照');
 });
 
 test('progress 扩展：同一轮 run 内收尾续轮有总次数上限，不同快照也不能无限续轮', async () => {
@@ -1041,7 +1114,7 @@ test('progress 扩展：同一轮 run 内收尾续轮有总次数上限，不同
   );
 });
 
-test('progress 扩展：分支切换后 assistant 计数变小会调整基准，A→B→A 来回切不重复提醒', async () => {
+test('progress 扩展：分支切换后 assistant 计数变小会调整基准，避免立即重复提醒', async () => {
   const plan = samplePlan();
   const progressEntry = branchEntries([progressMessage(plan)], 'shared')[0];
   const mkAssistant = (id, n) => ({
@@ -1145,6 +1218,198 @@ test('progress 扩展：收尾对账跳过 aborted/error、已排队、已完成
     await noPlan.emit('agent_before_settle', { type: 'agent_before_settle', outcome: 'completed', entries: [] }, noPlan.ctx),
     undefined,
   );
+});
+
+test('progress 扩展：settle 续轮产生的 assistant message 不计入陈旧提醒步数', async () => {
+  const plan = normalize({ goal: '等后续', items: [{ id: '1', title: '推进', status: 'in_progress' }] });
+  const settleEntry = (id) => ({
+    type: 'custom_message',
+    id,
+    parentId: null,
+    timestamp: new Date(1700000005000).toISOString(),
+    customType: PROGRESS_SETTLE_TYPE,
+    content: progressSettleText(plan),
+    display: false,
+    details: { progress: plan },
+  });
+  const entries = [
+    { type: 'message', id: 'p0', parentId: null, timestamp: new Date(1700000001000).toISOString(), message: progressMessage(plan) },
+    { type: 'message', id: 'a0', parentId: 'p0', timestamp: new Date(1700000002000).toISOString(), message: assistantTurn('第一轮回复') },
+    settleEntry('s1'),
+    { type: 'message', id: 'a1', parentId: 's1', timestamp: new Date(1700000006000).toISOString(), message: assistantTurn('收到') },
+  ];
+  for (let i = 0; i < PROGRESS_REMINDER_INTERVAL - 2; i++) {
+    entries.push({
+      type: 'message',
+      id: `normal-${i}`,
+      parentId: entries.at(-1).id,
+      timestamp: new Date(1700000007000 + i * 1000).toISOString(),
+      message: assistantTurn(`正常回复 ${i}`),
+    });
+  }
+  const ext = makeExtension({ branch: entries });
+  const visible = [progressMessage(plan)];
+  assert.equal(
+    await ext.emit('context', { type: 'context', messages: visible }, ext.ctx),
+    undefined,
+    '排除 settle 续轮后还只有 9 条 assistant message',
+  );
+  entries.push({
+    type: 'message',
+    id: 'normal-last',
+    parentId: entries.at(-1).id,
+    timestamp: new Date(1700000018000).toISOString(),
+    message: assistantTurn('最后一条'),
+  });
+  ext.state.branch = entries;
+  const out = await ext.emit('context', { type: 'context', messages: visible }, ext.ctx);
+  assert.ok(out?.messages.some((m) => m.customType === PROGRESS_REMINDER_TYPE));
+});
+
+test('progress 扩展：存在活跃 watch 或运行中子 agent 时跳过 settle，结束后恢复', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-progress-wait-'));
+  const home = path.join(root, 'home');
+  const wsDir = path.join(home, 'workspaces', 'w1');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, '.yam.json'), JSON.stringify({ role: 'probe', instance: 'w1' }), 'utf8');
+  const saved = { YAM_HOME: process.env.YAM_HOME, YAM_WORKSPACE_ID: process.env.YAM_WORKSPACE_ID, YAM_WORKSPACE: process.env.YAM_WORKSPACE };
+  process.env.YAM_HOME = home;
+  process.env.YAM_WORKSPACE_ID = 'w1';
+  process.env.YAM_WORKSPACE = wsDir;
+  try {
+    const plan = samplePlan();
+    const ext = makeExtension({
+      branch: branchEntries([
+        { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+        progressMessage(plan, { timestamp: 2000 }),
+        assistantTurn('停下'),
+      ]),
+    });
+    const settleEvent = { type: 'agent_before_settle', outcome: 'completed', entries: [] };
+    addWatch({
+      home,
+      id: 'wait-watch',
+      owner: { sessionId: 's1', sessionFile: 's1.jsonl', workspaceId: 'w1', workspaceDir: wsDir },
+      check: { argv: [process.execPath, '-e', 'console.log("pending")'], everyMs: 30000, timeoutMs: 1000, ttlMs: 60000 },
+      deferFirstTick: true,
+    });
+    assert.equal(await ext.emit('agent_before_settle', settleEvent, ext.ctx), undefined, '活跃 watch 期间跳过 settle');
+    removeWatch({ home, id: 'wait-watch' });
+    const afterWatch = await ext.emit('agent_before_settle', settleEvent, ext.ctx);
+    assert.ok(afterWatch?.continue, 'watch 结束后恢复 settle');
+
+    fs.mkdirSync(path.join(home, 'subagents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, 'subagents', 'w1.json'),
+      JSON.stringify({
+        v: 1,
+        entries: {
+          'sub-1': {
+            id: 'sub-1',
+            name: 'helper',
+            parentId: null,
+            parentAgent: 'main',
+            parentSessionId: 's1',
+            rootSessionId: 's1',
+            tree: 'session:s1',
+            role: 'probe',
+            depth: 1,
+            status: 'running',
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const ext2 = makeExtension({
+      branch: branchEntries([
+        { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1000 },
+        progressMessage(plan, { timestamp: 2000 }),
+        assistantTurn('停下'),
+      ]),
+    });
+    assert.equal(await ext2.emit('agent_before_settle', settleEvent, ext2.ctx), undefined, '运行中子 agent 期间跳过 settle');
+    fs.writeFileSync(
+      path.join(home, 'subagents', 'w1.json'),
+      JSON.stringify({
+        v: 1,
+        entries: {
+          'sub-1': {
+            id: 'sub-1',
+            name: 'helper',
+            parentId: null,
+            parentAgent: 'main',
+            parentSessionId: 's1',
+            rootSessionId: 's1',
+            tree: 'session:s1',
+            role: 'probe',
+            depth: 1,
+            status: 'done',
+            createdAt: 1,
+            updatedAt: 2,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const afterSub = await ext2.emit('agent_before_settle', settleEvent, ext2.ctx);
+    assert.ok(afterSub?.continue, '子 agent 完成后恢复 settle');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    removeDirSync(root);
+  }
+});
+
+test('progress-wait：按 session/文件匹配 owner，忽略非活跃项与其他会话', () => {
+  const watches = [
+    { id: 'w-session', state: { phase: 'active' }, spec: { owner: { sessionId: 's1', sessionFile: 'C:/tmp/other.jsonl' } } },
+    { id: 'w-file', state: { phase: 'active' }, spec: { owner: { sessionId: 'other', sessionFile: 'C:/tmp/s1.jsonl' } } },
+    { id: 'w-done', state: { phase: 'done' }, spec: { owner: { sessionId: 's1', sessionFile: 'C:/tmp/s1.jsonl' } } },
+    { id: 'w-other', state: { phase: 'active' }, spec: { owner: { sessionId: 's2', sessionFile: 'C:/tmp/s2.jsonl' } } },
+  ];
+  const subagents = [
+    { id: 'sub-a', name: 'direct', path: 'direct', status: 'running', parentSessionId: 's1', rootSessionId: 's1' },
+    { id: 'sub-b', name: 'nested', path: 'direct/nested', status: 'starting', parentSessionId: 'sub-a-session', rootSessionId: 's1' },
+    { id: 'sub-c', name: 'done', path: 'done', status: 'done', parentSessionId: 's1', rootSessionId: 's1' },
+    { id: 'sub-d', name: 'other', path: 'other', status: 'running', parentSessionId: 's2', rootSessionId: 's2' },
+  ];
+  assert.deepEqual(
+    waitForSession({ watches, subagents, sessionId: 's1', sessionFile: 'C:/tmp/s1.jsonl' }),
+    { watches: ['w-session', 'w-file'], subagents: ['direct', 'direct/nested'] },
+  );
+  assert.deepEqual(waitForSession({ watches, subagents, sessionId: '', sessionFile: '' }), { watches: [], subagents: [] });
+  assert.deepEqual(activeWaitForProgress(null, {}), { watches: [], subagents: [] });
+});
+
+test('progress 扩展：session_before_compact 从摘要输入里过滤隐藏 settle 消息', async () => {
+  const settle = {
+    role: 'custom',
+    customType: PROGRESS_SETTLE_TYPE,
+    content: '[收尾对账 · 自动注入]',
+    display: false,
+    timestamp: 1,
+  };
+  const user = { role: 'user', content: '继续', timestamp: 2 };
+  const assistant = assistantTurn('回复');
+  const ext = makeExtension();
+  const preparation = {
+    messagesToSummarize: [user, settle],
+    turnPrefixMessages: [settle, assistant],
+  };
+  const out = await ext.emit('session_before_compact', { type: 'session_before_compact', preparation }, ext.ctx);
+  assert.equal(out, undefined);
+  assert.deepEqual(preparation.messagesToSummarize, [user]);
+  assert.deepEqual(preparation.turnPrefixMessages, [assistant]);
+
+  const other = { role: 'custom', customType: 'other-ext', content: '保留', display: false, timestamp: 3 };
+  const untouched = { messagesToSummarize: [other], turnPrefixMessages: [] };
+  await ext.emit('session_before_compact', { type: 'session_before_compact', preparation: untouched }, ext.ctx);
+  assert.deepEqual(untouched.messagesToSummarize, [other]);
+  assert.equal(await ext.emit('session_before_compact', {}, ext.ctx), undefined);
 });
 
 test('progress：preset 工具白名单自动补 progress_write 且不补管理工具', () => {
