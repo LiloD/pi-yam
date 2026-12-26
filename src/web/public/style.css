@@ -293,20 +293,6 @@ body.dragging {
 .ws-picker-btn.open .caret::before {
   transform: rotate(-135deg) translate(1px, 1px);
 }
-.ws-picker-signals {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.ws-picker-unread {
-  display: inline-flex;
-  align-items: center;
-}
-.ws-picker-unread .dot {
-  background: var(--unread);
-  box-shadow: 0 0 6px rgba(255, 158, 100, 0.55);
-}
 .ws-menu {
   position: absolute;
   top: calc(100% + 6px);
@@ -408,6 +394,15 @@ body.dragging {
   color: var(--wait);
   background: rgba(34, 211, 238, 0.1);
   border-color: rgba(34, 211, 238, 0.22);
+}
+.ws-badge.connected {
+  color: var(--ok);
+  background: rgba(108, 195, 138, 0.08);
+  border-color: rgba(108, 195, 138, 0.18);
+}
+.ws-badge.connected .dot {
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(108, 195, 138, 0.55);
 }
 
 .item {
