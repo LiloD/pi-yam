@@ -1668,6 +1668,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     cwd: 'C:/tmp/focus',
     tools: ['read', 'grep'],
     webSearch: false,
+    mcp: false,
     excludeTools: ['write', 'edit'],
     sessionId: 'sess-1',
     runs: 2,
@@ -1691,7 +1692,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(banner, /class="subagent-banner-main">[\s\S]*?class="subagent-banner-desc">检查 &lt;b&gt;改动&lt;\/b&gt;/, '描述和元信息放在同一行');
   assert.equal(banner.includes('</div>\n    检查'), false, '描述不再单独另起一行');
   assert.match(banner, /boom &lt;tag&gt;/, '错误仍直接显示在 banner');
-  for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'exclude=', 'id=sub-1', 'session=sess-1', 'runs=', 'model ', 'tokens ', 'cost ', 'fork']) {
+  for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'mcp=', 'exclude=', 'id=sub-1', 'session=sess-1', 'runs=', 'model ', 'tokens ', 'cost ', 'fork']) {
     assert.equal(banner.includes(hidden), false, `精简 banner 不应展示 ${hidden}`);
   }
   assert.equal(banner.includes('subagent-banner-stats'), false, '统计信息移到详细信息 modal');
@@ -1713,6 +1714,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(detail, /检查 &lt;b&gt;改动&lt;\/b&gt;/);
   assert.match(detail, /read, grep/);
   assert.match(detail, /web_search[\s\S]*?false/);
+  assert.match(detail, /mcp[\s\S]*?false（--no-mcp，不加载 MCP）/);
   assert.match(detail, /write, edit/);
   assert.match(detail, /model/);
   assert.match(detail, /fake\/fake-1/);
@@ -1729,6 +1731,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(noSessionDetail, /session<\/span><span class="v">尚未创建/);
   assert.match(noSessionDetail, /未限制（默认工具集）/);
   assert.match(noSessionDetail, /web_search[\s\S]*?未设置/);
+  assert.match(noSessionDetail, /mcp[\s\S]*?未设置（跟随 role）/);
 });
 
 const progressResult = (toolCallId, plan, timestamp = 3000, extra = {}) => ({

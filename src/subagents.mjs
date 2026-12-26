@@ -162,6 +162,7 @@ function sanitizeEntry(raw) {
           .slice(0, 50)
       : [],
     webSearch: typeof raw.webSearch === 'boolean' ? raw.webSearch : null,
+    mcp: typeof raw.mcp === 'boolean' ? raw.mcp : null,
     excludeTools: Array.isArray(raw.excludeTools)
       ? raw.excludeTools
           .filter((x) => typeof x === 'string' && x.trim())
@@ -367,6 +368,7 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     presetSource: entry.presetSource || null,
     tools: [...(entry.tools || [])],
     webSearch: typeof entry.webSearch === 'boolean' ? entry.webSearch : null,
+    mcp: typeof entry.mcp === 'boolean' ? entry.mcp : null,
     excludeTools: [...(entry.excludeTools || [])],
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
@@ -495,6 +497,7 @@ export function createSubagent({
   presetSource = null,
   tools = [],
   webSearch = null,
+  mcp = null,
   excludeTools = [],
   limits = null,
 }) {
@@ -568,6 +571,7 @@ export function createSubagent({
         ? [...new Set(tools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],
       webSearch: typeof webSearch === 'boolean' ? webSearch : null,
+      mcp: typeof mcp === 'boolean' ? mcp : null,
       excludeTools: Array.isArray(excludeTools)
         ? [...new Set(excludeTools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],

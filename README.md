@@ -100,6 +100,7 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 | `read_only` | 只读资源，只告知不强制，也不会要求开副本 |
 | `routing` | `<场景>` → 相对 `root` 的路径 |
 | `append` | 顶层字段，原样贴在 role 文本末尾 |
+| `mcp` | 顶层布尔字段；写 `false` 时启动 Pi 传 `--no-mcp`，不连接任何 MCP server（`true` 或省略沿用 Pi 默认行为） |
 
 yam 把角色渲染成两份文本：
 

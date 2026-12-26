@@ -299,6 +299,14 @@ export function subagentDetailHtml(row) {
         : 'false（禁用 web_search + web_fetch）'
       : '未设置',
   ]);
+  tools.push([
+    'mcp',
+    typeof row.mcp === 'boolean'
+      ? row.mcp
+        ? 'true（加载 MCP）'
+        : 'false（--no-mcp，不加载 MCP）'
+      : '未设置（跟随 role）',
+  ]);
   tools.push(['exclude_tools', row.excludeTools?.length ? esc(row.excludeTools.join(', ')) : '（无）']);
 
   const stats = [];

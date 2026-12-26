@@ -10,7 +10,7 @@ const PRESET_EXT = '.yaml';
 const ARG_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const PLACEHOLDER_RE = /\{\{([^{}]*)\}\}/g;
 const MAX_PRESET_ARG_CHARS = 8000;
-const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'exclude_tools', 'args', 'prompt']);
+const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
 const ARG_FIELDS = new Set(['required', 'default', 'description']);
 
 function isPlain(value) {
@@ -95,6 +95,12 @@ function loadPresetFile(file, expectedName) {
     webSearch = raw.web_search;
   }
 
+  let mcp = null;
+  if (raw.mcp !== undefined && raw.mcp !== null) {
+    if (typeof raw.mcp !== 'boolean') throw fail('mcp 必须是 true / false');
+    mcp = raw.mcp;
+  }
+
   let excludeTools = [];
   if (raw.exclude_tools !== undefined && raw.exclude_tools !== null) {
     if (!Array.isArray(raw.exclude_tools)) throw fail('exclude_tools 必须是字符串数组');
@@ -156,6 +162,7 @@ function loadPresetFile(file, expectedName) {
     cwd,
     tools,
     webSearch,
+    mcp,
     excludeTools,
     args: argDefs,
     prompt,
@@ -203,6 +210,7 @@ export function listSubagentPresets(home, role) {
         cwd: preset.cwd || null,
         tools: preset.tools,
         webSearch: preset.webSearch,
+        mcp: preset.mcp,
         excludeTools: preset.excludeTools,
         args: Object.fromEntries(
           Object.entries(preset.args).map(([key, def]) => [
