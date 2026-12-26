@@ -30,7 +30,10 @@ import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
-const SHARED_ASSETS = new Map([['progress.mjs', path.join(HERE, '..', 'progress.mjs')]]);
+const SHARED_ASSETS = new Map([
+  ['progress.mjs', path.join(HERE, '..', 'progress.mjs')],
+  ['tags.mjs', path.join(HERE, '..', 'tags.mjs')],
+]);
 
 const MAX_VIEW_BYTES = 64 * 1024 * 1024;
 

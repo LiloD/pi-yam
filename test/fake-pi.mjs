@@ -143,10 +143,25 @@ messages = loadHistory(sessionFile);
 const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 const countFile = process.env.FAKE_PI_COUNT_FILE;
+function unwrapTag(text, name) {
+  const at = text.indexOf(`<${name}`);
+  if (at < 0) return null;
+  const openEnd = text.indexOf('>\n', at);
+  if (openEnd < 0) return null;
+  const start = openEnd + 2;
+  const close = text.indexOf(`\n</${name}>`, start);
+  return close >= 0 ? text.slice(start, close) : text.slice(start);
+}
+
 function taskText(message) {
+  const text = String(message);
+  const task = unwrapTag(text, 'yam_task');
+  if (task !== null) return task;
+  const agentMessage = unwrapTag(text, 'yam_agent_message');
+  if (agentMessage !== null) return agentMessage;
   const marker = '\n--- 任务 ---\n\n';
-  const at = String(message).lastIndexOf(marker);
-  return at >= 0 ? String(message).slice(at + marker.length) : String(message);
+  const legacy = text.lastIndexOf(marker);
+  return legacy >= 0 ? text.slice(legacy + marker.length) : text;
 }
 
 function handle(cmd) {

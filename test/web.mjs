@@ -2326,7 +2326,8 @@ test('timeline：yam watch 的 custom_message 进时间流（display=false 的�
       id: 'w1',
       parentId: 'u1',
       customType: 'yam-watch',
-      content: '[yam watch pre-redis-cache 触发 · 第 2 次]\n\n你登记时写的备注：\n镜像更新后检查 pod\n',
+      content:
+        '<yam_watch id="pre-redis-cache" event="trigger" fire="2">\n你登记时写的备注：\n镜像更新后检查 pod\n</yam_watch>\n',
       display: true,
       details: { watchIds: ['pre-redis-cache'] },
       timestamp: '2026-01-01T00:00:02.000Z',
@@ -2358,7 +2359,7 @@ test('timeline：yam watch 的 custom_message 进时间流（display=false 的�
   const w = msgs[1];
   assert.equal(w.customType, 'yam-watch');
   assert.equal(w.details.watchIds[0], 'pre-redis-cache');
-  assert.match(w.content, /第 2 次/);
+  assert.match(w.content, /<yam_watch id="pre-redis-cache" event="trigger" fire="2">/);
   assert.equal(w.timestamp, Date.parse('2026-01-01T00:00:02.000Z'));
 
   assert.deepEqual(foldEntries(entries).map((m) => m.role), ['user', 'custom', 'assistant']);

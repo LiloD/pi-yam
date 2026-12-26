@@ -27,6 +27,7 @@ import {
   notifyParentSettled,
   resolveSubagentLimits,
   wrapSubagentPrompt,
+  formatAgentSenderMessage,
   clipSingleLine,
   failureOf,
   appendRunInput,
@@ -1359,21 +1360,19 @@ export class SubagentManager {
       rawMessage = resolved.prompt;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
-    const sender = payload.from
-      ? intent === 'question'
-        ? `Agent ${payload.from} asks (reply with subagent_send to ${payload.from}):\n\n`
-        : intent === 'note'
-          ? `Agent ${payload.from} sent a note (no reply needed):\n\n`
-          : `Agent ${payload.from} sent a message:\n\n`
-      : '';
-    const baseMessage = sender + rawMessage;
+    const sender = payload.from ? formatAgentSenderMessage(payload.from, intent, rawMessage) : rawMessage;
+    const baseMessage = sender;
     const mode = payload.mode === 'followUp' ? 'followUp' : 'steer';
     const message =
       entry.runs === 0 &&
       !entry.sessionFile &&
       entry.status !== 'starting' &&
       entry.status !== 'running'
-        ? wrapSubagentPrompt(entry, baseMessage, { workspace: ws, limits })
+        ? wrapSubagentPrompt(entry, rawMessage, {
+            workspace: ws,
+            limits,
+            sender: payload.from ? { from: payload.from, intent } : null,
+          })
         : baseMessage;
     const item = {
       id: this.queueId(),

@@ -477,8 +477,8 @@ async function main() {
   const noticeReq = requests.find((r) => r.kind === 'root' && requestText(r).includes('REVIEW-RESULT-1'));
   if (!noticeReq) throw new Error('root Pi 的模型请求里没有首轮完成通知');
   const noticeText = requestText(noticeReq);
-  if (!noticeText.includes('[yam msg]') || !/subagent done/.test(noticeText)) {
-    throw new Error('首轮完成通知不是 yam-msg / subagent done 形态');
+  if (!noticeText.includes('<yam_msg ') || !/subagent done/.test(noticeText)) {
+    throw new Error('首轮完成通知不是 yam_msg / subagent done 形态');
   }
 
   // 2. Re-review: same preset, same real subagent session, cold recovered.
@@ -573,7 +573,7 @@ async function main() {
         child2Tools: toolNames(childReq2),
         webChildTools: webTools,
         plainChildTools: plainTools,
-        rootNotice: noticeText.slice(noticeText.lastIndexOf('[yam msg]'), noticeText.lastIndexOf('[yam msg]') + 160),
+        rootNotice: noticeText.slice(noticeText.lastIndexOf('<yam_msg '), noticeText.lastIndexOf('<yam_msg ') + 160),
       },
       null,
       2,

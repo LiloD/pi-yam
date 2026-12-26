@@ -148,6 +148,18 @@ function compactSepHtml(m, si, mi = -1) {
   }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
 }
 
+function decodeTagEntities(s) {
+  return String(s ?? '').replace(/&(amp|lt|gt|quot|apos);/g, (_, n) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[n]));
+}
+
+function parseTagAttrs(src) {
+  const attrs = {};
+  for (const m of String(src ?? '').matchAll(/([a-z_]+)(?:="([^"]*)")?/g)) {
+    attrs[m[1]] = m[2] === undefined ? true : decodeTagEntities(m[2]);
+  }
+  return attrs;
+}
+
 function watchNoteOf(text) {
   const lines = String(text ?? '').split('\n');
   const i = lines.findIndex((l) => l.trim() === '你登记时写的备注：');
@@ -165,6 +177,26 @@ function watchSummaryOf(m) {
   const text = textOf(m.content);
   const ids = Array.isArray(m.details?.watchIds) ? m.details.watchIds.filter((x) => typeof x === 'string' && x) : [];
   const first = (text.split('\n').find((l) => l.trim()) || '').trim();
+  const tagged = [...text.matchAll(/^<yam_watch\b([^>]*)>$/gm)].map((x) => parseTagAttrs(x[1]));
+  if (tagged.length > 1) {
+    const found = ids.length ? ids : tagged.map((a) => a.id).filter(Boolean);
+    return {
+      title: `收到 ${tagged.length} 条 watch 事件${found.length ? ` · ${found.join('、')}` : ''}`,
+      note: '',
+      stopped: false,
+    };
+  }
+  if (tagged.length === 1) {
+    const attrs = tagged[0];
+    const id = attrs.id || ids[0] || 'watch';
+    const stopped = attrs.event === 'stopped';
+    const nth = attrs.initial ? ' · 首轮' : attrs.fire ? ` · 第 ${attrs.fire} 次` : '';
+    return {
+      title: stopped ? `${id} 已停止` : `${id} 触发${nth}`,
+      note: decodeTagEntities(watchNoteOf(text)),
+      stopped,
+    };
+  }
   const multi = /^\[yam watch\] 收到 (\d+) 条事件$/.exec(first);
   if (multi) {
     const found = ids.length ? ids : [...text.matchAll(/^\[yam watch ([^\]\s]+) (?:触发|已停止)/gm)].map((x) => x[1]);

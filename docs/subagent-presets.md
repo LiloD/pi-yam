@@ -143,12 +143,16 @@ prompt: |
 - 渲染后作为**第一条 user 消息的任务正文**送给 Pi，前面会拼上 yam 的 runtime 信封（subagent 名字/路径、parent/root、workspace、cwd、role、depth、返回约定、协作边界、并发上限等），也就是：
 
   ```
-  [yam subagent runtime]
-  你是由父 agent 派生的 subagent（...）。
+  <yam_subagent_runtime name="..." id="..." parent="..." root="..." workspace="..." depth="1">
+  你是由父 agent 派生的 subagent。
   ...返回与通信 / 协作边界...
-  --- 任务 ---
+  </yam_subagent_runtime>
+  <yam_task>
   <渲染后的 prompt>
+  </yam_task>
   ```
+
+  任务正文和信封正文里的 `& < >` 会转义成实体（例如 `</yam_task>` → `&lt;/yam_task&gt;`），避免提前闭合或伪造边界；首次 `subagent_send` 发给未运行过的子 agent 时，`<yam_agent_message>` 块会作为 `<yam_task>` 内部块出现，正文只转义一次。
 
 - 它不是系统提示：系统级身份/资源地图只能来自 `role` 的 `profile.yaml`。要强制约束请用 `role`、`tools` / `exclude_tools` / `web_search` / `mcp`；模板文本负责写流程、输出格式、只读要求等软约束。
 - yam 核心不解析、不校验模板的输出格式，固定规则由 preset 作者写在模板里。

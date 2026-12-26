@@ -33,7 +33,7 @@ export const WATCH_USAGE = `yam watch — 等外部状态变化，变了叫醒�
 什么时候用:
   等 MR 评论 / CI / 部署 / 外部任务状态变化时用 watch，不要用 sleep 占着这一轮：
   写个检查脚本用 yam watch add 登记，然后正常结束本轮。触发时会收到一条
-  [yam watch <id> 触发] 消息叫醒当前会话；会话没开着时事件会留着，下次连上补送。
+  <yam_watch id="<id>" event="trigger"> 消息叫醒当前会话；会话没开着时事件会留着，下次连上补送。
 
 用法:
   yam watch add [选项] [-- <检查命令…>]
