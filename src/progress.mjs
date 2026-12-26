@@ -1,3 +1,5 @@
+import { escapeTagText, tagBlock } from './tags.mjs';
+
 export const PROGRESS_TOOL_NAME = 'progress_write';
 export const PROGRESS_CONTEXT_TYPE = 'yam-progress-context';
 export const PROGRESS_REMINDER_TYPE = 'yam-progress-reminder';
@@ -377,7 +379,7 @@ export function planChangeNoticeText(changes, { hasNewUserMessage = true } = {})
     lines.push('自上次进度更新以来没有新的用户消息，请确认这些变更是否必要。');
   }
   lines.push('如为误改，请用 progress_write 恢复完整清单。');
-  return lines.join('\n');
+  return tagBlock('yam_progress_notice', {}, escapeTagText(lines.join('\n')));
 }
 
 /**
@@ -574,12 +576,17 @@ export function progressReminderText(plan) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
   if (!items.length) return '';
   const stats = planStats(plan);
-  return [
-    '[进度提醒 · 自动注入]',
-    `目标：${plan.goal}`,
-    summaryCountsLine(stats, stats.current, stats.next),
-    '清单已有一段时间没有更新。继续推进前请按实际进度核对：需要更新时用 progress_write 提交完整列表（含所有已完成项及其 verification），done 必须带验证结果，做不了或要等外部条件时标 blocked 并在 note 写明原因和下一步；如清单已无价值可传 items: [] 清空。不要把这条提醒原样告诉用户。',
-  ].join('\n');
+  return tagBlock(
+    'yam_progress',
+    { kind: 'reminder' },
+    escapeTagText(
+      [
+        `目标：${plan.goal}`,
+        summaryCountsLine(stats, stats.current, stats.next),
+        '清单已有一段时间没有更新。继续推进前请按实际进度核对：需要更新时用 progress_write 提交完整列表（含所有已完成项及其 verification），done 必须带验证结果，做不了或要等外部条件时标 blocked 并在 note 写明原因和下一步；如清单已无价值可传 items: [] 清空。不要把这条提醒原样告诉用户。',
+      ].join('\n'),
+    ),
+  );
 }
 
 export function progressSettleText(plan) {
@@ -587,12 +594,17 @@ export function progressSettleText(plan) {
   if (!items.length) return '';
   const stats = planStats(plan);
   const actionable = stats.pending + stats.inProgress;
-  return [
-    '[收尾对账 · 自动注入]',
-    `目标：${plan.goal}`,
-    summaryCountsLine(stats, stats.current, stats.next),
-    `你准备结束，但清单还有 ${actionable} 项待办/进行中。结束前请按清单逐项对账：能补完的继续完成并更新 progress_write；确实做不了或要等外部条件就标 blocked 并在 note 写清原因和下一步；清单已无用可传 items: [] 清空。最终回复按清单逐项说明（完成并验证 / 跳过 / 阻塞 / 未做），不要把这条提醒原样复述给用户。`,
-  ].join('\n');
+  return tagBlock(
+    'yam_progress',
+    { kind: 'settle' },
+    escapeTagText(
+      [
+        `目标：${plan.goal}`,
+        summaryCountsLine(stats, stats.current, stats.next),
+        `你准备结束，但清单还有 ${actionable} 项待办/进行中。结束前请按清单逐项对账：能补完的继续完成并更新 progress_write；确实做不了或要等外部条件就标 blocked 并在 note 写清原因和下一步；清单已无用可传 items: [] 清空。最终回复按清单逐项说明（完成并验证 / 跳过 / 阻塞 / 未做），不要把这条提醒原样复述给用户。`,
+      ].join('\n'),
+    ),
+  );
 }
 
 export function progressContextText(plan) {
@@ -601,18 +613,22 @@ export function progressContextText(plan) {
   const stats = planStats(plan);
   const current = stats.current ? `（${stats.current.id} ${shortText(stats.current.title, 40)}）` : '';
   const header = [
-    '[进度摘要 · 自动注入]',
     `目标：${plan.goal}`,
     `进度：${stats.done}/${stats.total} 完成（验证通过 ${stats.passed}） · 进行中 ${stats.inProgress}${current} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}`,
     '清单：',
   ];
   const footer =
     'progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。';
-  const build = (lines, warning) => [...header, ...(warning ? [warning] : []), ...lines, footer].join('\n');
+  const render = (lines, warning) =>
+    tagBlock(
+      'yam_progress',
+      { kind: 'snapshot' },
+      escapeTagText([...header, ...(warning ? [warning] : []), ...lines, footer].join('\n')),
+    );
 
   let kept = items.map((item) => ({ item, line: contextItemLine(item) }));
   let omitted = 0;
-  let text = build(kept.map((k) => k.line), null);
+  let text = render(kept.map((k) => k.line), null);
   if (charLen(text) <= CONTEXT_MAX_CHARS) return text;
 
   while (charLen(text) > CONTEXT_MAX_CHARS) {
@@ -620,14 +636,19 @@ export function progressContextText(plan) {
     if (at < 0) break;
     kept.splice(at, 1);
     omitted += 1;
-    text = build(kept.map((k) => k.line), omittedDoneWarning(omitted));
+    text = render(kept.map((k) => k.line), omittedDoneWarning(omitted));
   }
   if (charLen(text) <= CONTEXT_MAX_CHARS) return text;
 
   const warning = '⚠ 清单内容较长，条目行已截短；无法确认时请保留你知道的条目，不要虚构';
-  const fixed = charLen(build([], warning));
+  const fixed = charLen(render([], warning));
   const perLine = Math.max(20, Math.floor((CONTEXT_MAX_CHARS - fixed - kept.length) / Math.max(1, kept.length)));
-  text = build(kept.map((k) => shortText(k.line, perLine)), warning);
+  text = render(kept.map((k) => shortText(k.line, perLine)), warning);
   if (charLen(text) <= CONTEXT_MAX_CHARS) return text;
-  return shortText(text, CONTEXT_MAX_CHARS);
+
+  const openTag = '<yam_progress kind="snapshot">\n';
+  const closeTag = '\n</yam_progress>';
+  const budget = CONTEXT_MAX_CHARS - charLen(openTag) - charLen(closeTag);
+  const body = [...header, warning, ...kept.map((k) => shortText(k.line, 20)), footer].join('\n');
+  return `${openTag}${shortText(escapeTagText(body), budget)}${closeTag}`;
 }

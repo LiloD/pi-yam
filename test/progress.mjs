@@ -708,14 +708,14 @@ test('progress：计划变更文本、提示语境与条数上限', () => {
   assert.equal(planChangeText(null), '');
 
   const text = planChangeNoticeText(changes);
-  assert.match(text, /^计划变更记录：\n/);
+  assert.match(text, /^<yam_progress_notice>\n计划变更记录：\n/);
   assert.match(text, /- 目标从「旧」改为「新」/);
   assert.match(text, /- 条目 1 标题从「A」改为「B」/);
   assert.match(text, /- 移除了条目 2「删」（原状态：进行中）/);
   assert.match(text, /- …另有 1 项变更/);
   assert.match(text, /如果这是用户要求或已确认的调整，请保留并在最终回复说明。/);
   assert.doesNotMatch(text, /没有新的用户消息/);
-  assert.match(text, /如为误改，请用 progress_write 恢复完整清单。/);
+  assert.match(text, /如为误改，请用 progress_write 恢复完整清单。\n<\/yam_progress_notice>$/);
 
   const noUser = planChangeNoticeText(changes, { hasNewUserMessage: false });
   assert.match(noUser, /自上次进度更新以来没有新的用户消息，请确认这些变更是否必要。/);
@@ -801,7 +801,8 @@ test('progress：progressContextText 包含全部条目与 verification/note，�
   assert.equal(progressContextText({ goal: '', items: [] }), '');
   const plan = samplePlan();
   const text = progressContextText(plan);
-  assert.match(text, /^\[进度摘要 · 自动注入\]/);
+  assert.match(text, /^<yam_progress kind="snapshot">\n/);
+  assert.match(text, /\n<\/yam_progress>$/);
   assert.match(text, /目标：给 yam Web 加进度清单/);
   assert.match(text, /进度：2\/5 完成（验证通过 1） · 进行中 1（3 接入 Web） · 阻塞 1 · 待办 1/);
   assert.match(text, /- 1 \[已完成·验证通过\] 实现共享模块（验证：passed · node scripts\/test\.mjs test\/progress\.mjs · 42 pass）/);
@@ -809,7 +810,7 @@ test('progress：progressContextText 包含全部条目与 verification/note，�
   assert.match(text, /- 3 \[进行中\] 接入 Web（验证：failed · 1 fail）/);
   assert.match(text, /- 4 \[阻塞\] 等 CI（备注：等流水线通过）/);
   assert.match(text, /- 5 \[待办\] 写文档/);
-  assert.match(text, /progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。$/);
+  assert.match(text, /progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。\n<\/yam_progress>$/);
   assert.ok([...text].length <= 4000);
 });
 
@@ -849,7 +850,7 @@ test('progress：progressContextText 超长时先省略较早的已完成项，�
   assert.ok(hugeText.includes('- q0 '));
   assert.ok(hugeText.includes('- q29 '));
   assert.ok(
-    hugeText.endsWith('progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。'),
+    hugeText.endsWith('progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。\n</yam_progress>'),
     '截短条目行不能把尾部「整表替换」指引切掉',
   );
 });
@@ -1046,7 +1047,7 @@ test('progress 扩展：context 只在模型看不到当前快照时注入，且
   assert.equal(injected.role, 'custom');
   assert.equal(injected.customType, PROGRESS_CONTEXT_TYPE);
   assert.equal(injected.display, false);
-  assert.match(injected.content, /\[进度摘要 · 自动注入\]/);
+  assert.match(injected.content, /<yam_progress kind="snapshot">/);
   assert.match(injected.content, /- 1 \[已完成·验证通过\]/);
 
   const visible = await ext.emit(
@@ -1087,7 +1088,7 @@ test('progress 扩展：context 识别 codemode 结果里的嵌套快照，不�
     'codemode 结果在模型上下文里时不再注入',
   );
   const out = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: '继续' }] }, ext.ctx);
-  assert.match(out.messages.at(-1).content, /\[进度摘要 · 自动注入\]/);
+  assert.match(out.messages.at(-1).content, /<yam_progress kind="snapshot">/);
   assert.match(out.messages.at(-1).content, /- 3 \[进行中\] 接入 Web/);
 });
 
@@ -1180,7 +1181,7 @@ test('progress 扩展：旧注入被替换，不累积', async () => {
   assert.equal(out.messages.length, 2);
   assert.equal(out.messages[0], user);
   assert.equal(out.messages[1].customType, PROGRESS_CONTEXT_TYPE);
-  assert.match(out.messages[1].content, /\[进度摘要 · 自动注入\]/);
+  assert.match(out.messages[1].content, /<yam_progress kind="snapshot">/);
 
   const withVisible = await ext.emit(
     'context',
@@ -1255,7 +1256,7 @@ test('progress：二期文本与 brief 辅助函数', () => {
   assert.deepEqual(brief.next, { id: '5', title: '写文档' });
 
   const reminder = progressReminderText(plan);
-  assert.match(reminder, /^\[进度提醒 · 自动注入\]/);
+  assert.match(reminder, /^<yam_progress kind="reminder">\n/);
   assert.match(reminder, /目标：给 yam Web 加进度清单/);
   assert.match(reminder, /2\/5 完成（验证通过 1）/);
   assert.match(reminder, /下一步 5 写文档/);
@@ -1264,7 +1265,7 @@ test('progress：二期文本与 brief 辅助函数', () => {
   assert.equal(progressReminderText({ goal: '', items: [] }), '');
 
   const settle = progressSettleText(plan);
-  assert.match(settle, /^\[收尾对账 · 自动注入\]/);
+  assert.match(settle, /^<yam_progress kind="settle">\n/);
   assert.match(settle, /还有 2 项待办\/进行中/);
   assert.match(settle, /不要.*原样复述/);
   assert.equal(progressSettleText(null), '');
@@ -1308,7 +1309,7 @@ test('progress 扩展：陈旧清单按 10 条 assistant message 提醒并重复
   assert.ok(reminder);
   assert.equal(reminder.role, 'custom');
   assert.equal(reminder.display, false);
-  assert.match(reminder.content, /\[进度提醒 · 自动注入\]/);
+  assert.match(reminder.content, /<yam_progress kind="reminder">/);
   assert.match(reminder.content, /给 yam Web 加进度清单/);
 
   assert.equal(
@@ -1419,7 +1420,7 @@ test('progress 扩展：agent_before_settle 对未完成清单续轮一次，同
   assert.equal(draft.type, 'custom_message');
   assert.equal(draft.customType, PROGRESS_SETTLE_TYPE);
   assert.equal(draft.display, false);
-  assert.match(draft.content, /\[收尾对账 · 自动注入\]/);
+  assert.match(draft.content, /<yam_progress kind="settle">/);
   assert.match(draft.content, /还有 2 项待办\/进行中/);
   assert.deepEqual(draft.details.progress, plan);
   assert.equal(event.entries.length, 1, '不能原地改 event.entries');
@@ -2053,7 +2054,7 @@ test('progress 扩展：session_before_compact 从摘要输入里过滤隐藏 se
   const settle = {
     role: 'custom',
     customType: PROGRESS_SETTLE_TYPE,
-    content: '[收尾对账 · 自动注入]',
+    content: '<yam_progress kind="settle">\n目标：g\n</yam_progress>',
     display: false,
     timestamp: 1,
   };

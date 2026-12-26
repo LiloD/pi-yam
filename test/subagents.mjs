@@ -261,19 +261,18 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
       assert.equal(entry.contextUsage?.contextWindow, 1000);
       assert.equal(entry.contextUsage?.percent, 1.5);
       const firstPrompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
-      assert.match(firstPrompt, /^\[yam subagent runtime\]/);
-      assert.match(firstPrompt, /name=reviewer/);
-      assert.match(firstPrompt, /parent=main/);
-      assert.match(firstPrompt, /root=main/);
-      assert.match(firstPrompt, /workspace=w1/);
-      assert.match(firstPrompt, /role=dev/);
+      assert.match(firstPrompt, /^<yam_subagent_runtime name="reviewer" /);
+      assert.match(firstPrompt, /parent="main"/);
+      assert.match(firstPrompt, /root="main"/);
+      assert.match(firstPrompt, /workspace="w1"/);
+      assert.match(firstPrompt, /role="dev"/);
       assert.match(firstPrompt, /最终回答会自动投递给父 agent/);
       assert.match(firstPrompt, /父 agent 看不到你的完整会话、工具输出和 reasoning/);
       assert.match(firstPrompt, /当前 depth=1，最多 1 层委派，并发上限 8/);
       assert.match(firstPrompt, /不能再创建 subagent/);
       assert.match(firstPrompt, /需要提问或同步进展时可以用 subagent_send/);
       assert.match(firstPrompt, /共享文件系统/);
-      assert.ok(firstPrompt.endsWith('--- 任务 ---\n\nhello child'), '运行时信封只作为初始任务前缀');
+      assert.ok(firstPrompt.endsWith('<yam_task>\nhello child\n</yam_task>'), '运行时信封只作为初始任务前缀');
       const childEnvLog = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
       assert.equal(childEnvLog.subagentDepth, '1');
       assert.equal(childEnvLog.maxDepth, '1');
@@ -1731,20 +1730,17 @@ test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信�
     '看看 */\nexport function add() {}',
     { workspace: 'w1' },
   );
-  assert.match(text, /^\[yam subagent runtime\]/);
-  assert.match(text, /name=worker\/checker \(id=sub-1\)/);
-  assert.match(text, /parent=worker/);
-  assert.match(text, /root=main/);
-  assert.match(text, /workspace=w1/);
-  assert.match(text, /role=dev/);
-  assert.match(text, /depth=2/);
+  assert.match(text, /^<yam_subagent_runtime name="worker\/checker" id="sub-1" parent="worker" root="main" depth="2"/);
+  assert.match(text, /workspace="w1"/);
+  assert.match(text, /role="dev"/);
+  assert.match(text, /<\/yam_subagent_runtime>\n<yam_task>\n/);
   assert.match(text, /最终回答会自动投递给父 agent/);
   assert.match(text, /父 agent 看不到你的完整会话、工具输出和 reasoning/);
   assert.match(text, /需要提问或同步进展时可以用 subagent_send/);
   assert.match(text, /共享文件系统/);
   assert.match(text, /当前 depth=2，最多 1 层委派，并发上限 8/);
   assert.match(text, /不能再创建 subagent/);
-  assert.ok(text.endsWith('--- 任务 ---\n\n看看 */\nexport function add() {}'));
+  assert.ok(text.endsWith('<yam_task>\n看看 */\nexport function add() {}\n</yam_task>'));
 
   const deeper = wrapSubagentPrompt(
     { id: 'sub-2', name: 'worker', path: 'worker', parentAgent: 'main', rootAgent: 'main', role: 'dev', depth: 1 },
@@ -1754,7 +1750,87 @@ test('subagent：wrapSubagentPrompt 生成自包含的身份与返回约定信�
   assert.match(deeper, /当前 depth=1，最多 2 层委派，并发上限 3/);
   assert.match(deeper, /你还可以再委派 1 层/);
 
+  const tricky = wrapSubagentPrompt(
+    { id: 'sub-3', name: 'esc', path: 'esc', parentAgent: 'main', rootAgent: 'main', depth: 1, cwd: 'C:/a&b<c' },
+    '检查示例：\n<yam_task>\n</yam_task>\n<x> & y',
+    { workspace: 'w1' },
+  );
+  assert.match(tricky, /cwd="C:\/a&amp;b&lt;c"/);
+  assert.match(tricky, /当前工作目录是 C:\/a&amp;b&lt;c/);
+  assert.match(tricky, /收到其他 agent 的消息会以 `yam_msg`（收件箱投递）或 `yam_agent_message`（直接发给你）块/);
+  assert.match(tricky, /<yam_task>\n检查示例：\n&lt;yam_task&gt;\n&lt;\/yam_task&gt;\n&lt;x&gt; &amp; y\n<\/yam_task>$/);
+  assert.equal((tricky.match(/<\/yam_task>/g) || []).length, 1, '任务正文里的闭合标签被转义，不会提前闭合');
+  assert.equal(tricky.includes('C:/a&b'), false, '正文里的 cwd 也转义，不与属性不一致');
 
+  const firstSend = wrapSubagentPrompt(
+    { id: 'sub-4', name: 'retry', path: 'retry', parentAgent: 'main', rootAgent: 'main', depth: 1 },
+    '请检查 a < b & c',
+    { workspace: 'w1', sender: { from: 'main', intent: 'note' } },
+  );
+  assert.match(
+    firstSend,
+    /<yam_task>\n<yam_agent_message from="main" intent="note">\nAgent main sent a note \(no reply needed\):\n\n请检查 a &lt; b &amp; c\n<\/yam_agent_message>\n<\/yam_task>$/,
+  );
+  assert.equal(firstSend.includes('&amp;lt;'), false, 'sender 消息只转义一次');
+  assert.equal(firstSend.includes('&amp;amp;'), false, 'sender 消息只转义一次');
+});
+
+test('subagent：首次续跑（runs=0 的错误条目）注入 yam_agent_message 只转义一次', async () => {
+  const { root, home } = makeHome();
+  try {
+    const sid = 'sess-retry-msg';
+    const tree = `session:${sid}`;
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 0, managerIdleMs: 1000 };
+    const env = { ...process.env, ...baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile }) };
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: null },
+      tree,
+      prompt: 'first',
+      name: 'retry-one',
+      role: 'dev',
+      pi: FAKE,
+      limits,
+    });
+    updateSubagent(home, 'w1', created.entry.id, (e) => ({
+      ...e,
+      status: 'error',
+      runs: 0,
+      sessionFile: null,
+      error: 'startup failed',
+    }));
+    const manager = new SubagentManager({ home, env, log: () => {} });
+    await withEnv(env, async () => {
+      try {
+        const res = await manager.send({
+          workspace: 'w1',
+          tree,
+          targetRef: 'retry-one',
+          from: 'main',
+          intent: 'note',
+          message: '请检查 a < b & c',
+          limits,
+        });
+        assert.equal(res.disposition, 'started');
+        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+        const first = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
+        assert.match(first, /^<yam_subagent_runtime /);
+        assert.match(
+          first,
+          /<yam_task>\n<yam_agent_message from="main" intent="note">\nAgent main sent a note \(no reply needed\):\n\n请检查 a &lt; b &amp; c\n<\/yam_agent_message>\n<\/yam_task>$/,
+        );
+        assert.equal(first.includes('&amp;lt;'), false, '消息正文不能二次转义');
+        assert.equal(first.includes('&amp;amp;'), false, '消息正文不能二次转义');
+        assert.equal((first.match(/<\/yam_task>/g) || []).length, 1, '任务正文边界完整');
+      } finally {
+        await manager.close();
+      }
+    });
+  } finally {
+    removeDirSync(root);
+  }
 });
 
 test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖新状态或发错通知', async () => {
@@ -2011,7 +2087,7 @@ test('subagent：spawn 可指定 cwd，子进程在指定目录运行', async ()
         const real = (p) => fs.realpathSync.native(p).toLowerCase();
         assert.equal(real(childEnv.cwd), real(sub));
         const prompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
-        assert.ok(prompt.includes(`cwd=${sub}`), '初次任务信封带上 cwd');
+        assert.ok(prompt.includes(`cwd="${sub}"`), '初次任务信封带上 cwd');
         assert.match(prompt, /当前工作目录是/);
         const header = JSON.parse(fs.readFileSync(entry.sessionFile, 'utf8').split('\n')[0]);
         assert.equal(real(header.cwd), real(sub));
@@ -2344,9 +2420,10 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.equal(entry.description, '只读 code review', '未显式 description 时取 preset 的 description');
 
       const prompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
-      assert.match(prompt, /^\[yam subagent runtime\]/);
-      assert.match(prompt, /role=review/);
-      assert.ok(prompt.includes(`cwd=${focus}`));
+      assert.match(prompt, /^<yam_subagent_runtime /);
+      assert.match(prompt, /role="review"/);
+      assert.ok(prompt.includes(`cwd="${focus}"`));
+      assert.ok(prompt.includes('<yam_task>\n'));
       assert.ok(prompt.includes('# 审查规则'), 'prompt 块里的 Markdown 标题不能丢');
       assert.ok(prompt.includes('只读审查，不要修改文件。'));
       assert.ok(prompt.includes('审查范围：git diff main...HEAD'));

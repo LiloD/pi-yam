@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { escapeTagText, tagBlock } from './tags.mjs';
 
 export const MESSAGE_TEXT_MAX = 64 * 1024;
 export const MESSAGE_DATA_MAX = 64 * 1024;
@@ -111,24 +112,17 @@ function senderName(from) {
 }
 
 function formatOne(ev) {
-  const parts = [];
-  const label = ev.label ? ` · ${ev.label}` : '';
-  const attention = ev.attention ? ' · attention' : '';
-  parts.push(`[yam msg] 来自 ${senderName(ev.from)}${label}${attention}（消息 id: ${ev.id}）`);
-  parts.push('', String(ev.text ?? ''));
+  const attrs = { from: senderName(ev.from), id: ev.id };
+  if (ev.label) attrs.label = ev.label;
+  if (ev.attention) attrs.attention = 'true';
+  const body = [escapeTagText(String(ev.text ?? ''))];
   if (ev.data !== null && ev.data !== undefined) {
-    parts.push('', '--- data ---', JSON.stringify(ev.data, null, 2), '--- end ---');
+    body.push('', tagBlock('yam_msg_data', {}, escapeTagText(JSON.stringify(ev.data, null, 2))));
   }
-  return parts.join('\n');
+  return tagBlock('yam_msg', attrs, body.join('\n'));
 }
 
 export function formatAgentMessages(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
-  if (events.length === 1) return formatOne(events[0]) + '\n';
-  const head = `[yam msg] 收到 ${events.length} 条 agent 消息`;
-  return [
-    head,
-    '',
-    ...events.flatMap((ev, i) => [formatOne(ev), ...(i < events.length - 1 ? ['---'] : [])]),
-  ].join('\n') + '\n';
+  return events.map(formatOne).join('\n') + '\n';
 }

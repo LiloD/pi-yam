@@ -223,7 +223,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
    {
      role: "custom",
      customType: "yam-progress-context",
-     content: "[进度摘要 · 自动注入]\n目标：...\n进度：...\n清单：\n- <id> [<状态标签>] <title>（验证：...）\nprogress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。",
+     content: "<yam_progress kind=\"snapshot\">\n目标：...\n进度：...\n清单：\n- <id> [<状态标签>] <title>（验证：...）\nprogress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。\n</yam_progress>",
      display: false,
      timestamp: Date.now(),
    }
@@ -233,7 +233,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 注入文本（`progressContextText(plan)`，总长 ≤ 4000 字符）：
 
 ```text
-[进度摘要 · 自动注入]
+<yam_progress kind="snapshot">
 目标：<goal>
 进度：<done>/<total> 完成（验证通过 <passed>） · 进行中 <inProgress> · 阻塞 <blocked> · 待办 <pending>
 清单：
@@ -242,6 +242,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 - <id> [已完成·验证跳过] <title>（验证：skipped · <summary>）
 - <id> [阻塞] <title>（验证：failed · <command> · <summary>）（备注：...）
 progress_write 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。
+</yam_progress>
 ```
 
 - 注入文本里 `进行中 <inProgress>` 后若有当前项，同样追加 `（<id> <title>）`。
@@ -356,7 +357,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 
 1. 工具列表含 `progress_write`，schema 与 §5.3 一致；system/rules 里有 promptSnippet 和当前 promptGuidelines（6 条），且没有重复解释；
 2. 模型调用 `progress_write` 后 toolResult 带 `details.progress`，session 文件里有对应 message entry；
-3. 触发 compaction（或恢复一个已压缩会话）后，下一次请求的 messages 里出现 `[进度摘要 · 自动注入]`（含 goal 与足以整表重发的完整条目/verification），且该 custom 消息不在 session 文件里；
+3. 触发 compaction（或恢复一个已压缩会话）后，下一次请求的 messages 里出现 `<yam_progress kind="snapshot">`（含 goal 与足以整表重发的完整条目/verification），且该 custom 消息不在 session 文件里；
 4. preset 限制 `--tools` 的子 agent 仍能拿到 `progress_write`；
 5. 对比无 plan 会话：工具在工具列表里但没有任何注入。
 
@@ -479,7 +480,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 真实 Pi + `deepseek-flash` 调优前后 token 对比（同 prompt 场景）：
 - 短对话 10 轮（清单保持未完成）：请求 `23 → 13`，settle entry `11 → 1`，total tokens `144,927 → 78,406`（-46%），cost `$0.00476 → $0.00300`。
 - 活跃 watch 期间建表：请求 `3 → 2`，settle entry `1 → 0`，total tokens `17,537 → 11,701`（-33%）。
-- 压缩摘要：摘要请求输入不再包含 `[收尾对账 · 自动注入]`（有 → 无），摘要请求 total tokens `2,823 → 2,125`（-25%），整场 total tokens `58,935 → 38,666`（-34%）。
+- 压缩摘要：摘要请求输入不再包含 `<yam_progress kind="settle">` 消息（有 → 无），摘要请求 total tokens `2,823 → 2,125`（-25%），整场 total tokens `58,935 → 38,666`（-34%）。
 - 真实子任务完成流程：root 建表并派出子 agent 时不再触发 settle；收到 `yam msg` 后 root 将清单从 `1 done / 2 blocked` 更新为 `2/2 done` 并写 verification。
 
 ## 13. 第 3 期设计（计划变更记录与展示）
@@ -555,7 +556,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 - `test/render.mjs`：Plan strip 头部 `计划变更` 标记、展开「最近变更」列表、语境/转义、无 notice 变更不渲染；保留第 3 期 bug 修复回归测试。
 - `test/browser.mjs`：静态会话的 Plan strip 变更标记与「最近变更」展示；实时 SSE 路径沿用现有运行中进度用例（本次未单独补变更断言，后续可在该用例补充）。
 - 真实 Pi + 真实模型（deepseek-flash）验证：观察实际发给模型的 context：
-  1. 无新用户消息时模型修改 goal / title / 删除条目 / 降级 done → `progress_write` tool result content 带 `计划变更记录` 与无新用户消息提示；
+  1. 无新用户消息时模型修改 goal / title / 删除条目 / 降级 done → `progress_write` tool result content 带 `<yam_progress_notice>` 块（内含 `计划变更记录` 与无新用户消息提示）；
   2. 用户消息后模型按要求改计划 → 提示带新用户消息语境且正常接受，不拦截；
   3. 普通状态推进不产生变更提示（不增加 context/token）。
 - 真实 Pi 1.8.0 + `deepseek-flash` 实际 context 观测（2026-12-26，录制本地代理转发真实 API，只加载 `yam-progress` 扩展与 `progress_write` 工具）：
