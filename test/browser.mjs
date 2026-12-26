@@ -4958,6 +4958,52 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       now: 1001,
     });
 
+    const doneFile = path.join(path.dirname(mainFile), '2026-01-01T00-00-02-000Z_done.jsonl');
+    const donePlan = {
+      goal: '已完成的计划',
+      items: [{ id: '1', title: '完成项', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+    };
+    fs.writeFileSync(
+      doneFile,
+      [
+        { type: 'session', version: 3, id: 's3', timestamp: '2026-01-01T00:00:02.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: 1, message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '已经做完的会话' }] } },
+        {
+          type: 'message',
+          id: 'm2',
+          parentId: 'm1',
+          timestamp: 2,
+          message: {
+            role: 'toolResult',
+            toolCallId: 'c1',
+            toolName: 'progress_write',
+            timestamp: 2,
+            isError: false,
+            details: { progress: donePlan },
+            content: [{ type: 'text', text: '进度已更新' }],
+          },
+        },
+        { type: 'message', id: 'm3', parentId: 'm2', timestamp: 3, message: { role: 'assistant', timestamp: 3, content: [{ type: 'text', text: '已完成汇报' }] } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n',
+    );
+    addWatch({
+      home,
+      id: 'ci-3',
+      note: '已完成计划后的活跃 watch',
+      owner: { sessionId: 's3', sessionFile: doneFile, workspaceId: 'w1', workspaceDir: created.workspace },
+      check: {
+        argv: [process.execPath, '-e', 'process.stdout.write("ok")'],
+        everyMs: 60_000,
+        timeoutMs: 5000,
+        mode: 'each',
+        ttlMs: 3_600_000,
+      },
+      deferFirstTick: true,
+      now: 1002,
+    });
+
     page = await openBrowser({ tag: 'plan-waiting', width: 1000, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
@@ -5055,6 +5101,23 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       '没有进度清单时也能看到最小等待条',
     );
     assert.equal(await page.evaluate(`!!document.querySelector('#plan-strip-host details.plan-strip')`), false, '无清单时不显示进度详情');
+
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(doneFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('已完成汇报') || false`), '切到已完成计划的会话');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#plan-strip-host .plan-strip')?.innerText.includes('1/1 完成') || false`,
+        { tries: 150 },
+      ),
+      '已完成计划显示完成计数',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host .plan-waiting')?.innerText || ''`),
+      '',
+      '清单全部完成时即使有活跃 watch 也不显示派生等待态',
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

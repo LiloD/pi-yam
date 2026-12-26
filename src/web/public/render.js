@@ -876,7 +876,8 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   const counts = [`${stats.done}/${stats.total} 完成`];
   if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
   if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
-  const waiting = waitingText(opts.waiting);
+  const unfinished = stats.done < stats.total;
+  const waiting = unfinished ? waitingText(opts.waiting) : '';
   const when = planUpdateTime(updatedAt);
   const history = (Array.isArray(opts.history) ? opts.history : []).filter(Boolean);
   const latestNoticeCount = history

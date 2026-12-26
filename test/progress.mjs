@@ -408,6 +408,131 @@ test('progress：diffProgressPlans 区分普通变更与需要提示的变更', 
   const fromCleared = diffProgressPlans(normalize({ goal: '', items: [] }), next).changes;
   assert.ok(fromCleared.every((c) => c.severity === 'normal'), '清空后重建不算 goal 被修改');
   assert.ok(!fromCleared.some((c) => c.kind === 'goal_changed'));
+
+  const completed = normalize({
+    goal: '旧计划',
+    items: [
+      { id: '1', title: '阶段 1：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '阶段 2：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  });
+  const freshPlan = normalize({
+    goal: '新计划',
+    items: [
+      { id: '1', title: '阶段 1：新步骤', status: 'in_progress' },
+      { id: '2', title: '阶段 2：新步骤', status: 'pending' },
+      { id: '3', title: '阶段 3：新步骤', status: 'pending' },
+    ],
+  });
+  assert.deepEqual(
+    diffProgressPlans(completed, freshPlan).changes,
+    [],
+    '旧计划全部完成后开始新计划（新目标 + 复用 id 改标题）不算计划变更',
+  );
+  assert.deepEqual(
+    diffProgressPlans(
+      completed,
+      normalize({ goal: '旧计划', items: [{ id: '9', title: '新 id 步骤', status: 'pending' }] }),
+    ).changes,
+    [],
+    '旧计划全部完成且同目标，全新 id 的新计划也不算计划变更',
+  );
+  assert.deepEqual(
+    diffProgressPlans(
+      completed,
+      normalize({
+        goal: '旧计划',
+        items: [
+          { id: '1', title: '阶段 1：改名步骤', status: 'pending' },
+          { id: '2', title: '阶段 2：改名步骤', status: 'pending' },
+        ],
+      }),
+    ).changes,
+    [],
+    '旧计划全部完成且同目标，同 id 但条目全改名的新计划也不算计划变更',
+  );
+  const reopened = diffProgressPlans(
+    completed,
+    normalize({
+      goal: '旧计划',
+      items: [
+        { id: '1', title: '阶段 1：旧步骤', status: 'pending' },
+        { id: '2', title: '阶段 2：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      ],
+    }),
+  ).changes;
+  assert.ok(
+    reopened.some((c) => c.kind === 'status_changed' && c.id === '1' && c.severity === 'notice'),
+    '重开旧条目仍属于 done 降级，需要提示',
+  );
+
+  const reopenedWithGoalChange = diffProgressPlans(
+    completed,
+    normalize({
+      goal: '新目标',
+      items: [
+        { id: '1', title: '阶段 1：旧步骤', status: 'pending' },
+        { id: '2', title: '阶段 2：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      ],
+    }),
+  ).changes;
+  assert.ok(
+    reopenedWithGoalChange.some((c) => c.kind === 'goal_changed' && c.severity === 'notice'),
+    '改 goal 同时重开同 id/title 旧条目，不能当作新计划静默',
+  );
+  assert.ok(
+    reopenedWithGoalChange.some(
+      (c) => c.kind === 'status_changed' && c.id === '1' && c.severity === 'notice',
+    ),
+  );
+
+  const goalChangeWithVerificationDowngrade = diffProgressPlans(
+    completed,
+    normalize({
+      goal: '新目标',
+      items: [
+        { id: '1', title: '阶段 1：旧步骤', status: 'done', verification: { state: 'skipped', summary: '跳过' } },
+        { id: '3', title: '新增步骤', status: 'pending' },
+      ],
+    }),
+  ).changes;
+  assert.ok(
+    goalChangeWithVerificationDowngrade.some(
+      (c) => c.kind === 'verification_changed' && c.id === '1' && c.severity === 'notice',
+    ),
+    '改 goal 同时降级同 id/title 保留条目的验证状态，不能当作新计划静默',
+  );
+  assert.ok(
+    goalChangeWithVerificationDowngrade.some((c) => c.kind === 'goal_changed' && c.severity === 'notice'),
+  );
+
+  const goalOnlyEdit = diffProgressPlans(
+    completed,
+    normalize({
+      goal: '只改目标',
+      items: [
+        { id: '1', title: '阶段 1：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', title: '阶段 2：旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      ],
+    }),
+  ).changes;
+  assert.ok(
+    goalOnlyEdit.some((c) => c.kind === 'goal_changed' && c.severity === 'notice'),
+    '只修改已完成旧计划的 goal 仍是计划变更',
+  );
+
+  const allDoneFresh = normalize({
+    goal: '新计划',
+    items: [
+      { id: '1', title: '新步骤一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '新步骤二', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  });
+  assert.deepEqual(
+    diffProgressPlans(completed, allDoneFresh).changes,
+    [],
+    '旧计划全部完成后，新计划首份快照即使也全部完成，也不按旧 id 误报变更',
+  );
 });
 
 test('progress：计划变更文本、提示语境与条数上限', () => {
@@ -505,6 +630,17 @@ test('progress：progressHistory 只记录需要提示的相邻快照变更并�
   assert.equal(lastOnly[0].index, 5);
   assert.deepEqual(progressHistory(messages, { limit: 0 }), []);
   assert.deepEqual(progressHistory(null), []);
+
+  const completed = normalize({
+    goal: '旧计划',
+    items: [{ id: '1', title: '旧步骤', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  });
+  const freshPlan = normalize({ goal: '新计划', items: [{ id: '1', title: '新步骤', status: 'pending' }] });
+  assert.deepEqual(
+    progressHistory([progressMessage(completed, { timestamp: 90 }), progressMessage(freshPlan, { timestamp: 100 })]),
+    [],
+    '已完成计划后开始新计划不记入最近变更',
+  );
 });
 
 test('progress：progressContextText 包含全部条目与 verification/note，并提示整表替换', () => {
@@ -722,6 +858,27 @@ test('progress 扩展：progress_write 对需要提示的计划变更追加中�
     .get(PROGRESS_TOOL_NAME)
     .execute('c5', nextInput, null, () => {}, noPrev.ctx);
   assert.doesNotMatch(firstRes.content[0].text, /计划变更记录/);
+
+  const completedPrev = normalize({
+    goal: '旧计划',
+    items: [
+      { id: '1', title: '旧步骤一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '旧步骤二', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  });
+  const freshInput = {
+    goal: '新计划',
+    items: [
+      { id: '1', title: '新步骤一', status: 'in_progress' },
+      { id: '2', title: '新步骤二', status: 'pending' },
+    ],
+  };
+  const completedExt = makeExtension({ branch: branchEntries([progressMessage(completedPrev)]) });
+  const freshRes = await completedExt.tools
+    .get(PROGRESS_TOOL_NAME)
+    .execute('c6', freshInput, null, () => {}, completedExt.ctx);
+  assert.doesNotMatch(freshRes.content[0].text, /计划变更记录/);
+  assert.deepEqual(freshRes.details, { progress: normalize(freshInput) });
 });
 
 test('progress 扩展：context 只在模型看不到当前快照时注入，且不改原数组', async () => {
