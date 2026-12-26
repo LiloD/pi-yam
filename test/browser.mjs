@@ -181,6 +181,64 @@ test('web：行内代码里的网址可点、代码块带复制按钮（真浏�
   }
 });
 
+test('web：单个波浪号写的区间不被渲染成删除线，双波浪号才是删除线（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '字幕情况' }] },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: [
+              '- 用 BONE 版的内封英文字幕做了逐集比对校准：E02~E06 时间轴基本重合（偏差 0.04s 内），E04~E06 里夹的字幕组广告行也删掉了',
+              '- 版本 1~3 和 4~6 也是区间',
+              '- 真正的删除线 ~~这条要划掉~~ 照旧',
+            ].join('\n'),
+          },
+        ],
+      },
+    ]);
+
+    page = await openBrowser({ tag: 'tilde-del', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .md li')`));
+
+    const dels = await page.evaluate(`[...document.querySelectorAll('#timeline .md del')].map((d) => d.textContent)`);
+    assert.deepEqual(dels, ['这条要划掉'], '只有双波浪号包起来的那段算删除线');
+
+    const items = await page.evaluate(`[...document.querySelectorAll('#timeline .md li')].map((li) => li.textContent)`);
+    assert.ok(items.some((s) => s.includes('E02~E06') && s.includes('E04~E06')), `区间波浪号要原样留着，实际是：${JSON.stringify(items)}`);
+    assert.ok(items.some((s) => s.includes('1~3 和 4~6')), `单个波浪号区间也不能被吃掉，实际是：${JSON.stringify(items)}`);
+    assert.equal(dels.length, 1, '除真正的 ~~ 之外不许出现 del');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：裸网址遇到非 ASCII 字符就收尾，显式链接和图片不受影响（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
