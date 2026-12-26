@@ -472,6 +472,7 @@ export default function yamSubagentExtension(pi) {
           if (p.cwd) meta.push(`cwd=${p.cwd}`);
           if (p.tools?.length) meta.push(`tools=${p.tools.join(',')}`);
           if (typeof p.webSearch === 'boolean') meta.push(`web_search=${p.webSearch}`);
+          if (typeof p.mcp === 'boolean') meta.push(`mcp=${p.mcp}`);
           if (p.excludeTools?.length) meta.push(`exclude=${p.excludeTools.join(',')}`);
           if (meta.length) bits.push(meta.join(' '));
           const argList = Object.entries(p.args || {});

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSafePathName } from './ids.mjs';
+import { loadProfile } from './profile.mjs';
 
 export const DEFAULT_AGENT_NAME = 'main';
 
@@ -76,7 +77,17 @@ export function roleSkillsDirOf(home, role) {
   return path.join(roleDirOf(home, role), 'skills');
 }
 
-export function roleRuntimeArgs({ home, role, sessionDir = null }) {
+function roleMcpDisabled(home, role) {
+  try {
+    const file = path.join(roleDirOf(home, role), 'profile.yaml');
+    if (!fs.existsSync(file)) return false;
+    return loadProfile(file).mcp === false;
+  } catch {
+    return false;
+  }
+}
+
+export function roleRuntimeArgs({ home, role, sessionDir = null, mcpOverride = undefined }) {
   const args = [];
   const rolePrompts = rolePromptDirOf(home, role);
   if (hasPromptTemplates(rolePrompts)) args.push('--prompt-template', rolePrompts);
@@ -85,6 +96,8 @@ export function roleRuntimeArgs({ home, role, sessionDir = null }) {
   const skills = roleSkillsDirOf(home, role);
   if (isDirectory(skills)) args.push('--skill', skills);
   if (sessionDir) args.push('--session-dir', sessionDir);
+  const mcpDisabled = typeof mcpOverride === 'boolean' ? mcpOverride === false : roleMcpDisabled(home, role);
+  if (mcpDisabled) args.push('--no-mcp');
   return args;
 }
 

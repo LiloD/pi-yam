@@ -2282,6 +2282,7 @@ role: review
 cwd: focus
 tools: [read, grep]
 web_search: true
+mcp: false
 exclude_tools: [write, edit]
 args:
   scope:
@@ -2338,6 +2339,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.equal(entry.cwd, focus);
       assert.deepEqual(entry.tools, ['read', 'grep']);
       assert.equal(entry.webSearch, true);
+      assert.equal(entry.mcp, false);
       assert.deepEqual(entry.excludeTools, ['write', 'edit']);
       assert.equal(entry.description, '只读 code review', '未显式 description 时取 preset 的 description');
 
@@ -2354,6 +2356,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.match(entry.result, /只读审查，不要修改文件。/);
 
       const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean)[0]);
+      assert.ok(argv.includes('--no-mcp'), 'preset mcp:false 要传 --no-mcp');
       const xt = argv.indexOf('--exclude-tools');
       assert.ok(xt >= 0, 'preset spawn 要传 --exclude-tools');
       assert.equal(argv[xt + 1], 'write,edit');
@@ -2374,6 +2377,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.match(text, /Presets: code-review — 只读 code review/);
       assert.match(text, /tools=read,grep/);
       assert.match(text, /web_search=true/);
+      assert.match(text, /mcp=false/);
       assert.match(text, /review-one \[done\] — 只读 code review · preset=code-review · cwd=/);
       assert.deepEqual(list.details.presets, [
         {
@@ -2383,6 +2387,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
           cwd: 'focus',
           tools: ['read', 'grep'],
           webSearch: true,
+          mcp: false,
           excludeTools: ['write', 'edit'],
           args: {
             scope: { required: true, description: '审查范围' },
@@ -2466,6 +2471,8 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       assert.doesNotMatch(prompts[1], /\{\{/);
       const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
       assert.equal(argvs.length, 2, '冷恢复要重新启动子进程');
+      assert.ok(argvs[0].includes('--no-mcp'), '首次启动保留 mcp:false');
+      assert.ok(argvs[1].includes('--no-mcp'), '冷恢复仍保留 mcp:false');
       assert.ok(argvs[1].includes('--session'), '续发走同一会话');
       const xt = argvs[1].indexOf('--exclude-tools');
       assert.ok(xt >= 0, '冷恢复仍保留 preset 的工具限制');
@@ -2535,6 +2542,7 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
           cwd: 'focus',
           tools: ['read', 'grep'],
           webSearch: true,
+          mcp: false,
           excludeTools: ['write', 'edit'],
           args: {
             scope: { required: true, description: '审查范围' },
@@ -2549,6 +2557,45 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
   }
 });
 
+
+test('subagent：preset mcp 控制 --no-mcp，省略时继承 role 设置，preset 可覆盖', async () => {
+  const { root, home } = makeHome();
+  try {
+    const reviewRole = path.join(home, 'roles', 'review', 'profile.yaml');
+    fs.writeFileSync(reviewRole, 'id: review\nprompt: 你是 review。\nmcp: false\n', 'utf8');
+    writePreset(home, 'dev', 'inherit-off', 'name: inherit-off\nrole: review\nprompt: |\n  hi\n');
+    writePreset(home, 'dev', 'force-on', 'name: force-on\nrole: review\nmcp: true\nprompt: |\n  hi\n');
+    writePreset(home, 'dev', 'turn-off', 'name: turn-off\nmcp: false\nprompt: |\n  hi\n');
+    const tools = makeTools();
+    const sid = 'sess-preset-mcp';
+    const tree = `session:${sid}`;
+    const argvFile = path.join(root, 'argv.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_ARGV_FILE: argvFile, YAM_SUBAGENT_IDLE_MS: '0' });
+    await withEnv(env, async () => {
+      for (const [preset, name] of [
+        ['inherit-off', 'm1'],
+        ['force-on', 'm2'],
+        ['turn-off', 'm3'],
+      ]) {
+        await tools.get('subagent_create').execute('c-' + name, { preset, args: {}, name }, null, () => {}, parentCtx(sid));
+        await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === name)?.status === 'done');
+      }
+      const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      assert.equal(argvs.length, 3);
+      assert.ok(argvs[0].includes('--no-mcp'), 'preset 省略 mcp 时继承 role 的 mcp:false');
+      assert.equal(argvs[1].includes('--no-mcp'), false, 'preset mcp:true 覆盖 role 的 mcp:false');
+      assert.ok(argvs[2].includes('--no-mcp'), 'preset mcp:false 直接关掉 MCP');
+
+      const entries = listSubagents(home, 'w1', { tree });
+      const byName = (name) => entries.find((e) => e.name === name);
+      assert.equal(byName('m1').mcp, null);
+      assert.equal(byName('m2').mcp, true);
+      assert.equal(byName('m3').mcp, false);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
 
 test('subagent：web_search 字段单独控制联网能力，false 优先于 tools', async () => {
   const { root, home } = makeHome();
@@ -2763,6 +2810,7 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     write('bad-tools-minus', 'name: bad-tools-minus\ntools: ["-write"]\nprompt: x\n');
     write('bad-tools-plus', 'name: bad-tools-plus\ntools: ["+codemode"]\nprompt: x\n');
     write('bad-web', 'name: bad-web\nweb_search: "yes"\nprompt: x\n');
+    write('bad-mcp', 'name: bad-mcp\nmcp: "yes"\nprompt: x\n');
     assert.deepEqual(listSubagentPresets(home, 'dev'), [
       {
         name: 'good',
@@ -2771,6 +2819,7 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
         cwd: null,
         tools: [],
         webSearch: null,
+        mcp: null,
         excludeTools: [],
         args: { a: { required: false, default: 'hi' } },
       },
@@ -2783,6 +2832,7 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-minus', {}), /tools 不支持 \+name \/ -name 写法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-plus', {}), /tools 不支持 \+name \/ -name 写法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-web', {}), /web_search 必须是 true \/ false/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-mcp', {}), /mcp 必须是 true \/ false/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);

@@ -450,6 +450,29 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
   }
 });
 
+test('role mcp：profile 写 mcp: false 时启动参数带 --no-mcp，preset 可覆盖', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-role-mcp-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'off', ['prompt: hi', 'mcp: false']);
+    writeRole(home, 'on', ['prompt: hi', 'mcp: true']);
+    writeRole(home, 'default', ['prompt: hi']);
+    writeRole(home, 'bad', ['prompt: hi', 'mcp: "no"']);
+    assert.equal(loadProfile(path.join(home, 'roles', 'off', 'profile.yaml')).mcp, false);
+    assert.equal(loadProfile(path.join(home, 'roles', 'on', 'profile.yaml')).mcp, true);
+    assert.equal(loadProfile(path.join(home, 'roles', 'default', 'profile.yaml')).mcp, undefined);
+    assert.throws(() => loadProfile(path.join(home, 'roles', 'bad', 'profile.yaml')), /mcp 必须是 true \/ false/);
+
+    assert.deepEqual(roleRuntimeArgs({ home, role: 'off' }), ['--no-mcp']);
+    assert.deepEqual(roleRuntimeArgs({ home, role: 'on' }), []);
+    assert.deepEqual(roleRuntimeArgs({ home, role: 'default' }), []);
+    assert.deepEqual(roleRuntimeArgs({ home, role: 'off', mcpOverride: true }), [], 'preset mcp: true 覆盖 role mcp: false');
+    assert.deepEqual(roleRuntimeArgs({ home, role: 'on', mcpOverride: false }), ['--no-mcp']);
+  } finally {
+    removeDirSync(root);
+  }
+});
+
 test('prompt 模板：role 路径排在 yam 共享前面，同名由 role 覆盖，缺目录就不传', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-prompts-'));
   try {

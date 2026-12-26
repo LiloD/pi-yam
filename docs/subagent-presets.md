@@ -1,6 +1,6 @@
 # Subagent preset 配置参考
 
-subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 只需要传 preset 名和模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。
+subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 只需要传 preset 名和模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。
 
 完整示例见 [`examples/roles/yam/subagents/code-review.yaml`](../examples/roles/yam/subagents/code-review.yaml)（带逐字段注释）。运行时的生命周期、工具协议与 manager 行为见 [`docs/subagents.md`](subagents.md)。
 
@@ -28,6 +28,7 @@ role: reviewer                 # 可选，省略继承调用方 role
 cwd: focus                     # 可选，相对调用方 cwd 解析，必须是已存在目录
 tools: [read, bash, grep]      # 可选，映射到 Pi --tools（整体替换默认工具集）
 web_search: true               # 可选 true/false，单独控制 web_search + web_fetch
+mcp: false                     # 可选 true/false，控制是否加载 MCP（false 映射到 Pi --no-mcp）
 exclude_tools: [write, edit]   # 可选，映射到 Pi --exclude-tools
 args:                          # 可选，模板参数声明
   scope:
@@ -41,7 +42,7 @@ prompt: |                      # 必填，模板正文
   审查重点：{{focus}}
 ```
 
-顶层只允许上面 9 个字段（`name`、`description`、`role`、`cwd`、`tools`、`web_search`、`exclude_tools`、`args`、`prompt`），出现未知字段会直接报错。
+顶层只允许上面 10 个字段（`name`、`description`、`role`、`cwd`、`tools`、`web_search`、`mcp`、`exclude_tools`、`args`、`prompt`），出现未知字段会直接报错。
 
 ## 字段详解
 
@@ -98,6 +99,16 @@ prompt: |                      # 必填，模板正文
 - 优先级：Pi 的 `--exclude-tools` 在所有选择之后生效，所以 `web_search: false` 总是赢——即使 `tools` 里显式写了 `web_search`，也会被排除。
 - 两个 `web_search` / `web_fetch` 工具由 yam 注入的 `yam-web` 扩展提供，调用时按 DeepSeek Search / Fetch 计费（注意子 agent 的 `exclude_tools` 也可以额外拿掉它们）。
 
+### `mcp`
+
+- 可选布尔值（YAML 里必须是 `true` / `false`，字符串 `"yes"` 之类会报错：`mcp 必须是 true / false`），控制这个子 agent 的 Pi 子进程是否加载 MCP。
+- 取值：
+  - `false`：启动 Pi 时传 `--no-mcp`——不连接任何 MCP server、不注册 MCP 工具，也不会因为 MCP 激活 `codemode`；适合 reviewer 等不需要 MCP 的场景。
+  - `true`：强制加载 MCP（不传 `--no-mcp`），即使子 agent 使用的 role 的 `profile.yaml` 写了 `mcp: false`。
+  - 省略：跟随子 agent 使用的 role 的 `mcp` 设置（role 写 `mcp: false` 时同样传 `--no-mcp`），role 也没写则沿用 Pi 默认行为（加载 `~/.pi/agent/mcp.json` 等已配置的 server）。
+- 与 `tools` / `exclude_tools` 的分工：`mcp: false` 是根本不连接 MCP；`exclude_tools: ['mcp__*']` 只是把 MCP 工具从模型可见范围拿掉，server 仍会连接。
+- 创建时固定：写进 entry 的 `mcp`（`true` / `false` / `null` 表示跟随 role），`subagent_send` 沿用创建时的值。
+
 ### `exclude_tools`
 
 - 可选字符串数组，映射到 Pi 的 `--exclude-tools`：在允许列表（`tools` 或默认集）之后做排除，支持 `*` 通配，MCP 工具也受其控制。
@@ -139,7 +150,7 @@ prompt: |
   <渲染后的 prompt>
   ```
 
-- 它不是系统提示：系统级身份/资源地图只能来自 `role` 的 `profile.yaml`。要强制约束请用 `role`、`tools` / `exclude_tools` / `web_search`；模板文本负责写流程、输出格式、只读要求等软约束。
+- 它不是系统提示：系统级身份/资源地图只能来自 `role` 的 `profile.yaml`。要强制约束请用 `role`、`tools` / `exclude_tools` / `web_search` / `mcp`；模板文本负责写流程、输出格式、只读要求等软约束。
 - yam 核心不解析、不校验模板的输出格式，固定规则由 preset 作者写在模板里。
 
 ## 渲染结果如何映射到 Pi 的上下文
@@ -152,6 +163,7 @@ prompt: |
 | `cwd` | `entry.cwd`；Pi 子进程 spawn cwd（系统提示 `<cwd>` + 从 cwd 向上加载的 `<project_context>`） |
 | `tools` | `entry.tools`；`--tools <白名单 + 自动补的 3 个通信/查询协议工具 + progress_write>` |
 | `web_search` | `entry.webSearch`；`true` 往 `--tools` 补 web 工具，`false` 往 `--exclude-tools` 加 `web_search,web_fetch` |
+| `mcp` | `entry.mcp`；`false` 往 Pi 参数加 `--no-mcp`，`true` 强制不加，省略跟随 role 的 `mcp` 设置 |
 | `exclude_tools` | `entry.excludeTools`；`--exclude-tools <...>` |
 | `args` | 不落盘；只参与本次渲染，结果成为首条 user 消息的任务正文 |
 | `prompt` | 渲染后的文本 → 首条 user 消息（runtime 信封之后） |
@@ -162,6 +174,7 @@ prompt: |
 pi --mode rpc
    -e <yam-watch 扩展> -e <yam-web 扩展> -e <yam-subagent 扩展>
    [--session <子会话文件>]
+   [--no-mcp]
    [--exclude-tools <...>]
    [--tools <...>]
    [--prompt-template <role>/prompts]
@@ -173,33 +186,33 @@ pi --mode rpc
 
 ## 运行时语义
 
-- **创建时固定**：`subagent_create({ preset, args })` 解析 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`excludeTools`、`preset`、`presetRole`、`presetSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。
+- **创建时固定**：`subagent_create({ preset, args })` 解析 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`preset`、`presetRole`、`presetSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。
 - **续发**：`subagent_send({ agent, preset, args })` 要求目标条目的 `preset` 与传入值相同（否则报错），按创建来源重新读取 preset 并用新 `args` 重新渲染本轮 message；`role` / `cwd` / 工具限制沿用创建时记录。`subagent_send` 不传 preset 仍可给 preset 子代理发自由消息。
-- **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
+- **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
 - **互斥参数**：`subagent_create` 的 `prompt` 与 `preset` 二选一（schema 与运行时都校验）；用 preset 时不能同时传 `role`，`args` 只能配合 `preset` 使用；`subagent_send` 的 `message` 与 `preset` 二选一；`cwd` 可以显式覆盖 preset 的 cwd。
-- **不继承**：`tools` / `web_search` / `exclude_tools` 只作用于当前 preset 子 agent，不继承给后代。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
+- **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 preset 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
 
 ## 列表与展示
 
 `subagent_list` 会返回当前调用方 role 可用的 preset：
 
-- `details.presets[]`：`{ name, description, role, cwd, tools, webSearch, excludeTools, args }`（`role` / `cwd` 未设置时为 `null`，`webSearch` 未设置时为 `null`，`tools` / `excludeTools` 为数组）。
+- `details.presets[]`：`{ name, description, role, cwd, tools, webSearch, mcp, excludeTools, args }`（`role` / `cwd` 未设置时为 `null`，`webSearch` / `mcp` 未设置时为 `null`，`tools` / `excludeTools` 为数组）。
 - 文本 `Presets:` 行示例：
 
   ```
-  Presets: code-review — 只读 code review · role=review cwd=focus tools=read,grep web_search=true exclude=write,edit · args: scope*（审查范围）, focus default="", prior default="无"
+  Presets: code-review — 只读 code review · role=review cwd=focus tools=read,grep web_search=true mcp=false exclude=write,edit · args: scope*（审查范围）, focus default="", prior default="无"
   ```
 
   必填参数标 `*`，`default` 用 JSON 字符串显示，`description` 放括号里。
 - `details.agents[]` 只带精简字段 `{ id, name, status, description, role, depth, cwd, preset }`；存储里的 `tools` / `usage` / `error` 等字段可通过 Web/CLI/store 查看。
-- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `role`、`preset`、`tools`、`web_search`、`exclude_tools`、presetRole/presetSource、cwd、id、session、runs、模型、token/费用/context 和失败原因。
+- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `role`、`preset`、`tools`、`web_search`、`mcp`、`exclude_tools`、presetRole/presetSource、cwd、id、session、runs、模型、token/费用/context 和失败原因。
 - 文件或字段非法的 preset 在列表里会被静默跳过（不展示）；真正用 `subagent_create({ preset: "这个名字" })` 调用时才抛出带文件路径和具体原因的报错，未知 preset 的报错会列出当前可用 preset。
 
 ## 常见报错
 
 | 报错片段 | 原因 |
 |---|---|
-| `未知字段: xxx` | 顶层写了不在 9 个字段里的键 |
+| `未知字段: xxx` | 顶层写了不在 10 个字段里的键 |
 | `name 必须与文件名一致` | `name` 和 `<文件名>.yaml` 不一致 |
 | `role 名不合法` / `找不到 role` | role 名非法或 `~/.yam/roles/<role>/profile.yaml` 不存在 |
 | `cwd 不存在` / `cwd 不是目录` | preset cwd 或显式 cwd 解析后不存在/不是目录 |
@@ -207,6 +220,7 @@ pi --mode rpc
 | `tools 不支持 +name / -name 写法` | 写了 Pi 的 modifier 形式（如 `-write`）；请改成允许列表或用 `exclude_tools` |
 | `tools 含空白或逗号` | 一个工具名里带了空白或 `,` |
 | `web_search 必须是 true / false` | `web_search` 不是 YAML 布尔值（注意给字符串加引号的问题） |
+| `mcp 必须是 true / false` | `mcp` 不是 YAML 布尔值（注意给字符串加引号的问题） |
 | `args.xxx 必须是键值映射` / `不能同时设置 required 和 default` | `args` 声明不合法 |
 | `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配 |
 | `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对 |
@@ -227,7 +241,7 @@ yam 零依赖，自带一个 YAML 子集解析器（`src/yaml.mjs`），写 pres
 
 ## 安全与边界
 
-- `tools` / `web_search` / `exclude_tools` 只做**工具暴露层**限制（Pi 不会把被排除/未选中的工具声明给模型）；它们不是 shell 沙箱：给了 `read`、`grep` 以外的 `bash`，模型仍可以通过 bash 做写操作，只读要求要靠模板约定或不给 `bash`。
+- `tools` / `web_search` / `mcp` / `exclude_tools` 只影响 Pi 的启动参数与工具暴露（`mcp: false` 会彻底不连 MCP server）；它们不是 shell 沙箱：给了 `read`、`grep` 以外的 `bash`，模型仍可以通过 bash 做写操作，只读要求要靠模板约定或不给 `bash`。
 - 通信/查询协议工具（`subagent_send` / `subagent_read` / `subagent_list`）和无副作用的 `progress_write` 会被自动补入，除非你在 `exclude_tools` 里显式排除；排除掉协议工具后子 agent 将无法按协议回消息或查看成员。`subagent_create` / `subagent_interrupt` 不在自动补入范围，需要时显式写进 `tools`。
 - 权限不继承给后代：需要在更深层也限制时，只能依赖 `YAM_SUBAGENT_MAX_DEPTH` 保持浅层，或后续由 preset/role 约定子代理只能使用指定 preset。
 - preset 的 `prompt` 会注入到子 agent 的首条 user 消息，等价于父 agent 给子 agent 的任务描述；不要在其中放不可信外部内容里的指令。
@@ -237,7 +251,7 @@ yam 零依赖，自带一个 YAML 子集解析器（`src/yaml.mjs`），写 pres
 1. 文件名与 `name` 一致，放在 `~/.yam/roles/<role>/subagents/` 或 `~/.yam/presets/subagents/`。
 2. 确定是否需要单独 `role`（否则继承调用方）；需要独立人格/资源地图就写 `role`。
 3. 需要固定工作目录就写 `cwd`（相对调用方 cwd，目录必须存在）。
-4. 需要限制工具就用 `tools` 白名单（只写业务工具，通信/查询协议工具和 `progress_write` 会自动补；需要再委派/管理时显式写 `subagent_create` / `subagent_interrupt`）；不需要联网就不写 `web_search` 或明确 `web_search: false`。
+4. 需要限制工具就用 `tools` 白名单（只写业务工具，通信/查询协议工具和 `progress_write` 会自动补；需要再委派/管理时显式写 `subagent_create` / `subagent_interrupt`）；不需要联网就不写 `web_search` 或明确 `web_search: false`；不需要 MCP 就写 `mcp: false`（或者把所属 role 的 `profile.yaml` 设为 `mcp: false`）。
 5. 变化的部分写成 `args`（必填 + 默认值），固定规则写进 `prompt`，模板里只引用已声明参数。
-6. 用 `subagent_list` 确认 preset 出现在 `Presets:` 里、参数描述清晰；首次调用后用 `subagent_list` / `yam subagent ls` / Web 的「详细信息」modal 核对 role、tools、web_search、exclude 是否符合预期。
+6. 用 `subagent_list` 确认 preset 出现在 `Presets:` 里、参数描述清晰；首次调用后用 `subagent_list` / `yam subagent ls` / Web 的「详细信息」modal 核对 role、tools、web_search、mcp、exclude 是否符合预期。
 7. 续发用 `subagent_send({ agent, preset, args })` 复用同一会话；改 preset 文件后只影响新消息，旧条目限制不变。

@@ -28,10 +28,16 @@ export function normalizeProfile(raw, file) {
     throw bad('init 已移除：yam 不再替你发第一条消息。要开场白就用 `yam up <id> -- -p "..."`');
   }
 
+  let mcp;
+  if (raw.mcp !== undefined && raw.mcp !== null) {
+    if (typeof raw.mcp !== 'boolean') throw bad('mcp 必须是 true / false');
+    mcp = raw.mcp;
+  }
+
   const seen = new Set();
   const resources = rawResources.map((r, i) => normalizeResource(r, i, file, seen));
 
-  return { id, prompt: str(raw.prompt), append: str(raw.append), resources, file };
+  return { id, prompt: str(raw.prompt), append: str(raw.append), resources, mcp, file };
 }
 
 function normalizeResource(r, i, file, seen) {

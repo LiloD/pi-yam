@@ -686,6 +686,7 @@ export class SubagentManager {
         home: this.home,
         role: entry.role,
         sessionDir: resume ? null : entry.sessionDir,
+        mcpOverride: typeof entry.mcp === 'boolean' ? entry.mcp : undefined,
       });
       if (!resume) fs.mkdirSync(entry.sessionDir, { recursive: true });
       const pi = entry.pi || 'pi';
@@ -1272,6 +1273,7 @@ export class SubagentManager {
     let presetDescription = '';
     let tools = [];
     let webSearch = null;
+    let mcp = null;
     let excludeTools = [];
     let presetRole = null;
     let presetSource = null;
@@ -1282,6 +1284,7 @@ export class SubagentManager {
       cwd = payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim() ? payload.cwd : resolved.cwd;
       tools = resolved.tools;
       webSearch = resolved.webSearch;
+      mcp = resolved.mcp;
       excludeTools = resolved.excludeTools;
       presetDescription = resolved.description;
       presetRole = resolved.sourceRole || null;
@@ -1303,6 +1306,7 @@ export class SubagentManager {
       presetSource,
       tools,
       webSearch,
+      mcp,
       excludeTools,
       limits,
     });

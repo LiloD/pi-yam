@@ -21,7 +21,7 @@
 - 时间线里的 **MSG 卡片**：收到其他 agent 的消息（`yam-msg`）和用 `subagent_send` 发出的消息都会单独显示成 MSG 卡片，不混进折叠的动作组；收到的卡片是蓝色 `MSG FROM`（标题写「来自 …」），发出的是绿色 `MSG TO`（标题写「发给 …」），点开可看消息正文。
 - 点开某个 subagent：只读会话视图。顶部 banner 保持精简，只显示描述、当前 context 使用百分比（悬停看 tokens/window 明细）、错误（如果有）和「只读」标记；其余信息放到「详细信息」按钮里，点开弹出一个只读 modal：
   - 基本信息：名字、状态、role、preset、presetRole / presetSource、cwd、id、session、runs、描述；
-  - 工具：`tools`（未限制时写「默认工具集」）、`web_search`（true/false/未设置）、`exclude_tools`；
+  - 工具：`tools`（未限制时写「默认工具集」）、`web_search`（true/false/未设置）、`mcp`（true/false/未设置）、`exclude_tools`；
   - 统计：`model`、`tokens`（总计与 input/output/cacheRead/cacheWrite）、`cost`、`context`（当前 tokens / contextWindow 及百分比）；
   - 错误：`error` 与失败原因 `failure`（`reason` / `detail`）。
 - 刷新页面或重新打开时，会一并恢复当时正在看的 subagent 只读视图（前提是它仍存在且仍属于当前主会话）；切到别的会话、返回主会话或切 workspace 时清掉这个记录。
@@ -93,6 +93,11 @@ tools: [read, bash, grep, find, ls]
 # - false：强制排除 web_search / web_fetch（优先级高于 tools）
 # - 省略：跟默认工具选择走（有 tools 白名单时就不包含 web 工具）
 web_search: true
+# 可选；true / false，控制是否加载 MCP（false 映射到 Pi --no-mcp，不连接任何 MCP server）
+# - true：强制加载 MCP（即使 role 配了 mcp: false）
+# - false：传 --no-mcp，不连 server、不注册 MCP 工具、不因 MCP 激活 codemode
+# - 省略：跟随子 agent 使用 role 的 profile.yaml（role 也没写就沿用 Pi 默认行为）
+mcp: false
 # 可选；映射到 Pi --exclude-tools（在白名单/默认集之后生效）
 exclude_tools: [write, edit]
 args:
@@ -111,15 +116,16 @@ prompt: |
 
 - 查找顺序：先找调用方当前 role 的 `subagents/`（根 agent 是 workspace role，子 agent 是自身 role），找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。`role` 省略时继承调用方 role；`cwd` 省略时用 preset 的 cwd，preset 也没写则沿用调用方 cwd；调用时显式传 `cwd` 覆盖 preset 的 cwd。
 - 不传 preset 时 `args` 不能使用：传了 `args`（即使空对象）会报错（避免模型误以为参数生效）；不传 preset 仍可用自由 `prompt` 模式。
-- `subagent_list` 的 `details.presets` 和文本 `Presets:` 行会带出每个 preset 的 `name`、`description`、`role`、`cwd`、`tools`、`webSearch`、`excludeTools` 与 `args` 定义（`required` / `default` / `description`，文本里必填 arg 标 `*`）；父 agent 选择前先看这些信息，而不是靠猜。
+- `subagent_list` 的 `details.presets` 和文本 `Presets:` 行会带出每个 preset 的 `name`、`description`、`role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools` 与 `args` 定义（`required` / `default` / `description`，文本里必填 arg 标 `*`）；父 agent 选择前先看这些信息，而不是靠猜。
 - `args` 值是字符串；必填缺失、未知参数、类型不对、模板引用未声明参数、未闭合 `{{`、渲染结果为空或超过消息上限都会在启动子进程前报错。未知 preset 的错误会列出当前可用 preset。
 - YAML 使用 yam 的 YAML 子集：不支持行尾 `#` 注释（整行 `#` 注释可以；`prompt: |` 块内缩进的 `#` 行会保留为 Markdown 内容）；块内容必须保持同一缩进；`default` 等字符串值里的 `true`/`false`/数字建议加引号；模板里不能写字面量 `{{`。
 - `prompt` 只是自由文本模板，yam 核心不规定也不校验输出格式/结构化输出；固定规则和输出格式由 preset 作者写在模板里。
-- `subagent_create` 用 preset 时固定 `role`/`tools`/`web_search`/`excludeTools`，`cwd` 按「显式 cwd > preset.cwd > 调用方 cwd」解析并写入 entry；`subagent_send` 用同 preset 时只重新渲染消息，目标 preset 不同会报错；不传 preset 的普通续发仍可给 preset 子代理发送自由消息。
-- entry 持久化 `preset`、`presetRole`、`presetSource`、`tools`、`webSearch` 与 `excludeTools`；`presetSource` 是 `role` 或 `shared`，`presetRole` 是 role 来源时的 role 目录名。后续 `subagent_send` 按创建来源解析同名 preset：共享来源固定读 `~/.yam/presets/subagents/`，role 来源固定读创建时的 role 目录（不回退共享），避免调用方 role 变化、之后出现同名 role 覆盖或共享文件变化时渲染错模板（旧 entry 缺 `presetSource` 时保持原逻辑：有 `presetRole` 按 role 解析，否则退回当前调用方 role）。子进程启动/冷恢复都会带 `--tools` / `--exclude-tools`；`subagent_list` / `yam subagent ls` 会显示 preset，未知 preset 的错误会列出可选项。
+- `subagent_create` 用 preset 时固定 `role`/`tools`/`web_search`/`mcp`/`excludeTools`，`cwd` 按「显式 cwd > preset.cwd > 调用方 cwd」解析并写入 entry；`subagent_send` 用同 preset 时只重新渲染消息，目标 preset 不同会报错；不传 preset 的普通续发仍可给 preset 子代理发送自由消息。
+- entry 持久化 `preset`、`presetRole`、`presetSource`、`tools`、`webSearch`、`mcp` 与 `excludeTools`；`presetSource` 是 `role` 或 `shared`，`presetRole` 是 role 来源时的 role 目录名。后续 `subagent_send` 按创建来源解析同名 preset：共享来源固定读 `~/.yam/presets/subagents/`，role 来源固定读创建时的 role 目录（不回退共享），避免调用方 role 变化、之后出现同名 role 覆盖或共享文件变化时渲染错模板（旧 entry 缺 `presetSource` 时保持原逻辑：有 `presetRole` 按 role 解析，否则退回当前调用方 role）。子进程启动/冷恢复都会带 `--no-mcp` / `--tools` / `--exclude-tools`；`subagent_list` / `yam subagent ls` 会显示 preset，未知 preset 的错误会列出可选项。
 - `tools` 映射到 Pi `--tools`（整体替换默认工具集的允许列表，可写 `*` 通配，不能为空数组）：传 `--tools` 时 yam 会自动把通信/查询协议工具名（`subagent_send` / `subagent_read` / `subagent_list`）和无副作用的 `progress_write` 补进允许列表，避免写成 `tools: [read, grep]` 时连回复/查看工具和进度清单也被藏掉；`subagent_create` / `subagent_interrupt` 属于委派/管理能力，只有 `tools` 显式列出才加入白名单；web 工具不自动补，由 `web_search` 控制；`exclude_tools` 仍然在允许列表之后生效（所以想去掉自动补入的某个工具，写进 `exclude_tools` 即可）。`tools` / `web_search` / `exclude_tools` 只作用于工具暴露层，不是 shell 沙箱，也不自动继承给后代。
+- `mcp` 是可选布尔值（`true` / `false`），控制子代理是否加载 MCP：`false` 时启动 Pi 传 `--no-mcp`（不连 server、不注册 MCP 工具、不因 MCP 激活 codemode）；`true` 时强制加载（优先于 role 的 `mcp: false`）；省略时跟随子 agent 使用 role 的 `profile.yaml`，role 也没写就沿用 Pi 默认行为。创建后写入 entry 并随冷恢复沿用；`mcp: false` 与 `exclude_tools: ['mcp__*']` 的区别是前者根本不连接 MCP server。
 - `web_search` 是可选布尔值（`true` / `false`），单独控制是否给子代理 `web_search` + `web_fetch` 两个工具：`true` 时（配了 `tools` 白名单的话）把两者补进 `--tools`；`false` 时把两者加进 `--exclude-tools`（Pi 的排除在允许列表之后生效，所以 `false` 优先级高于 `tools`）；省略时跟默认工具选择走（没配 `tools` 默认就有 web 工具，配了 `tools` 白名单就不包含）。
-- preset 文件更新只影响之后的新渲染（`subagent_create` 新条目或 `subagent_send` 的新消息）；已创建条目的 `role`/`cwd`/`tools`/`webSearch`/`excludeTools` 不变。`tools` / `web_search` / `exclude_tools` 只做工具暴露层限制，`bash` 内是否只读仍靠模板约定，不是 shell 沙箱；它们也不自动继承给后代——默认 `maxDepth=1` 子 agent 不能再委派，调大 `YAM_SUBAGENT_MAX_DEPTH` 时如果 preset 显式列出 `subagent_create`，子 agent 可以再派一个未限制的后代，需要后续做权限继承/限制。
+- preset 文件更新只影响之后的新渲染（`subagent_create` 新条目或 `subagent_send` 的新消息）；已创建条目的 `role`/`cwd`/`tools`/`webSearch`/`mcp`/`excludeTools` 不变。`tools` / `web_search` / `exclude_tools` 只做工具暴露层限制，`bash` 内是否只读仍靠模板约定，不是 shell 沙箱；它们也不自动继承给后代——默认 `maxDepth=1` 子 agent 不能再委派，调大 `YAM_SUBAGENT_MAX_DEPTH` 时如果 preset 显式列出 `subagent_create`，子 agent 可以再派一个未限制的后代，需要后续做权限继承/限制。
 
 ### 工具按深度裁剪
 
@@ -137,7 +143,7 @@ prompt: |
 - manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth，以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `Agent <name> ...` 开头，可用 `subagent_send` 提问或同步进展；同时写明当前 depth/最多委派层数/并发上限和剩余委派空间（到达上限时明确说明不能再创建 subagent）、共享 workspace 写范围/整合测试纪律。信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。
 - Prompt 模板分两层：yam 级 `~/.yam/presets/prompts/*.md` 和 role 级 `~/.yam/roles/<role>/prompts/*.md`；文件名为命令名，支持 Pi 的 frontmatter（`description`、`argument-hint`）与参数替换（`$ARGUMENTS` / `$1` 等）。启动 Pi（含动态 subagent）时按「role → yam 共享」顺序传 `--prompt-template`，Pi 同名去重先到先得，所以 role 级覆盖共享。
 - `examples/presets/prompts/review-workflow.md` 提供一个 yam 级 `/review-workflow` 模板，直接告诉主 agent 如何用 `code-review` preset 调 `subagent_create` / `subagent_send`；`examples/roles/yam/prompts/review-round.md` 提供 role 级 `/review-round` 版本。prompt template 的内容由用户/role 维护，yam 只负责按层级传给 Pi；Web 的「文件」tab 会把 `prompts` 与 `shared-prompts` 目录列出来。
-- 固定委派标准优先用 `subagents/*.yaml` preset（见上节）：`role`/`tools`/`web_search`/`exclude_tools` 由运行时固定，`cwd` 可由调用时显式覆盖，`prompt` 模板由服务端按 args 渲染；模板里可以写 review 规则、只读要求或输出格式，但 yam 核心不解析或强制输出形态。
+- 固定委派标准优先用 `subagents/*.yaml` preset（见上节）：`role`/`tools`/`web_search`/`mcp`/`exclude_tools` 由运行时固定，`cwd` 可由调用时显式覆盖，`prompt` 模板由服务端按 args 渲染；模板里可以写 review 规则、只读要求或输出格式，但 yam 核心不解析或强制输出形态。
 
 ## 生命周期与恢复
 
@@ -159,7 +165,7 @@ prompt: |
 - `~/.yam/roles/<role>/subagents/`：role 的 subagent preset YAML；目录存在时，Web 的「文件」tab 会把该目录作为 `subagents` 根列出来，可直接浏览 preset 文件。
 - `~/.yam/presets/subagents/`：所有 role 共享的 subagent preset YAML；目录存在时，Web 的「文件」tab 会作为 `shared-subagents` 根列出来。同名 role preset 优先。
 - `~/.yam/presets/prompts/`：所有 role 共享的 prompt template Markdown；目录存在时 Web 的「文件」tab 作为 `shared-prompts` 根；role 的 `~/.yam/roles/<role>/prompts/` 目录存在时作为 `prompts` 根，同名 role 模板优先。
-- `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、`cwd`、`preset`、`presetRole`、`presetSource`、`tools`、`webSearch`、`excludeTools`、depth、状态、session 文件、结果、`answerPath`、pending/current prompt、pending/run inputs、`failure`、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。旧版本写入的 `archived: true` 条目在读取时被忽略，下次写盘自然清除；旧版本写入的 `forkParentSessionFile` / `parentSessionFile` 等字段读取时也直接忽略。
+- `~/.yam/subagents/<workspace>.json`：树和状态（id、名字、父节点、父/根 session id、role、`cwd`、`preset`、`presetRole`、`presetSource`、`tools`、`webSearch`、`mcp`、`excludeTools`、depth、状态、session 文件、结果、`answerPath`、pending/current prompt、pending/run inputs、`failure`、pi 可执行文件），以及 `model`、`usage`（input/output/cacheRead/cacheWrite/total/cost）、`contextUsage`（tokens/contextWindow/percent）。旧版本写入的 `archived: true` 条目在读取时被忽略，下次写盘自然清除；旧版本写入的 `forkParentSessionFile` / `parentSessionFile` 等字段读取时也直接忽略。
 - `~/.yam/inbox/`：父会话 mailbox（`agent:<workspace>:<sessionId>`）和原有 watch 事件队列；yam-watch 同时监听两者。
 - `~/.yam/sessions/<workspace>/<subagent-id>/`：每个动态子 agent 独立会话目录，续跑复用同一 Pi 会话；每轮成功结算时完整最终回答另存为 `result-<runs>.md`（不覆盖旧轮次，`yam rm` 随会话目录一起清理）。成功结算通知的 `data.answerPath` 带本轮 artifact 路径（写盘失败时省略），失败通知不含该字段；`subagent_read` 的 `details.answerPath` 始终为最近成功轮次路径或 `null`；只有正文被截断时才在文本里附路径。
 - 调试：`yam subagent ls [<workspace>]`、`yam subagent stop`、`~/.yam/subagents/daemon.log`。

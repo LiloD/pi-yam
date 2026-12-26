@@ -38,6 +38,13 @@ tools: [read, bash, grep, find, ls]
 #   省略  -> 跟默认工具选择走（配了 tools 白名单就不含 web 工具）
 web_search: true
 
+# 可选：true / false，控制子 agent 是否加载 MCP。
+#   false -> 启动 Pi 传 --no-mcp：不连接任何 MCP server、不注册 MCP 工具，也不会因 MCP 激活 codemode
+#   true  -> 强制加载（优先于所属 role 的 mcp: false）
+#   省略  -> 跟随子 agent 使用的 role 的 profile.yaml（role 也没写就沿用 Pi 默认行为）
+# reviewer 只读代码，不需要 MCP，所以这里关掉。
+mcp: false
+
 # 可选：额外排除清单，映射到 Pi --exclude-tools（在允许列表/默认集之后生效，支持 * 通配）。
 # 想拿掉自动补入的协议工具或 web 工具时用；本示例用 tools 白名单已经排除了写工具。
 # exclude_tools: [write, edit]
@@ -66,7 +73,7 @@ args:
 # 必填：任务模板正文，渲染后拼在 yam runtime 信封之后，作为子 agent 的第一条 user 消息。
 # 用 {{参数名}} 引用上面声明的 args；只能引用已声明参数，不能写字面量 {{。
 # 单个参数值上限 8000 字符，渲染结果不能为空且不能超过 64KB。
-# prompt 是 user 级任务说明，不是系统提示；真正强制限制靠 role / tools / web_search / exclude_tools。
+# prompt 是 user 级任务说明，不是系统提示；真正强制限制靠 role / tools / web_search / mcp / exclude_tools。
 prompt: |
   你负责只读 code review。只读：不要修改文件、不要做 git 写操作、不要启动长期服务。
 
