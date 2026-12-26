@@ -449,7 +449,8 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
   - 有 `starting` / `running` 子 agent → `等待子 agent（名称…）`；
   - 当前会话 owner 存在 `phase: active` 的 watch → `等待外部（watch id…）`；
   - `blocked` 条目仍按清单里的 note 展示；历史轮次的折叠摘要不显示派生等待态；
-  - 即使 root 没有进度清单，只要有等待态也会显示最小等待条，运行中摘要 fallback 也带等待文案。
+  - 即使 root 没有进度清单，只要有等待态也会显示最小等待条，运行中摘要 fallback 也带等待文案；
+  - 清单全部完成时 Plan strip 头部不再显示派生等待态（见 §13.7），避免与已完成步骤不一致。
 - `/api/ws/:id/subagents` 为每个 subagent row 增加 `progress` 字段：从子 agent 会话 JSONL 的最后一个成功 `progress_write` 快照取 `progressBrief`（`goal`、`updatedAt`、`total`、`done`、`passed`、`failed`、`skipped`、`inProgress`、`blocked`、`pending`、`current`、`next`）；每次请求只读一次 store；按文件 `ino/offset/mtime` 增量缓存（文件只增长时只读新增行，分叉/重写/换 inode 时回退全量重解析，读失败不缓存），pending/无进度/校验失败时为 `null`；删除 workspace 时清掉其下缓存。
 - root Plan strip 展开后增加「子任务」只读区：列出有进度、正在运行或失败的子 agent（名称、状态、目标、完成/验证计数、当前项、阻塞数）。不合并进 root 的 items，不共享写权限；子 agent 自己的只读视图仍然只显示它自己的清单。
 - 子 agent 进度或 watch 状态变化时，前端按运行时签名重绘 Plan strip；如有运行中的折叠摘要也同步重绘，没有变化不重复渲染。
@@ -506,6 +507,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
   ```
 - 比较顺序：
   - 仅当 `prev` 和 `next` 的 `items` 都非空时比较 `goal`：字符串不同 → `goal_changed`（`notice`）；任一侧为空（清空 / 从空清单重建）跳过 goal 比较，避免清空重建被当成改目标
+  - 新计划边界：若旧快照非空且所有条目都是 `done`，新快照非空且至少有一个「新 id 或改标题」的条目，同时没有同 id+同 title 的保留条目被重开（`done → 非 done`）或验证状态降级（notice 级），则视为旧计划完成后的新计划，直接返回空 `changes`（不产生 notice，工具不追加提示、历史不记录）；重开旧条目、降级已完成条目验证状态，或仅修改已完成旧计划的 goal/验证内容，仍按下面的规则产生 notice。新旧快照都全 `done` 时也适用同一判定
   - 按 id 匹配条目：
     - 旧有新无 → `item_removed`（`notice`，带原 `id`/`title`/`status`）
     - 新有旧无 → `item_added`（`normal`）
@@ -566,3 +568,11 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 - goal 锁定、审批流、用户确认弹窗、用户编辑进度
 - 完整版本历史页面 / 任选版本 diff
 - 默认展开 Plan strip、TUI、`/progress` 命令、旧会话迁移
+
+### 13.7 实测反馈修复（第 3 期补丁）
+
+真实使用中反馈两个问题并修复：
+
+- **完成计划后新计划被误报为计划变更**：旧计划 6/6 全部完成后，模型直接 `progress_write` 新计划（复用 id 1..6 且改了 goal/标题/状态），`diffProgressPlans` 按 id 逐项比较产生 19 条 notice，工具追加「计划变更记录」，Plan strip 显示 `计划变更 19`。现在 `diffProgressPlans` 先判断新计划边界（旧快照全部 `done` + 新快照非空且至少有一个新 id/改标题条目 + 没有同 id/title 保留条目被重开或验证降级）并跳过该次比较；新旧都全 `done` 的新计划同样适用；重开旧条目、改已完成条目验证状态或只改旧计划 goal 等仍正常提示。
+- **全部完成清单仍显示派生等待态**：清单 7/7 已完成但仍有当前会话的活跃 watch（如提 PR 后的 `pr-85`）时，Plan strip 头部显示 `等待外部（pr-85）`，与下方全部完成的步骤列表不一致。现在 `planStripHtml` 仅在清单仍有未完成项（`done < total`）时显示派生等待态；没有清单时的最小等待条、未完成清单的等待子 agent/外部提示以及运行中折叠摘要 fallback 保持不变，活跃 watch 仍可在 Watch 面板查看。
+- 测试：`test/progress.mjs` 覆盖新计划边界（改 goal/全新 id/同 id 全改标题均不产生 notice、重开旧条目仍提示、execute 不追加提示、progressHistory 不记录）；`test/render.mjs` 与真浏览器用例覆盖全部完成清单隐藏等待态、未完成清单/无清单继续显示等待态。

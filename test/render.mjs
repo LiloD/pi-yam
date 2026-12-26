@@ -1931,6 +1931,22 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
   assert.match(html, /class="plan-waiting"/);
   assert.match(html, /等待子 agent（review-core、&lt;b&gt;worker&lt;\/b&gt; 等 3 个）/);
   assert.match(html, /等待外部（pr-81、ci-2）/);
+
+  const completed = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+  ]);
+  const completedHtml = planStripHtml(completed, ts, {
+    waiting: { subagents: ['review-core'], watches: ['pr-85'] },
+  });
+  assert.doesNotMatch(completedHtml, /plan-waiting/, '清单全部完成时不显示派生等待态');
+  assert.match(completedHtml, /2\/2 完成/);
+  const blockedHtml = planStripHtml(
+    planOf([{ id: '1', title: '等外部', status: 'blocked', note: '等 pr-85' }]),
+    ts,
+    { waiting: { watches: ['pr-85'] } },
+  );
+  assert.match(blockedHtml, /class="plan-waiting"/, '未完成清单仍显示派生等待态');
   assert.match(html, /class="plan-subagents"/);
   assert.match(html, /<div class="plan-subagents-title">子任务<\/div>/);
   assert.match(html, /data-subagent-id="sub-1"[\s\S]*?review-core[\s\S]*?运行中[\s\S]*?目标：目标 &lt;b&gt;A&lt;\/b&gt;[\s\S]*?1\/3 完成 · 验证通过 1 · 当前 2 &lt;i&gt;接入&lt;\/i&gt;/);

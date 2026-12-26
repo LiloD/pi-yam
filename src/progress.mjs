@@ -228,11 +228,31 @@ const verificationNotice = (before, after) => {
   };
 };
 
+function startsNewPlanAfterDone(prev, next) {
+  const before = Array.isArray(prev?.items) ? prev.items : [];
+  const after = Array.isArray(next?.items) ? next.items : [];
+  if (!before.length || !after.length) return false;
+  if (!before.every((item) => item.status === 'done')) return false;
+  const beforeById = new Map(before.map((item) => [item.id, item]));
+  let hasNewOrChanged = false;
+  for (const item of after) {
+    const old = beforeById.get(item.id);
+    if (!old || old.title !== item.title) {
+      hasNewOrChanged = true;
+      continue;
+    }
+    if (item.status !== 'done') return false;
+    if (verificationNotice(old, item)?.severity === 'notice') return false;
+  }
+  return hasNewOrChanged;
+}
+
 export function diffProgressPlans(prev, next) {
   const changes = [];
   if (!prev || !next) return { changes };
   const before = Array.isArray(prev.items) ? prev.items : [];
   const after = Array.isArray(next.items) ? next.items : [];
+  if (before.length && after.length && startsNewPlanAfterDone(prev, next)) return { changes };
   if (before.length && after.length && String(prev.goal ?? '') !== String(next.goal ?? '')) {
     changes.push({
       kind: 'goal_changed',
