@@ -11,13 +11,17 @@ import {
   PROGRESS_SETTLE_MAX_PER_RUN,
   PROGRESS_SETTLE_TYPE,
   PROGRESS_TOOL_NAME,
+  diffProgressPlans,
   modelSummaryText,
+  planChangeNoticeText,
+  planChangeText,
   planHasActionableWork,
   planStats,
   progressBrief,
   progressContextText,
   progressFromMessage,
   progressHeadline,
+  progressHistory,
   progressPoints,
   progressReminderText,
   progressSettleText,
@@ -297,7 +301,16 @@ test('progress：progressHeadline 覆盖全通过/部分/运行中', () => {
     ],
   });
   assert.equal(progressHeadline(allDone), '已完成 2/2 项 · 验证 2/2 通过');
-  assert.equal(progressHeadline(allDone, { running: true }), '进行中 2/2');
+  assert.equal(progressHeadline(allDone, { running: true }), '', '已完成的旧清单不应在运行中摘要显示为进行中');
+
+  const blockedOnly = normalize({
+    goal: 'g',
+    items: [
+      { id: '1', title: 'A', status: 'blocked', note: '等外部' },
+      { id: '2', title: 'B', status: 'blocked', note: '等用户' },
+    ],
+  });
+  assert.equal(progressHeadline(blockedOnly, { running: true }), '', '仅剩 blocked 的清单没有可推进项，不显示进行中');
 
   const partial = samplePlan();
   assert.equal(progressHeadline(partial), '已完成 2/5 项 · 验证通过 1 · 跳过 1 · 验证失败 1 · 阻塞 1');
@@ -326,6 +339,172 @@ test('progress：progressHeadline 覆盖全通过/部分/运行中', () => {
     items: [{ id: '1', title: chars(40, '长'), status: 'in_progress' }],
   });
   assert.equal(progressHeadline(longCurrent, { running: true }), `进行中 0/1 · 当前 1 ${chars(23, '长')}…`);
+});
+
+test('progress：diffProgressPlans 区分普通变更与需要提示的变更', () => {
+  const prev = normalize({
+    goal: '旧目标',
+    items: [
+      {
+        id: '1',
+        title: '旧标题',
+        status: 'done',
+        verification: { state: 'passed', command: 'cmd', summary: 'ok' },
+      },
+      { id: '2', title: '将被删除', status: 'pending' },
+      { id: '3', title: '保持', status: 'in_progress' },
+      { id: '4', title: '跳过后降级', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+    ],
+  });
+  const next = normalize({
+    goal: '新目标',
+    items: [
+      { id: '1', title: '新标题', status: 'in_progress' },
+      { id: '3', title: '保持', status: 'done', verification: { state: 'passed', summary: 'done' } },
+      {
+        id: '4',
+        title: '跳过后降级',
+        status: 'blocked',
+        note: '验证失败',
+        verification: { state: 'failed', summary: '失败' },
+      },
+      { id: '5', title: '新增', status: 'pending' },
+    ],
+  });
+  const { changes } = diffProgressPlans(prev, next);
+  const summary = changes.map((c) => `${c.kind}:${c.severity}:${c.id || ''}`);
+  assert.ok(summary.includes('goal_changed:notice:'));
+  assert.ok(summary.includes('item_removed:notice:2'));
+  assert.ok(summary.includes('item_added:normal:5'));
+  assert.ok(summary.includes('title_changed:notice:1'));
+  assert.ok(summary.includes('status_changed:notice:1'));
+  assert.ok(summary.includes('status_changed:normal:3'));
+  assert.ok(summary.includes('verification_changed:notice:1'));
+  assert.ok(summary.includes('verification_changed:normal:3'));
+  assert.ok(summary.includes('verification_changed:notice:4'));
+  const removed = changes.find((c) => c.kind === 'item_removed' && c.id === '2');
+  assert.equal(removed.before, '将被删除');
+  assert.equal(removed.status, 'pending');
+
+  assert.deepEqual(diffProgressPlans(prev, prev).changes, []);
+  assert.deepEqual(diffProgressPlans(null, next).changes, [], '没有旧快照不做 diff');
+
+  const passedToSkipped = diffProgressPlans(
+    normalize({
+      goal: 'g',
+      items: [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+    }),
+    normalize({
+      goal: 'g',
+      items: [{ id: '1', title: 'A', status: 'done', verification: { state: 'skipped', summary: '跳过' } }],
+    }),
+  ).changes;
+  assert.deepEqual(
+    passedToSkipped.map((c) => `${c.kind}:${c.severity}`),
+    ['verification_changed:notice'],
+    'passed 降为 skipped 属于需要提示的降级',
+  );
+
+  const fromCleared = diffProgressPlans(normalize({ goal: '', items: [] }), next).changes;
+  assert.ok(fromCleared.every((c) => c.severity === 'normal'), '清空后重建不算 goal 被修改');
+  assert.ok(!fromCleared.some((c) => c.kind === 'goal_changed'));
+});
+
+test('progress：计划变更文本、提示语境与条数上限', () => {
+  const changes = [
+    { kind: 'goal_changed', severity: 'notice', before: '旧', after: '新' },
+    { kind: 'title_changed', severity: 'notice', id: '1', before: 'A', after: 'B' },
+    { kind: 'item_removed', severity: 'notice', id: '2', before: '删', status: 'in_progress' },
+    { kind: 'status_changed', severity: 'notice', id: '3', before: 'done', after: 'pending' },
+    { kind: 'verification_changed', severity: 'notice', id: '4', before: 'passed', after: 'skipped' },
+    { kind: 'item_added', severity: 'normal', id: '5', after: '新增' },
+    { kind: 'goal_changed', severity: 'notice', before: 'x', after: 'y' },
+  ];
+  assert.equal(planChangeText(changes[0]), '目标从「旧」改为「新」');
+  assert.equal(planChangeText(changes[1]), '条目 1 标题从「A」改为「B」');
+  assert.equal(planChangeText(changes[2]), '移除了条目 2「删」（原状态：进行中）');
+  assert.equal(planChangeText(changes[3]), '条目 3 状态从 已完成 改为 待办');
+  assert.equal(planChangeText(changes[4]), '条目 4 验证状态从 验证通过 改为 验证跳过');
+  assert.equal(planChangeText(changes[5]), '新增条目 5「新增」');
+  assert.equal(planChangeText(null), '');
+
+  const text = planChangeNoticeText(changes);
+  assert.match(text, /^计划变更记录：\n/);
+  assert.match(text, /- 目标从「旧」改为「新」/);
+  assert.match(text, /- 条目 1 标题从「A」改为「B」/);
+  assert.match(text, /- 移除了条目 2「删」（原状态：进行中）/);
+  assert.match(text, /- …另有 1 项变更/);
+  assert.match(text, /如果这是用户要求或已确认的调整，请保留并在最终回复说明。/);
+  assert.doesNotMatch(text, /没有新的用户消息/);
+  assert.match(text, /如为误改，请用 progress_write 恢复完整清单。/);
+
+  const noUser = planChangeNoticeText(changes, { hasNewUserMessage: false });
+  assert.match(noUser, /自上次进度更新以来没有新的用户消息，请确认这些变更是否必要。/);
+  assert.equal(planChangeNoticeText([{ kind: 'item_added', severity: 'normal' }]), '');
+  assert.equal(planChangeNoticeText([]), '');
+});
+
+test('progress：progressHistory 只记录需要提示的相邻快照变更并区分用户消息语境', () => {
+  const p0 = normalize({
+    goal: '旧目标',
+    items: [
+      { id: '1', title: '做 A', status: 'pending' },
+      { id: '2', title: '做 B', status: 'pending' },
+    ],
+  });
+  const p1 = normalize({
+    goal: '旧目标',
+    items: [
+      { id: '1', title: '做 A', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'pending' },
+    ],
+  });
+  const p2 = normalize({
+    goal: '新目标',
+    items: [
+      { id: '1', title: '做 A2', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'pending' },
+    ],
+  });
+  const p3 = normalize({
+    goal: '新目标',
+    items: [
+      { id: '1', title: '做 A3', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'pending' },
+    ],
+  });
+  const p4 = normalize({
+    goal: '清空后重建',
+    items: [{ id: '9', title: '重来', status: 'pending' }],
+  });
+  const messages = [
+    { role: 'user', content: '开始', timestamp: 1 },
+    progressMessage(p0, { timestamp: 10 }),
+    progressMessage(p1, { timestamp: 20 }),
+    { role: 'user', content: '请把目标改一下', timestamp: 30 },
+    progressMessage(p2, { timestamp: 40 }),
+    progressMessage(p3, { timestamp: 50 }),
+    progressMessage({ goal: '', items: [] }, { timestamp: 60 }),
+    { role: 'user', content: '重新来', timestamp: 70 },
+    progressMessage(p4, { timestamp: 80 }),
+  ];
+  const history = progressHistory(messages);
+  assert.equal(history.length, 2);
+  assert.equal(history[0].index, 4);
+  assert.equal(history[0].hasNewUserMessage, true);
+  assert.equal(history[0].latest, false);
+  assert.deepEqual(history[0].changes.map((c) => c.kind), ['goal_changed', 'title_changed']);
+  assert.equal(history[1].index, 5);
+  assert.equal(history[1].hasNewUserMessage, false);
+  assert.equal(history[1].latest, false, '后续清空重建的最新快照没有 notice 变更');
+  const beforeClear = progressHistory(messages.slice(0, 6));
+  assert.equal(beforeClear[1].latest, true);
+
+  const lastOnly = progressHistory(messages, { limit: 1 });
+  assert.equal(lastOnly.length, 1);
+  assert.equal(lastOnly[0].index, 5);
+  assert.deepEqual(progressHistory(messages, { limit: 0 }), []);
+  assert.deepEqual(progressHistory(null), []);
 });
 
 test('progress：progressContextText 包含全部条目与 verification/note，并提示整表替换', () => {
@@ -436,9 +615,11 @@ test('progress 扩展：注册工具、描述与 guidelines、execute 返回 det
   assert.ok(def);
   assert.match(def.description, /整体替换上一份清单/);
   assert.match(def.promptSnippet, /进度清单/);
-  assert.equal(def.promptGuidelines.length, 5);
+  assert.equal(def.promptGuidelines.length, 6);
   assert.match(def.promptGuidelines[4], /子 agent 完成通知（yam msg）/);
   assert.match(def.promptGuidelines[4], /blocked/);
+  assert.match(def.promptGuidelines[5], /不要静默修改 goal/);
+  assert.match(def.promptGuidelines[5], /最终回复中说明变更/);
   for (const line of def.promptGuidelines) assert.match(line, /progress_write/);
   assert.deepEqual(def.parameters.required, ['goal', 'items']);
   assert.equal(def.parameters.additionalProperties, false);
@@ -469,6 +650,78 @@ test('progress 扩展：注册工具、描述与 guidelines、execute 返回 det
     () => def.execute('c3', { goal: 'g', items: [{ id: '1', title: 'A', status: 'done' }] }, null, () => {}, ext.ctx),
     /status=done 必须带 verification/,
   );
+});
+
+test('progress 扩展：progress_write 对需要提示的计划变更追加中性提示且不改 details', async () => {
+  const prev = normalize({
+    goal: '旧目标',
+    items: [
+      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '做 B', status: 'pending' },
+      { id: '3', title: '做 C', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  });
+  const nextInput = {
+    goal: '新目标',
+    items: [
+      { id: '1', title: '做 A2', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'pending' },
+    ],
+  };
+  const next = normalize(nextInput);
+  const base = branchEntries([progressMessage(prev)]);
+  const ext = makeExtension({ branch: base });
+  const def = ext.tools.get(PROGRESS_TOOL_NAME);
+  const res = await def.execute('c1', nextInput, null, () => {}, ext.ctx);
+  assert.match(res.content[0].text, /^进度已更新：/);
+  assert.match(res.content[0].text, /计划变更记录：/);
+  assert.match(res.content[0].text, /目标从「旧目标」改为「新目标」/);
+  assert.match(res.content[0].text, /条目 1 标题从「做 A」改为「做 A2」/);
+  assert.match(res.content[0].text, /移除了条目 3「做 C」/);
+  assert.match(res.content[0].text, /自上次进度更新以来没有新的用户消息/);
+  assert.deepEqual(res.details, { progress: next }, 'details.progress 仍只有规范化快照');
+
+  const withUser = makeExtension({
+    branch: [
+      ...base,
+      {
+        type: 'message',
+        id: 'u1',
+        parentId: base.at(-1).id,
+        timestamp: new Date(1700000005000).toISOString(),
+        message: { role: 'user', content: '请调整计划', timestamp: 1700000005000 },
+      },
+    ],
+  });
+  const resWithUser = await withUser.tools
+    .get(PROGRESS_TOOL_NAME)
+    .execute('c2', nextInput, null, () => {}, withUser.ctx);
+  assert.match(resWithUser.content[0].text, /计划变更记录：/);
+  assert.doesNotMatch(resWithUser.content[0].text, /没有新的用户消息/);
+
+  const normalExtra = makeExtension({
+    branch: branchEntries([
+      progressMessage(
+        normalize({ goal: 'g', items: [{ id: '1', title: 'A', status: 'pending' }] }),
+      ),
+    ]),
+  });
+  const normalInput = { goal: 'g', items: [{ id: '1', title: 'A', status: 'in_progress' }] };
+  const normalRes = await normalExtra.tools
+    .get(PROGRESS_TOOL_NAME)
+    .execute('c3', normalInput, null, () => {}, normalExtra.ctx);
+  assert.doesNotMatch(normalRes.content[0].text, /计划变更记录/);
+
+  const clearedRes = await normalExtra.tools
+    .get(PROGRESS_TOOL_NAME)
+    .execute('c4', { goal: '清空', items: [] }, null, () => {}, normalExtra.ctx);
+  assert.equal(clearedRes.content[0].text, '进度已清空。');
+
+  const noPrev = makeExtension({ branch: branchEntries([{ role: 'user', content: '开始' }]) });
+  const firstRes = await noPrev.tools
+    .get(PROGRESS_TOOL_NAME)
+    .execute('c5', nextInput, null, () => {}, noPrev.ctx);
+  assert.doesNotMatch(firstRes.content[0].text, /计划变更记录/);
 });
 
 test('progress 扩展：context 只在模型看不到当前快照时注入，且不改原数组', async () => {

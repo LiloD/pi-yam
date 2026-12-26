@@ -6,7 +6,9 @@ import {
   PROGRESS_SETTLE_MAX_PER_RUN,
   PROGRESS_SETTLE_TYPE,
   PROGRESS_TOOL_NAME,
+  diffProgressPlans,
   modelSummaryText,
+  planChangeNoticeText,
   planHasActionableWork,
   progressContextText,
   progressFromMessage,
@@ -76,6 +78,7 @@ const PROMPT_GUIDELINES = [
   'progress_write 的 status=done 必须带 verification：state 为 passed 或 skipped 且 summary 非空（做过的给命令和结果摘要，跳过的写原因）；没验证过不要标 done。做不了或要等外部条件时标 blocked 并在 note 写清原因和下一步。',
   '最终回复按 progress_write 的进度清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数。',
   '收到子 agent 完成通知（yam msg）后，按结果用 progress_write 更新你的清单：完成项写 verification，仍有后续步骤再更新状态；等待子 agent 或外部 watch 时，把等待项标 blocked 并在 note 写明在等什么。',
+  '进度清单不要静默修改 goal、条目 title 或删除未完成项；如果用户要求调整计划或确需变更，正常用 progress_write 更新并在最终回复中说明变更，误改时恢复完整清单。',
 ];
 
 const isProgressSettleEntry = (entry) =>
@@ -170,7 +173,7 @@ export default function yamProgressExtension(pi) {
       assistantCount += 1;
     }
     const anchor = latest ? `${sessionId}:${progressEntryId}` : '';
-    const state = { entries, messages, latest, assistantCount, anchor };
+    const state = { entries, messages, latest, assistantCount, anchor, progressEntryIndex };
     cached = { key, state };
     return state;
   };
@@ -183,10 +186,30 @@ export default function yamProgressExtension(pi) {
     promptSnippet: '维护当前任务的进度清单（目标、条目状态、验证结果）',
     promptGuidelines: PROMPT_GUIDELINES,
     parameters: PARAMETERS,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const plan = validateProgressInput(params);
+      let notice = '';
+      if (plan.items.length && ctx?.sessionManager?.getBranch) {
+        const state = progressState(ctx);
+        const prev = state.latest?.progress || null;
+        if (prev && Array.isArray(prev.items) && prev.items.length) {
+          const { changes } = diffProgressPlans(prev, plan);
+          if (changes.some((change) => change.severity === 'notice')) {
+            let hasNewUserMessage = false;
+            for (let i = state.progressEntryIndex + 1; i < state.entries.length; i++) {
+              const entry = state.entries[i];
+              if (entry?.type === 'message' && entry.message?.role === 'user') {
+                hasNewUserMessage = true;
+                break;
+              }
+            }
+            notice = planChangeNoticeText(changes, { hasNewUserMessage });
+          }
+        }
+      }
+      const summary = modelSummaryText(plan);
       return {
-        content: [{ type: 'text', text: modelSummaryText(plan) }],
+        content: [{ type: 'text', text: notice ? `${summary}\n\n${notice}` : summary }],
         details: { progress: plan },
       };
     },

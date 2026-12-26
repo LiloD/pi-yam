@@ -1833,6 +1833,39 @@ test('render：运行中摘要显示派生等待态，历史轮次不受等待�
   assert.doesNotMatch(finished, /等待子 agent/);
 });
 
+test('render：旧清单全部完成后，新一轮运行中摘要不显示「进行中 x/y」', () => {
+  const donePlan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+  ]);
+  const msgs = [
+    userMsg('上一件事', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: {} }], {
+      timestamp: 2000,
+      durationMs: 100,
+    }),
+    progressResult('c1', donePlan, 3000),
+    assistantMsg([{ type: 'text', text: '完成了' }], { timestamp: 4000, durationMs: 0 }),
+    userMsg('新问题', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'echo hi' } }], {
+      timestamp: 6000,
+      durationMs: 100,
+    }),
+  ];
+  const turns = buildTurns(msgs, null, true, md).filter((t) => t.children);
+  const running = turns[turns.length - 1].children.find((c) => c.includes('class="actions"'));
+  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.doesNotMatch(running, /进行中 2\/2/);
+
+  const waitingTurns = buildTurns(msgs, null, true, md, { waiting: { subagents: ['worker'] } }).filter((t) => t.children);
+  const waitingRunning = waitingTurns[waitingTurns.length - 1].children.find((c) => c.includes('class="actions"'));
+  assert.match(waitingRunning, /等待子 agent（worker） · 已用时 [^<]+/);
+  assert.doesNotMatch(waitingRunning, /进行中 2\/2/);
+
+  const historical = turns[0].children.find((c) => c.includes('class="actions"'));
+  assert.match(historical, /已完成 2\/2 项 · 验证 2\/2 通过/);
+});
+
 test('render：没有进度清单时等待态也能显示（最小等待条 + 运行中摘要 fallback）', () => {
   assert.equal(waitingStripHtml(null), '');
   assert.equal(waitingStripHtml({}), '');
@@ -1941,6 +1974,62 @@ test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转�
 
   const noTime = planStripHtml(plan, 0);
   assert.ok(!noTime.includes('更新于'));
+});
+
+test('render：planStripHtml 展示计划变更标记与最近变更并转义 HTML', () => {
+  const ts = new Date(2024, 0, 1, 12, 34).getTime();
+  const plan = planOf([{ id: '1', title: '做 B', status: 'in_progress' }], '新目标');
+  const history = [
+    {
+      index: 4,
+      timestamp: ts - 60_000,
+      changes: [{ kind: 'goal_changed', severity: 'notice', before: '旧<script>', after: '新&目标' }],
+      hasNewUserMessage: true,
+      latest: false,
+    },
+    {
+      index: 6,
+      timestamp: ts,
+      changes: [
+        { kind: 'title_changed', severity: 'notice', id: '1', before: '做 <i>A</i>', after: '做 B' },
+        { kind: 'item_removed', severity: 'notice', id: '2', before: '删<b>项', status: 'in_progress' },
+      ],
+      hasNewUserMessage: false,
+      latest: true,
+    },
+  ];
+  const html = planStripHtml(plan, ts, { history });
+  assert.match(html, /class="plan-change-warn">计划变更 2<\/span>/);
+  assert.match(html, /class="plan-tabs rootbar" role="tablist"/);
+  assert.match(html, /data-plan-tab="plan"[^>]*aria-selected="true">计划<\/button>/);
+  assert.match(html, /data-plan-tab="changes"[^>]*aria-selected="false">最近变更<span class="plan-tab-count">2<\/span><\/button>/);
+  assert.match(html, /data-plan-panel="plan"/);
+  assert.match(html, /data-plan-panel="changes" hidden/);
+  assert.match(html, /class="plan-changes"/);
+  assert.match(html, /<span class="plan-change-time">01-01 12:34<\/span>/);
+  assert.match(html, /<span class="plan-change-time">01-01 12:33<\/span>/);
+  assert.match(html, /有新用户消息/);
+  assert.match(html, /无新用户消息/);
+  assert.match(html, /目标从「旧&lt;script&gt;」改为「新&amp;目标」/);
+  assert.match(html, /条目 1 标题从「做 &lt;i&gt;A&lt;\/i&gt;」改为「做 B」/);
+  assert.match(html, /移除了条目 2「删&lt;b&gt;项」（原状态：进行中）/);
+  assert.ok(!html.includes('<script>'));
+  assert.ok(!html.includes('<i>'));
+  assert.ok(!html.includes('<b>'));
+
+  const olderOnly = planStripHtml(plan, ts, {
+    history: [{ ...history[0], index: 7, latest: false }],
+  });
+  assert.doesNotMatch(olderOnly, /plan-change-warn/, '最新快照没有 notice 变更时不显示头部标记');
+  assert.match(olderOnly, /最近变更/, '历史里仍有更早的变更记录');
+
+  const noChange = planStripHtml(plan, ts, { history: [] });
+  assert.doesNotMatch(noChange, /plan-tabs|plan-changes|plan-change-warn/);
+  assert.match(noChange, /data-plan-panel="plan"/);
+  const emptyHistoryEntry = planStripHtml(plan, ts, {
+    history: [{ index: 8, timestamp: ts, changes: [], hasNewUserMessage: true, latest: true }],
+  });
+  assert.doesNotMatch(emptyHistoryEntry, /plan-tabs|plan-changes|plan-change-warn/);
 });
 
 test('render：progress_write 的工具 brief 取 goal，空 goal 取条数', () => {

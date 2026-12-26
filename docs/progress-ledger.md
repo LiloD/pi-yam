@@ -1,6 +1,6 @@
 # 长任务进度清单（Progress Ledger）设计
 
-> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12。第 1 期「不做」里与第 2 期重叠的内容以 §12 为准。
+> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12；第 3 期（计划变更记录与展示）见 §13。第 1 期「不做」里与后续期重叠的内容以对应章节为准。
 
 ## 1. 问题与目标
 
@@ -109,6 +109,8 @@ interface ProgressItem {
   2. `progress_write 每次提交完整列表，同一时间最多一个条目 in_progress。`
   3. `progress_write 的 status=done 必须带 verification：state 为 passed 或 skipped 且 summary 非空（做过的给命令和结果摘要，跳过的写原因）；没验证过不要标 done。做不了或要等外部条件时标 blocked 并在 note 写清原因和下一步。`
   4. `最终回复按 progress_write 的进度清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数。`
+  5. `收到子 agent 完成通知（yam msg）后，按结果用 progress_write 更新你的清单：完成项写 verification，仍有后续步骤再更新状态；等待子 agent 或外部 watch 时，把等待项标 blocked 并在 note 写明在等什么。`（第 2 期新增）
+  6. `进度清单不要静默修改 goal、条目 title 或删除未完成项；如果用户要求调整计划或确需变更，正常用 progress_write 更新并在最终回复中说明变更，误改时恢复完整清单。`（第 3 期新增）
 
 ### 5.3 JSON Schema
 
@@ -303,8 +305,8 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 
 - 无快照或 `items` 为空：保持现有文案完全不变（`已完成，用时 …` / `正在运行中，用时 …`）。
 - 有进度时：
-  - 运行中：`${progressHeadline(plan, { running: true })} · 已用时 ${formatDuration(elapsed)}`
-    - `progressHeadline(..., {running:true})` = `进行中 <done>/<total>` + （有当前项时 ` · 当前 <id> <title 截断 24>`）+（`blocked>0` 时 ` · 阻塞 <n>`）；与 §7 注入文本不同，这里当前项标题用 `当前` 前缀展示
+  - 运行中：仅当 plan 仍有 `pending` 或 `in_progress` 时，`${progressHeadline(plan, { running: true })} · 已用时 ${formatDuration(elapsed)}`；若最新快照已全部完成或仅剩 `blocked`，不回退到旧清单的「进行中 x/y」，而是使用等待态文案（若有）或 `正在运行中，用时 …`
+    - `progressHeadline(..., {running:true})` = `进行中 <done>/<total>` + （有当前项时 ` · 当前 <id> <title 截断 24>`）+（`blocked>0` 时 ` · 阻塞 <n>`）；无 `pending/in_progress` 时返回空字符串；与 §7 注入文本不同，这里当前项标题用 `当前` 前缀展示
   - 已完成：`${progressHeadline(plan, { running: false })} · 用时 ${formatDuration(total)}`
     - 全部完成且全部验证通过：`已完成 <done>/<total> 项 · 验证 <passed>/<total> 通过`
     - 否则：`已完成 <done>/<total> 项 · 验证通过 <passed>` + 依次追加（为 0 不输出）：` · 跳过 <skipped>`、` · 验证失败 <failed>`、` · 阻塞 <blocked>`
@@ -349,7 +351,7 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 
 用 `scripts/verify-subagent-preset-e2e.mjs` 同样的本地确定性 mock OpenAI 服务方式，在 workspace `tmp/` 写临时探针脚本（验证完删除），起真实 `pi --mode rpc` + yam 扩展，抓取实际请求体并核对：
 
-1. 工具列表含 `progress_write`，schema 与 §5.3 一致；system/rules 里有 promptSnippet 和 4 条 guideline，且没有重复解释；
+1. 工具列表含 `progress_write`，schema 与 §5.3 一致；system/rules 里有 promptSnippet 和当前 promptGuidelines（6 条），且没有重复解释；
 2. 模型调用 `progress_write` 后 toolResult 带 `details.progress`，session 文件里有对应 message entry；
 3. 触发 compaction（或恢复一个已压缩会话）后，下一次请求的 messages 里出现 `[进度摘要 · 自动注入]`（含 goal 与足以整表重发的完整条目/verification），且该 custom 消息不在 session 文件里；
 4. preset 限制 `--tools` 的子 agent 仍能拿到 `progress_write`；
@@ -475,3 +477,92 @@ progress_write 是整表替换：更新时请提交完整列表（含所有已�
 - 活跃 watch 期间建表：请求 `3 → 2`，settle entry `1 → 0`，total tokens `17,537 → 11,701`（-33%）。
 - 压缩摘要：摘要请求输入不再包含 `[收尾对账 · 自动注入]`（有 → 无），摘要请求 total tokens `2,823 → 2,125`（-25%），整场 total tokens `58,935 → 38,666`（-34%）。
 - 真实子任务完成流程：root 建表并派出子 agent 时不再触发 settle；收到 `yam msg` 后 root 将清单从 `1 done / 2 blocked` 更新为 `2/2 done` 并写 verification。
+
+## 13. 第 3 期设计（计划变更记录与展示）
+
+第 3 期只解决「计划变更不可见」，不禁止变更、不做审批；同时修复第 2 期的一个显示 bug。
+
+### 13.1 已并入的 bug 修复
+
+- `progressHeadline(plan, { running: true })` 只在 plan 仍有 `pending` 或 `in_progress` 时返回 `进行中 <done>/<total> ...`；清单全部完成或仅剩 `blocked` 时返回空字符串。
+- 运行中的折叠动作组摘要在没有可推进清单时，回退为等待态文案（若有）或 `正在运行中，用时 …`；旧清单已完成不会再在新一轮显示 `进行中 2/2`。历史轮次折叠摘要与 Plan strip 的显示规则不变。
+
+### 13.2 计划变更检测（纯函数）
+
+`src/progress.mjs` 新增共享纯函数（浏览器通过 `/progress.mjs` 使用同一份实现）：
+
+- `diffProgressPlans(prev, next)` → `{ changes: PlanChange[] }`，`prev` / `next` 是规范化 `ProgressPlan`。没有 `prev` 时返回空 changes。
+- `PlanChange` 结构：
+  ```ts
+  interface PlanChange {
+    kind: "goal_changed" | "title_changed" | "item_added" | "item_removed" |
+          "status_changed" | "verification_changed";
+    severity: "normal" | "notice";
+    id?: string;
+    before?: string;
+    after?: string;
+    status?: string; // item_removed 时的原状态 / item_added 时的新状态
+  }
+  ```
+- 比较顺序：
+  - 仅当 `prev` 和 `next` 的 `items` 都非空时比较 `goal`：字符串不同 → `goal_changed`（`notice`）；任一侧为空（清空 / 从空清单重建）跳过 goal 比较，避免清空重建被当成改目标
+  - 按 id 匹配条目：
+    - 旧有新无 → `item_removed`（`notice`，带原 `id`/`title`/`status`）
+    - 新有旧无 → `item_added`（`normal`）
+    - 同 id 标题不同 → `title_changed`（`notice`）
+    - 状态不同：旧状态为 `done` 且新状态非 `done` → `status_changed`（`notice`）；其余状态变化 → `normal`
+    - `verification.state`（缺省视作 `not_run`）不同：旧为 `passed` 且新非 `passed`，或旧为 `skipped` 且新既非 `passed` 也非 `skipped` → `verification_changed`（`notice`）；其余变化 → `normal`
+  - 命令行/摘要等普通 verification 内容改写不产生 notice；已有 `details.progress` 数据模型不变。
+- `planChangeText(change)` → 单条中文描述，工具返回与 Web 变更区共用。
+- `planChangeNoticeText(changes, { hasNewUserMessage = true } = {})` → 只返回 `notice` 级别的紧凑提示；最多展示 5 条，超出追加 `- …另有 N 项变更`；包含中性收尾：
+  - `如果这是用户要求或已确认的调整，请保留并在最终回复说明。`
+  - 当 `hasNewUserMessage === false` 追加 `自上次进度更新以来没有新的用户消息，请确认这些变更是否必要。`
+  - `如为误改，请用 progress_write 恢复完整清单。`
+- `progressHistory(messages, { points = null, limit = 5 } = {})`：
+  - 基于 `progressPoints` 的成功快照检查点，从第 2 个检查点起计算相邻快照 diff；
+  - 只保留包含 `notice` 变更的转换，且跳过清空到 `items: []` 的转换（Plan strip 在清空时本就隐藏）；后续从空清单重建时按新检查点正常比较；
+  - `hasNewUserMessage` = 两个检查点消息下标之间是否出现 `role: "user"` 的消息（只作提示语境，不代表授权判断）；
+  - 每条记录 `{ index, timestamp, changes, hasNewUserMessage, latest }`（`latest` 表示是否是当前最新检查点造成的变更）；按时间顺序返回最后 `limit` 条。
+
+### 13.3 `progress_write` 工具返回与 guideline
+
+- `execute` 在成功校验后，通过 Pi 传入的 `ctx.sessionManager.getBranch()` 查找当前分支最后一次成功 `progress_write` 快照作为 `prev`；没有旧快照或清空（`items: []`）时不追加变更提示。
+- 若本次与旧快照相比如存在 `notice` 变更：
+  - 计算 `hasNewUserMessage`：旧快照对应 entry 之后到当前调用之前，当前分支是否出现过 `user` 消息；
+  - 追加 `planChangeNoticeText` 到成功结果 `content`（现有进度摘要后空一行）；
+  - `details` 仍严格是 `{ progress: plan }`，不新增任何字段；`items: []` 仍返回固定 `进度已清空。`。
+- 不拒绝、不要求额外参数、不修改/回滚模型提交的 plan。
+- `PROMPT_GUIDELINES` 增加第 6 条：不要静默修改 goal、条目 title 或删除未完成项；如果用户要求调整计划或确需变更，正常用 `progress_write` 更新并在最终回复中说明变更，误改时恢复完整清单。
+
+### 13.4 Web 展示
+
+- `planStripHtml(plan, updatedAt, opts)` 增加 `opts.history`（`progressHistory` 结果）：
+  - 若最新检查点包含 `notice` 变更，头部追加中性标记 `计划变更 <n>`（`class="plan-change-warn"`）；
+  - 展开区改为 tab 切换（参考 shell tabs 逻辑）：有变更历史时显示 `计划` / `最近变更` 两个 tab，默认激活 `计划`（显示条目列表与子任务区）；切到 `最近变更` 才显示变更列表，避免变更记录和当前计划混在一起占满面板；
+  - 「最近变更」列表带本地时间 `MM-DD HH:MM`、语境标签（`有新用户消息` / `无新用户消息`）和逐条 `planChangeText`；tab 切换状态跨重绘保留，切换会话/子 agent 视图时重置为 `计划`；
+  - 所有文本经 `esc` 转义；无 history 或没有 notice 变更时不渲染 `最近变更` tab（只展示计划面板）；历史轮次折叠摘要与 Plan strip 默认收起行为不变。
+- `app.js` 的 `paintPlanStrip` 用现有 `progressPoints` 缓存结果计算 `progressHistory`（也缓存 history 结果），传入 `planStripHtml`；Plan strip 签名包含 history，确保 SSE/分支切换/新进度更新时能刷新。
+- 样式加在 `src/web/public/style.css`，沿用 Plan strip 的配色/圆角与窄屏处理。
+
+### 13.5 测试与验收
+
+- `test/progress.mjs`：`diffProgressPlans` 各 kind / severity / 相同快照 / 新增 / 移除 / 清空后重建；`planChangeText` 与 `planChangeNoticeText` 的截断、`hasNewUserMessage` 文案；`progressHistory` 过滤普通变更、跳过清空、用户消息语境、limit/latest；扩展 execute 有旧快照时追加提示且 `details.progress` 不变、无旧快照/清空/普通推进不追加、有/无新用户消息文案；guideline 数量与内容。
+- `test/render.mjs`：Plan strip 头部 `计划变更` 标记、展开「最近变更」列表、语境/转义、无 notice 变更不渲染；保留第 3 期 bug 修复回归测试。
+- `test/browser.mjs`：静态会话的 Plan strip 变更标记与「最近变更」展示；实时 SSE 路径沿用现有运行中进度用例（本次未单独补变更断言，后续可在该用例补充）。
+- 真实 Pi + 真实模型（deepseek-flash）验证：观察实际发给模型的 context：
+  1. 无新用户消息时模型修改 goal / title / 删除条目 / 降级 done → `progress_write` tool result content 带 `计划变更记录` 与无新用户消息提示；
+  2. 用户消息后模型按要求改计划 → 提示带新用户消息语境且正常接受，不拦截；
+  3. 普通状态推进不产生变更提示（不增加 context/token）。
+- 真实 Pi 1.8.0 + `deepseek-flash` 实际 context 观测（2026-12-26，录制本地代理转发真实 API，只加载 `yam-progress` 扩展与 `progress_write` 工具）：
+  - **无新用户消息改计划**（同一轮连续两次 `progress_write`）：第 1 次 tool result 无变更提示；第 2 次 tool result content 带 `计划变更记录：`（goal/title/移除条目/状态与验证降级）及 `自上次进度更新以来没有新的用户消息`；后续请求 `messages=6/8` 中均包含该警告 tool message（warn=1、noUserWarn=1）；模型明确看到用户当前指令，保留新清单并说明原因。
+  - **新用户消息后按用户要求改计划**：第 1 轮建表无提示；第 2 轮用户明确要求调整后，tool result 带 `计划变更记录：` 且不含 `没有新的用户消息` 行；后续请求（seq 5–7）均带该 tool message 且 noUserWarn=0；模型保留用户要求的计划、未恢复旧条目。
+  - **普通状态推进**（创建 → done+verification/in_progress）：3 次 `progress_write` 均无 `计划变更记录`，全部请求的 warning/noUserWarn tool message 数为 0，不增加变更提示 token。
+  - 三组请求的 system prompt 均命中新 guideline（`不要静默修改 goal`），工具列表仅 1 个 `progress_write`；存在未完成清单时仍按第 2 期规则触发隐藏 settle 续轮（与变更记录互不影响）。
+- 文档同步 `README.md` 与本节；全量 `npm test`、`npm run verify:perf` 通过。
+
+### 13.6 明确不做（本期）
+
+- 自由文本 `verification.evidence` 字段与自动命令/工具结果匹配
+- goal 锁定、审批流、用户确认弹窗、用户编辑进度
+- 完整版本历史页面 / 任选版本 diff
+- 默认展开 Plan strip、TUI、`/progress` 命令、旧会话迁移
