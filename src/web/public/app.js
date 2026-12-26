@@ -6099,14 +6099,30 @@ function paintTimeline() {
     if (n) n.textContent = String(hidden);
   }
 
-  for (let i = S.rendered.count; i < turns.length - 1; i++) {
+  const prevCount = S.rendered.count;
+  // 追加新分段时，原先的最后一段（可能是运行中的动作组）可能已经变成完成态；
+  // 只处理新的最后一段会让旧摘要一直停在「运行中 / 等待外部」转圈，需要同步刷新。
+  if (prevCount > 0 && turns.length > prevCount) {
+    const prevLast = turns[prevCount - 1];
+    const node = box.lastElementChild;
+    if (node && S.rendered.last !== prevLast.html) {
+      if (prevLast.children && S.rendered.lastChildren) {
+        fresh.push(...patchTurn(node, prevLast.children, S.rendered.lastChildren));
+      } else {
+        node.outerHTML = prevLast.html;
+        fresh.push(box.lastElementChild);
+      }
+    }
+  }
+
+  for (let i = prevCount; i < turns.length - 1; i++) {
     box.insertAdjacentHTML('beforeend', turns[i].html);
     fresh.push(box.lastElementChild);
   }
 
   const last = turns[turns.length - 1];
-  const sameNode = S.rendered.count === turns.length ? box.lastElementChild : null;
-  if (S.rendered.last !== last.html || S.rendered.count !== turns.length) {
+  const sameNode = prevCount === turns.length ? box.lastElementChild : null;
+  if (S.rendered.last !== last.html || prevCount !== turns.length) {
     if (sameNode && last.children && S.rendered.lastChildren) {
 
       fresh.push(...patchTurn(sameNode, last.children, S.rendered.lastChildren));
