@@ -1,7 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
-import { planStats, progressHeadline, progressPoints, shortText } from './progress.mjs';
+import { planChangeText, planStats, progressHeadline, progressPoints, shortText } from './progress.mjs';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -852,6 +852,23 @@ export function waitingStripHtml(waiting) {
   return `<div class="plan-strip plan-strip-waiting"><span class="plan-waiting">${esc(text)}</span></div>`;
 }
 
+function planChangeRowHtml(entry) {
+  const changes = (Array.isArray(entry?.changes) ? entry.changes : [])
+    .map((change) => planChangeText(change))
+    .filter(Boolean);
+  if (!changes.length) return '';
+  const when = planUpdateTime(entry?.timestamp);
+  const context = entry?.hasNewUserMessage ? '有新用户消息' : '无新用户消息';
+  const lines = changes.map((line) => `<li>${esc(line)}</li>`).join('');
+  return `<li class="plan-change">
+      <div class="plan-change-meta">
+        ${when ? `<span class="plan-change-time">${esc(when)}</span>` : ''}
+        <span class="plan-change-context">${esc(context)}</span>
+      </div>
+      <ul class="plan-change-lines">${lines}</ul>
+    </li>`;
+}
+
 export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   const items = Array.isArray(plan?.items) ? plan.items : [];
   if (!items.length) return '';
@@ -861,6 +878,10 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
   const waiting = waitingText(opts.waiting);
   const when = planUpdateTime(updatedAt);
+  const history = (Array.isArray(opts.history) ? opts.history : []).filter(Boolean);
+  const latestNoticeCount = history
+    .filter((entry) => entry.latest)
+    .reduce((count, entry) => count + (Array.isArray(entry.changes) ? entry.changes.length : 0), 0);
   const rows = items
     .map((item) => {
       const status = PLAN_STATUS_TEXT[item.status] || item.status;
@@ -868,17 +889,29 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
       return `<li class="plan-item status-${esc(item.status)}" data-status="${esc(item.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(item.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(item.title)}</span>${planVerifyHtml(item)}${note}</li>`;
     })
     .join('');
+  const changeRows = [...history].reverse().map(planChangeRowHtml).filter(Boolean).join('');
   const subagents = (Array.isArray(opts.subagents) ? opts.subagents : []).filter(Boolean);
   const subagentRows = subagents.map(planSubagentHtml).join('');
+  const hasChanges = Boolean(changeRows);
   return `<details class="plan-strip">
     <summary class="plan-head">
       <span class="plan-goal">目标：${esc(plan.goal)}</span>
       <span class="plan-counts">${esc(counts.join(' · '))}</span>
       ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}
+      ${latestNoticeCount ? `<span class="plan-change-warn">计划变更 ${latestNoticeCount}</span>` : ''}
       ${when ? `<span class="plan-updated">更新于 ${esc(when)}</span>` : ''}
     </summary>
-    <ol class="plan-items">${rows}</ol>
-    ${subagentRows ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>` : ''}
+    ${hasChanges ? `<div class="plan-tabs rootbar" role="tablist" aria-label="进度视图">
+      <button type="button" class="plan-tab on" data-plan-tab="plan" role="tab" aria-selected="true">计划</button>
+      <button type="button" class="plan-tab" data-plan-tab="changes" role="tab" aria-selected="false">最近变更<span class="plan-tab-count">${history.length}</span></button>
+    </div>` : ''}
+    <div class="plan-tab-panel" data-plan-panel="plan">
+      <ol class="plan-items">${rows}</ol>
+      ${subagentRows ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>` : ''}
+    </div>
+    ${hasChanges ? `<div class="plan-tab-panel" data-plan-panel="changes" hidden>
+      <div class="plan-changes"><ul class="plan-change-list">${changeRows}</ul></div>
+    </div>` : ''}
   </details>`;
 }
 

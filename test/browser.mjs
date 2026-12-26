@@ -4551,6 +4551,150 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
   }
 });
 
+test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const plan1 = {
+      goal: '旧目标',
+      items: [
+        { id: '1', title: '做 <i>A</i>', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', title: '要删的 <b>B</b>', status: 'pending' },
+      ],
+    };
+    const plan2 = {
+      goal: '新目标',
+      items: [
+        { id: '1', title: '做 A2', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      ],
+    };
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '开始干活' }] },
+      {
+        role: 'assistant',
+        timestamp: 2000,
+        durationMs: 100,
+        content: [{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: { goal: plan1.goal, items: plan1.items } }],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'c1',
+        toolName: 'progress_write',
+        timestamp: 3000,
+        isError: false,
+        details: { progress: plan1 },
+        content: [{ type: 'text', text: '进度已更新' }],
+      },
+      { role: 'user', timestamp: 4000, content: [{ type: 'text', text: '请改一下计划' }] },
+      {
+        role: 'assistant',
+        timestamp: 5000,
+        durationMs: 100,
+        content: [{ type: 'toolCall', id: 'c2', name: 'progress_write', arguments: { goal: plan2.goal, items: plan2.items } }],
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'c2',
+        toolName: 'progress_write',
+        timestamp: 6000,
+        isError: false,
+        details: { progress: plan2 },
+        content: [{ type: 'text', text: '进度已更新' }],
+      },
+      { role: 'assistant', timestamp: 7000, durationMs: 0, content: [{ type: 'text', text: '计划已按你的要求改了' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'plan-changes', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
+    );
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-change-warn')`),
+      'Plan strip 头部出现计划变更标记',
+    );
+    const head = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.match(head, /目标：新目标/);
+    assert.match(head, /计划变更 3/);
+    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '默认仍收起');
+    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`));
+    assert.ok(await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-tabs')`), '展开后有计划/最近变更 tabs');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]').hidden`),
+      false,
+      '默认显示计划 tab',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]').hidden`),
+      true,
+      '最近变更默认隐藏',
+    );
+    assert.match(
+      await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`),
+      /做 A2/,
+      '默认先看到实际计划',
+    );
+    await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="changes"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]')?.hidden === false`),
+      '点击最近变更 tab 后切换到变更视图',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]').hidden`),
+      true,
+      '切到最近变更时隐藏计划列表',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="changes"]').getAttribute('aria-selected')`),
+      'true',
+    );
+    const changeText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-changes').innerText`);
+    assert.match(changeText, /有新用户消息/);
+    assert.match(changeText, /目标从「旧目标」改为「新目标」/);
+    assert.match(changeText, /条目 1 标题从「做 <i>A<\/i>」改为「做 A2」/);
+    assert.match(changeText, /移除了条目 2「要删的 <b>B<\/b>」（原状态：待办）/);
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-changes script, #plan-strip-host .plan-changes b, #plan-strip-host .plan-changes i').length`),
+      0,
+      '变更文本里的 HTML 只能当文本',
+    );
+    await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="plan"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]')?.hidden === false`),
+      '切回计划 tab',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]').hidden`),
+      true,
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘要（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 

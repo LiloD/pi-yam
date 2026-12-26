@@ -209,6 +209,156 @@ export function shortText(text, max) {
   return `${chars.slice(0, Math.max(0, Math.floor(max) - 1)).join('')}…`;
 }
 
+const CHANGE_STATUS_LABEL = { pending: '待办', in_progress: '进行中', done: '已完成', blocked: '阻塞' };
+const CHANGE_VERIFY_LABEL = { not_run: '未验证', passed: '验证通过', failed: '验证失败', skipped: '验证跳过' };
+
+const verificationNotice = (before, after) => {
+  const oldState = before?.verification?.state || 'not_run';
+  const newState = after?.verification?.state || 'not_run';
+  if (oldState === newState) return null;
+  const downgraded =
+    (oldState === 'passed' && newState !== 'passed') ||
+    (oldState === 'skipped' && newState !== 'passed' && newState !== 'skipped');
+  return {
+    kind: 'verification_changed',
+    severity: downgraded ? 'notice' : 'normal',
+    id: after.id,
+    before: oldState,
+    after: newState,
+  };
+};
+
+export function diffProgressPlans(prev, next) {
+  const changes = [];
+  if (!prev || !next) return { changes };
+  const before = Array.isArray(prev.items) ? prev.items : [];
+  const after = Array.isArray(next.items) ? next.items : [];
+  if (before.length && after.length && String(prev.goal ?? '') !== String(next.goal ?? '')) {
+    changes.push({
+      kind: 'goal_changed',
+      severity: 'notice',
+      before: String(prev.goal ?? ''),
+      after: String(next.goal ?? ''),
+    });
+  }
+  const beforeById = new Map(before.map((item) => [item.id, item]));
+  const afterById = new Map(after.map((item) => [item.id, item]));
+  for (const item of before) {
+    if (afterById.has(item.id)) continue;
+    changes.push({
+      kind: 'item_removed',
+      severity: 'notice',
+      id: item.id,
+      before: item.title,
+      status: item.status,
+    });
+  }
+  for (const item of after) {
+    const old = beforeById.get(item.id);
+    if (!old) {
+      changes.push({
+        kind: 'item_added',
+        severity: 'normal',
+        id: item.id,
+        after: item.title,
+        status: item.status,
+      });
+      continue;
+    }
+    if (old.title !== item.title) {
+      changes.push({
+        kind: 'title_changed',
+        severity: 'notice',
+        id: item.id,
+        before: old.title,
+        after: item.title,
+      });
+    }
+    if (old.status !== item.status) {
+      changes.push({
+        kind: 'status_changed',
+        severity: old.status === 'done' ? 'notice' : 'normal',
+        id: item.id,
+        before: old.status,
+        after: item.status,
+      });
+    }
+    const verifyChange = verificationNotice(old, item);
+    if (verifyChange) changes.push(verifyChange);
+  }
+  return { changes };
+}
+
+export function planChangeText(change) {
+  if (!change || typeof change !== 'object') return '';
+  const id = change.id ?? '';
+  switch (change.kind) {
+    case 'goal_changed':
+      return `目标从「${shortText(change.before ?? '', 60)}」改为「${shortText(change.after ?? '', 60)}」`;
+    case 'title_changed':
+      return `条目 ${id} 标题从「${shortText(change.before ?? '', 60)}」改为「${shortText(change.after ?? '', 60)}」`;
+    case 'item_removed':
+      return `移除了条目 ${id}「${shortText(change.before ?? '', 60)}」（原状态：${CHANGE_STATUS_LABEL[change.status] || change.status || '未知'}）`;
+    case 'item_added':
+      return `新增条目 ${id}「${shortText(change.after ?? '', 60)}」`;
+    case 'status_changed':
+      return `条目 ${id} 状态从 ${CHANGE_STATUS_LABEL[change.before] || change.before} 改为 ${CHANGE_STATUS_LABEL[change.after] || change.after}`;
+    case 'verification_changed':
+      return `条目 ${id} 验证状态从 ${CHANGE_VERIFY_LABEL[change.before] || change.before} 改为 ${CHANGE_VERIFY_LABEL[change.after] || change.after}`;
+    default:
+      return '';
+  }
+}
+
+export function planChangeNoticeText(changes, { hasNewUserMessage = true } = {}) {
+  const notices = (Array.isArray(changes) ? changes : []).filter(
+    (change) => change && change.severity === 'notice',
+  );
+  if (!notices.length) return '';
+  const max = 5;
+  const lines = ['计划变更记录：'];
+  for (const change of notices.slice(0, max)) lines.push(`- ${planChangeText(change)}`);
+  if (notices.length > max) lines.push(`- …另有 ${notices.length - max} 项变更`);
+  lines.push('如果这是用户要求或已确认的调整，请保留并在最终回复说明。');
+  if (hasNewUserMessage === false) {
+    lines.push('自上次进度更新以来没有新的用户消息，请确认这些变更是否必要。');
+  }
+  lines.push('如为误改，请用 progress_write 恢复完整清单。');
+  return lines.join('\n');
+}
+
+export function progressHistory(messages, { points = null, limit = 5 } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const pts = points && Array.isArray(points.checkpoints) ? points : progressPoints(list);
+  const out = [];
+  for (let i = 1; i < pts.checkpoints.length; i++) {
+    const prev = pts.checkpoints[i - 1];
+    const curr = pts.checkpoints[i];
+    if (!curr.progress?.items?.length) continue;
+    const { changes } = diffProgressPlans(prev.progress, curr.progress);
+    const notices = changes.filter((change) => change.severity === 'notice');
+    if (!notices.length) continue;
+    let hasNewUserMessage = false;
+    for (let j = prev.index + 1; j < curr.index; j++) {
+      if (list[j]?.role === 'user') {
+        hasNewUserMessage = true;
+        break;
+      }
+    }
+    out.push({
+      index: curr.index,
+      timestamp: curr.timestamp,
+      changes: notices,
+      hasNewUserMessage,
+      latest: Boolean(pts.latest && curr.index === pts.latest.index),
+    });
+  }
+  const rawLimit = Number(limit);
+  const max = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 5;
+  if (max === 0) return [];
+  return out.slice(-max);
+}
+
 export function planHasActionableWork(plan) {
   const stats = planStats(plan);
   return stats.pending > 0 || stats.inProgress > 0;
@@ -251,6 +401,9 @@ export function progressHeadline(plan, { running = false, waiting = '' } = {}) {
   if (!items.length) return '';
   const stats = planStats(plan);
   if (running) {
+    // 运行中的动作组摘要只展示仍有可推进工作的清单；上一份清单已全部完成或仅剩 blocked 时，
+    // 不再把它标成「进行中 x/y」，由调用方回退到等待态或「正在运行中」。
+    if (stats.pending === 0 && stats.inProgress === 0) return '';
     const parts = [`进行中 ${stats.done}/${stats.total}`];
     if (stats.current) parts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
     if (stats.blocked > 0) parts.push(`阻塞 ${stats.blocked}`);

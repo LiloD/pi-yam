@@ -43,7 +43,7 @@ import {
   planStripHtml,
   waitingStripHtml,
 } from './render.js';
-import { progressPoints } from './progress.mjs';
+import { progressHistory, progressPoints } from './progress.mjs';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import {
   MARK_TEXT_MAX,
@@ -188,9 +188,11 @@ const S = {
 
   openDetails: new Set(),
   planCache: null,
+  planHistoryCache: null,
   planViewKey: '',
   planSig: '',
   planOpen: false,
+  planTab: 'plan',
   runtimeSig: '',
   agentKey: null,
   pendingConnect: false,
@@ -5870,6 +5872,17 @@ function progressOfMessages() {
   return points;
 }
 
+function progressHistoryOfMessages(points) {
+  const msgs = S.messages || [];
+  const cached = S.planHistoryCache;
+  if (cached && cached.points === points && cached.messages === msgs && cached.len === msgs.length) {
+    return cached.history;
+  }
+  const history = progressHistory(msgs, { points });
+  S.planHistoryCache = { points, messages: msgs, len: msgs.length, history };
+  return history;
+}
+
 function activeSessionWatches() {
   if (S.view.kind !== 'ws' || S.view.subagent) return [];
   const data = S.pane.watchData;
@@ -5938,6 +5951,30 @@ function refreshRuntimeDisplay() {
   else paintPlanStrip(progressOfMessages());
 }
 
+function setPlanTab(host, tab) {
+  const tabs = [...host.querySelectorAll('[data-plan-tab]')];
+  if (!tabs.some((b) => b.dataset.planTab === tab)) return;
+  S.planTab = tab;
+  for (const b of tabs) {
+    const on = b.dataset.planTab === tab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  for (const panel of host.querySelectorAll('[data-plan-panel]')) {
+    panel.hidden = panel.dataset.planPanel !== tab;
+  }
+}
+
+function wirePlanTabs(host) {
+  const tabs = [...host.querySelectorAll('[data-plan-tab]')];
+  if (!tabs.length) {
+    S.planTab = 'plan';
+    return;
+  }
+  for (const b of tabs) b.onclick = () => setPlanTab(host, b.dataset.planTab);
+  setPlanTab(host, tabs.some((b) => b.dataset.planTab === S.planTab) ? S.planTab : 'plan');
+}
+
 function paintPlanStrip(points) {
   const host = document.getElementById('plan-strip-host');
   if (!host) return;
@@ -5947,6 +5984,7 @@ function paintPlanStrip(points) {
     S.planViewKey = viewKey;
     S.planSig = '';
     S.planOpen = false;
+    S.planTab = 'plan';
   }
   const latest = points?.latest || null;
   const plan = latest?.progress?.items?.length ? latest.progress : null;
@@ -5961,7 +5999,8 @@ function paintPlanStrip(points) {
     return;
   }
   const subagents = runtimeSubagentRows();
-  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}`;
+  const history = plan ? progressHistoryOfMessages(points) : [];
+  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}|${JSON.stringify(history)}`;
   host.hidden = false;
   if (S.planSig === sig && host.innerHTML) return;
   S.planSig = sig;
@@ -5969,7 +6008,7 @@ function paintPlanStrip(points) {
     host.innerHTML = waitingStripHtml(waiting);
     return;
   }
-  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents });
+  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents, history });
   const details = host.querySelector('details.plan-strip');
   if (details) {
     details.open = Boolean(S.planOpen);
@@ -5977,6 +6016,7 @@ function paintPlanStrip(points) {
       S.planOpen = details.open;
     });
   }
+  wirePlanTabs(host);
 }
 
 function paintTimeline() {
