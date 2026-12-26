@@ -1327,14 +1327,16 @@ function statsOfWorkspace(w) {
   let running = 0;
   let mainRunning = 0;
   let subagentWaiting = 0;
+  let connected = 0;
   for (const s of rows) {
     if (isUnread(S.seen, s)) unread++;
+    if (s.attached) connected++;
     const sub = Number(s.subagentRunning) || 0;
     if (s.streaming) mainRunning++;
     if (s.streaming || sub) running++;
     if (!s.streaming && sub) subagentWaiting++;
   }
-  return { unread, running, mainRunning, subagentWaiting };
+  return { unread, running, mainRunning, subagentWaiting, connected };
 }
 
 function runningTitle(running, subagentWaiting) {
@@ -1348,12 +1350,16 @@ function runDotClass(stats) {
 }
 
 function wsBadgesHtml(stats) {
-  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0 } = stats || {};
-  if (!unread && !running) return '';
+  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0, connected = 0 } = stats || {};
+  if (!unread && !running && !connected) return '';
   const runCls = runDotClass(stats);
   return `<span class="ws-badges">${
     running
       ? `<span class="ws-badge run ${runCls}" title="${runningTitle(running, subagentWaiting)}"><span class="dot ${runCls}"></span>${running}</span>`
+      : ''
+  }${
+    connected
+      ? `<span class="ws-badge connected" title="${connected} 个会话连着 agent"><span class="dot on"></span>${connected}</span>`
       : ''
   }${
     unread
@@ -1363,12 +1369,13 @@ function wsBadgesHtml(stats) {
 }
 
 function wsSwitcherHtml(ws, focusId, wsStats) {
-  const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0 };
+  const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0, connected: 0 };
   for (const st of wsStats.values()) {
     total.unread += st.unread;
     total.running += st.running;
     total.mainRunning += st.mainRunning || 0;
     total.subagentWaiting += st.subagentWaiting || 0;
+    total.connected += st.connected || 0;
   }
   const current = focusId ? ws.find((w) => w.id === focusId) : null;
   const opt = (id, name, stats) => {

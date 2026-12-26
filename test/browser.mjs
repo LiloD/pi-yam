@@ -3906,6 +3906,21 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '运行中徽章计数正确',
     );
     assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.connected')?.innerText`),
+      '1',
+      '连接了 agent 的 workspace 出现连接徽章并显示数量',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.connected')`),
+      false,
+      '没有连接 agent 的 workspace 不显示连接徽章',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""] .ws-badge.connected')?.innerText`),
+      '1',
+      '单 workspace 视图下「全部 workspace」项也聚合连接数',
+    );
+    assert.equal(
       await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
       false,
       '单 workspace 视图下拉按钮不显示状态圆点（菜单项和会话列表里已有）',
