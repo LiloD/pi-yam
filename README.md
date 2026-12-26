@@ -156,7 +156,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），不另外建 yam store；子 agent 各自维护自己的清单。
 - **Web**：有进度时对话顶部出现固定 Plan strip（目标、完成计数、当前项，可展开看全部条目/验证/备注）；折叠的动作组摘要显示 `已完成 3/3 项 · 验证 3/3 通过 · 用时 …`，运行中显示 `进行中 1/3 · 当前 … · 已用时 …`，历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
 - **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有进度清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）。展开 Plan strip 的「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
-- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，连续 10 条 assistant message 没有 `progress_write` 更新会在下一次请求前注入紧凑提醒（请求级，不落盘）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；被 abort/error 不强制续轮。
+- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，连续 10 条 assistant message 没有 `progress_write` 更新会在下一次请求前注入紧凑提醒（请求级，不落盘；settle 续轮自己的 assistant 回复不计入这 10 步）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
 - **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
 - **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `progress_write`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
 
