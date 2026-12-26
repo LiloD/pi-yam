@@ -1362,16 +1362,6 @@ function wsBadgesHtml(stats) {
   }</span>`;
 }
 
-function wsSignalsHtml(stats) {
-  const { unread = 0 } = stats || {};
-  if (!unread) return '';
-  return `<span class="ws-picker-signals">${
-    unread
-      ? `<span class="ws-picker-unread" title="${unread} 条会话有新回复未读"><span class="dot"></span></span>`
-      : ''
-  }</span>`;
-}
-
 function wsSwitcherHtml(ws, focusId, wsStats) {
   const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0 };
   for (const st of wsStats.values()) {
@@ -1381,7 +1371,6 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
     total.subagentWaiting += st.subagentWaiting || 0;
   }
   const current = focusId ? ws.find((w) => w.id === focusId) : null;
-  const currentStats = focusId ? wsStats.get(focusId) : total;
   const opt = (id, name, stats) => {
     const selected = (id || '') === (focusId || '');
     return `<button type="button" class="ws-opt${selected ? ' active' : ''}" role="menuitemradio"
@@ -1400,16 +1389,10 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
         ${ws.map((w) => opt(w.id, w.id, wsStats.get(w.id))).join('')}
       </div>`
     : '';
-  const hint = currentStats
-    ? [currentStats.unread ? `${currentStats.unread} 条未读` : '', currentStats.running ? `${currentStats.running} 个运行中` : '']
-        .filter(Boolean)
-        .join(' · ')
-    : '';
   return `<div class="ws-picker" data-morph="ws-picker">
     <button type="button" class="ws-picker-btn${S.wsMenuOpen ? ' open' : ''}" id="ws-picker-btn" data-morph="ws-picker-btn"
-      aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="${hint ? `${hint} · ` : ''}切换 workspace">
+      aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="切换 workspace">
       <span class="ws-picker-label">${esc(current ? current.id : '全部')}</span>
-      ${focusId ? '' : wsSignalsHtml(currentStats)}
       <span class="caret"></span>
     </button>
     ${menu}

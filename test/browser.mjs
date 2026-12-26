@@ -3857,14 +3857,15 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     await page.evaluate(`localStorage.setItem('yam-seen', ${JSON.stringify(JSON.stringify(seenSeed))}), true`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '刷新后回到平铺视图');
-    assert.ok(
-      await page.waitFor(`!!document.querySelector('#ws-picker-btn .ws-picker-unread .dot')`),
-      '下拉按钮上挂未读小圆点',
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
+      false,
+      '下拉按钮本身不挂状态圆点（状态只在菜单项和侧栏里看）',
     );
-    assert.match(
+    assert.equal(
       await page.evaluate(`document.getElementById('ws-picker-btn').title`),
-      /3 条未读/,
-      '下拉按钮的提示里带未读总数',
+      '切换 workspace',
+      '下拉按钮的提示只说明操作，不重复聚合计数',
     );
     assert.ok(await openPicker());
     assert.equal(
@@ -3894,7 +3895,7 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
 
     // 运行中徽章：SSE 状态变化时菜单不重建、焦点不丢
     await page.evaluate(`window.__menuOpt = document.activeElement, true`);
-    await post('/api/ws/w2/prompt', { message: 'hold:4000', session: w2Files[1], fresh: false });
+    await post('/api/ws/w2/prompt', { message: 'hold:15000', session: w2Files[1], fresh: false });
     assert.ok(
       await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')`, { tries: 100 }),
       '运行中的 workspace 出现绿色运行中徽章',
@@ -3905,9 +3906,9 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '运行中徽章计数正确',
     );
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .ws-picker-signals')`),
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
       false,
-      '单 workspace 视图下拉按钮不显示圆点提示（会话列表里已有）',
+      '单 workspace 视图下拉按钮不显示状态圆点（菜单项和会话列表里已有）',
     );
     assert.deepEqual(
       await page.evaluate(`(() => ({
@@ -3919,17 +3920,28 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '状态刷新后菜单和焦点都保持，不被整体重建',
     );
 
-    // 全部视图下拉按钮同样不显示运行中/等待状态动画（只在菜单项和会话列表里体现）
+    // 全部视图下拉按钮同样只显示当前项和箭头，不重复显示任何状态点或动画
     await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '切回全部视图');
-    assert.ok(
-      await page.waitFor(`!!document.querySelector('#ws-picker-btn .ws-picker-unread .dot')`),
-      '全部视图下拉按钮仍显示未读圆点',
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
+      false,
+      '全部视图下拉按钮不显示运行中/等待/未读状态点',
     );
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot.running, #ws-picker-btn .dot.waiting')`),
-      false,
-      '全部视图下拉按钮不显示运行中/等待状态符号和动画',
+      await page.evaluate(`document.getElementById('ws-picker-btn').title`),
+      '切换 workspace',
+      '全部视图下拉按钮的提示里不带聚合计数',
+    );
+    assert.ok(await openPicker());
+    assert.equal(
+      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.unread')?.innerText`),
+      '1',
+      '全部视图下未读仍在对应 workspace 菜单项上显示',
+    );
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')`, { tries: 100 }),
+      '全部视图下运行中徽章仍在对应 workspace 菜单项上显示',
     );
   } finally {
     if (page) await page.close();

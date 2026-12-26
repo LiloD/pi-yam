@@ -293,20 +293,6 @@ body.dragging {
 .ws-picker-btn.open .caret::before {
   transform: rotate(-135deg) translate(1px, 1px);
 }
-.ws-picker-signals {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.ws-picker-unread {
-  display: inline-flex;
-  align-items: center;
-}
-.ws-picker-unread .dot {
-  background: var(--unread);
-  box-shadow: 0 0 6px rgba(255, 158, 100, 0.55);
-}
 .ws-menu {
   position: absolute;
   top: calc(100% + 6px);
