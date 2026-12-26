@@ -319,6 +319,11 @@ marked.use({
       if (!prefix) return;
       return Tokenizer.prototype.url.call(this, src.slice(0, prefix.length));
     },
+    // marked 的 GFM 删除线接受单个 ~，正文里写区间（E02~E06 ... E04~E06）会被配成删除线
+    del(src, tokens, prevChar) {
+      if (!src.startsWith('~~')) return;
+      return Tokenizer.prototype.del.call(this, src, tokens, prevChar);
+    },
   },
 });
 
