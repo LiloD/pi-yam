@@ -10,6 +10,11 @@
   --text: #e8e8e8;
   --dim: #9b9b9b;
   --accent: #7aa2f7;
+  /* 选中态共用的背景：左浓右淡的 accent 渐变。workspace 分组头、下拉里的
+     当前 workspace、会话行都用这一条，别再各处写一份渐变字面量。 */
+  --active-bg: linear-gradient(90deg, rgba(122, 162, 247, 0.38), rgba(122, 162, 247, 0.05));
+  /* 会话选中态的 1px 描边环：和 --active-bg 同方向的渐变（box-shadow 画不了渐变） */
+  --active-ring: linear-gradient(90deg, rgba(122, 162, 247, 0.75), rgba(122, 162, 247, 0.1));
   --ok: #6cc38a;
   --wait: #22d3ee;
   --warn: #e0af68;
@@ -347,7 +352,7 @@ body.dragging {
 }
 .ws-opt.active {
   color: var(--text);
-  background: linear-gradient(90deg, rgba(122, 162, 247, 0.22), rgba(122, 162, 247, 0.08));
+  background: var(--active-bg);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 .ws-opt-name {
@@ -432,8 +437,7 @@ body.dragging {
   background: var(--bg-3);
 }
 .item.active {
-
-  background: linear-gradient(90deg, rgba(122, 162, 247, 0.22), rgba(122, 162, 247, 0.08));
+  background: var(--active-bg);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 .item .id {
@@ -2682,9 +2686,24 @@ body.row-dragging {
 .sess.on {
   position: relative;
   color: var(--text);
-  background: rgba(122, 162, 247, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.45);
+  background: var(--active-bg);
   font-weight: 600;
+}
+
+/* 选中态的描边环：盒阴影画不了渐变，用一个只留 1px 边（mask 掉中间）的
+   伪元素铺渐变，圆角跟着 .sess 走，不占布局。 */
+.sess.on::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--active-ring);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
 .sess.on::before {
@@ -2790,24 +2809,28 @@ body.row-dragging {
   border-right-color: var(--mark);
 }
 
-.color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); --mark-bg-on: rgba(248, 81, 73, 0.26); --mark-line: rgba(248, 81, 73, 0.55); }
-.color-orange { --mark: #ff9e64; --mark-bg: rgba(255, 158, 100, 0.12); --mark-bg-hover: rgba(255, 158, 100, 0.2); --mark-bg-on: rgba(255, 158, 100, 0.26); --mark-line: rgba(255, 158, 100, 0.55); }
-.color-yellow { --mark: #e0af68; --mark-bg: rgba(224, 175, 104, 0.12); --mark-bg-hover: rgba(224, 175, 104, 0.2); --mark-bg-on: rgba(224, 175, 104, 0.26); --mark-line: rgba(224, 175, 104, 0.55); }
-.color-green { --mark: #3fb950; --mark-bg: rgba(63, 185, 80, 0.12); --mark-bg-hover: rgba(63, 185, 80, 0.2); --mark-bg-on: rgba(63, 185, 80, 0.26); --mark-line: rgba(63, 185, 80, 0.55); }
-.color-cyan { --mark: #22d3ee; --mark-bg: rgba(34, 211, 238, 0.11); --mark-bg-hover: rgba(34, 211, 238, 0.19); --mark-bg-on: rgba(34, 211, 238, 0.24); --mark-line: rgba(34, 211, 238, 0.55); }
-.color-blue { --mark: #58a6ff; --mark-bg: rgba(88, 166, 255, 0.12); --mark-bg-hover: rgba(88, 166, 255, 0.2); --mark-bg-on: rgba(88, 166, 255, 0.26); --mark-line: rgba(88, 166, 255, 0.55); }
-.color-purple { --mark: #bc8cff; --mark-bg: rgba(188, 140, 255, 0.12); --mark-bg-hover: rgba(188, 140, 255, 0.2); --mark-bg-on: rgba(188, 140, 255, 0.26); --mark-line: rgba(188, 140, 255, 0.55); }
-.color-gray { --mark: #8b949e; --mark-bg: rgba(139, 148, 158, 0.13); --mark-bg-hover: rgba(139, 148, 158, 0.21); --mark-bg-on: rgba(139, 148, 158, 0.27); --mark-line: rgba(139, 148, 158, 0.55); }
+.color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); --mark-bg-on: rgba(248, 81, 73, 0.42); --mark-on-end: rgba(248, 81, 73, 0.05); --mark-line: rgba(248, 81, 73, 0.55); }
+.color-orange { --mark: #ff9e64; --mark-bg: rgba(255, 158, 100, 0.12); --mark-bg-hover: rgba(255, 158, 100, 0.2); --mark-bg-on: rgba(255, 158, 100, 0.42); --mark-on-end: rgba(255, 158, 100, 0.05); --mark-line: rgba(255, 158, 100, 0.55); }
+.color-yellow { --mark: #e0af68; --mark-bg: rgba(224, 175, 104, 0.12); --mark-bg-hover: rgba(224, 175, 104, 0.2); --mark-bg-on: rgba(224, 175, 104, 0.42); --mark-on-end: rgba(224, 175, 104, 0.05); --mark-line: rgba(224, 175, 104, 0.55); }
+.color-green { --mark: #3fb950; --mark-bg: rgba(63, 185, 80, 0.12); --mark-bg-hover: rgba(63, 185, 80, 0.2); --mark-bg-on: rgba(63, 185, 80, 0.42); --mark-on-end: rgba(63, 185, 80, 0.05); --mark-line: rgba(63, 185, 80, 0.55); }
+.color-cyan { --mark: #22d3ee; --mark-bg: rgba(34, 211, 238, 0.11); --mark-bg-hover: rgba(34, 211, 238, 0.19); --mark-bg-on: rgba(34, 211, 238, 0.40); --mark-on-end: rgba(34, 211, 238, 0.05); --mark-line: rgba(34, 211, 238, 0.55); }
+.color-blue { --mark: #58a6ff; --mark-bg: rgba(88, 166, 255, 0.12); --mark-bg-hover: rgba(88, 166, 255, 0.2); --mark-bg-on: rgba(88, 166, 255, 0.42); --mark-on-end: rgba(88, 166, 255, 0.05); --mark-line: rgba(88, 166, 255, 0.55); }
+.color-purple { --mark: #bc8cff; --mark-bg: rgba(188, 140, 255, 0.12); --mark-bg-hover: rgba(188, 140, 255, 0.2); --mark-bg-on: rgba(188, 140, 255, 0.42); --mark-on-end: rgba(188, 140, 255, 0.05); --mark-line: rgba(188, 140, 255, 0.55); }
+.color-gray { --mark: #8b949e; --mark-bg: rgba(139, 148, 158, 0.13); --mark-bg-hover: rgba(139, 148, 158, 0.21); --mark-bg-on: rgba(139, 148, 158, 0.43); --mark-on-end: rgba(139, 148, 158, 0.05); --mark-line: rgba(139, 148, 158, 0.55); }
 .sess.marked:not(.on) {
   background: var(--mark-bg);
 }
 .sess.marked:not(.on):hover {
   background: var(--mark-bg-hover);
 }
+/* 标色会话的选中态也用同一套「左浓右淡」渐变，只是两端换成该色的选中/未选中档。 */
 .sess.marked.on,
 .sess.marked.on:hover {
-  background: var(--mark-bg-on);
-  box-shadow: inset 0 0 0 1px var(--mark-line);
+  background: linear-gradient(90deg, var(--mark-bg-on), var(--mark-on-end));
+}
+/* 描边环也换成同色渐变：左端是该色描边档，向右淡到透明。 */
+.sess.marked.on::after {
+  background: linear-gradient(90deg, var(--mark-line), transparent);
 }
 .sess.marked.on::before {
   background: var(--mark);

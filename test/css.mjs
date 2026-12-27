@@ -26,6 +26,24 @@ test('style.css：关键选择器没有被误替换', () => {
   assert.doesNotMatch(css, /Array\.isArray|row\.role\b/, 'CSS 里不能混入 JS 代码');
 });
 
+test('style.css：选中态渐变只在 --active-bg 定义一次，workspace 头 / 下拉项 / 会话共用', () => {
+  const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
+  const hits = css.match(/rgba\(122, 162, 247, 0\.38\), rgba\(122, 162, 247, 0\.05\)/g) || [];
+  assert.equal(hits.length, 1, '蓝色选中渐变只能写一次（--active-bg），其余地方一律 var(--active-bg)');
+  for (const sel of ['.ws-opt.active', '.item.active', '.sess.on']) {
+    const i = css.indexOf(`${sel} {`);
+    assert.notEqual(i, -1, `缺少 ${sel} 规则`);
+    assert.match(css.slice(i, css.indexOf('}', i)), /background: var\(--active-bg\);/, `${sel} 的背景用共享的 --active-bg`);
+  }
+  // 会话描边环：渐变环用伪元素 + mask 画，不用 box-shadow
+  const ringAt = css.indexOf('.sess.on::after {');
+  assert.notEqual(ringAt, -1, '缺少 .sess.on::after 描边环');
+  const ringBody = css.slice(ringAt, css.indexOf('}', ringAt));
+  assert.match(ringBody, /background: var\(--active-ring\);/, '蓝色描边环用共享的 --active-ring');
+  assert.match(ringBody, /mask-composite: exclude;/, '描边环用 mask 只留 1px 边');
+  assert.doesNotMatch(css.slice(css.indexOf('.sess.on {'), css.indexOf('.sess.on::before {')), /box-shadow:/, '会话选中环不再用 box-shadow');
+});
+
 test('style.css：折叠卡片共用 .fold / .fold-body 基础规则，不另造一套箭头和正文样式', () => {
   const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
   assert.match(css, /details\.fold > summary::before\s*\{/, '折叠箭头只在 .fold 基础规则里定义');
