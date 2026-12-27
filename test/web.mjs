@@ -1840,7 +1840,7 @@ test('web：transcript 把压缩如实摆出来（不吞掉老消息，也不假
   assert.equal(marker.timestamp, Date.parse('2026-01-01T00:00:03.000Z'), '标记要带数字时间戳，前端按它排');
 });
 
-test('web：transcript 保留 progress_write 的 details.progress（压缩前和 subagent 都不丢）', async (t) => {
+test('web：transcript 保留 plan_upsert 的 details.plan（压缩前和 subagent 都不丢）', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
   const srv = await serve({
@@ -1861,16 +1861,20 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
     removeDirSync(dir);
   });
 
-  const alias = await get('/progress.mjs');
-  assert.equal(alias.status, 200, '浏览器静态别名 /progress.mjs 要能拿到 core 模块');
-  assert.match(await alias.text(), /PROGRESS_TOOL_NAME/);
+  const alias = await get('/plan.mjs');
+  assert.equal(alias.status, 200, '浏览器静态别名 /plan.mjs 要能拿到 core 模块');
+  assert.match(await alias.text(), /PLAN_TOOL_NAME/);
+  const legacyAlias = await get('/progress.mjs');
+  assert.equal(legacyAlias.status, 200, '旧页面缓存请求 /progress.mjs 仍能拿到 core 模块');
+  assert.match(await legacyAlias.text(), /PLAN_TOOL_NAME/);
   assert.equal((await get('/constructor')).status, 404, '静态别名表不能查到对象原型链上的键');
 
   const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
   const wsDir = created.workspace;
   const plan = {
+    plan_id: 'p1',
     goal: '目标',
-    items: [
+    steps: [
       { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', command: 'node t.mjs', summary: 'ok' } },
       { id: '2', title: '做 B', status: 'blocked', note: '等接口' },
     ],
@@ -1887,7 +1891,7 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
       message: {
         role: 'assistant',
         timestamp: 2,
-        content: [{ type: 'toolCall', id: 'c1', name: 'progress_write', arguments: { goal: plan.goal, items: plan.items } }],
+        content: [{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: { goal: plan.goal, steps: plan.steps } }],
       },
     },
     {
@@ -1898,10 +1902,10 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
       message: {
         role: 'toolResult',
         toolCallId: 'c1',
-        toolName: 'progress_write',
+        toolName: 'plan_upsert',
         timestamp: 3,
         isError: false,
-        details: { progress: plan },
+        details: { plan },
         content: [{ type: 'text', text: longText }],
       },
     },
@@ -1920,7 +1924,7 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
   const tr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(file)}`)).json();
   assert.deepEqual(tr.messages.map((m) => m.role), ['user', 'assistant', 'toolResult', 'compactionSummary', 'user']);
   const result = tr.messages[2];
-  assert.deepEqual(result.details.progress, plan, '压缩前的进度快照不能丢');
+  assert.deepEqual(result.details.plan, plan, '压缩前的进度快照不能丢');
   assert.equal(result.content[0].truncated, true, '正文按 PREVIEW_CHARS 截断');
 
   const mainFile = writeSession(
@@ -1958,11 +1962,11 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
         message: {
           role: 'toolResult',
           toolCallId: 'sc1',
-          toolName: 'progress_write',
+          toolName: 'plan_upsert',
           timestamp: 11,
           isError: false,
-          details: { progress: plan },
-          content: [{ type: 'text', text: '进度已更新' }],
+          details: { plan },
+          content: [{ type: 'text', text: '计划已更新' }],
         },
       },
     ]
@@ -1971,7 +1975,7 @@ test('web：transcript 保留 progress_write 的 details.progress（压缩前和
   );
   updateSubagent(home, 'w1', worker.entry.id, (e) => ({ ...e, status: 'done', sessionId: 'sub-w1', sessionFile: subFile }));
   const subTr = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
-  assert.deepEqual(subTr.messages[0].details.progress, plan, 'subagent transcript 也保留进度快照');
+  assert.deepEqual(subTr.messages[0].details.plan, plan, 'subagent transcript 也保留计划快照');
 });
 
 test('web：transcript 不把图片 base64 送到浏览器，只留 mimeType 和体积', async (t) => {
@@ -2803,8 +2807,9 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   const worker = mk('worker', 'main-s1', mainFile, 'session:main-s1');
   const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-w1.jsonl');
   const subPlan = {
+    plan_id: 'p1',
     goal: '子任务目标',
-    items: [
+    steps: [
       { id: '1', title: '已完成', status: 'done', verification: { state: 'passed', summary: 'ok' } },
       { id: '2', title: '正在做', status: 'in_progress' },
       { id: '3', title: '等外部', status: 'blocked', note: '等接口' },
@@ -2824,11 +2829,11 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
         message: {
           role: 'toolResult',
           toolCallId: 'sp1',
-          toolName: 'progress_write',
+          toolName: 'plan_upsert',
           timestamp: 3,
           isError: false,
-          details: { progress: subPlan },
-          content: [{ type: 'text', text: '进度已更新' }],
+          details: { plan: subPlan },
+          content: [{ type: 'text', text: '计划已更新' }],
         },
       },
       { type: 'message', id: 'm3', parentId: 'm2', timestamp: 4, message: { role: 'assistant', timestamp: 4, content: [{ type: 'text', text: '子 agent 完成了' }] } },
@@ -2879,7 +2884,8 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   assert.equal(w.contextUsage.contextWindow, 128000);
   assert.equal(w.contextUsage.percent, 2.8125);
   assert.equal('sessionFile' in w, false, '列表不直接把磁盘路径交给前端');
-  assert.deepEqual(w.progress, {
+  assert.deepEqual(w.plan, {
+    planId: 'p1',
     goal: '子任务目标',
     updatedAt: 3,
     total: 3,
@@ -2893,8 +2899,8 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
     current: { id: '2', title: '正在做' },
     next: null,
   });
-  assert.equal(all.agents.find((a) => a.id === pending.entry.id).progress, null, '没有会话文件时 progress 为 null');
-  assert.equal(all.agents.find((a) => a.id === other.entry.id).progress, null, '没有进度清单时 progress 为 null');
+  assert.equal(all.agents.find((a) => a.id === pending.entry.id).plan, null, '没有会话文件时 plan 为 null');
+  assert.equal(all.agents.find((a) => a.id === other.entry.id).plan, null, '没有计划清单时 plan 为 null');
   assert.equal(all.agents.find((a) => a.id === other.entry.id).rootSessionId, 'main-other');
 
   // /api/state 把每个会话正在跑的 subagent 数带出来，已结算的不算
@@ -2914,10 +2920,11 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   ).json();
   assert.equal(unchanged.unchanged, true);
 
-  // 子 agent 会话文件追加/半行/分叉写入后，/subagents 的 progress 跟着更新（增量热路径 + 半行 + 分叉回退）
+  // 子 agent 会话文件追加/半行/分叉写入后，/subagents 的 plan 跟着更新（增量热路径 + 半行 + 分叉回退）
   const linearPlan = {
+    plan_id: 'p2',
     goal: '线性追加进度',
-    items: [{ id: '1', title: '线性项', status: 'in_progress' }],
+    steps: [{ id: '1', title: '线性项', status: 'in_progress' }],
   };
   fs.appendFileSync(
     subFile,
@@ -2929,23 +2936,25 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
       message: {
         role: 'toolResult',
         toolCallId: 'sp-linear',
-        toolName: 'progress_write',
+        toolName: 'plan_upsert',
         timestamp: 4,
         isError: false,
-        details: { progress: linearPlan },
-        content: [{ type: 'text', text: '进度已更新' }],
+        details: { plan: linearPlan },
+        content: [{ type: 'text', text: '计划已更新' }],
       },
     }) + '\n',
   );
   const afterLinear = await (await get('/api/ws/w1/subagents')).json();
   const linearRow = afterLinear.agents.find((a) => a.id === worker.entry.id);
-  assert.equal(linearRow.progress.goal, '线性追加进度');
-  assert.equal(linearRow.progress.inProgress, 1);
-  assert.deepEqual(linearRow.progress.current, { id: '1', title: '线性项' });
+  assert.equal(linearRow.plan.planId, 'p2');
+  assert.equal(linearRow.plan.goal, '线性追加进度');
+  assert.equal(linearRow.plan.inProgress, 1);
+  assert.deepEqual(linearRow.plan.current, { id: '1', title: '线性项' });
 
   const forkedPlan = {
+    plan_id: 'p3',
     goal: '分叉后的进度',
-    items: [{ id: '1', title: '分叉项', status: 'pending' }],
+    steps: [{ id: '1', title: '分叉项', status: 'pending' }],
   };
   const forkLine = JSON.stringify({
     type: 'message',
@@ -2955,28 +2964,29 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
     message: {
       role: 'toolResult',
       toolCallId: 'sp2',
-      toolName: 'progress_write',
+      toolName: 'plan_upsert',
       timestamp: 5,
       isError: false,
-      details: { progress: forkedPlan },
-      content: [{ type: 'text', text: '进度已更新' }],
+      details: { plan: forkedPlan },
+      content: [{ type: 'text', text: '计划已更新' }],
     },
   });
   const half = Math.floor(forkLine.length / 2);
   fs.appendFileSync(subFile, forkLine.slice(0, half));
   const afterHalf = await (await get('/api/ws/w1/subagents')).json();
   assert.equal(
-    afterHalf.agents.find((a) => a.id === worker.entry.id).progress.goal,
+    afterHalf.agents.find((a) => a.id === worker.entry.id).plan.goal,
     '线性追加进度',
-    '半行写入还不能解析时保持上一版 progress',
+    '半行写入还不能解析时保持上一版 plan',
   );
   fs.appendFileSync(subFile, forkLine.slice(half) + '\n');
   const afterFork = await (await get('/api/ws/w1/subagents')).json();
   const forkedRow = afterFork.agents.find((a) => a.id === worker.entry.id);
-  assert.equal(forkedRow.progress.goal, '分叉后的进度');
-  assert.equal(forkedRow.progress.total, 1);
-  assert.equal(forkedRow.progress.pending, 1);
-  assert.deepEqual(forkedRow.progress.next, { id: '1', title: '分叉项' });
+  assert.equal(forkedRow.plan.planId, 'p3');
+  assert.equal(forkedRow.plan.goal, '分叉后的进度');
+  assert.equal(forkedRow.plan.total, 1);
+  assert.equal(forkedRow.plan.pending, 1);
+  assert.deepEqual(forkedRow.plan.next, { id: '1', title: '分叉项' });
 
   // 还没会话文件的条目返回 pending，不报错
   const noSession = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(pending.entry.id)}`)).json();

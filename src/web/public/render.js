@@ -1,7 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
-import { planChangeText, planStats, progressHeadline, progressPoints, shortText } from './progress.mjs';
+import { planChangeText, planHeadline, planPoints, planStats, shortText } from './plan.mjs';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -617,7 +617,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     startBlock = segs.length - opts.tail;
   }
   const visible = segs.slice(startBlock);
-  const progress = opts.progress ?? progressPoints(messages);
+  const planPointsData = opts.plan ?? planPoints(messages);
 
   const out = visible.map((s) => {
     if (s.kind === 'user') {
@@ -629,7 +629,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'agentMsg') return { html: agentMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
-    return turnHtml(s, ctx, live, md, msgIndex, progress, opts.waiting || null);
+    return turnHtml(s, ctx, live, md, msgIndex, planPointsData, opts.waiting || null);
   });
   Object.defineProperty(out, 'hidden', { value: startBlock });
   Object.defineProperty(out, 'firstIndex', { value: visible.length ? segStart(visible[0], msgIndex) : 0 });
@@ -641,7 +641,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
 
 const anchorAttr = (mi, block) => (mi >= 0 ? ` data-hl="${mi}:${block}"` : '');
 
-function turnHtml(turn, ctx, live, md, msgIndex, progress = null, waiting = null) {
+function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting = null) {
   const lastMsg = turn.msgs[turn.msgs.length - 1];
 
   const startMi = msgIndex.get(turn.msgs[0]) ?? -1;
@@ -660,7 +660,7 @@ function turnHtml(turn, ctx, live, md, msgIndex, progress = null, waiting = null
     else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, progress, waiting);
+  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, planPointsData, waiting);
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -745,19 +745,19 @@ function toolPart(m, ctx, ti, mi = -1) {
   };
 }
 
-function planAt(progress, index, running) {
-  const latest = progress?.latest?.progress || null;
+function planAt(planPointsData, index, running) {
+  const latest = planPointsData?.latest?.plan || null;
   if (!latest) return null;
   if (running || !Number.isInteger(index)) return latest;
   let found = null;
-  for (const checkpoint of progress.checkpoints) {
+  for (const checkpoint of planPointsData.checkpoints) {
     if (checkpoint.index > index) break;
-    found = checkpoint.progress;
+    found = checkpoint.plan;
   }
   return found;
 }
 
-function renderTurn(parts, turn = {}, ti = 0, progress = null, waiting = null) {
+function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = null) {
   const out = [];
   let actions = [];
   let gi = 0;
@@ -768,7 +768,7 @@ function renderTurn(parts, turn = {}, ti = 0, progress = null, waiting = null) {
     const start = actions[0].at || turn.start;
     const mis = [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))];
     const endMi = mis.length ? mis[mis.length - 1] : -1;
-    const plan = planAt(progress, endMi, running);
+    const plan = planAt(planPointsData, endMi, running);
 
     const key = `act:${ti}:${gi++}`;
 
@@ -798,9 +798,9 @@ function summaryHtml(turn, plan = null, waiting = null) {
   const start = turn.start || 0;
   const mark = '<span class="mark"></span>';
   const waitingTextValue = turn.running ? waitingText(waiting) : '';
-  const planHeadline =
-    plan && plan.items?.length ? progressHeadline(plan, { running: turn.running, waiting: waitingTextValue }) : '';
-  const headline = planHeadline || (turn.running ? waitingTextValue : '');
+  const headlineText =
+    plan && plan.steps?.length ? planHeadline(plan, { running: turn.running, waiting: waitingTextValue }) : '';
+  const headline = headlineText || (turn.running ? waitingTextValue : '');
 
   if (turn.running) {
     const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
@@ -864,19 +864,19 @@ function planSubagentHtml(row) {
   const status = String(row?.status || '');
   const label = SUBAGENT_PLAN_STATUS[status] || status || '未知';
   const name = String(row?.name || row?.id || '').trim() || '子任务';
-  const p = row?.progress;
+  const p = row?.plan;
   const bits = [];
   let goal = '';
   if (p && p.total) {
-    goal = `<span class="plan-subagent-goal">目标：${esc(p.goal)}</span>`;
-    bits.push(`${Number(p.done) || 0}/${Number(p.total) || 0} 完成`);
+    goal = `<span class="plan-subagent-goal">${p.planId ? `${esc(p.planId)} · ` : ''}目标：${esc(p.goal)}</span>`;
+    bits.push(`${Number(p.done) || 0}/${Number(p.total) || 0} 步`);
     if (Number(p.passed) > 0) bits.push(`验证通过 ${Number(p.passed)}`);
     if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.title, 24)}`);
     if (Number(p.blocked) > 0) bits.push(`阻塞 ${Number(p.blocked)}`);
   } else if (status === 'starting' || status === 'running') {
-    bits.push('还没有进度清单');
+    bits.push('还没有计划');
   } else if (status !== 'done') {
-    bits.push('没有进度清单');
+    bits.push('没有计划');
   }
   return `<li class="plan-subagent status-${esc(status)}" data-subagent-id="${esc(row?.id || '')}">
       <span class="plan-subagent-name">${esc(name)}</span>
@@ -910,32 +910,40 @@ function planChangeRowHtml(entry) {
 }
 
 export function planStripHtml(plan, updatedAt = 0, opts = {}) {
-  const items = Array.isArray(plan?.items) ? plan.items : [];
-  if (!items.length) return '';
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  if (!steps.length) return '';
   const stats = planStats(plan);
+  const archived = Boolean(opts.archived);
+  const planId = String(plan?.plan_id || '');
   const counts = [`${stats.done}/${stats.total} 完成`];
-  if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
-  if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
-  const unfinished = stats.done < stats.total;
+  if (archived) {
+    counts.push(`验证 ${stats.passed}/${stats.total} 通过`);
+  } else {
+    if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
+    if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
+  }
+  const unfinished = !archived && stats.done < stats.total;
   const waiting = unfinished ? waitingText(opts.waiting) : '';
   const when = planUpdateTime(updatedAt);
   const history = (Array.isArray(opts.history) ? opts.history : []).filter(Boolean);
   const latestNoticeCount = history
     .filter((entry) => entry.latest)
     .reduce((count, entry) => count + (Array.isArray(entry.changes) ? entry.changes.length : 0), 0);
-  const rows = items
-    .map((item) => {
-      const status = PLAN_STATUS_TEXT[item.status] || item.status;
-      const note = item.note ? `<span class="plan-note">${esc(item.note)}</span>` : '';
-      return `<li class="plan-item status-${esc(item.status)}" data-status="${esc(item.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(item.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(item.title)}</span>${planVerifyHtml(item)}${note}</li>`;
+  const rows = steps
+    .map((step) => {
+      const status = PLAN_STATUS_TEXT[step.status] || step.status;
+      const note = step.note ? `<span class="plan-note">${esc(step.note)}</span>` : '';
+      return `<li class="plan-item status-${esc(step.status)}" data-status="${esc(step.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(step.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(step.title)}</span>${planVerifyHtml(step)}${note}</li>`;
     })
     .join('');
   const changeRows = [...history].reverse().map(planChangeRowHtml).filter(Boolean).join('');
   const subagents = (Array.isArray(opts.subagents) ? opts.subagents : []).filter(Boolean);
   const subagentRows = subagents.map(planSubagentHtml).join('');
   const hasChanges = Boolean(changeRows);
-  return `<details class="plan-strip">
+  const planTag = archived ? `上次计划${planId ? ` ${planId}` : ''}` : planId;
+  return `<details class="plan-strip${archived ? ' is-archived' : ''}">
     <summary class="plan-head">
+      ${planTag ? `<span class="plan-tag">${esc(planTag)}</span>` : ''}
       <span class="plan-goal">目标：${esc(plan.goal)}</span>
       <span class="plan-counts">${esc(counts.join(' · '))}</span>
       ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}

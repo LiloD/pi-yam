@@ -43,7 +43,7 @@ import {
   planStripHtml,
   waitingStripHtml,
 } from './render.js';
-import { extendProgressHistory, extendProgressScan, progressHistoryFromState, progressPointsFromScan } from './progress.mjs';
+import { planStats, extendPlanHistory, extendPlanScan, planHistoryFromState, planPointsFromScan } from './plan.mjs';
 import { draftKeyOf, readDraft, writeDraft, removeDraft, removeDraftsOf, pruneDrafts, maxId } from './drafts.mjs';
 import {
   MARK_TEXT_MAX,
@@ -5852,23 +5852,23 @@ function loadEarlier() {
   paintMarks();
 }
 
-function progressOfMessages() {
+function planOfMessages() {
   const msgs = S.messages || [];
   const cached = S.planCache;
-  const scan = extendProgressScan(cached?.scan || null, msgs);
+  const scan = extendPlanScan(cached?.scan || null, msgs);
   if (cached && cached.scan === scan) return cached.points;
-  const points = progressPointsFromScan(scan);
+  const points = planPointsFromScan(scan);
   S.planCache = { scan, points };
   return points;
 }
 
-function progressHistoryOfMessages(points) {
+function planHistoryOfMessages(points) {
   const msgs = S.messages || [];
   const scan = S.planCache?.scan || null;
   const cached = S.planHistoryCache;
-  const state = extendProgressHistory(cached?.state || null, points, msgs);
+  const state = extendPlanHistory(cached?.state || null, points, msgs);
   if (cached && cached.state === state && cached.scan === scan) return cached.history;
-  const history = progressHistoryFromState(state, points);
+  const history = planHistoryFromState(state, points);
   S.planHistoryCache = { state, scan, history };
   return history;
 }
@@ -5894,12 +5894,12 @@ function rootSubagentRows() {
 
 function runtimeSubagentRows() {
   return rootSubagentRows()
-    .filter((r) => isRunningSubagent(r) || r.progress || r.status === 'error')
+    .filter((r) => isRunningSubagent(r) || r.plan || r.status === 'error')
     .map((r) => ({
       id: r.id,
       name: r.path || r.name || r.id,
       status: r.status,
-      progress: r.progress || null,
+      plan: r.plan || null,
     }));
 }
 
@@ -5916,17 +5916,18 @@ function currentWaitingState() {
 function runtimeDisplaySig() {
   const rootId = currentMainSessionId() || '';
   const subs = rootSubagentRows()
-    .filter((r) => isRunningSubagent(r) || r.progress || r.status === 'error')
+    .filter((r) => isRunningSubagent(r) || r.plan || r.status === 'error')
     .map((r) => [
       r.id,
       r.status,
-      r.progress?.updatedAt || 0,
-      r.progress?.goal || '',
-      r.progress?.done ?? '',
-      r.progress?.total ?? '',
-      r.progress?.passed ?? '',
-      r.progress?.blocked ?? '',
-      r.progress?.current?.id || '',
+      r.plan?.updatedAt || 0,
+      r.plan?.planId || '',
+      r.plan?.goal || '',
+      r.plan?.done ?? '',
+      r.plan?.total ?? '',
+      r.plan?.passed ?? '',
+      r.plan?.blocked ?? '',
+      r.plan?.current?.id || '',
     ]);
   const watches = activeSessionWatches().map((w) => w.id);
   return JSON.stringify({ rootId, subs, watches });
@@ -5938,7 +5939,7 @@ function refreshRuntimeDisplay() {
   if (S.runtimeSig === sig) return;
   S.runtimeSig = sig;
   if (timelineRunning()) paintTimeline();
-  else paintPlanStrip(progressOfMessages());
+  else paintPlanStrip(planOfMessages());
 }
 
 function setPlanTab(host, tab) {
@@ -5977,7 +5978,7 @@ function paintPlanStrip(points) {
     S.planTab = 'plan';
   }
   const latest = points?.latest || null;
-  const plan = latest?.progress?.items?.length ? latest.progress : null;
+  const plan = latest?.plan?.steps?.length ? latest.plan : null;
   const cardView = S.view.kind === 'ws' && S.view.session && !(S.pane.tab === 'subagents' && !S.view.subagent);
   const waiting = currentWaitingState();
   if (!cardView || (!plan && !waiting)) {
@@ -5989,8 +5990,18 @@ function paintPlanStrip(points) {
     return;
   }
   const subagents = runtimeSubagentRows();
-  const history = plan ? progressHistoryOfMessages(points) : [];
-  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}|${JSON.stringify(history)}`;
+  const history = plan ? planHistoryOfMessages(points) : [];
+  const stats = plan ? planStats(plan) : null;
+  // 已全部完成的计划，如果在它之后又出现了新的用户消息，视为上一份计划，归档成一行摘要。
+  const archived = Boolean(
+    plan &&
+      latest &&
+      stats &&
+      stats.total > 0 &&
+      stats.done === stats.total &&
+      (S.messages || []).slice(latest.index + 1).some((m) => m && m.role === 'user'),
+  );
+  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}|${JSON.stringify(history)}|${archived ? 'archived' : ''}`;
   host.hidden = false;
   if (S.planSig === sig && host.innerHTML) return;
   S.planSig = sig;
@@ -5998,7 +6009,7 @@ function paintPlanStrip(points) {
     host.innerHTML = waitingStripHtml(waiting);
     return;
   }
-  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents, history });
+  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents, history, archived });
   const details = host.querySelector('details.plan-strip');
   if (details) {
     details.open = Boolean(S.planOpen);
@@ -6013,7 +6024,7 @@ function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
   hideQuoteMenu();
-  const points = progressOfMessages();
+  const points = planOfMessages();
   paintPlanStrip(points);
   S.runtimeSig = runtimeDisplaySig();
 
@@ -6045,13 +6056,13 @@ function paintTimeline() {
   const waiting = currentWaitingState();
   let turns;
   if (S.windowFrom == null) {
-    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points, waiting });
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, plan: points, waiting });
     S.windowFrom = turns.hidden ? turns.firstIndex : 0;
   } else {
-    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, progress: points, waiting });
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, plan: points, waiting });
     if (!turns.length && S.messages.length) {
 
-      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, progress: points, waiting });
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, plan: points, waiting });
       S.windowFrom = turns.hidden ? turns.firstIndex : 0;
     } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
 

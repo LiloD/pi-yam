@@ -21,7 +21,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
-import { progressBrief, progressFromMessage, progressPoints } from '../progress.mjs';
+import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
 import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
 import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
 import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager.mjs';
@@ -31,7 +31,9 @@ import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
 const SHARED_ASSETS = new Map([
-  ['progress.mjs', path.join(HERE, '..', 'progress.mjs')],
+  ['plan.mjs', path.join(HERE, '..', 'plan.mjs')],
+  // 过渡兼容：旧页面/缓存可能还请求 /progress.mjs。
+  ['progress.mjs', path.join(HERE, '..', 'plan.mjs')],
   ['tags.mjs', path.join(HERE, '..', 'tags.mjs')],
 ]);
 
@@ -1137,7 +1139,7 @@ export async function serve({
   }
 
   const subagentRunningCache = new Map();
-  const subagentProgressCache = new Map();
+  const subagentPlanCache = new Map();
 
   function subagentRunningByRoot(id) {
     let st;
@@ -1161,13 +1163,13 @@ export async function serve({
     return counts;
   }
 
-  function putSubagentProgress(real, rec) {
-    subagentProgressCache.delete(real);
-    if (subagentProgressCache.size >= 256) subagentProgressCache.delete(subagentProgressCache.keys().next().value);
-    subagentProgressCache.set(real, rec);
+  function putSubagentPlan(real, rec) {
+    subagentPlanCache.delete(real);
+    if (subagentPlanCache.size >= 256) subagentPlanCache.delete(subagentPlanCache.keys().next().value);
+    subagentPlanCache.set(real, rec);
   }
 
-  function trackProgressEntry(entry, state) {
+  function trackPlanEntry(entry, state) {
     state.parsed += 1;
     if (!entry || typeof entry !== 'object' || entry.type === 'session') return;
     if (entry.id !== undefined) {
@@ -1176,22 +1178,22 @@ export async function serve({
       state.lastId = entry.id;
     }
     if (entry.type !== 'message' || !entry.message) return;
-    const plan = progressFromMessage(entry.message);
-    if (plan) state.progress = progressBrief(plan, entry.message.timestamp);
+    const plan = planFromMessage(entry.message);
+    if (plan) state.plan = planBrief(plan, entry.message.timestamp);
   }
 
-  function progressFromFullFile(real, st, previous) {
+  function planFromFullFile(real, st, previous) {
     let buf;
     try {
       buf = fs.readFileSync(real);
     } catch {
-      return previous ? previous.progress : null;
+      return previous ? previous.plan : null;
     }
     try {
       const entries = [];
       forEachJsonLine(buf, 0, (entry) => entries.push(entry));
-      const latest = progressPoints(foldEntries(entries)).latest;
-      const progress = latest ? progressBrief(latest.progress, latest.timestamp) : null;
+      const latest = planPoints(foldEntries(entries)).latest;
+      const plan = latest ? planBrief(latest.plan, latest.timestamp) : null;
       let lastId = null;
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i];
@@ -1200,62 +1202,62 @@ export async function serve({
           break;
         }
       }
-      putSubagentProgress(real, { ino: st.ino, offset: consumedLineBytes(buf), mtime: st.mtimeMs, lastId, progress });
-      return progress;
+      putSubagentPlan(real, { ino: st.ino, offset: consumedLineBytes(buf), mtime: st.mtimeMs, lastId, plan });
+      return plan;
     } catch {
-      return previous ? previous.progress : null;
+      return previous ? previous.plan : null;
     }
   }
 
-  function progressOfSessionFile(real) {
+  function planOfSessionFile(real) {
     let st;
     try {
       st = fs.statSync(real);
     } catch {
-      subagentProgressCache.delete(real);
+      subagentPlanCache.delete(real);
       return null;
     }
-    const hit = subagentProgressCache.get(real);
+    const hit = subagentPlanCache.get(real);
     if (hit && hit.ino === st.ino) {
-      if (st.size === hit.offset && st.mtimeMs === hit.mtime) return hit.progress;
+      if (st.size === hit.offset && st.mtimeMs === hit.mtime) return hit.plan;
       if (st.size > hit.offset) {
         let delta;
         try {
           delta = readFileRange(real, hit.offset, st.size - hit.offset);
         } catch {
-          return hit.progress;
+          return hit.plan;
         }
         const used = consumedLineBytes(delta);
-        if (used === 0) return hit.progress;
-        const tracker = { seen: hit.lastId !== null && hit.lastId !== undefined, lastId: hit.lastId ?? null, progress: hit.progress, forked: false, parsed: 0 };
-        forEachJsonLine(delta.subarray(0, used), hit.offset, (entry) => trackProgressEntry(entry, tracker));
+        if (used === 0) return hit.plan;
+        const tracker = { seen: hit.lastId !== null && hit.lastId !== undefined, lastId: hit.lastId ?? null, plan: hit.plan, forked: false, parsed: 0 };
+        forEachJsonLine(delta.subarray(0, used), hit.offset, (entry) => trackPlanEntry(entry, tracker));
         if (!tracker.forked && tracker.parsed > 0) {
-          const rec = { ino: st.ino, offset: hit.offset + used, mtime: st.mtimeMs, lastId: tracker.lastId, progress: tracker.progress };
-          putSubagentProgress(real, rec);
-          return rec.progress;
+          const rec = { ino: st.ino, offset: hit.offset + used, mtime: st.mtimeMs, lastId: tracker.lastId, plan: tracker.plan };
+          putSubagentPlan(real, rec);
+          return rec.plan;
         }
       }
     }
-    return progressFromFullFile(real, st, hit);
+    return planFromFullFile(real, st, hit);
   }
 
-  function subagentProgressOfEntry(id, entry) {
+  function subagentPlanOfEntry(id, entry) {
     try {
       const src = sessionPathOfEntry(id, entry);
       if (!src.file) return null;
-      return progressOfSessionFile(src.file);
+      return planOfSessionFile(src.file);
     } catch {
       return null;
     }
   }
 
-  function subagentRowsOf(id, { progress = false } = {}) {
+  function subagentRowsOf(id, { plan = false } = {}) {
     if (!fs.existsSync(wsDir(id))) return [];
     try {
       const entries = listSubagents(root, id);
       const rows = entries.map(subagentRowOf);
-      return progress
-        ? rows.map((row, index) => ({ ...row, progress: subagentProgressOfEntry(id, entries[index]) }))
+      return plan
+        ? rows.map((row, index) => ({ ...row, plan: subagentPlanOfEntry(id, entries[index]) }))
         : rows;
     } catch {
       return [];
@@ -1806,8 +1808,8 @@ export async function serve({
           forgetDir(sessionDir(wsDir(id)));
           const subPrefix = realish(path.join(root, 'sessions', id)) + path.sep;
           dropCachedSessions((key) => fold(realish(key)).startsWith(fold(subPrefix)));
-          for (const key of subagentProgressCache.keys()) {
-            if (fold(realish(key)).startsWith(fold(subPrefix))) subagentProgressCache.delete(key);
+          for (const key of subagentPlanCache.keys()) {
+            if (fold(realish(key)).startsWith(fold(subPrefix))) subagentPlanCache.delete(key);
           }
           forgetArchivedWorkspace(id);
           remove({ home: root, instance: id });
@@ -1823,7 +1825,7 @@ export async function serve({
         if (req.method === 'GET' && !action) return json(200, await detail(id));
         if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
         if (req.method === 'GET' && action === 'subagents') {
-          const agents = subagentRowsOf(id, { progress: true });
+          const agents = subagentRowsOf(id, { plan: true });
           return json(200, { ws: id, agents });
         }
         if (req.method === 'GET' && action === 'tree') return json(200, treeOf(wsDir(id), url.searchParams.get('path')));

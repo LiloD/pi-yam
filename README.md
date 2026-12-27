@@ -17,7 +17,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
 - **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
-- **长任务进度（Progress Ledger）**：agent 用 `progress_write` 维护整表替换的进度清单（目标 + 可验证条目 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
+- **长任务计划（Plan）**：agent 用 `plan_upsert` 维护整表替换的计划清单（目标 + 可验证步骤 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
 ## 安装
@@ -149,18 +149,18 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 
 完整生命周期、数据布局和边界见 [`docs/subagents.md`](docs/subagents.md)。
 
-## 长任务进度（Progress Ledger）
+## 长任务计划（Plan）
 
-长任务里 agent 可以在运行中维护一份结构化进度清单，用户和 agent 看同一份事实：
+长任务里 agent 可以在运行中维护一份结构化计划清单，用户和 agent 看同一份事实：
 
-- **工具**：`progress_write({ goal, items })`，每次提交完整列表（整表替换，`items: []` 清空）。条目是 `{ id, title, status, verification?, note? }`：`status` 为 `pending / in_progress / done / blocked`，最多一个 `in_progress`；`done` 必须带 `verification: { state: passed|skipped, command?, summary }`（不止「做完」，还要写验证结果）；`blocked` 必须在 `note` 写原因和下一步。修改 goal、同 id 的 title、删除已有条目或降级完成/验证状态不会被拒绝，但工具返回会追加中性的「计划变更记录」（`<yam_progress_notice>` 块，兼容用户要求调整计划），提醒模型确认或恢复并在最终回复说明；旧计划全部完成后的新计划不会按旧 id 误报变更（重开保留的旧条目或验证降级仍会提示）。具体规则和错误文案见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
-- **状态存放**：`progress_write` 成功 toolResult 的 `details.progress` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），也兼容 Pi `codemode` 脚本里的嵌套 `tools.progress_write`（快照挂在外层 toolResult 的 `details.yamProgress`，历史会话回退读取 `nestedCalls`），不另外建 yam store；子 agent 各自维护自己的清单。
-- **Web**：有进度时对话顶部出现固定 Plan strip（目标、完成计数、当前项，可展开看全部条目/验证/备注、最近计划变更）；折叠的动作组摘要显示 `已完成 3/3 项 · 验证 3/3 通过 · 用时 …`，运行中有可推进项时显示 `进行中 1/3 · 当前 … · 已用时 …`（旧清单已完成或仅剩阻塞时回退为等待态/正在运行中），历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
-- **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有进度清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）；清单全部完成时 Plan strip 不再显示派生等待态，活跃 watch 仍可在 Watch 面板查看。展开 Plan strip 的「计划 / 最近变更」tab 可切换查看当前条目与变更记录，「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
-- **变更展示**：最新快照包含需要提示的变更（改 goal / 标题、删条目、完成或验证状态降级）时，Plan strip 头部显示 `计划变更 N`，展开区列出最近 5 次变更（时间、是否发生在有新用户消息之后、具体变更），普通状态推进不刷屏。
-- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，连续 10 条 assistant message 没有 `progress_write` 更新会在下一次请求前注入紧凑提醒（请求级，不落盘；settle 续轮自己的 assistant 回复不计入这 10 步）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
+- **工具**：`plan_upsert({ plan_id?, goal, steps })`，首次调用即创建，之后每次提交完整列表（整表替换，`steps: []` 清空）；`plan_id` 始终由 yam 生成（`p1`、`p2`…），继续已有计划时必须回传上次返回的 `plan_id`，省略或传空表示创建新计划（分配下一个 `p<n>`），传不存在的 id 会报错。步骤是 `{ id, title, status, verification?, note? }`（不同步骤可同名）：`status` 为 `pending / in_progress / done / blocked`，最多一个 `in_progress`；`done` 必须带 `verification: { state: passed|skipped, command?, summary }`（不止「做完」，还要写验证结果）；`blocked` 必须在 `note` 写原因和下一步。工具返回统一的结构化标签 `<yam_plan_notice action="new|update|delete" plan_id="…" total=… done=… passed=… in_progress=… blocked=… pending=… current_step_id=… next_step_id=…>`（delete 省略 plan_id；不再输出自然语言统计/标题；`action="new"` 带 `<hint>` 提醒后续回传返回的 plan_id）；修改 goal、同 id 的步骤标题、删除已有步骤或降级完成/验证状态不会被拒绝，但 `action="update"` 的返回会带 `<change kind="…" step_id="…" before="…" after="…"/>` 子标签和 `<hint>` 确认提示（最多 5 条，超出 `omitted="N"`）；重排或重新编号不算变更，只有真实改名/删除/降级才提示，且只提示「如与你的本意不符请用 plan_upsert 更正，有意调整请在最终回复说明」。旧会话兼容 `progress_write`/`items`/`details.progress`/`yam_progress`。具体规则和错误文案见 [`docs/plans.md`](docs/plans.md)。
+- **状态存放**：`plan_upsert` 成功 toolResult 的 `details.plan` 随 Pi 会话 JSONL 落盘（branch/fork/压缩后仍保留），也兼容 Pi `codemode` 脚本里的嵌套 `tools.plan_upsert`（快照挂在外层 toolResult 的 `details.yamPlan`，历史会话回退读取 `nestedCalls`），不另外建 yam store；子 agent 各自维护自己的计划。历史会话的旧名字（`progress_write`、`items`、`details.progress`、`details.yamProgress`、旧 settle 类型）仍可读取，新写入只用新名字。
+- **Web**：有进度时对话顶部出现固定 Plan strip（计划短 id、目标、完成计数、当前项，可展开看全部步骤/验证/备注、最近计划变更）；最新计划全部完成且之后出现新的用户消息时，Plan strip 折叠为 `上次计划 <plan_id>` 一行归档摘要（默认收起，点开仍可看全部细节）；折叠的动作组摘要显示 `已完成 3/3 步 · 验证 3/3 通过 · 用时 …`，运行中有可推进项时显示 `进行中 1/3 · 当前 … · 已用时 …`（旧清单已完成或仅剩阻塞时回退为等待态/正在运行中），历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
+- **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有计划清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）；清单全部完成时 Plan strip 不再显示派生等待态，活跃 watch 仍可在 Watch 面板查看。展开 Plan strip 的「计划 / 最近变更」tab 可切换查看当前步骤与变更记录，「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
+- **变更展示**：同一 `plan_id` 内最新快照包含需要提示的变更（改 goal / 标题、删步骤、完成或验证状态降级；换 `plan_id` 视为新计划不提示）时，Plan strip 头部显示 `计划变更 N`，展开区列出最近 5 次变更（时间、是否发生在有新用户消息之后、具体变更），普通状态推进不刷屏。
+- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，自最近一次计划更新或用户输入/唤醒边界以来累计 40 条 assistant message 没有更新，会在下一次请求前注入一条紧凑提醒（请求级，不落盘；同一份快照每个用户轮最多提醒一次，新用户消息或下次计划更新后重新计数；阈值可用 `YAM_PLAN_REMINDER_INTERVAL` 覆写；settle 续轮自己的 assistant 回复不计入步数）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
 - **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
-- **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `progress_write`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/progress-ledger.md`](docs/progress-ledger.md)。
+- **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `plan_upsert`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`，写旧名 `progress_write` 也等价）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/plans.md`](docs/plans.md)。
 
 ## Web 控制台
 
@@ -176,7 +176,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **更新并重启**：只有远端真有新提交（且能 fast-forward），或者 yam 源码 HEAD 已比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮（要求 yam 是 git checkout；需要 pull 时工作区必须干净）。源码已经更新时跳过 `git pull` 直接重启；其它情况先执行 `git pull --ff-only`，然后重启 `yam web`、`agentd` 及运行中的 subagent manager / watchd。正在运行的 agent 会被中断，会话保留。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读、连接和运行中的会话数；还能切到「活跃会话」视图；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
-- **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有进度清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
+- **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
 - **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前 workspace 的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
@@ -251,11 +251,11 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 主 agent 会话在 `~/.pi/agent/sessions/`；关掉 `yam web` 只断开浏览器入口，agentd 和正在跑的 agent 继续运行，不删任何文件（`yam agent stop` 才会停掉 agentd 及其托管 agent）。`yam rm` 会清理 `~/.yam/sessions/<workspace>/` 下的 subagent 会话。
 
-进度清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `progress_write` toolResult 的 `details.progress`（经 `codemode` 嵌套调用时挂在外层 toolResult 的 `details.yamProgress`）；压缩后的上下文注入与陈旧清单提醒是请求级临时消息，不落盘；收尾对账会追加一条 `display: false` 的隐藏 `custom_message` 作为续轮提醒与去重标记（不进 Web 时间线，也不是进度状态源）。
+计划清单没有独立文件：保存在对应 Pi 会话 JSONL 里 `plan_upsert` toolResult 的 `details.plan`（经 `codemode` 嵌套调用时挂在外层 toolResult 的 `details.yamPlan`）；压缩后的上下文注入与陈旧清单提醒是请求级临时消息，不落盘；收尾对账会追加一条 `display: false` 的隐藏 `custom_message` 作为续轮提醒与去重标记（不进 Web 时间线，也不是进度状态源）。
 
 ## 开发
 
-设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务进度清单设计（第 1–3 期）：[`docs/progress-ledger.md`](docs/progress-ledger.md)。
+设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务计划清单设计（第 1–3 期）：[`docs/plans.md`](docs/plans.md)。
 
 ```bash
 npm test                  # 全量：逻辑 + HTTP + 真浏览器
