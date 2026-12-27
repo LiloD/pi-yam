@@ -16,7 +16,7 @@ import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
 import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
 import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
-import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isViewable } from './attachments.mjs';
+import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isHtml, isViewable } from './attachments.mjs';
 
 import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
@@ -40,6 +40,10 @@ const SHARED_ASSETS = new Map([
 const MAX_VIEW_BYTES = 64 * 1024 * 1024;
 
 const SANDBOX_CSP = "sandbox; default-src 'none'";
+// html 预览：沙箱（opaque origin，拿不到 yam 页面的 storage/cookie 身份）+ 只允许内联脚本和样式，
+// 离线原型放进去能正常跑、相对链接能继续点。
+const HTML_CSP =
+  "sandbox allow-scripts allow-modals; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:";
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -193,6 +197,9 @@ export async function serve({
 
   const tokenFile = path.join(root, '.token');
   const { token, reused: tokenReused } = loadOrCreateToken(tokenFile, { quiet });
+  // 沙箱 html 预览页拿不到 SameSite=Strict 的 yam cookie，又不能让页面 URL 带凭证（脚本读得到）；
+  // 另给一个只限 GET /api/file、Path=/api/file 的 HttpOnly Lax cookie。
+  const fileToken = crypto.createHmac('sha256', token).update('yam-file-preview').digest('hex').slice(0, 24);
   const clients = new Set();
 
   function broadcast(ev) {
@@ -380,8 +387,16 @@ export async function serve({
   function authorized(req, url) {
     if (url.searchParams.get('t') === token) return true;
     if (req.headers['x-yam-token'] === token) return true;
+    if (fileCookieOk(req, url)) return true;
     const cookie = req.headers.cookie || '';
     return cookie.split(';').some((c) => c.trim() === `yam=${token}`);
+  }
+
+  function fileCookieOk(req, url) {
+    if (req.method !== 'GET') return false;
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts[0] !== 'api' || parts[1] !== 'file') return false;
+    return (req.headers.cookie || '').split(';').some((c) => c.trim() === `yam-file=${fileToken}`);
   }
 
   let actualPort = port;
@@ -1536,6 +1551,18 @@ export async function serve({
     return null;
   }
 
+  function filePathFromParts(parts) {
+    let segs;
+    try {
+      segs = parts.slice(2).map(decodeURIComponent);
+    } catch {
+      return '';
+    }
+    if (!segs.length) return '';
+    if (/^[A-Za-z]:$/.test(segs[0])) return segs.join('/');
+    return `/${segs.join('/')}`;
+  }
+
   function locFromQuery(url) {
     const rawTs = url.searchParams.get('ts');
     return {
@@ -1579,9 +1606,14 @@ export async function serve({
       return json(401, { error: '缺少 token。用启动时打印的那个 URL 打开。' });
     }
 
-    if (!(req.headers.cookie || '').split(';').some((c) => c.trim() === `yam=${token}`)) {
-      res.setHeader('Set-Cookie', `yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    const cookies = (req.headers.cookie || '').split(';').map((c) => c.trim());
+    const setCookies = [];
+    if (!cookies.includes(`yam=${token}`)) setCookies.push(`yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    const shellName = parts[0] === 'api' ? null : parts.length === 0 ? 'index.html' : parts.join('/');
+    if (shellName === 'index.html' && !cookies.includes(`yam-file=${fileToken}`)) {
+      setCookies.push(`yam-file=${fileToken}; Path=/api/file; HttpOnly; SameSite=Lax`);
     }
+    if (setCookies.length) res.setHeader('Set-Cookie', setCookies);
 
     try {
 
@@ -1710,7 +1742,7 @@ export async function serve({
       }
 
       if (req.method === 'GET' && parts[1] === 'file') {
-        const raw = url.searchParams.get('path') || '';
+        const raw = parts.length > 2 ? filePathFromParts(parts) : url.searchParams.get('path') || '';
 
         if (!raw || /[\u0000-\u001f\u007f]/.test(raw) || !path.isAbsolute(raw) || /^[\\/]{2}/.test(raw)) {
           return json(400, { error: '需要绝对路径' });
@@ -1728,21 +1760,23 @@ export async function serve({
 
         const version = `${Math.round(st.mtimeMs)}-${Math.round(st.ctimeMs)}-${st.size}`;
         if (url.searchParams.get('v') !== version) {
-          const next = new URLSearchParams({ path: file, v: version });
+          const next = new URLSearchParams();
+          if (parts.length <= 2) next.set('path', file);
+          next.set('v', version);
 
           if (url.searchParams.get('t') === token) next.set('t', token);
           res.writeHead(302, {
             location: `?${next}`,
             'cache-control': 'private, no-store',
             'x-content-type-options': 'nosniff',
-            'content-security-policy': SANDBOX_CSP,
+            'content-security-policy': isHtml(file) ? HTML_CSP : SANDBOX_CSP,
           });
           return res.end();
         }
         res.writeHead(200, {
           'content-type': previewTypeOf(file),
           'x-content-type-options': 'nosniff',
-          'content-security-policy': SANDBOX_CSP,
+          'content-security-policy': isHtml(file) ? HTML_CSP : SANDBOX_CSP,
           'cache-control': 'private, max-age=31536000, immutable',
         });
         return fs.createReadStream(file).pipe(res);
@@ -2333,7 +2367,7 @@ export async function serve({
     process.once('SIGTERM', shutdown);
   }
 
-  return { server, url, hub, port: actualPort, token, shutdown, disconnect };
+  return { server, url, hub, port: actualPort, token, fileToken, shutdown, disconnect };
 }
 
 export function encodeSessionDir(cwd) {

@@ -5850,3 +5850,77 @@ test('web：有未读时标签页标题带 (N)、图标带红点，点开会话�
     removeDirSync(base);
   }
 });
+
+test('web：对话里的本地文件路径可点，html 原型能打开、脚本和相对链接都能用（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+
+    const proto = path.join(base, '原型 页');
+    fs.mkdirSync(proto, { recursive: true });
+    const index = path.join(proto, 'index.html');
+    fs.writeFileSync(
+      index,
+      '<!doctype html><h1 id="t">原型入口</h1><a id="go" href="next.html">下一页</a>' +
+        '<script>document.getElementById("t").textContent += " · 脚本跑了"</script>',
+    );
+    fs.writeFileSync(path.join(proto, 'next.html'), '<!doctype html><h1 id="n">第二页</h1>');
+
+    const fileHref = `file:///${index.replace(/\\/g, '/').replace(/ /g, '%20')}`;
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '看原型' }] },
+      { role: 'assistant', content: [{ type: 'text', text: `入口：\`${index}\`\n\n- [index.html](${fileHref})` }] },
+    ]);
+
+    page = await openBrowser({ tag: 'local-file-link', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('#timeline .md a').length >= 2`),
+      '行内代码里的路径和 markdown 链接都要变成可点的 a',
+    );
+
+    const hrefs = await page.evaluate(`[...document.querySelectorAll('#timeline .md a')].map((a) => a.getAttribute('href'))`);
+    const encodedIndex = index.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+    assert.deepEqual(
+      hrefs.map((h) => h.replace(/\?.*$/, '')),
+      hrefs.map(() => `/api/file/${encodedIndex}`),
+      '本地路径走路径式 /api/file/<路径>，URL 里不带凭证',
+    );
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('#timeline .md a')].every((a) => a.target === '_blank' && a.rel === 'noreferrer')`),
+      true,
+      '新开页打开，不带 opener',
+    );
+
+    await page.navigate(`${url}${hrefs[0]}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('t')?.textContent === '原型入口 · 脚本跑了'`),
+      'html 要按页面渲染，沙箱里内联脚本也能跑',
+    );
+
+    await page.evaluate(`document.getElementById('go').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('n')?.textContent === '第二页'`), '页内相对链接要能继续点');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});

@@ -30,11 +30,13 @@ import {
   activeSessions,
   sessionDotOf,
   markdownImageUrl,
+  markdownLinkUrl,
   attachmentUrl,
   imageBlockIndexes,
   sessionImageUrl,
   sessionTextPath,
   codeLinkHref,
+  codeFileHref,
   autolinkPrefix,
   wrapSpacedImagePaths,
   setAttachmentRoot,
@@ -346,14 +348,26 @@ function sanitize(html) {
     }
   }
   fixImages(tpl.content);
+  fixLinks(tpl.content);
   linkifyCode(tpl.content);
   return tpl.innerHTML;
+}
+
+function fixLinks(root) {
+  for (const el of root.querySelectorAll('a')) {
+    const dest = el.getAttribute('href') || '';
+    const url = markdownLinkUrl(dest, S.detail?.dir);
+    if (!url) continue;
+    el.setAttribute('href', url);
+    el.setAttribute('target', '_blank');
+    el.setAttribute('rel', 'noreferrer');
+  }
 }
 
 function linkifyCode(root) {
   for (const el of root.querySelectorAll('code')) {
     if (el.closest('pre') || el.closest('a')) continue;
-    const href = codeLinkHref(el.textContent || '');
+    const href = codeLinkHref(el.textContent || '') || codeFileHref(el.textContent || '');
     if (!href) continue;
     const a = document.createElement('a');
     a.className = 'code-link';

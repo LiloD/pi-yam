@@ -1400,6 +1400,15 @@ export function codeLinkHref(text) {
   return /^www\./i.test(s) ? `http://${s}` : s;
 }
 
+// 本地文件链接走路径式 URL（/api/file/<路径段>）：html 页里的相对链接能按目录解析；
+// 凭据走 cookie，不进页面 URL（沙箱页里的脚本读得到 URL）。
+// 查询式 /api/file?path= 继续留给 markdown 图片等老用法。
+export function filePathUrl(file) {
+  const p = String(file ?? '').replace(/\\/g, '/');
+  if (!p) return null;
+  return `/api/file/${p.split('/').map(encodeURIComponent).join('/')}`;
+}
+
 export function autolinkPrefix(text) {
   const s = String(text ?? '');
   for (let i = 0; i < s.length; i++) {
@@ -1444,7 +1453,72 @@ export function markdownImageUrl(dest, cwd) {
   return withToken(`/api/file?path=${encodeURIComponent(p)}`);
 }
 
-const SPACED_IMAGE = /(!\[[^\]]*\]\()((?:[A-Za-z]:[\\/]|\/)[^)"'\n]*[ \t][^)"'\n]*)\)/g;
+export function fileLinkPath(dest, cwd) {
+  const raw = String(dest ?? '').trim();
+  if (!raw) return null;
+  let p = raw;
+  if (/^file:/i.test(p)) {
+    if (!/^file:\/\//i.test(p)) return null;
+    let u;
+    try {
+      u = new URL(p);
+    } catch {
+      return null;
+    }
+    if (u.host && u.host.toLowerCase() !== 'localhost') return null;
+    try {
+      p = decodeURIComponent(u.pathname);
+    } catch {
+      return null;
+    }
+    if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+  } else {
+    const cut = p.search(/[?#]/);
+    if (cut !== -1) p = p.slice(0, cut);
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      return null;
+    }
+  }
+  if (!p || /[\u0000-\u001f\u007f]/.test(p)) return null;
+  const drive = WINDOWS_DRIVE.test(p);
+  if (!drive && SCHEME_LIKE.test(p)) return null;
+  p = p.replace(/\\/g, '/');
+  if (!drive) {
+    if (p.startsWith('//')) return null;
+    if (!p.startsWith('/')) {
+      const base = String(cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (!base) return null;
+      p = `${base}/${p}`;
+    }
+  }
+  return p;
+}
+
+// markdown 里的 [x](href)：本地路径 / file:// 改写成可点击的 /api/file/ 地址；
+// 远端链接、锚点、其它 scheme 返回 null（调用方保持原样）。
+export function markdownLinkUrl(dest, cwd) {
+  const raw = String(dest ?? '').trim();
+  if (!raw || raw.startsWith('#') || raw.startsWith('?')) return null;
+  if (/^(?:https?|mailto|tel|blob|data):/i.test(raw)) return null;
+  const p = fileLinkPath(raw, cwd);
+  return p ? filePathUrl(p) : null;
+}
+
+const CODE_PATH = /^(?:[A-Za-z]:[\\/]|file:\/\/|\/)/i;
+
+// 行内代码里的本机绝对路径也点得开；/help、/api/... 这类不当文件。
+export function codeFileHref(text) {
+  const s = String(text ?? '').trim();
+  if (!s || /[\r\n]/.test(s) || !CODE_PATH.test(s) || /^\/api\//i.test(s)) return null;
+  const p = fileLinkPath(s, null);
+  if (!p) return null;
+  if (p.startsWith('/') && !p.slice(1).includes('/') && !/\.[A-Za-z0-9]+$/.test(p)) return null;
+  return filePathUrl(p);
+}
+
+const SPACED_IMAGE = /(\[[^\]]*\]\()((?:[A-Za-z]:[\\/]|\/|file:\/\/\/)[^)"'\n]*[ \t][^)"'\n]*)\)/g;
 
 export function wrapSpacedImagePaths(text) {
   let fenced = false;

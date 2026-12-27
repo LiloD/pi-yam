@@ -30,7 +30,10 @@ import {
   phaseDelay,
   spinDelay,
   markdownImageUrl,
+  filePathUrl,
+  markdownLinkUrl,
   codeLinkHref,
+  codeFileHref,
   autolinkPrefix,
   wrapSpacedImagePaths,
   displayNameOf,
@@ -1361,6 +1364,65 @@ test('图片 URL 带上 token：<img> 发不了请求头，只能靠 URL', () =>
   assert.equal(attachmentUrl('/x/y.png'), '/api/attachment?path=%2Fx%2Fy.png');
 });
 
+test('本地文件链接：路径式 URL、file://、相对路径', () => {
+  assert.equal(filePathUrl('C:\\Users\\a b\\x.html'), '/api/file/C%3A/Users/a%20b/x.html');
+  assert.equal(filePathUrl('/tmp/a b/x.html'), '/api/file//tmp/a%20b/x.html');
+  assert.equal(filePathUrl(''), null);
+
+  assert.equal(
+    markdownLinkUrl('file:///C:/Users/Zhizhuo%20Ding/x/index.html'),
+    '/api/file/C%3A/Users/Zhizhuo%20Ding/x/index.html',
+  );
+  assert.equal(markdownLinkUrl('file:///tmp/a.html'), '/api/file//tmp/a.html');
+  assert.equal(markdownLinkUrl('file://localhost/C:/a.html'), '/api/file/C%3A/a.html');
+  assert.equal(markdownLinkUrl('file://otherhost/c/a.html'), null, '远端 host 不当本地文件');
+  assert.equal(markdownLinkUrl('file:C:/a.html'), null);
+
+  assert.equal(markdownLinkUrl('C:\\Users\\a b\\x.html'), '/api/file/C%3A/Users/a%20b/x.html');
+  assert.equal(markdownLinkUrl('C:%5CUsers%5Ca%20b%5Cx.html'), '/api/file/C%3A/Users/a%20b/x.html');
+  assert.equal(markdownLinkUrl('/tmp/a%20b/x.html'), '/api/file//tmp/a%20b/x.html');
+  assert.equal(markdownLinkUrl('a.html', 'C:\\work\\w1\\'), '/api/file/C%3A/work/w1/a.html');
+  assert.equal(markdownLinkUrl('a.html'), null, '没有 cwd 就解不出相对路径');
+
+  assert.equal(markdownLinkUrl('https://x.test/a'), null);
+  assert.equal(markdownLinkUrl('mailto:a@b.test'), null);
+  assert.equal(markdownLinkUrl('#sec'), null);
+  assert.equal(markdownLinkUrl('?ws=w1'), null);
+  assert.equal(markdownLinkUrl('javascript:alert(1)'), null);
+  assert.equal(markdownLinkUrl('\\\\server\\share\\a.html'), null);
+  assert.equal(markdownLinkUrl(''), null);
+  assert.equal(markdownLinkUrl(null), null);
+});
+
+test('行内代码里的本机绝对路径也点得开，/help 这类不当文件', () => {
+  assert.equal(
+    codeFileHref('C:\\Users\\Zhizhuo Ding\\.yam\\w\\session-prototypes\\index.html'),
+    '/api/file/C%3A/Users/Zhizhuo%20Ding/.yam/w/session-prototypes/index.html',
+  );
+  assert.equal(codeFileHref('/tmp/a/x.html'), '/api/file//tmp/a/x.html');
+  assert.equal(codeFileHref('file:///C:/a.html'), '/api/file/C%3A/a.html');
+
+  assert.equal(codeFileHref('/help'), null);
+  assert.equal(codeFileHref('/api/file/C%3A/a.html'), null);
+  assert.equal(codeFileHref('session-prototypes/index.html'), null, '相对路径不猜');
+  assert.equal(codeFileHref('https://x.test/a'), null);
+  assert.equal(codeFileHref('C:\\a\\b\n第二行'), null);
+  assert.equal(codeFileHref(''), null);
+  assert.equal(codeFileHref(null), null);
+});
+
+test('本地文件链接 URL 不带凭证：图片用查询式主 token，文件链接用 cookie', () => {
+  try {
+    setImageToken('main-token');
+    assert.equal(markdownLinkUrl('file:///C:/a.html'), '/api/file/C%3A/a.html');
+    assert.equal(codeFileHref('C:\\a.html'), '/api/file/C%3A/a.html');
+    assert.equal(markdownImageUrl('C:\\a.png'), '/api/file?path=C%3A%2Fa.png&t=main-token', '图片仍用查询式 + 主 token');
+  } finally {
+    setImageToken('');
+  }
+  assert.equal(codeFileHref('C:\\a.html'), '/api/file/C%3A/a.html');
+});
+
 test('markdown 图片：带空格的绝对路径补上尖括号，别处不动', () => {
 
   assert.equal(
@@ -1368,6 +1430,11 @@ test('markdown 图片：带空格的绝对路径补上尖括号，别处不动',
     '![](<C:\\Users\\张三 Ding\\a.png>)',
   );
   assert.equal(wrapSpacedImagePaths('![](/tmp/a b/c.png)'), '![](</tmp/a b/c.png>)');
+  assert.equal(
+    wrapSpacedImagePaths('[入口](C:\\Users\\张三 Ding\\index.html)'),
+    '[入口](<C:\\Users\\张三 Ding\\index.html>)',
+    '带空格的本地链接也补尖括号',
+  );
 
   assert.equal(wrapSpacedImagePaths('看图 ![](C:\\a b.png) 结束'), '看图 ![](<C:\\a b.png>) 结束');
 

@@ -1734,6 +1734,78 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   assert.equal((await fetch(url('\\\\\\\\server\\share\\a.png'), { headers: H })).status, 400);
 });
 
+test('web：/api/file/<路径> 给本地 html 原型用，支持相对链接，脚本在沙箱里跑', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token };
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const proto = path.join(dir, '原型 1');
+  fs.mkdirSync(proto, { recursive: true });
+  const index = path.join(proto, 'index.html');
+  fs.writeFileSync(index, '<!doctype html><h1>入口</h1><a href="next.html">下一页</a><script>document.title="跑起来了"</script>');
+  fs.writeFileSync(path.join(proto, 'next.html'), '<!doctype html><h1>第二页</h1>');
+
+  const urlOf = (p) => `${base}/api/file/${p.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')}`;
+
+  // 沙箱 html 里的相对链接带不了 SameSite=Strict 的 yam cookie，/api/file 另认一个 Path=/api/file 的 yam-file cookie
+  const shell = await fetch(`${base}/?t=${srv.token}`, { redirect: 'manual' });
+  const setCookie = shell.headers.getSetCookie();
+  const fileCookie = setCookie.map((c) => String(c).split(';')[0]).find((c) => c.startsWith('yam-file='));
+  assert.ok(fileCookie, '控制台页面要下发 yam-file cookie');
+  assert.ok(setCookie.some((c) => String(c).startsWith(`yam=${srv.token};`)), '主 cookie 不能被顶掉');
+  assert.match(setCookie.join('\n'), /yam-file=[^;]+; Path=\/api\/file; HttpOnly; SameSite=Lax/);
+  assert.equal(fileCookie, `yam-file=${srv.fileToken}`);
+
+  const viaFileCookie = await fetch(urlOf(index), { headers: { cookie: fileCookie }, redirect: 'manual' });
+  assert.equal(viaFileCookie.status, 302, 'yam-file cookie 能过 /api/file 鉴权');
+  const viaHtml = await fetch(new URL(viaFileCookie.headers.get('location'), urlOf(index)), { headers: { cookie: fileCookie } });
+  assert.equal(viaHtml.status, 200);
+  assert.match(await viaHtml.text(), /<h1>入口<\/h1>/);
+
+  assert.equal((await fetch(urlOf(index))).status, 401, '没 cookie 就 401');
+  assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: fileCookie } })).status, 401, 'yam-file cookie 调不了其它接口');
+  assert.equal((await fetch(`${base}/api/state`, { headers: { 'x-yam-token': srv.fileToken } })).status, 401);
+  assert.equal((await fetch(`${base}/api/state?t=${srv.fileToken}`)).status, 401);
+  assert.equal((await fetch(`${base}/api/file-token`, { headers: H })).status, 404, '不再有单独发凭证的接口');
+  assert.equal(
+    (await fetch(`${base}/api/file/${srv.fileToken}/${index.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')}`, { redirect: 'manual' })).status,
+    401,
+    'URL 里不能带凭证',
+  );
+
+  const first = await fetch(urlOf(index), { headers: H, redirect: 'manual' });
+  assert.equal(first.status, 302, '缺版本号先重定向，跟查询式一样');
+  const versioned = new URL(first.headers.get('location'), urlOf(index));
+  assert.equal(versioned.pathname, new URL(urlOf(index)).pathname, '版本号挂在原路径上，相对链接才不会丢目录');
+  assert.equal(versioned.searchParams.get('path'), null, '路径式 URL 不再多带 path 参数');
+
+  const html = await fetch(versioned, { headers: { cookie: `yam=${srv.token}` } });
+  assert.equal(html.status, 200);
+  assert.match(html.headers.get('content-type'), /^text\/html; charset=utf-8/);
+  assert.match(html.headers.get('content-security-policy'), /sandbox allow-scripts/);
+  assert.match(html.headers.get('content-security-policy'), /script-src 'unsafe-inline'/);
+  assert.match(await html.text(), /<h1>入口<\/h1>/);
+
+  const next = await fetch(new URL('next.html', versioned), { headers: { cookie: `yam=${srv.token}` } });
+  assert.equal(next.status, 200, '页内相对链接按目录解析得到');
+  assert.match(await next.text(), /第二页/);
+
+  assert.equal((await fetch(`${base}/api/file/relative.html`, { headers: H })).status, 404, '路径式 URL 里只能放绝对路径，文件不在就 404');
+  assert.equal((await fetch(urlOf(path.join(dir, 'nope.html')), { headers: H })).status, 404);
+});
+
 test('web：会话连着 agent 时也能改名，交给 pi 写', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
