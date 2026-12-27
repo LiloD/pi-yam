@@ -10,8 +10,10 @@ const PRESET_EXT = '.yaml';
 const ARG_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const PLACEHOLDER_RE = /\{\{([^{}]*)\}\}/g;
 const MAX_PRESET_ARG_CHARS = 8000;
-const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
-const ARG_FIELDS = new Set(['required', 'default', 'description']);
+export const PRESET_TOP_FIELDS = ['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt'];
+export const PRESET_ARG_FIELDS = ['required', 'default', 'description'];
+const TOP_FIELDS = new Set(PRESET_TOP_FIELDS);
+const ARG_FIELDS = new Set(PRESET_ARG_FIELDS);
 
 function isPlain(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

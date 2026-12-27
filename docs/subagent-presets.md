@@ -2,7 +2,7 @@
 
 subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 只需要传 preset 名和模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。
 
-完整示例见 [`examples/roles/yam/subagents/code-review.yaml`](../examples/roles/yam/subagents/code-review.yaml)（带逐字段注释）。运行时的生命周期、工具协议与 manager 行为见 [`docs/subagents.md`](subagents.md)。
+完整示例见 [`examples/roles/yam/subagents/code-review.yaml`](../examples/roles/yam/subagents/code-review.yaml)（带注释示例）。运行时的生命周期、工具协议与 manager 行为见 [`docs/subagents.md`](subagents.md)。
 
 ## 目录与查找顺序
 

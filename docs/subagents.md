@@ -74,7 +74,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 
 ### Subagent preset（role / 共享资源）
 
-在 role 目录放 `subagents/<name>.yaml`（`~/.yam/roles/<role>/subagents/`），或在 yam 共享目录放 `presets/subagents/<name>.yaml`（`~/.yam/presets/subagents/`），即可把一类重复委派的固定标准沉淀下来，父 agent 只传变量。只有 `.yaml` 直接子文件被读取。共享 preset 对所有 role 可用，适合跨 role 复用；同名时 role 目录里的 preset 覆盖共享 preset。示例见 `examples/roles/yam/subagents/code-review.yaml`（带逐字段注释，放到共享目录即可全局复用）；字段逐个说明、与 Pi context/CLI 参数的完整映射、常见报错和编写清单见 [`docs/subagent-presets.md`](subagent-presets.md)。
+在 role 目录放 `subagents/<name>.yaml`（`~/.yam/roles/<role>/subagents/`），或在 yam 共享目录放 `presets/subagents/<name>.yaml`（`~/.yam/presets/subagents/`），即可把一类重复委派的固定标准沉淀下来，父 agent 只传变量。只有 `.yaml` 直接子文件被读取。共享 preset 对所有 role 可用，适合跨 role 复用；同名时 role 目录里的 preset 覆盖共享 preset。示例见 `examples/roles/yam/subagents/code-review.yaml`（带注释示例，放到共享目录即可全局复用）；字段逐个说明、与 Pi context/CLI 参数的完整映射、常见报错和编写清单见 [`docs/subagent-presets.md`](subagent-presets.md)。
 
 ```yaml
 # 文件名必须是 code-review.yaml，且 name 与文件名一致
