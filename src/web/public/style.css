@@ -1,12 +1,12 @@
 :root {
 
   color-scheme: dark;
-  --bg: #181818;
-  --bg-2: #202020;
-  --bg-3: #333333;
-  --line: #474747;
+  --bg: #010409;
+  --bg-2: #0d1117;
+  --bg-3: #21262d;
+  --line: #30363d;
 
-  --side: #242424;
+  --side: #161b22;
   --text: #e8e8e8;
   --dim: #9b9b9b;
   --accent: #7aa2f7;
@@ -1801,8 +1801,8 @@ body.row-dragging {
   display: flex;
   gap: 4px;
   padding: 3px;
-  background: #242424;
-  border: 1px solid #404040;
+  background: var(--side);
+  border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow:
     0 10px 26px rgba(0, 0, 0, 0.6),
