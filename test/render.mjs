@@ -377,7 +377,7 @@ test('render：Watch tab 列出运行中/已结束的 watch，状态、摘要和
 
   const empty = watchesHtml({ daemon: { running: false, pid: null }, watches: [] }, now);
   assert.match(empty, /watchd 未运行/);
-  assert.match(empty, /这个 workspace 还没有 watch/);
+  assert.match(empty, /这个会话还没有 watch/);
   assert.equal(empty.includes('class="watch-card'), false);
 
   const pending = watchesHtml(

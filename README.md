@@ -177,7 +177,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读、连接和运行中的会话数；还能切到「活跃会话」视图；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
-- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前 workspace 的 watch 状态。
+- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
 ## 命令

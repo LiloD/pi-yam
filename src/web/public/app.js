@@ -5233,8 +5233,7 @@ function visibleTabs() {
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
   tabs.push('agents', 'files');
-  const watches = S.pane.watchData?.watches;
-  if ((Array.isArray(watches) && watches.length > 0) || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
+  if (sessionWatches().length > 0 || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
     tabs.push('watch');
   }
   return tabs;
@@ -5684,14 +5683,14 @@ function renderFiles() {
 
 function renderWatchView() {
   const bar = paneBar(
-    '<span class="watch-tip">这个 workspace 的 watch · 每 2 秒自动刷新</span>',
+    '<span class="watch-tip">这个会话的 watch · 每 2 秒自动刷新</span>',
     `<button class="icon" id="watch-refresh" title="立刻刷新 watch 状态"${S.pane.watchLoading ? ' disabled' : ''}>↻</button>`,
   );
   const notice = S.pane.watchError ? `<div class="banner">${esc(S.pane.watchError)}</div>` : '';
   if (!S.pane.watchData) {
     return `${bar}${notice}${S.pane.watchError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
   }
-  return `${bar}${notice}<div class="pane-body">${watchesHtml(S.pane.watchData, Date.now())}</div>`;
+  return `${bar}${notice}<div class="pane-body">${watchesHtml({ ...S.pane.watchData, watches: sessionWatches() }, Date.now())}</div>`;
 }
 
 async function loadWatches() {
@@ -5873,17 +5872,38 @@ function planHistoryOfMessages(points) {
   return history;
 }
 
-function activeSessionWatches() {
-  if (S.view.kind !== 'ws' || S.view.subagent) return [];
+function watchOwnerMatches(w, sessionId, sessionFile) {
+  if (!w?.owner) return false;
+  if (sessionId && w.owner.sessionId && w.owner.sessionId === sessionId) return true;
+  return Boolean(sessionFile && w.owner.sessionFile && sameLoose(w.owner.sessionFile, sessionFile));
+}
+
+function ownSessionWatches() {
   const data = S.pane.watchData;
-  if (!data || data.ws !== S.view.id) return [];
+  if (S.view.kind !== 'ws' || !S.view.session || !data || data.ws !== S.view.id) return [];
   const rootId = currentMainSessionId();
   const sessionFile = S.view.session;
-  return (Array.isArray(data.watches) ? data.watches : []).filter((w) => {
-    if (w?.state?.phase !== 'active') return false;
-    if (rootId && w.owner?.sessionId && w.owner.sessionId === rootId) return true;
-    return Boolean(sessionFile && w.owner?.sessionFile && sameLoose(w.owner.sessionFile, sessionFile));
-  });
+  const list = Array.isArray(data.watches) ? data.watches : [];
+  return list.filter((w) => watchOwnerMatches(w, rootId, sessionFile));
+}
+
+function sessionWatches() {
+  const data = S.pane.watchData;
+  if (S.view.kind !== 'ws' || !S.view.session || !data || data.ws !== S.view.id) return [];
+  const rootId = currentMainSessionId();
+  const sessionFile = S.view.session;
+  const subRows = rootId ? subagentRowsOfRoot(rootId) : [];
+  const list = Array.isArray(data.watches) ? data.watches : [];
+  return list.filter(
+    (w) =>
+      watchOwnerMatches(w, rootId, sessionFile) ||
+      subRows.some((r) => watchOwnerMatches(w, r.sessionId, r.sessionFile)),
+  );
+}
+
+function activeSessionWatches() {
+  if (S.view.subagent) return [];
+  return ownSessionWatches().filter((w) => w?.state?.phase === 'active');
 }
 
 function rootSubagentRows() {
