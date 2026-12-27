@@ -28,7 +28,7 @@ const PARAMETERS = {
   properties: {
     plan_id: {
       type: 'string',
-      description: `继续更新已有计划时传上次返回的 plan_id；省略或传空字符串表示创建新计划（新 plan_id 由系统分配，如 p1、p2）`,
+      description: '已有计划的 id（由 yam 分配，如 p1、p2）；省略或传空字符串表示创建新计划',
     },
     goal: {
       type: 'string',
@@ -36,7 +36,7 @@ const PARAMETERS = {
     },
     steps: {
       type: 'array',
-      description: `完整的步骤列表（整表替换；最多 ${PLAN_LIMITS.steps} 步；传 [] 清空计划）`,
+      description: `完整的步骤列表（最多 ${PLAN_LIMITS.steps} 步；传 [] 清空计划）`,
       items: {
         type: 'object',
         properties: {
@@ -51,8 +51,7 @@ const PARAMETERS = {
           status: {
             type: 'string',
             enum: ['pending', 'in_progress', 'done', 'blocked'],
-            description:
-              'pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，建议在 note 写明原因和下一步）',
+            description: 'pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻）',
           },
           verification: {
             type: 'object',
@@ -61,7 +60,7 @@ const PARAMETERS = {
               state: {
                 type: 'string',
                 enum: ['passed', 'failed', 'skipped'],
-                description: 'passed（验证通过）| failed（尝试验证但未通过）| skipped（跳过验证，需写明原因）',
+                description: 'passed（验证通过）| failed（尝试验证但未通过）| skipped（跳过验证）',
               },
               command: { type: 'string', description: `验证命令（可选，≤${PLAN_LIMITS.command} 字符）` },
               summary: {
@@ -73,7 +72,7 @@ const PARAMETERS = {
           },
           note: {
             type: 'string',
-            description: `备注（可选；blocked 时写清原因和下一步；其他状态可用于补充说明，如环境限制，≤${PLAN_LIMITS.note} 字符）`,
+            description: `备注（可选，≤${PLAN_LIMITS.note} 字符）：阻塞原因、环境限制等`,
           },
         },
         required: ['id', 'title', 'status'],
@@ -85,7 +84,7 @@ const PARAMETERS = {
 
 const PROMPT_GUIDELINES = [
   '开始动手前，如果任务跨多个文件、要跑测试/验证、是多阶段 workflow、要派子 agent 或等外部状态，或预计超过 3 个步骤，先用 plan_upsert 列出初版计划再开始（初版可以粗，之后整表替换调整）；只有少量步骤的纯问答或单次小改可以不用；不要只在 thinking 或回复里列步骤。',
-  '更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；done 时带上 verification（passed/failed/skipped + summary），没验证不要标 done，验证没过如实标 failed；blocked 时在 note 写明原因和下一步；最终回复按清单逐项对账，不要只报总数。',
+  '更新已有计划时用 plan_upsert 传回上次返回的 plan_id；done 时带上 verification（passed/failed/skipped + summary），没验证不要标 done，验证没过如实标 failed；blocked 时在 note 写明原因和下一步；最终回复按清单逐项对账，不要只报总数。',
 ];
 
 const SETTLE_TYPES = new Set([PLAN_SETTLE_TYPE, LEGACY_PLAN_SETTLE_TYPE]);
@@ -265,8 +264,8 @@ export default function yamPlanExtension(pi) {
     name: PLAN_TOOL_NAME,
     label: 'Plan Upsert',
     description:
-      '提交一份完整的计划清单（一句话目标 + 可验证步骤及验证状态）。首次调用即创建；之后每次调用整体替换上一份清单（需包含全部步骤），继续同一计划时必须传回上次返回的 plan_id，省略或传空 plan_id 表示创建新计划；steps 传空数组表示清空计划。',
-    promptSnippet: '提交/更新任务的计划清单（首次调用即创建，后续整表替换；目标、步骤状态与验证结果）',
+      '提交一份完整的计划清单（一句话目标 + 可验证步骤及验证状态）。首次调用即创建；之后每次调用整体替换上一份清单（需包含全部步骤）。',
+    promptSnippet: '提交或更新任务的计划清单（整表替换；目标、步骤状态与验证结果）',
     promptGuidelines: PROMPT_GUIDELINES,
     parameters: PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

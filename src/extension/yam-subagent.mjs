@@ -141,7 +141,7 @@ export default function yamSubagentExtension(pi) {
       parameters: {
         type: 'object',
         properties: {
-          prompt: { type: 'string', description: '自由任务文本；与 preset 二选一' },
+          prompt: { type: 'string', description: '自由任务文本' },
           description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示；省略时取 prompt 摘要' },
           name: {
             type: 'string',
@@ -150,7 +150,7 @@ export default function yamSubagentExtension(pi) {
           role: { type: 'string', description: '可选 role 名；省略时继承当前 role' },
           cwd: {
             type: 'string',
-            description: '可选工作目录：子 agent 的 Pi 进程及其工具在这个目录下运行（相对当前调用方工作目录，或绝对路径；必须存在）；显式传时覆盖 preset 的 cwd，省略沿用 preset/调用方 cwd',
+            description: '可选工作目录：子 agent 的 Pi 进程及其工具在这里运行；显式传时覆盖 preset 的 cwd，省略沿用 preset/调用方 cwd',
           },
           preset: {
             type: 'string',
@@ -220,7 +220,7 @@ export default function yamSubagentExtension(pi) {
       type: 'object',
       properties: {
         agent: { type: 'string', description: '目标：子 agent 名字/完整路径/id，或根 agent main' },
-        message: { type: 'string', description: '要发送的消息或续做/复审任务；与 preset 二选一' },
+        message: { type: 'string', description: '要发送的消息或续做/复审任务' },
         mode: {
           type: 'string',
           enum: ['steer', 'followUp'],

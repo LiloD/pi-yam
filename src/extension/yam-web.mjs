@@ -46,7 +46,7 @@ export default function yamWebExtension(pi) {
   pi.registerTool({
     name: 'web_search',
     label: 'Web Search',
-    description: `用 DeepSeek 搜索接口联网检索网页，返回标题、URL、日期和摘要。${SEARCH_SYNTAX}`,
+    description: '用 DeepSeek 搜索接口联网检索网页，返回标题、URL、日期和摘要。',
     promptSnippet: '联网搜索网页，返回标题、URL、日期和摘要',
     promptGuidelines: ['需要搜索最新信息或查证事实时，用 web_search，引用时写出源 URL。'],
     parameters: SEARCH_PARAMETERS,
