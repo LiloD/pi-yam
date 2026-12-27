@@ -2093,7 +2093,18 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
         id: 'sub-3',
         name: 'done-worker',
         status: 'done',
-        plan: { planId: 'p2', goal: '收尾', total: 2, done: 2, passed: 2, blocked: 0, pending: 0, current: null },
+        plan: {
+          planId: 'p2',
+          goal: '收尾',
+          total: 3,
+          done: 3,
+          passed: 1,
+          skipped: 1,
+          failed: 1,
+          blocked: 0,
+          pending: 0,
+          current: null,
+        },
       },
     ],
   });
@@ -2120,7 +2131,7 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
   assert.match(html, /<div class="plan-subagents-title">子任务<\/div>/);
   assert.match(html, /data-subagent-id="sub-1"[\s\S]*?review-core[\s\S]*?运行中[\s\S]*?目标：目标 &lt;b&gt;A&lt;\/b&gt;[\s\S]*?1\/3 步 · 验证通过 1 · 当前 2 &lt;i&gt;接入&lt;\/i&gt;/);
   assert.match(html, /data-subagent-id="sub-2"[\s\S]*?writer[\s\S]*?失败[\s\S]*?没有计划/);
-  assert.match(html, /data-subagent-id="sub-3"[\s\S]*?done-worker[\s\S]*?已完成[\s\S]*?2\/2 步/);
+  assert.match(html, /data-subagent-id="sub-3"[\s\S]*?done-worker[\s\S]*?已完成[\s\S]*?3\/3 步 · 验证通过 1 · 跳过 1 · 验证失败 1/);
   assert.ok(!html.includes('<b>A</b>'));
   assert.ok(!html.includes('<i>接入</i>'));
   assert.ok(!html.includes('<b>worker</b>'));
@@ -2238,6 +2249,80 @@ test('render：planStripHtml 展示计划短 id，并在归档时折叠为上次
   assert.doesNotMatch(archived, /plan-waiting/, '归档后不显示派生等待态');
   assert.match(archived, /data-plan-panel="plan"/, '归档后展开仍能看到完整步骤');
   assert.ok(archived.includes('做 A') && archived.includes('做 B'));
+
+  const mixedPlan = {
+    plan_id: 'p3',
+    goal: '混合验证',
+    steps: [
+      { id: '1', title: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
+      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+    ],
+  };
+  const archivedMixed = planStripHtml(mixedPlan, ts, { archived: true });
+  assert.match(archivedMixed, /3\/3 完成 · 验证 1\/3 通过 · 跳过 1 · 验证失败 1/);
+  assert.match(archivedMixed, /data-status="done"[^>]*>.*?失败.*?验证失败.*?1 fail/);
+});
+
+test('render：多进行中列表、未验证计数与空目标占位', () => {
+  const ts = new Date(2024, 0, 1, 12, 34).getTime();
+  const multi = planOf(
+    [
+      { id: '1', title: '做 A', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'in_progress' },
+      { id: '3', title: '做了但没验证', status: 'done' },
+      { id: '4', title: '做 D', status: 'in_progress' },
+      { id: '5', title: '做 E', status: 'pending' },
+    ],
+    '',
+  );
+  const active = planStripHtml(multi, ts);
+  assert.match(active, /目标：（未填写）/);
+  assert.match(active, /1\/5 完成 · 当前 1 做 A、2 做 B 等 3 步/);
+  assert.match(active, /data-status="done"[^>]*>.*?做了但没验证.*?未验证/);
+
+  const archivedMixed = {
+    plan_id: 'p4',
+    goal: '',
+    steps: [
+      { id: '1', title: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '没验证', status: 'done' },
+      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+      { id: '4', title: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
+    ],
+  };
+  const archived = planStripHtml(archivedMixed, ts, { archived: true });
+  assert.match(archived, /目标：（未填写）/);
+  assert.match(archived, /4\/4 完成 · 验证 1\/4 通过 · 未验证 1 · 跳过 1 · 验证失败 1/);
+
+  const subagentHtml = planStripHtml(planOf([{ id: '1', title: '占位', status: 'in_progress' }]), ts, {
+    waiting: { subagents: ['并行 worker'] },
+    subagents: [
+      {
+        id: 'sub-9',
+        name: 'parallel-worker',
+        status: 'running',
+        plan: {
+          planId: 'p9',
+          goal: '',
+          total: 3,
+          done: 2,
+          passed: 1,
+          unverifiedDone: 1,
+          skipped: 0,
+          failed: 0,
+          inProgress: 2,
+          blocked: 0,
+          pending: 0,
+          current: { id: '2', title: '并行二' },
+        },
+      },
+    ],
+  });
+  assert.match(
+    subagentHtml,
+    /data-subagent-id="sub-9"[\s\S]*?parallel-worker[\s\S]*?目标：（未填写）[\s\S]*?2\/3 步 · 验证通过 1 · 未验证 1 · 进行中 2/,
+  );
 });
 
 test('render：旧会话格式（progress_write + items + details.progress）仍显示折叠摘要与 Plan strip', () => {
