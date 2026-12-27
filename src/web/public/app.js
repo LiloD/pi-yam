@@ -6375,7 +6375,7 @@ async function fillToolBody(d) {
         text = await fullBlockText(m, b, bi);
       } catch {}
     }
-    d.insertAdjacentHTML('beforeend', `<pre>${esc(text)}</pre>`);
+    d.insertAdjacentHTML('beforeend', `<pre class="fold-body">${esc(text)}</pre>`);
     delete d.dataset.lazy;
     LOADED_TOOL_DETAILS.add(d);
     dropAnchorCache(d);
@@ -6391,7 +6391,7 @@ async function fillToolBody(d) {
   }
   const html = [];
   const text = textOf(m.content).trim();
-  if (text) html.push(`<pre>${esc(text)}</pre>`);
+  if (text) html.push(`<pre class="fold-body">${esc(text)}</pre>`);
 
   for (const block of imageBlockIndexes(m)) {
     const src = sessionImageUrl({ ...sessionLoc(), message: m, block });
@@ -6401,7 +6401,7 @@ async function fillToolBody(d) {
       );
     }
   }
-  d.insertAdjacentHTML('beforeend', html.length ? html.join('') : '<pre></pre>');
+  d.insertAdjacentHTML('beforeend', html.length ? html.join('') : '<pre class="fold-body"></pre>');
   delete d.dataset.lazy;
   LOADED_TOOL_DETAILS.add(d);
   dropAnchorCache(d);

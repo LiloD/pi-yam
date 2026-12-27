@@ -3299,11 +3299,21 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
 
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .subagent-spawn')`), '主会话时间线里 subagent 创建单独显示');
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .subagent-spawn').closest('details.actions')`), true, '创建块不在折叠动作组里');
-    const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .subagent-spawn').open`), false, '创建卡片默认收起成一行');
+    const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').querySelector('summary').innerText`);
+    assert.match(spawnText, /SUBAGENT/);
     assert.match(spawnText, /创建 subagent · review-cache/);
     assert.match(spawnText, /preset=code-review/);
     assert.match(spawnText, /scope=src\/cache\.js/);
-    assert.match(spawnText, /started subagent review-cache/);
+    assert.equal(spawnText.includes('started subagent review-cache'), false, '收起时摘要不包含结果正文');
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('#timeline .subagent-spawn .fold-note')).whiteSpace`), 'nowrap', '摘要单行不换行');
+    await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .subagent-spawn').open`), '点击摘要能展开创建卡片');
+    const spawnBody = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
+    assert.match(spawnBody, /started subagent review-cache/);
+    assert.match(spawnBody, /参数 JSON/);
+    await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('#timeline .subagent-spawn').open`), '再次点击能收起');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .agent-msg.sent')`), '主会话时间线里给 subagent 发消息也单独显示 MSG 卡片');
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .agent-msg.sent').closest('details.actions')`), true, '发消息卡片不在折叠动作组里');
     const sendText = await page.evaluate(`document.querySelector('#timeline .agent-msg.sent').textContent`);
@@ -5726,16 +5736,16 @@ test('web：yam_watch / yam_msg 新格式卡片与旧格式历史消息都能展
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .watch-event').length >= 5`), '时间线里要有 WATCH / MSG 卡片');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .event-card').length >= 5`), '时间线里要有 WATCH / MSG 卡片');
 
-    const titles = await page.evaluate(`[...document.querySelectorAll('#timeline .watch-title')].map((e) => e.textContent)`);
+    const titles = await page.evaluate(`[...document.querySelectorAll('#timeline .fold-title')].map((e) => e.textContent)`);
     assert.ok(titles.includes('pre-redis-cache 触发 · 第 2 次'), `新格式 watch 标题: ${titles.join(' | ')}`);
     assert.ok(titles.includes('mr 已停止'), `停止态标题: ${titles.join(' | ')}`);
     assert.ok(titles.includes('来自 worker · subagent done'), `新格式 msg 标题: ${titles.join(' | ')}`);
     assert.ok(titles.includes('legacy-1 触发 · 第 1 次'), `旧格式 watch 兼容: ${titles.join(' | ')}`);
     assert.ok(titles.includes('来自 old-worker'), `旧格式 msg 兼容: ${titles.join(' | ')}`);
-    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .watch-event.err')`), true, 'stopped 事件有错误样式');
-    await page.evaluate(`document.querySelectorAll('#timeline .watch-event').forEach((d) => { d.open = true; }), true`);
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .event-card.err')`), true, 'stopped 事件有错误样式');
+    await page.evaluate(`document.querySelectorAll('#timeline .event-card').forEach((d) => { d.open = true; }), true`);
     const timeline = await page.evaluate(`document.getElementById('timeline').innerText`);
     for (const expected of ['镜像更新后检查 pod', 'mirror 2/2', '历史备注', 'worker 正文', 'legacy 正文']) {
       assert.ok(timeline.includes(expected), `时间线应显示 ${expected}`);

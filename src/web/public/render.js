@@ -2,8 +2,9 @@
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
 import { planChangeText, planHeadline, planPoints, planStats, shortText } from './plan.mjs';
+import { clipText, esc, eventCard, foldDetails, preBody, rawDetails, summaryLine } from './components.mjs';
 
-export const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+export { esc };
 
 export function textOf(content) {
   if (typeof content === 'string') return content;
@@ -143,9 +144,12 @@ function compactSepHtml(m, si, mi = -1) {
   const before = fmtTokens(m.tokensBefore);
   const head = before ? `上下文已压缩 · 此前 ${before} tokens` : '上下文已压缩';
   const body = String(m.summary || '').trim();
-  return `<div class="compact-sep"><details data-k="cmp:${si}"${anchorAttr(mi, 'c')}><summary>${esc(head)}${
-    body ? '<span class="tip">看摘要</span>' : ''
-  }</summary>${body ? `<pre>${esc(body)}</pre>` : ''}</details></div>`;
+  return `<div class="compact-sep">${foldDetails({
+    key: `cmp:${si}`,
+    anchor: anchorAttr(mi, 'c'),
+    summary: `<summary>${esc(head)}${body ? '<span class="tip">看摘要</span>' : ''}</summary>`,
+    body: body ? preBody(body) : '',
+  })}</div>`;
 }
 
 function decodeTagEntities(s) {
@@ -227,12 +231,15 @@ function watchEventHtml(m, mi = -1) {
   const text = textOf(m.content);
   const { title, note, stopped } = watchSummaryOf(m);
   const key = mi >= 0 ? `watch:${mi}` : `watch:${m.timestamp || 0}`;
-  return `<details class="watch-event${stopped ? ' err' : ''}" data-k="${esc(key)}">
-    <summary><span class="watch-badge">WATCH</span><span class="watch-title">${esc(title)}</span>${
-      note ? `<span class="watch-note">${esc(note)}</span>` : ''
-    }</summary>
-    <pre class="watch-body">${esc(text)}</pre>
-  </details>`;
+  return eventCard({
+    key,
+    kind: 'watch-event',
+    badge: 'WATCH',
+    title,
+    note,
+    err: stopped,
+    body: preBody(text),
+  });
 }
 
 function agentMessageSummaryOf(m) {
@@ -248,10 +255,13 @@ function agentMessageHtml(m, mi = -1) {
   const text = textOf(m.content);
   const { title } = agentMessageSummaryOf(m);
   const key = mi >= 0 ? `agent-msg:${mi}` : `agent-msg:${m.timestamp || 0}`;
-  return `<details class="watch-event agent-msg" data-k="${esc(key)}">
-    <summary><span class="watch-badge">MSG FROM</span><span class="watch-title">${esc(title)}</span></summary>
-    <pre class="watch-body">${esc(text)}</pre>
-  </details>`;
+  return eventCard({
+    key,
+    kind: 'agent-msg from',
+    badge: 'MSG FROM',
+    title,
+    body: preBody(text),
+  });
 }
 
 function subagentDotClass(status) {
@@ -791,7 +801,7 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
       mis,
     });
     out.push(
-      `<details class="actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan, running ? waiting : null)}</details>`,
+      `<details class="fold actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan, running ? waiting : null)}</details>`,
     );
     actions = [];
   };
@@ -810,7 +820,6 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
 
 function summaryHtml(turn, plan = null, waiting = null) {
   const start = turn.start || 0;
-  const mark = '<span class="mark"></span>';
   const waitingTextValue = turn.running ? waitingText(waiting) : '';
   const headlineText =
     plan && plan.steps?.length ? planHeadline(plan, { running: turn.running, waiting: waitingTextValue }) : '';
@@ -820,14 +829,14 @@ function summaryHtml(turn, plan = null, waiting = null) {
     const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
     const head = headline ? `${headline} · 已用时 ` : '正在运行中，用时 ';
     return `<summary id="live-summary" data-start="${start}">
-      <span class="sum-row">${mark}${runningDot()}<span class="sum-act" id="live-total" data-head="${esc(head)}">${esc(head)}${formatDuration(elapsed)}</span></span>
+      <span class="sum-row">${runningDot()}<span class="sum-act" id="live-total" data-head="${esc(head)}">${esc(head)}${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
   const total = start ? Math.max(0, Math.ceil((end - start) / 1000)) : 0;
   const text = headline ? `${headline} · 用时 ${formatDuration(total)}` : `已完成，用时 ${formatDuration(total)}`;
-  return `<summary><span class="sum-row">${mark}<span class="sum-act">${esc(text)}</span></span></summary>`;
+  return `<summary><span class="sum-row"><span class="sum-act">${esc(text)}</span></span></summary>`;
 }
 
 const PLAN_STATUS_TEXT = { pending: '待办', in_progress: '进行中', done: '已完成', blocked: '阻塞' };
@@ -955,7 +964,7 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   const subagentRows = subagents.map(planSubagentHtml).join('');
   const hasChanges = Boolean(changeRows);
   const planTag = archived ? `上次计划${planId ? ` ${planId}` : ''}` : planId;
-  return `<details class="plan-strip${archived ? ' is-archived' : ''}">
+  return `<details class="fold plan-strip${archived ? ' is-archived' : ''}">
     <summary class="plan-head">
       ${planTag ? `<span class="plan-tag">${esc(planTag)}</span>` : ''}
       <span class="plan-goal">目标：${esc(plan.goal)}</span>
@@ -1505,13 +1514,6 @@ export function queuedHtml(texts = [], md) {
     .join('');
 }
 
-function clipSpawnText(value, max = 160) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = [...text];
-  return chars.length > max ? `${chars.slice(0, max).join('')}…` : text;
-}
-
 function objectArgsOf(args) {
   if (typeof args === 'string') {
     try {
@@ -1539,39 +1541,49 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
   const obj = objectArgsOf(args);
   const name = obj?.name ? String(obj.name) : '';
   const tags = [];
-  if (obj?.role) tags.push(['role', String(obj.role)]);
-  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   if (obj?.description) tags.push(['description', String(obj.description)]);
   tags.push(...presetArgTags(obj));
+  if (obj?.role) tags.push(['role', String(obj.role)]);
+  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   const tagsHtml = tags
-    .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipSpawnText(value, 160))}</span>`)
+    .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipText(value, 160))}</span>`)
     .join('');
+  const noteParts = [];
+  const descText = String(obj?.description ?? obj?.args?.description ?? '').trim();
+  if (descText) noteParts.push(clipText(descText, 140));
+  for (const [key, value] of tags) {
+    if (key === 'description') continue;
+    noteParts.push(`${key}=${clipText(value, 100)}`);
+  }
+  const note = noteParts.join(' · ');
   const prompt = typeof obj?.prompt === 'string' ? obj.prompt : typeof args === 'string' && !obj ? args : '';
-  const promptPreview = prompt.trim() ? `<div class="subagent-spawn-prompt">${esc(clipSpawnText(prompt, 240))}</div>` : '';
+  const promptPreview = prompt.trim() ? `<div class="fold-body subagent-spawn-prompt">${esc(prompt.trim())}</div>` : '';
   const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
   const resultHtml = resultText
-    ? `<div class="subagent-spawn-result${result?.isError ? ' err' : ''}"><span class="k">${result?.isError ? '失败' : '结果'}</span> · ${esc(clipSpawnText(resultText, 160))}</div>`
+    ? `<div class="subagent-spawn-result${result?.isError ? ' err' : ''}"><span class="k">${result?.isError ? '失败' : '结果'}</span> · ${esc(clipText(resultText, 160))}</div>`
     : '';
   let detailsBody;
   if (obj) detailsBody = JSON.stringify(obj, null, 2);
   else if (typeof args === 'string') detailsBody = args;
   else if (args !== undefined && args !== null) detailsBody = JSON.stringify(args, null, 2);
   else detailsBody = fallbackBrief || '{}';
-  const time = msgTime(at);
-  return `<div class="subagent-spawn"${anchor}>
-      <div class="subagent-spawn-head">
-        <span class="subagent-spawn-badge">SUBAGENT</span>
-        <span class="subagent-spawn-title">创建 subagent${name ? ` · ${esc(name)}` : ''}</span>
-        ${time ? `<span class="subagent-spawn-time">${esc(time)}</span>` : ''}
-      </div>
+  return eventCard({
+    key: `spawn:${id || at}`,
+    anchor,
+    kind: 'subagent-spawn',
+    tone: 'ok',
+    err: Boolean(result?.isError),
+    badge: 'SUBAGENT',
+    title: `创建 subagent${name ? ` · ${name}` : ''}`,
+    note,
+    time: msgTime(at),
+    body: `<div class="subagent-spawn-body">
       ${tagsHtml ? `<div class="subagent-spawn-tags">${tagsHtml}</div>` : ''}
       ${promptPreview}
       ${resultHtml}
-      <details class="subagent-spawn-args" data-k="spawn:${esc(id || at)}">
-        <summary>参数 JSON</summary>
-        <pre>${esc(detailsBody)}</pre>
-      </details>
-    </div>`;
+      ${rawDetails({ key: `spawn-args:${id || at}`, label: '参数 JSON', text: detailsBody })}
+    </div>`,
+  });
 }
 
 function subagentSendLabel(intent) {
@@ -1590,7 +1602,7 @@ function renderSubagentSendHtml({ id, args, fallbackBrief = '', at = 0, anchor =
   const failed = Boolean(result?.isError) || dropped;
   const tags = presetArgTags(obj);
   if (obj?.mode) tags.push(['mode', String(obj.mode)]);
-  const note = failed ? clipSpawnText(resultText, 160) : tags.map(([k, v]) => `${k}=${clipSpawnText(v, 120)}`).join(' · ');
+  const note = failed ? clipText(resultText, 160) : tags.map(([k, v]) => `${k}=${clipText(v, 120)}`).join(' · ');
   const message = typeof obj?.message === 'string' ? obj.message : '';
   let body = message;
   if (!body.trim() && obj) {
@@ -1599,14 +1611,25 @@ function renderSubagentSendHtml({ id, args, fallbackBrief = '', at = 0, anchor =
   }
   if (!body.trim()) body = fallbackBrief || resultText;
   if (failed && resultText && !body.includes(resultText)) body = body ? `${body}\n\n${resultText}` : resultText;
-  const key = `agent-send:${id || at}`;
-  const label = `发给 ${target} · ${subagentSendLabel(intent)}`;
-  return `<details class="watch-event agent-msg sent${failed ? ' err' : ''}" data-k="${esc(key)}"${anchor}>
-    <summary><span class="watch-badge">MSG TO</span><span class="watch-title">${esc(label)}</span>${
-      note ? `<span class="watch-note">${esc(note)}</span>` : ''
-    }</summary>
-    <pre class="watch-body">${esc(body)}</pre>
-  </details>`;
+  return eventCard({
+    key: `agent-send:${id || at}`,
+    anchor,
+    kind: 'agent-msg sent',
+    tone: 'ok',
+    err: failed,
+    badge: 'MSG TO',
+    title: `发给 ${target} · ${subagentSendLabel(intent)}`,
+    note,
+    body: preBody(body),
+  });
+}
+
+function toolSummaryHtml({ name = 'tool', error = false, label = '', imgs = 0 } = {}) {
+  return summaryLine({
+    extra: `<span class="tool-line"><span class="name">${esc(name)}${error ? ' · 失败' : ''}</span>${
+      label ? ` ${esc(label)}` : ''
+    }${imgs ? ` <span class="imgs">${imgs} 张图</span>` : ''}</span>`,
+  });
 }
 
 function renderToolResult(m, ctx, ti = 0, mi = -1) {
@@ -1617,11 +1640,18 @@ function renderToolResult(m, ctx, ti = 0, mi = -1) {
 
   const imgs = imageBlockIndexes(m).length;
 
-  return `<details class="tool ${m.isError ? 'err' : ''}" data-k="${esc(key)}" data-lazy="1"${anchorAttr(mi, 'r')}>
-    <summary><span class="name">${esc(m.toolName || call?.name || 'tool')}</span>${m.isError ? ' · 失败' : ''}${label ? ` ${esc(label)}` : ''}${
-      imgs ? ` <span class="imgs">${imgs} 张图</span>` : ''
-    }</summary>
-  </details>`;
+  return foldDetails({
+    key,
+    lazy: true,
+    className: `tool${m.isError ? ' err' : ''}`,
+    anchor: anchorAttr(mi, 'r'),
+    summary: toolSummaryHtml({
+      name: m.toolName || call?.name || 'tool',
+      error: m.isError,
+      label,
+      imgs,
+    }),
+  });
 }
 
 function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
@@ -1645,15 +1675,21 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
 
       const key = `th:${ti}:${m.timestamp || 0}:${i}`;
       TOOL_BODIES.set(key, m);
-      const lazy = b.truncated ? ' data-lazy="1"' : '';
-      const body = b.truncated ? '' : `<pre>${esc(t)}</pre>`;
       out.push({
         kind: 'action',
         sub: 'think',
         mi,
         label: '思考',
         at: m.timestamp || Date.now(),
-        html: `<details class="tool think" data-k="${key}" data-block="${i}"${lazy}${anchor(`h${i}`)}${id}><summary>思考</summary>${body}</details>`,
+        html: foldDetails({
+          key,
+          lazy: Boolean(b.truncated),
+          className: 'tool think',
+          attrs: ` data-block="${i}"${id}`,
+          anchor: anchor(`h${i}`),
+          summary: summaryLine({ extra: '<span class="tool-line">思考</span>' }),
+          body: b.truncated ? '' : preBody(t),
+        }),
       });
       return;
     }
@@ -1693,7 +1729,13 @@ function assistantParts(m, ctx, live = false, ti = 0, md, mi = -1) {
         brief: String(brief).slice(0, 120),
         label: `${b.name || 'tool'} ${String(brief).slice(0, 120)}`,
         at: m.timestamp || Date.now(),
-        html: `<details class="tool" data-k="tc:${esc(b.id || `${ti}:${i}`)}"${anchor(`c${i}`)}><summary><span class="name">${esc(b.name || 'tool')}</span> ${esc(String(brief).slice(0, 120))}</summary><pre>${esc(body)}</pre></details>`,
+        html: foldDetails({
+          key: `tc:${b.id || `${ti}:${i}`}`,
+          anchor: anchor(`c${i}`),
+          className: 'tool',
+          summary: toolSummaryHtml({ name: b.name || 'tool', label: String(brief || '').slice(0, 120) }),
+          body: preBody(body),
+        }),
       });
     }
   });
