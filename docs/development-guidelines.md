@@ -96,6 +96,7 @@
 - 精简不等于越短越好：先列出模型必须知道的事实（能力可用性、默认行为、返回约定、危险/禁止行为、下一步怎么走），再删修饰性重复。
 - 删除历史概念：重命名/移除功能后，检查所有对模型可见文本（description、参数 description、错误文案、prompt template、workspace/role 文件）是否残留旧术语或旧别名，残留会让模型尝试不存在的用法。
 - 用一致的术语和语气；避免跨层矛盾（例如某处说“不能创建”，另一处仍宣传创建工具；或 tool description 说某个字段必填，schema/guideline 说可选）。
+- `promptGuidelines` 写成命令式，把 `使用 <tool>` 放在句首；每个工具尽量一行（最重要的工具可多留几条），只写使用场景、跨工具顺序和 schema/description 管不到的易错约束（如未验证不要标 done、共享 workspace 并发写范围），不要复述参数格式或已有 hook 提醒。
 
 ### 2.4 用真实 context 验证
 

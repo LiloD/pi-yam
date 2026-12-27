@@ -87,10 +87,8 @@ const PARAMETERS = {
 };
 
 const PROMPT_GUIDELINES = [
-  '开始多步骤、跨文件或预计较长的任务时，先用 plan_upsert 创建计划清单（列出可验证步骤；一两步的短任务可不用）；开始某步标 in_progress，做完立刻整表更新。',
-  'plan_upsert 每次提交完整列表（含所有已完成步骤及其 verification），同一时间最多一个步骤 in_progress；清空传 steps: []；继续同一计划时必须带上上次返回的 plan_id，开始新计划时省略 plan_id（或传空）由系统分配新的 p<n>。',
-  'plan_upsert 的 status=done 必须带 verification：state 为 passed 或 skipped 且 summary 非空（做过的给命令和结果摘要，跳过的写原因），没验证过不要标 done；做不了或要等外部条件时标 blocked 并在 note 写清原因和下一步。',
-  '最终回复按 plan_upsert 的计划清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数；收到子 agent 完成通知（yam msg）后按结果更新清单；计划可按实际进展调整，改动 goal、步骤标题或删除步骤时，如果不是用户要求的，请在最终回复说明。',
+  '使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。',
+  '使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。',
 ];
 
 const SETTLE_TYPES = new Set([PLAN_SETTLE_TYPE, LEGACY_PLAN_SETTLE_TYPE]);

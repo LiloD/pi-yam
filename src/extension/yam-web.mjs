@@ -48,9 +48,7 @@ export default function yamWebExtension(pi) {
     label: 'Web Search',
     description: `用 DeepSeek 搜索接口联网检索网页，返回标题、URL、日期和摘要。${SEARCH_SYNTAX}`,
     promptSnippet: '联网搜索网页，返回标题、URL、日期和摘要',
-    promptGuidelines: [
-      '需要最新信息或查证事实时用 web_search 联网搜索；要细读某条结果时用 web_fetch 抓取它的 URL，并在回答里引用来源 URL。',
-    ],
+    promptGuidelines: ['使用 web_search 搜索最新信息或查证事实，引用时写出源 URL。'],
     parameters: SEARCH_PARAMETERS,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const apiKey = requireApiKey();
@@ -79,7 +77,7 @@ export default function yamWebExtension(pi) {
     label: 'Web Fetch',
     description: '用 DeepSeek Fetch 接口抓取单个网页，返回标题和 Markdown 正文。',
     promptSnippet: '抓取网页正文（Markdown）',
-    promptGuidelines: ['需要阅读某个网页全文时用 web_fetch 抓取它的 URL，引用时写出该 URL。'],
+    promptGuidelines: ['使用 web_fetch 通过 URL 读取网页全文，引用时写出该 URL。'],
     parameters: FETCH_PARAMETERS,
     async execute(_toolCallId, params, signal) {
       const apiKey = requireApiKey();

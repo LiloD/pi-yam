@@ -122,6 +122,8 @@ interface ProgressItem {
 
 ### 5.2 模型可见描述
 
+> §5.2 记录第 1 期的初始模型可见文案；现行 `plan_upsert` 文案见 §15.4，后续命令式精简见 §15.12。
+
 - `description`：
   `记录或更新当前任务的计划清单（一句话目标 + 可验证步骤及验证状态）。每次调用整体替换上一份清单；steps 传空数组表示清空进度。`
 - `promptSnippet`：`维护当前任务的计划清单（目标、步骤状态、验证结果）`
@@ -659,11 +661,12 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 - `promptSnippet`：`提交/更新任务的计划清单（首次调用即创建，后续整表替换；目标、步骤状态与验证结果）`
 - `description`：`提交一份完整的计划清单（一句话目标 + 可验证步骤及验证状态）。首次调用即创建；之后每次调用整体替换上一份清单（需包含全部步骤），继续同一计划时必须传回上次返回的 plan_id，省略或传空 plan_id 表示创建新计划；steps 传空数组表示清空计划。`
-- `promptGuidelines` 由 6 条精简为 4 条（“整表替换”只在 description/返回文本/注入文本里各讲一次，guideline 不重复展开）：
-  1. 开始多步骤、跨文件或预计较长的任务时，先用 `plan_upsert` 创建计划清单（列出可验证步骤；一两步的短任务可不用）；开始某步标 `in_progress`，做完立刻整表更新。
-  2. `plan_upsert` 每次提交完整列表（含所有已完成步骤及其 verification），同一时间最多一个步骤 `in_progress`；清空传 `steps: []`；继续同一计划时必须带上上次返回的 `plan_id`，开始新计划时省略 `plan_id`（或传空）由系统分配新的 `p<n>`。
-  3. `plan_upsert` 的 `status=done` 必须带 `verification`：`state` 为 `passed` 或 `skipped` 且 `summary` 非空（做过的给命令和结果摘要，跳过的写原因），没验证过不要标 done；做不了或要等外部条件时标 `blocked` 并在 `note` 写清原因和下一步。
-  4. 最终回复按 `plan_upsert` 的计划清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数；收到子 agent 完成通知（yam msg）后按结果更新清单；计划可按实际进展调整，改动 goal、步骤标题或删除步骤时，如果不是用户要求的，请在最终回复说明。
+- `promptGuidelines` 精简为 2 条（命令式、工具名前置；常驻 rules 只保留触发时机与最重要的跨轮约束，字段格式/整表替换细节/变更说明由 description、参数 schema、校验错误和 `<yam_plan_notice>` 的 `<hint>` 承担）：
+
+  ```text
+  使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
+  使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
+  ```
 - 成功返回文案：见 §15.10（统一结构化 `<yam_plan_notice action=… …>`；§15.8/§15.9 的自然语言与旧属性版本已被替换）；`action="update"` 且有 notice 变更时 `<hint>` 提示「如果这是有意的调整，请保留并在最终回复说明；如与你的本意不符，请用 plan_upsert 更正。」（无新用户消息时追加确认提示）；`action="new"` 时 `<hint>` 提醒后续回传返回的 `plan_id`。
 - 请求级注入 `<yam_plan kind="snapshot|reminder|settle">`：`plan_id` 非空时多一行 `计划：p1`；`清单：` 改为 `步骤：`；尾部引导用 `steps`/“步骤”措辞。
 
@@ -768,7 +771,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
    - 省略或传空 `plan_id` + 非空 steps → **创建新计划**（`action="new"`，分配下一个 `p<n>`）；模型不能靠省略来“沿用”旧计划。
    - 传已有 `plan_id` → 更新该计划（`action="update"`），仍整表替换；同 id 恒视为同一计划（`isNewPlanBoundary` 对非空 id 只比较 id，旧无 id 会话保留 `startsNewPlanAfterDone` 兜底）。
    - `steps: []` → `action="delete"`，不要求 plan_id。
-   - guideline 2 / description / schema 已同步：继续同一计划必须带上次返回的 plan_id；新计划省略或传空。
+   - guideline 2 / description / schema 已同步：更新同一计划时传入该计划的 plan_id；新计划省略或传空由系统分配（description / schema 与 `<hint>` 仍提示创建时省略 plan_id）。
    - 更新 diff 时与“该 `plan_id` 最近一份快照”比较（不再假设是最新一份计划），`hasNewUserMessage` 也从该快照之后开始找用户消息。
 2. **`<yam_plan_notice>` 属性精简为必要元信息**：
 
@@ -799,3 +802,15 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 - **修复**：`render.js` 的 `planAt` 增加本轮起始消息下标边界（`turnHtml` 传入 `turn.msgs[0]` 的下标），只有落在本轮里的 `plan_upsert` 快照才进入折叠摘要；本轮没有计划快照时回退到普通文案（`已完成，用时 …` / 运行中 `正在运行中…` 或派生等待态）；历史轮次与运行中一致，本轮内仍按“动作组末尾取当时快照、运行中用最新”。
 - 摘要文案规则本身不变：`已完成 x/y 步 · 验证 p/t 通过` 只在确实有本轮计划快照时出现，Plan strip、归档与等待态规则不受影响。
 - 测试：`test/render.mjs` 新增回归用例，覆盖上一轮已完成/未完成清单都不进入新一轮摘要、新一轮更新计划时显示本轮自己的快照、运行中新一轮不拿旧快照标`进行中`且等待态 fallback 仍生效。
+
+### 15.12 promptGuidelines 命令式精简
+
+- `plan_upsert` 常驻 `promptGuidelines` 从 4 条精简为 2 条（命令式、`使用 plan_upsert` 放句首）：
+
+  ```text
+  使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
+  使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
+  ```
+
+- 同步精简 `web_search` / `web_fetch`、`subagent_*`：`subagent_create` 保留 4 条（何时创建/独立上下文、`prompt` 参数要求、preset/role/name/description、共享 workspace 与 `cwd` 语义），`subagent_send` / `subagent_list` 各 1 条，`subagent_read` / `subagent_interrupt` 不再生成 guideline；`subagent_create` 的 depth/并发上限移入 `description` 动态生成。详见 `docs/subagents.md` 与 `docs/development-guidelines.md` §2.3。
+- 原则：`promptGuidelines` 只写使用场景、跨工具顺序和 schema/description/hook 管不住的易错约束，不复述参数格式、整表替换细节或 `<hint>` 已覆盖的变更说明。
