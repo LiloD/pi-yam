@@ -37,7 +37,7 @@ export function waitForSession({ watches = [], subagents = [], sessionId = '', s
   return { watches: watchIds, subagents: subagentNames };
 }
 
-export function activeWaitForProgress(ctx, env = process.env) {
+export function activeWaitForPlan(ctx, env = process.env) {
   try {
     const home = homeFrom({}, env);
     let workspace = workspaceNameOfEnv(env);

@@ -611,9 +611,9 @@ function handle(cmd) {
           const msg = {
             role: 'toolResult',
             toolCallId: id,
-            toolName: 'progress_write',
-            content: [{ type: 'text', text: '进度已更新' }],
-            details: { progress: plan },
+            toolName: 'plan_upsert',
+            content: [{ type: 'text', text: '计划已更新' }],
+            details: { plan: plan },
             isError: false,
             timestamp: Date.now(),
           };
@@ -622,22 +622,24 @@ function handle(cmd) {
           messages = messages.concat(msg);
         };
         const plan1 = {
+          plan_id: 'p1',
           goal: '给 yam 加进度清单',
-          items: [
+          steps: [
             {
               id: '1',
               title: '实现共享模块',
               status: 'done',
-              verification: { state: 'passed', command: 'node scripts/test.mjs test/progress.mjs', summary: '18 pass' },
+              verification: { state: 'passed', command: 'node scripts/test.mjs test/plan.mjs', summary: '18 pass' },
             },
             { id: '2', title: '接入 Web', status: 'in_progress' },
             { id: '3', title: '写文档', status: 'pending' },
           ],
         };
         const plan2 = {
+          plan_id: 'p1',
           goal: plan1.goal,
-          items: [
-            plan1.items[0],
+          steps: [
+            plan1.steps[0],
             {
               id: '2',
               title: '接入 Web',
@@ -647,11 +649,11 @@ function handle(cmd) {
             { id: '3', title: '写文档', status: 'done', verification: { state: 'skipped', summary: '已在 README 覆盖' } },
           ],
         };
-        emitAssistant([{ type: 'toolCall', id: 'p1', name: 'progress_write', arguments: { goal: plan1.goal, items: plan1.items } }]);
+        emitAssistant([{ type: 'toolCall', id: 'p1', name: 'plan_upsert', arguments: { goal: plan1.goal, steps: plan1.steps } }]);
         emitResult('p1', plan1);
         const holdMs = Math.max(1, Number(process.env.FAKE_PI_PLAN_HOLD_MS || 2000));
         setTimeout(() => {
-          emitAssistant([{ type: 'toolCall', id: 'p2', name: 'progress_write', arguments: { goal: plan2.goal, items: plan2.items } }]);
+          emitAssistant([{ type: 'toolCall', id: 'p2', name: 'plan_upsert', arguments: { goal: plan2.goal, steps: plan2.steps } }]);
           emitResult('p2', plan2);
           streaming = false;
           const final = {
@@ -674,14 +676,15 @@ function handle(cmd) {
         streaming = true;
         const usage = { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } };
         const plan = {
+          plan_id: 'p1',
           goal: '旧轮次清单',
-          items: [
+          steps: [
             { id: '1', title: '已完成项', status: 'done', verification: { state: 'passed', summary: 'ok' } },
           ],
         };
         const call = {
           role: 'assistant',
-          content: [{ type: 'toolCall', id: 'sp1', name: 'progress_write', arguments: { goal: plan.goal, items: plan.items } }],
+          content: [{ type: 'toolCall', id: 'sp1', name: 'plan_upsert', arguments: { goal: plan.goal, steps: plan.steps } }],
           stopReason: 'toolUse',
           timestamp: Date.now(),
         };
@@ -691,9 +694,9 @@ function handle(cmd) {
         const result = {
           role: 'toolResult',
           toolCallId: 'sp1',
-          toolName: 'progress_write',
-          content: [{ type: 'text', text: '进度已更新' }],
-          details: { progress: plan },
+          toolName: 'plan_upsert',
+          content: [{ type: 'text', text: '计划已更新' }],
+          details: { plan: plan },
           isError: false,
           timestamp: Date.now(),
         };

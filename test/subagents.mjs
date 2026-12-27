@@ -197,7 +197,7 @@ test('subagent：preset 工具白名单只自动补协议工具和进度清单�
     '--tools',
     ['read', 'grep', ...YAM_BASE_TOOL_NAMES].join(','),
   ]);
-  assert.ok(YAM_BASE_TOOL_NAMES.includes('progress_write'));
+  assert.ok(YAM_BASE_TOOL_NAMES.includes('plan_upsert'));
   assert.equal(YAM_PROTOCOL_TOOL_NAMES.includes('subagent_create'), false);
   assert.equal(YAM_PROTOCOL_TOOL_NAMES.includes('subagent_interrupt'), false);
   assert.deepEqual(

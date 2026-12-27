@@ -418,7 +418,7 @@ test('up 的 pi 参数：默认续跑，--new 或显式会话参数不塞 -c，r
     fs.writeFileSync(roleAgents, '身份\n', 'utf8');
     const role = ['--append-system-prompt', roleAgents];
     const ext = yamExtensionArgs();
-    assert.equal(ext.length, 8, 'yam-watch、yam-web、yam-progress 和 yam-subagent 扩展都要挂在 pi 参数里');
+    assert.equal(ext.length, 8, 'yam-watch、yam-web、yam-plan 和 yam-subagent 扩展都要挂在 pi 参数里');
     assert.equal(ext[0], '-e');
     assert.equal(ext[2], '-e');
     assert.equal(ext[4], '-e');

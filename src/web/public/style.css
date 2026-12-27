@@ -3461,6 +3461,15 @@ body,
 .plan-strip[open] > summary.plan-head::before {
   content: '▾';
 }
+.plan-tag {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
 .plan-goal {
   color: var(--text);
   overflow-wrap: anywhere;
