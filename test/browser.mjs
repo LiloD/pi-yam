@@ -45,11 +45,11 @@ function makeHome() {
   return { base, home };
 }
 
-function writeSession(sessionsRoot, wsDir, messages, name = 'test') {
+function writeSession(sessionsRoot, wsDir, messages, name = 'test', id = 's1') {
   const dir = path.join(sessionsRoot, encodeSessionDir(fs.realpathSync.native(wsDir)));
   fs.mkdirSync(dir, { recursive: true });
   const lines = [
-    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'session', version: 3, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
     ...messages.map((message, i) => ({
       type: 'message',
       id: `m${i + 1}`,
@@ -538,9 +538,9 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       messages.push({ role: 'user', content: [{ type: 'text', text: `第 ${i} 句` }] });
       messages.push({ role: 'assistant', content: [{ type: 'text', text: `回答 ${i}\n\n${'这一行只是把时间线撑长。\n'.repeat(6)}` }] });
     }
-    writeSession(sessionsRoot, created.workspace, messages, 's1');
+    const s1File = writeSession(sessionsRoot, created.workspace, messages, 's1');
 
-    writeSession(
+    const s2File = writeSession(
       sessionsRoot,
       created.workspace,
       [
@@ -573,16 +573,35 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
 
     addWatch({
       home,
+      id: 'browser-w2-watch',
+      check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once' },
+      note: '别的会话的 watch',
+      cwd: created.workspace,
+      env: { PI_SESSION_ID: 'sess-w2', PI_SESSION_FILE: s2File },
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await page.waitFor(`document.querySelectorAll('#timeline .turn').length > 0`);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(await page.evaluate(`!!document.querySelector('#tab-watch')`), false, '只有别的会话有 watch 时不摆 Watch tab');
+
+    addWatch({
+      home,
       id: 'browser-w1-watch',
       check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once' },
       note: '测试 watch',
       cwd: created.workspace,
-      env: { PI_SESSION_ID: 'sess-browser', PI_SESSION_FILE: '/fake/session.jsonl' },
+      env: { PI_SESSION_ID: 'sess-w1', PI_SESSION_FILE: s1File },
     });
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '有 watch 时 Watch tab 要出现');
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '当前会话有 watch 时 Watch tab 要出现');
     await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('pane-watch')?.innerText.includes('browser-w1-watch')`), 'Watch tab 要列出当前 watch');
+    assert.ok(await page.waitFor(`document.getElementById('pane-watch')?.innerText.includes('browser-w1-watch')`), 'Watch tab 要列出当前会话的 watch');
+    assert.equal(
+      await page.evaluate(`document.getElementById('pane-watch').innerText.includes('browser-w2-watch')`),
+      false,
+      'Watch tab 不列别的会话的 watch',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('pane-watch')?.innerText.includes('共 1 条')`), 'Watch 计数只算当前会话的 watch');
     assert.match(await page.evaluate(`document.getElementById('pane-watch').innerText`), /运行中/);
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-watch #watch-refresh')`), true, 'Watch tab 有自己的刷新按钮');
     assert.equal(await page.evaluate(shown('.composer')), true, 'Watch tab 里也要有输入框');
@@ -1044,6 +1063,124 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：Watch tab 只列当前会话树的 watch，子 agent 登记的算在当前会话里（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => (await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '主会话的问题' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '主会话的回答' }] },
+    ], 'main');
+    const otherFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '别的会话的问题' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '别的会话的回答' }] },
+    ], 'other', 's2');
+
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's1', sessionFile: mainFile },
+      tree: 'session:s1',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '做点小事',
+      pi: FAKE,
+      limits: { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 },
+    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    fs.writeFileSync(
+      subFile,
+      [
+        { type: 'session', version: 3, id: 'sub-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: 1, message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '子 agent 的任务' }] } },
+        { type: 'message', id: 'm2', parentId: 'm1', timestamp: 2, message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '子 agent 的结论' }] } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n',
+    );
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      sessionId: 'sub-s1',
+      sessionFile: subFile,
+      result: '子 agent 的结论',
+      lastAnswer: '子 agent 的结论',
+      startedAt: 10,
+      finishedAt: 20,
+    }));
+
+    const add = (id, note, owner) =>
+      addWatch({
+        home,
+        id,
+        note,
+        owner: { sessionId: owner.sessionId, sessionFile: owner.sessionFile, workspaceId: 'w1', workspaceDir: created.workspace },
+        check: { argv: [process.execPath, '-e', 'process.stdout.write("ok")'], everyMs: 60_000, timeoutMs: 5000, mode: 'each', ttlMs: 3_600_000 },
+        deferFirstTick: true,
+      });
+    add('main-watch', '主会话', { sessionId: 's1', sessionFile: mainFile });
+    add('id-only-watch', '只按 sessionId 匹配', { sessionId: 's1', sessionFile: '/elsewhere/not-main.jsonl' });
+    add('sub-watch', '子 agent 登记', { sessionId: 'sub-s1', sessionFile: subFile });
+    add('other-watch', '别的会话', { sessionId: 'sess-other', sessionFile: otherFile });
+
+    page = await openBrowser({ tag: 'watch-session', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '侧栏里要有两条主会话');
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话渲染出来');
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '当前会话树有 watch 时出现 Watch tab');
+    await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
+    const watchIds = `[...document.querySelectorAll('#pane-watch .watch-id')].map((x) => x.textContent).sort().join(',')`;
+    assert.ok(
+      await page.waitFor(`(${watchIds}) === 'id-only-watch,main-watch,sub-watch'`),
+      'Watch tab 只列当前会话树的 watch：主会话、只按 sessionId 归属的、子 agent 登记的；不含别的会话',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('pane-watch').innerText.includes('共 3 条')`), '计数只算当前会话树');
+
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子 agent 会话渲染出来');
+    assert.equal(await page.evaluate(`!!document.querySelector('#tab-watch')`), true, '子 agent 只读视图里仍保留当前会话树的 Watch tab');
+    await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
+    assert.ok(await page.waitFor(`(${watchIds}) === 'id-only-watch,main-watch,sub-watch'`), '从子 agent 视图点 Watch tab 回到主会话的 watch 列表');
+
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(otherFile)}).click(), true`,
+    );
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('别的会话的回答') || false`), '切到别的会话');
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '别的会话有自己的 watch，Watch tab 还在');
+    await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
+    assert.ok(await page.waitFor(`(${watchIds}) === 'other-watch'`), '切到别的会话后只列它自己的 watch');
+    assert.ok(await page.waitFor(`document.getElementById('pane-watch').innerText.includes('共 1 条')`), '计数跟着会话变');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
     await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }
@@ -2870,7 +3007,7 @@ test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话
     const url = `http://127.0.0.1:${srv.port}`;
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
     const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
-    writeSession(sessionsRoot, created.workspace, [
+    const qSessionFile = writeSession(sessionsRoot, created.workspace, [
       { role: 'user', content: [{ type: 'text', text: '给个结论' }] },
       { role: 'assistant', content: [{ type: 'text', text: '助手说的第一段可引用文字。' }] },
     ]);
@@ -2880,7 +3017,7 @@ test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话
       check: { argv: ['node', '-e', '0'], everyMs: 30_000, mode: 'once' },
       note: '测试 watch',
       cwd: created.workspace,
-      env: { PI_SESSION_ID: 'sess-browser', PI_SESSION_FILE: '/fake/session.jsonl' },
+      env: { PI_SESSION_ID: 'sess-quote', PI_SESSION_FILE: qSessionFile },
     });
 
     page = await openBrowser({ tag: 'cross-tab-quote', width: 1000, height: 800, dpr: 1 });

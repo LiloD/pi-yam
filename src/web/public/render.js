@@ -1141,7 +1141,7 @@ export function watchesHtml(data, now = Date.now()) {
   </div>`;
   if (!list.length) {
     return `${overview}<div class="watch-empty">
-      <div class="watch-empty-title">这个 workspace 还没有 watch</div>
+      <div class="watch-empty-title">这个会话还没有 watch</div>
       <div class="watch-empty-tip">agent 用 <code>yam watch add …</code> 登记后，这里会实时显示检查状态、触发次数和下次检查时间。</div>
     </div>`;
   }
