@@ -334,8 +334,8 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
   - 已完成：`${planHeadline(plan, { running: false })} · 用时 ${formatDuration(total)}`
     - 全部完成且全部验证通过：`已完成 <done>/<total> 步 · 验证 <passed>/<total> 通过`
     - 否则：`已完成 <done>/<total> 步 · 验证通过 <passed>` + 依次追加（为 0 不输出）：` · 跳过 <skipped>`、` · 验证失败 <failed>`、` · 阻塞 <blocked>`
-- **按当时的快照**：每个折叠动作组（`renderTurn` 里的 `actions`）取本组最后一条消息的全局下标 `mi`，在该下标对应的 `planPoints.checkpoints` 里找 `index <= mi` 的最后一个快照；运行中的组用 `latest`。因此前面轮次显示当时进度，不会被后面轮次更新污染；无 `mi`（如 live 动作）回退 `latest`。
-- `TURN_CACHE` 只缓存已完成轮次；历史组的快照只依赖其之前的消息，缓存仍然安全（不需要改缓存 key）。
+- **按当时且本轮的快照**：每个折叠动作组（`renderTurn` 里的 `actions`）取本组最后一条消息的全局下标 `mi`，在该下标对应的 `planPoints.checkpoints` 里找**落在本轮内**（`checkpoint.index >= 本轮首条消息下标` 且 `index <= mi`）的最后一个快照；运行中的组要求最后一个 checkpoint 也在本轮内，取本轮最新快照（`latest`），否则视为无快照。本轮没有任何计划快照时回退为无快照文案（历史：`已完成，用时 …`；运行中：等待态文案或 `正在运行中，用时 …`），上一轮遗留的计划快照（无论已完成还是未完成）不进入这一轮的摘要。因此前面轮次显示当时进度，不会被后面轮次更新污染，也不会被上一轮的旧清单污染新一轮；无 `mi`（如 live 动作）或本轮无快照时回退为无快照。
+- `TURN_CACHE` 只缓存已完成轮次；历史组的快照只依赖本轮起始下标及其之前的消息，缓存条目已用 `hit.startMi === startMi` 校验，缓存仍然安全（不需要改缓存 key）。
 - `buildTurns` 接收可选 `opts.plan = planPoints(messages)`（由 `paintTimeline` 传入缓存结果；不传时内部自行计算），保持现有调用方/测试兼容。
 
 ### 8.4 工具调用卡片
@@ -356,7 +356,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 **`test/render.mjs`（扩展）**
 
-- 折叠摘要：无 plan 文案不变；全完成全通过、部分完成/跳过/失败/阻塞、运行中有当前项/无当前项、清空后回退旧文案；两轮不同快照时历史轮次保持各自快照；运行中摘要使用 latest。
+- 折叠摘要：无 plan 文案不变；全完成全通过、部分完成/跳过/失败/阻塞、运行中有当前项/无当前项、清空后回退旧文案；两轮不同快照时历史轮次保持各自快照；运行中摘要本轮有快照时用本轮最新快照，本轮无快照时回退等待态或 `正在运行中`；上一轮的计划快照不进入新一轮无关动作组的摘要。
 - `planStripHtml`：目标/计数/当前项/更新时间；展开列表状态、verification 四种状态、note；HTML 转义（goal/title/note/summary/command 含 `<script>`、`&`、引号）；`steps: []` 返回空串或隐藏。
 
 **`test/web.mjs`（扩展）**
@@ -410,7 +410,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
    验证：探针输出 5 项 PASS。
 
 4. **渲染层** `src/web/public/render.js`、`src/web/public/messages.mjs`
-   实现 plan-aware `summaryHtml`/`turnHtml`/`renderTurn`（按动作组末尾下标取当时快照、运行中用 latest）、导出 `planStripHtml`、`briefOfToolCall` 对 `plan_upsert` 的处理；扩展 `test/render.mjs`。
+   实现 plan-aware `summaryHtml`/`turnHtml`/`renderTurn`（只取本轮内、按动作组末尾下标取当时快照，运行中用本轮最新快照）、导出 `planStripHtml`、`briefOfToolCall` 对 `plan_upsert` 的处理；扩展 `test/render.mjs`。
    验证：`node scripts/test.mjs test/render.mjs` 全绿。
 
 5. **Web 集成与样式** `src/web/public/app.js`、`src/web/public/style.css`、`src/web/server.mjs`、`test/fake-pi.mjs`、`test/browser.mjs`、`test/web.mjs`
@@ -792,3 +792,10 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
   3. 同 2 且自该计划上次快照以来没有任何用户消息（`hasNewUserMessage === false`）→ 再追加：`自上次计划更新以来没有新的用户消息，请确认这些变更是否必要。`
   - 以下情况**没有** `<hint>`：`action="delete"`（清空）、普通 `update`（无 notice 变更：推进/新增/重排/重复提交）、校验失败（Pi 返回普通错误文本，不是 hint 标签）。
 - 测试：`test/plan.mjs` 已更新为新契约与新属性形状，覆盖省略 id 创建/传已有 id 更新/未知 id 拒绝/清空后递增、精简标签与 `<change>` 字段、hint 两种条件。
+
+### 15.11 折叠摘要只认本轮的计划快照（Web UI 修复）
+
+- **问题**：上一轮建过计划并已全部完成（如 `8/8 步`）后，新的一轮只做无关动作（如一次普通工具调用）时，折叠动作组摘要仍沿用上一轮的快照，显示 `已完成 8/8 步 · 验证 8/8 通过 · 用时 …`，像是这一轮也跑完了那张清单。
+- **修复**：`render.js` 的 `planAt` 增加本轮起始消息下标边界（`turnHtml` 传入 `turn.msgs[0]` 的下标），只有落在本轮里的 `plan_upsert` 快照才进入折叠摘要；本轮没有计划快照时回退到普通文案（`已完成，用时 …` / 运行中 `正在运行中…` 或派生等待态）；历史轮次与运行中一致，本轮内仍按“动作组末尾取当时快照、运行中用最新”。
+- 摘要文案规则本身不变：`已完成 x/y 步 · 验证 p/t 通过` 只在确实有本轮计划快照时出现，Plan strip、归档与等待态规则不受影响。
+- 测试：`test/render.mjs` 新增回归用例，覆盖上一轮已完成/未完成清单都不进入新一轮摘要、新一轮更新计划时显示本轮自己的快照、运行中新一轮不拿旧快照标`进行中`且等待态 fallback 仍生效。
