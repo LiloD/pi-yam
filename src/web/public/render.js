@@ -785,6 +785,14 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
   const out = [];
   let actions = [];
   let gi = 0;
+  // 只有本轮最后一组动作带计划快照：中途快照（同一份计划还没做完时）挂在较早的组上会被读成另一份「已完成 0/4」的清单。
+  let lastAction = null;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i].kind === 'action') {
+      lastAction = parts[i];
+      break;
+    }
+  }
 
   const flush = (running, end) => {
     if (!actions.length) return;
@@ -792,7 +800,7 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
     const start = actions[0].at || turn.start;
     const mis = [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))];
     const endMi = mis.length ? mis[mis.length - 1] : -1;
-    const plan = planAt(planPointsData, endMi, running, turn.startMi ?? -1);
+    const plan = actions[actions.length - 1] === lastAction ? planAt(planPointsData, endMi, running, turn.startMi ?? -1) : null;
 
     const key = `act:${ti}:${gi++}`;
 
