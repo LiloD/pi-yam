@@ -4011,8 +4011,8 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '下拉按钮停在被选 workspace');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.title-actions > *')].map((x) => x.id)`),
-      ['btn-side-mode', 'btn-ws-home', 'btn-new-sess'],
-      '单 workspace 视图里已标记会话按钮在小房子左边',
+      ['btn-ws-home', 'btn-new-sess', 'btn-side-mode'],
+      '单 workspace 视图里色板按钮固定在最右边（和全部 / 已标记视图对齐）',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
     assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '切换 workspace 也切换主区域');
@@ -6067,11 +6067,77 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '2');
 
+    const headBox = () =>
+      page.evaluate(`(() => {
+        const box = (el) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, w: r.width, h: r.height };
+        };
+        const label = document.querySelector('.ws-picker-label');
+        return {
+          head: box(document.querySelector('.side-title')),
+          picker: box(document.getElementById('ws-picker-btn')),
+          chip: box(document.getElementById('btn-side-mode')),
+          label: label?.innerText,
+          labelFont: label && getComputedStyle(label).font,
+          morph: document.querySelector('.side-title')?.dataset.morph,
+        };
+      })()`);
+    const headAll = await headBox();
+    assert.equal(headAll.label, '全部');
+
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
     assert.ok(
       await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('已标记会话') && document.querySelectorAll('[data-sess-file]').length === 2`),
       '已标记会话视图只列标了颜色的 2 条会话',
     );
+
+    // 3a. 头部和 workspace 下拉栏同一套结构、同一个位置
+    const headMarked = await headBox();
+    assert.equal(headMarked.label, '已标记会话', '已标记视图的下拉按钮显示当前视图名');
+    assert.equal(headMarked.morph, headAll.morph, '已标记视图和全部视图共用同一个头部结构');
+    assert.deepEqual(headMarked.head, headAll.head, '切换视图后头部高度/位置不变');
+    assert.equal(headMarked.picker.x, headAll.picker.x, '下拉按钮左边对齐');
+    assert.equal(headMarked.picker.y, headAll.picker.y, '下拉按钮上边对齐');
+    assert.equal(headMarked.picker.h, headAll.picker.h, '下拉按钮高度一致（列宽随动作按钮多少伸缩）');
+    assert.equal(headMarked.labelFont, headAll.labelFont, '视图名和 workspace 名用同一套字体');
+    assert.deepEqual(headMarked.chip, headAll.chip, '色板按钮固定在同一个位置，不随视图漂移');
+
+    // 3b. 已标记视图里也能用同一个下拉菜单切回全部或某个 workspace
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('ws-menu')`), '已标记视图也能展开下拉菜单');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
+      ['', 'w1', 'w2'],
+      '已标记视图的菜单列「全部 workspace」和各 workspace',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#ws-menu .ws-opt.active')`),
+      false,
+      '已标记视图不高亮任何 workspace',
+    );
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w1' && !!document.getElementById('btn-new-sess')`),
+      '从已标记视图的菜单能直接跳到单个 workspace 视图',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-mode').classList.contains('cur')`),
+      false,
+      '跳走后色板按钮不再是当前视图',
+    );
+    // 用同一个菜单回「全部 workspace」，再点色板按钮回已标记视图（之前视图是全部，退出时会回全部）
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick=""]')`), '单个 workspace 视图的下拉菜单有「全部 workspace」');
+    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '从下拉菜单回到全部 workspace');
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '已标记会话' && document.querySelectorAll('[data-sess-file]').length === 2`),
+      '再点色板按钮回到已标记视图',
+    );
+
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.mark-group-head')].map((x) => x.querySelector('span')?.textContent)`),
       ['w1', 'w2'],
