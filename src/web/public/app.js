@@ -7064,6 +7064,9 @@ async function send() {
     if (S.sendSeq === sendId) {
       S.pendingConnect = false;
       S.sending = false;
+      // pendingConnect 也参与 timelineRunning()：prompt 请求返回前回合可能已经 settled，
+      // 清掉 pendingConnect 后补一次重绘，避免最后一轮一直停在运行态（缺动作行）
+      schedulePaint();
     }
   }
 }
