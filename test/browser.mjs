@@ -5747,3 +5747,62 @@ test('web：yam_watch / yam_msg 新格式卡片与旧格式历史消息都能展
     removeDirSync(base);
   }
 });
+
+test('web：有未读时标签页标题带 (N)、图标带红点，点开会话后还原（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '在吗' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '在的' }] },
+    ]);
+
+    const state = () =>
+      page.evaluate(`({
+        title: document.title,
+        icon: document.querySelector('link[rel~="icon"]').getAttribute('href'),
+        badge: !!document.querySelector('.sess.unread'),
+      })`);
+
+    page = await openBrowser({ tag: 'tab-badge', width: 1000, height: 800, dpr: 2 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    assert.ok(await page.waitFor(`document.title === 'yam'`), '没有未读时标题就是 yam');
+    assert.deepEqual(await state(), { title: 'yam', icon: '/logo.svg', badge: false });
+
+    await page.evaluate(`(() => {
+      const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
+      for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
+      localStorage.setItem('yam-seen', JSON.stringify(seen));
+      return true;
+    })()`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.title === '(1) yam'`), '有 1 条未读时标题带 (1)');
+    assert.deepEqual(await state(), { title: '(1) yam', icon: '/logo-unread.svg?v=2', badge: true }, '图标换成带红点的，侧栏也标未读');
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.title === 'yam'`), '点开会话后标题还原');
+    assert.deepEqual(await state(), { title: 'yam', icon: '/logo.svg', badge: false });
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});

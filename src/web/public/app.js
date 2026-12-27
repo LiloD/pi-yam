@@ -63,6 +63,7 @@ import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } fr
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
+import { countUnread, paintTabBadge } from './tab-badge.mjs';
 import { langOf, isImage } from './file-kind.mjs';
 import { applyDeltaToMessage, isVisibleCustomMessage } from './messages.mjs';
 import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
@@ -85,10 +86,15 @@ function trackSeen() {
   if (dirty) writeSeen(S.seen);
 }
 
+function paintTab() {
+  paintTabBadge({ unread: countUnread(S.state?.workspaces || [], S.seen) });
+}
+
 function markSeen(file, mtime) {
   if (!file || !mtime || S.seen[file] === mtime) return;
   S.seen[file] = mtime;
   writeSeen(S.seen);
+  paintTab();
 }
 
 function withUnread(items = []) {
@@ -631,9 +637,11 @@ function init() {
 
   window.addEventListener('pagehide', saveDraftNow);
   document.addEventListener('visibilitychange', () => {
+    paintTab();
     if (document.visibilityState === 'hidden') return saveDraftNow();
 
     if (ensureLive() >= RESYNC_MS) resyncFromServer();
+    paintTab();
     if (S.view.kind === 'ws' && S.pane.tab === 'watch') loadWatches();
     if (Date.now() - updateCheckedAt > 60_000) void refreshUpdateBadge();
   });
@@ -961,6 +969,7 @@ function applyState(next) {
   S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
   setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
   trackSeen();
+  paintTab();
 }
 
 let sidebarRefreshSeq = 0;
@@ -1425,7 +1434,7 @@ function sessHtml(wsId, s, { current, busy, flat = false }) {
 }
 
 function renderSidebar() {
-
+  paintTab();
   if (S.wsDragging) return;
   let wsChanged = false;
   const ws = S.state?.workspaces || [];
