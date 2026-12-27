@@ -27,7 +27,6 @@ import {
   quoteOf,
   composeMessage,
   sessionRows,
-  activeSessions,
   sessionDotOf,
   markdownImageUrl,
   markdownLinkUrl,
@@ -70,6 +69,7 @@ import { langOf, isImage } from './file-kind.mjs';
 import { applyDeltaToMessage, isVisibleCustomMessage } from './messages.mjs';
 import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
 import { detectSlashTrigger, filterCommands, moveHighlight } from './input-trigger.mjs';
+import { SESSION_COLORS, COLOR_BY_ID } from './session-colors.mjs';
 
 const app = document.getElementById('app');
 
@@ -101,6 +101,131 @@ function markSeen(file, mtime) {
 
 function withUnread(items = []) {
   return (items || []).map((s) => ({ ...s, unread: isUnread(S.seen, s) }));
+}
+
+function validColor(color) {
+  return typeof color === 'string' && COLOR_BY_ID[color] ? color : null;
+}
+
+function colorClassOf(color) {
+  const id = validColor(color);
+  return id ? ` marked color-${id}` : '';
+}
+
+function sessionRecordOf(wsId, file) {
+  if (!wsId || !file) return null;
+  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  const s = (w?.sessions?.items || []).find((x) => sameLoose(x.file, file));
+  if (s) return s;
+  if (S.detail && S.detail.id === wsId) return (S.detail.sessionsList || []).find((x) => sameLoose(x.file, file)) || null;
+  return null;
+}
+
+function applySessionColor(wsId, file, color) {
+  const next = validColor(color);
+  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  for (const s of w?.sessions?.items || []) if (sameLoose(s.file, file)) s.color = next;
+  if (S.detail && S.detail.id === wsId) {
+    for (const s of S.detail.sessionsList || []) if (sameLoose(s.file, file)) s.color = next;
+  }
+}
+
+function markedGroups(ws = []) {
+  const groups = [];
+  let total = 0;
+  for (const w of ws) {
+    const items = withUnread(w.sessions?.items || []).filter((s) => validColor(s.color));
+    if (!items.length) continue;
+    groups.push({ w, items });
+    total += items.length;
+  }
+  return { groups, total };
+}
+
+let colorPopCleanup = null;
+function closeColorPicker() {
+  if (colorPopCleanup) {
+    colorPopCleanup();
+    colorPopCleanup = null;
+  }
+  document.getElementById('color-pop')?.remove();
+}
+
+function openColorPicker(wsId, file, anchor) {
+  if (!wsId || !file || !anchor) return;
+  const existing = document.getElementById('color-pop');
+  if (existing && existing.dataset.anchor === `${wsId}\n${file}` && existing.dataset.source === anchor.id) {
+    closeColorPicker();
+    return;
+  }
+  closeColorPicker();
+  const rec = sessionRecordOf(wsId, file);
+  const cur = validColor(rec?.color);
+  const pop = document.createElement('div');
+  pop.id = 'color-pop';
+  pop.className = 'color-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', '会话颜色');
+  pop.dataset.anchor = `${wsId}\n${file}`;
+  pop.dataset.source = anchor.id || '';
+  pop.innerHTML = `
+    <div class="color-pop-row">${SESSION_COLORS.map(
+      (c) =>
+        `<button type="button" class="color-opt${cur === c.id ? ' on' : ''}" data-color-pick="${c.id}" title="${cur === c.id ? `再点一次清除${esc(c.name)}` : esc(c.name)}" aria-label="${esc(c.name)}" style="--c:${c.hex}"></button>`,
+    ).join('')}</div>
+    ${cur ? '<button type="button" class="color-clear" data-color-pick="">清除标记</button>' : ''}`;
+  document.body.appendChild(pop);
+  const r = anchor.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - pr.width - 8));
+  let top = r.bottom + 6;
+  if (top + pr.height > window.innerHeight - 8) top = Math.max(8, r.top - pr.height - 6);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+
+  pop.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-color-pick]');
+    if (!b) return;
+    e.stopPropagation();
+    const picked = b.dataset.colorPick || null;
+    const next = picked && picked === cur ? null : picked;
+    try {
+      const res = await api(`/api/ws/${encodeURIComponent(wsId)}/color`, {
+        method: 'POST',
+        body: JSON.stringify({ session: file, color: next }),
+      });
+      applySessionColor(wsId, file, res?.color ?? null);
+      closeColorPicker();
+      renderSidebar();
+      paintHead();
+    } catch (err) {
+      closeColorPicker();
+      await alertModal(err.message || String(err), '设置颜色失败');
+    }
+  });
+
+  const onDown = (e) => {
+    if (pop.contains(e.target)) return;
+    if (anchor === e.target || anchor.contains(e.target)) return;
+    closeColorPicker();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') closeColorPicker();
+  };
+  const onResize = () => closeColorPicker();
+  const onScroll = () => closeColorPicker();
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', onResize);
+    document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+  }, 0);
+  colorPopCleanup = () => {
+    document.removeEventListener('pointerdown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onResize);
+    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+  };
 }
 
 function markSessionSeen(file) {
@@ -607,7 +732,7 @@ function init() {
   );
 
   S.sideMode = readSideMode();
-  S.prevSideMode = S.sideMode === 'active' ? 'workspaces' : S.sideMode;
+  S.prevSideMode = S.sideMode === 'marked' ? 'workspaces' : S.sideMode;
   S.sideWs = readSideWs();
   build();
   restoreSideWidth();
@@ -977,15 +1102,22 @@ function applyState(next) {
   paintTab();
 }
 
-let sidebarRefreshSeq = 0;
+let stateRequestSeq = 0;
+let fullStateSeq = 0;
+const rowStateSeq = new Map();
 let focusSidebarSeq = 0;
 
 async function refresh() {
-  const seq = ++sidebarRefreshSeq;
+  const seq = ++stateRequestSeq;
   try {
     const focusHint = S.sideMode === 'focus' ? S.sideWs || null : null;
-    const next = await api(`/api/state${focusHint ? `?full=${encodeURIComponent(focusHint)}` : ''}`);
-    if (seq !== sidebarRefreshSeq) return;
+    const params = new URLSearchParams();
+    if (focusHint) params.set('full', focusHint);
+    else if (S.sideMode === 'marked') params.set('full', '*');
+    const qs = params.toString();
+    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+    if (seq < fullStateSeq) return;
+    fullStateSeq = seq;
     applyState(next);
 
     const wsIds = (S.state?.workspaces || []).map((w) => w.id);
@@ -1030,16 +1162,30 @@ function mergeStateRows(next) {
 }
 
 async function refreshSidebarOnly(onlyWs) {
-  const seq = ++sidebarRefreshSeq;
+  const seq = ++stateRequestSeq;
   try {
     const focusId = S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : null;
     if (!onlyWs && focusId) onlyWs = focusId;
     const full = Boolean(onlyWs && focusId && onlyWs === focusId);
-    const query = onlyWs ? `?ws=${encodeURIComponent(onlyWs)}${full ? '&all=1' : ''}` : '';
-    const next = await api(`/api/state${query}`);
-    if (seq !== sidebarRefreshSeq) return;
-    if (onlyWs) mergeStateRows(next);
-    else applyState(next);
+    const params = new URLSearchParams();
+    if (onlyWs) {
+      params.set('ws', onlyWs);
+      if (full || S.sideMode === 'marked') params.set('all', '1');
+    } else if (S.sideMode === 'marked') {
+      params.set('full', '*');
+    }
+    const qs = params.toString();
+    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+    if (onlyWs) {
+      if (seq < fullStateSeq) return;
+      if (seq < (rowStateSeq.get(onlyWs) || 0)) return;
+      rowStateSeq.set(onlyWs, seq);
+      mergeStateRows(next);
+    } else {
+      if (seq < fullStateSeq) return;
+      fullStateSeq = seq;
+      applyState(next);
+    }
     renderSidebar();
     await catchUpAttach();
     await refreshTranscriptIfIdle();
@@ -1251,7 +1397,7 @@ const SIDE_WS_KEY = 'yam-side-ws';
 function readSideMode() {
   try {
     const mode = localStorage.getItem(SIDE_MODE_KEY);
-    return mode === 'active' || mode === 'focus' ? mode : 'workspaces';
+    return mode === 'marked' || mode === 'focus' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
   }
@@ -1280,13 +1426,15 @@ function saveSideMode(mode) {
 }
 
 function setSideMode(mode) {
-  const next = mode === 'active' ? 'active' : mode === 'focus' ? 'focus' : 'workspaces';
-  if (next === 'active' && S.sideMode !== 'active') S.prevSideMode = S.sideMode;
-  else if (next !== 'active') S.prevSideMode = next;
-  if (next === 'active') S.wsMenuOpen = false;
+  const next = mode === 'marked' ? 'marked' : mode === 'focus' ? 'focus' : 'workspaces';
+  if (next === 'marked' && S.sideMode !== 'marked') S.prevSideMode = S.sideMode;
+  else if (next !== 'marked') S.prevSideMode = next;
+  if (next === 'marked') S.wsMenuOpen = false;
   S.sideMode = next;
   saveSideMode(next);
   renderSidebar();
+  const onlyWs = next === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
+  void refreshSidebarOnly(onlyWs);
 }
 
 function focusWsOf(ws = []) {
@@ -1428,11 +1576,14 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
 function sessHtml(wsId, s, { current, busy, flat = false }) {
   const dot = sessionDotOf(s, { busy });
   const here = current != null && current === s.file;
-  const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''}`;
-  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}"
-    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"
+  const color = validColor(s.color);
+  const colorTitle = color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色';
+  const dotDelay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
+  const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''} · ${colorTitle}（点击${color ? '改色' : '标色'}）`;
+  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
+    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
     title="${esc(time(s.mtime))} · 双击改名">
-    <span class="dot ${dot.cls}"${dot.delay ? ` style="animation-delay:${dot.delay}"` : ''} title="${esc(title)}"></span>
+    <button type="button" class="dot sess-dot ${dot.cls}${color ? ' colored' : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
@@ -1444,15 +1595,15 @@ function renderSidebar() {
   let wsChanged = false;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
-  const activeMode = S.sideMode === 'active';
+  const markedMode = S.sideMode === 'marked';
   const focusMode = S.sideMode === 'focus';
-  const activeList = activeSessions(ws);
-  const activeCount = activeList.length;
+  const marked = markedGroups(ws);
+  const markedCount = marked.total;
   const prevMode = S.prevSideMode || 'workspaces';
 
-  const modeBtn = `<button class="mini chip-active${activeMode ? ' cur' : ''}" id="btn-side-mode"
-    title="${activeMode ? (prevMode === 'focus' ? '回到 workspace 会话' : '回到全部 workspace') : `只看连着 agent 的会话（${activeCount} 个）`}"
-    aria-pressed="${activeMode}"><span class="dot${activeCount ? ' on' : ''}"></span>${activeCount}</button>`;
+  const modeBtn = `<button class="mini chip-active${markedMode ? ' cur' : ''}" id="btn-side-mode"
+    title="${markedMode ? (prevMode === 'focus' ? '回到 workspace 会话' : '回到全部 workspace') : `只看标记了颜色的会话（${markedCount} 个）`}"
+    aria-pressed="${markedMode}"><span class="mark-ico${markedCount ? ' on' : ''}"></span>${markedCount}</button>`;
 
   if (!S.expandedReady && ws.length > 0) {
     for (const w of ws) S.expanded.add(w.id);
@@ -1463,23 +1614,28 @@ function renderSidebar() {
   const focusId = focusMode ? focusWsOf(ws) : null;
   const wsStats = new Map(ws.map((w) => [w.id, statsOfWorkspace(w)]));
 
-  if (activeMode) {
-
-    const list = activeList;
+  if (markedMode) {
     const hereWs = S.view.kind === 'ws' ? S.view.id : null;
-    const rows = list
-      .map((s) => {
-        const here = hereWs === s.ws && S.view.session === s.file;
-
-        const busy = s.streaming || (here && S.streaming);
-        return sessHtml(s.ws, s, { current: here ? s.file : null, busy, flat: true });
-      })
+    const groups = marked.groups
+      .map(
+        ({ w, items }) => `<div class="mark-group" data-mark-ws="${esc(w.id)}">
+          <div class="mark-group-head"><span>${esc(w.id)}</span><span class="role">${esc(w.role)}</span></div>
+          ${items
+            .map((s) => {
+              const here = hereWs === w.id && S.view.session === s.file;
+              const busy = s.streaming || (here && S.streaming);
+              return sessHtml(w.id, s, { current: here ? s.file : null, busy, flat: true });
+            })
+            .join('')}
+        </div>`,
+      )
       .join('');
     wsChanged = setSideHtml('ws', 'ws-list', `
-      <div class="side-title"><span>活跃会话</span><span class="title-actions">${modeBtn}</span></div>
+      <div class="side-title"><span>已标记会话</span><span class="title-actions">${modeBtn}</span></div>
       ${
-        rows ||
-        `<div class="item"><span class="sub">当前没有连接 agent 的会话</span></div>
+        groups ||
+        `<div class="item"><span class="sub">还没有标记颜色的会话</span></div>
+        <div class="item"><span class="sub">悬停会话行，点色块选一个颜色</span></div>
         <div class="item" data-side-mode="workspaces"><span class="id">全部 workspace</span></div>`
       }
     `);
@@ -1598,7 +1754,7 @@ function renderSidebar() {
   if (modeBtnEl && wsChanged)
     modeBtnEl.onclick = (e) => {
       e.stopPropagation();
-      setSideMode(activeMode ? prevMode : 'active');
+      setSideMode(markedMode ? prevMode : 'marked');
     };
   const pickerBtnEl = document.getElementById('ws-picker-btn');
   if (pickerBtnEl && wsChanged)
@@ -1707,8 +1863,15 @@ function renderSidebar() {
     }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
       el.ondblclick = (e) => {
+        if (e.target.closest('[data-color-sess-ws], [data-archive-sess-ws]')) return;
         e.stopPropagation();
         startRename(el.dataset.sessWs, el.dataset.sessFile);
+      };
+    }
+    for (const el of document.querySelectorAll('[data-color-sess-ws]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        openColorPicker(el.dataset.colorSessWs, el.dataset.colorSessFile, el);
       };
     }
     for (const el of document.querySelectorAll('[data-archive-sess-file]')) {
@@ -4520,16 +4683,13 @@ function shellHeadHtml() {
   const d = S.detail;
   const title = sessionName();
   const updated = sessionTime();
-  const agentOn = headerAgentOn();
   return `<div class="head">
       <h1 class="title"><span class="ws">${esc(d.id)}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
       ${
-        S.view.session
-          ? `<span class="chip ${agentOn ? 'on' : ''}" id="agent-chip" role="img" aria-label="${agentOn ? '已连接' : '未连接'}" title="${agentOn ? '已连接' : '未连接'}"><span class="dot ${
-              agentOn ? 'on' : ''
-            }"></span></span>`
+        title && S.view.session
+          ? `<button type="button" id="session-color" class="dot sess-dot header-dot" title="会话颜色与状态" aria-label="会话颜色与状态"></button>`
           : ''
       }
       ${updated ? `<span class="meta" id="session-time" title="这条会话最近一次写入的时间">更新于 ${esc(updated)}</span>` : ''}
@@ -4762,21 +4922,30 @@ function bannerInner() {
 function paintHead() {
   const name = document.getElementById('session-name');
   if (name) name.textContent = sessionName();
+  const colorBtn = document.getElementById('session-color');
+  if (colorBtn && S.view.kind === 'ws' && S.view.session) {
+    const rec = sessionRecordOf(S.view.id, S.view.session);
+    const color = validColor(rec?.color);
+    const streaming = mainAgentStreaming();
+    const dot = sessionDotOf(
+      { ...(rec || {}), attached: headerAgentOn(), streaming, subagentRunning: rec?.subagentRunning || 0 },
+      { busy: streaming },
+    );
+    colorBtn.className = `dot sess-dot header-dot${dot.cls ? ` ${dot.cls}` : ''}${color ? ` colored color-${color}` : ''}`;
+    colorBtn.style.animationDelay = dot.delay || '';
+    const title = `${dot.title} · ${color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色'}（点击${color ? '改色' : '标色'}）`;
+    colorBtn.title = title;
+    colorBtn.setAttribute('aria-label', title);
+    colorBtn.onclick = (e) => {
+      e.stopPropagation();
+      openColorPicker(S.view.id, S.view.session, colorBtn);
+    };
+  }
   const when = document.getElementById('session-time');
   if (when) {
     const t = sessionTime();
     when.textContent = t ? `更新于 ${t}` : '';
     when.hidden = !t;
-  }
-  const chip = document.getElementById('agent-chip');
-  if (chip) {
-    const on = headerAgentOn();
-    chip.classList.toggle('on', on);
-
-    chip.title = on ? '已连接' : '未连接';
-    chip.setAttribute('aria-label', on ? '已连接' : '未连接');
-    const dot = chip.querySelector('.dot');
-    if (dot) dot.classList.toggle('on', on);
   }
   const b = document.getElementById('banner');
   if (b) {
@@ -6596,21 +6765,19 @@ function onEvent(ev) {
   switch (ev.type) {
     case 'agent_start':
       S.streaming = true;
+      if (S.banner) S.banner = null;
       paintCompactBtn();
-      refreshSidebarOnly(S.view.id);
-      if (S.banner) {
-        S.banner = null;
-        paintHead();
-      }
+      paintHead();
       paintStatus();
+      refreshSidebarOnly(S.view.id);
       break;
     case 'agent_settled':
       S.streaming = false;
       paintCompactBtn();
+      paintHead();
       paintStatus();
       refreshSidebarOnly(S.view.id);
       refreshStats();
-
       schedulePaint();
       break;
     case 'message_start':

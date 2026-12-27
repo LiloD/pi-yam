@@ -1849,20 +1849,3 @@ export function sessionRows(items = [], { onlyAttached = false, current = null, 
     !onlyAttached || s.attached || s.streaming || s.subagentRunning > 0 || (current != null && sameSessionPath(s.file, current));
   return items.filter(keep).slice(0, limit);
 }
-
-function activityRank(s) {
-  if (s.streaming) return 2;
-  if (s.subagentRunning > 0) return 1;
-  return 0;
-}
-
-export function activeSessions(workspaces = []) {
-  const out = [];
-  for (const w of workspaces || []) {
-    for (const s of w?.sessions?.items || []) {
-      if (s.attached || s.streaming || s.subagentRunning > 0) out.push({ ...s, ws: w.id });
-    }
-  }
-  out.sort((a, b) => activityRank(b) - activityRank(a) || (b.mtime || 0) - (a.mtime || 0));
-  return out;
-}

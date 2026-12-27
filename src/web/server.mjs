@@ -26,12 +26,14 @@ import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../wa
 import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
 import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager.mjs';
 import { readFileRange, readJson as readJsonFile, realpathOr, writeFileAtomic, writeJsonAtomic } from '../fsutil.mjs';
+import { parseColor, normalizeColorsStore, colorOf as colorOfStore, setSessionColor, dropSessionColor, dropWorkspaceColors } from '../session-colors.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
 const SHARED_ASSETS = new Map([
   ['plan.mjs', path.join(HERE, '..', 'plan.mjs')],
+  ['session-colors.mjs', path.join(HERE, '..', 'session-colors.mjs')],
   // 过渡兼容：旧页面/缓存可能还请求 /progress.mjs。
   ['progress.mjs', path.join(HERE, '..', 'plan.mjs')],
   ['tags.mjs', path.join(HERE, '..', 'tags.mjs')],
@@ -495,6 +497,31 @@ export async function serve({
     saveArchived(next);
   }
 
+  const colorsFile = path.join(root, '.session-colors.json');
+  const colorsStore = normalizeColorsStore(readJsonFile(colorsFile));
+
+  function saveColors() {
+    writeJsonAtomic(colorsFile, colorsStore);
+  }
+
+  function colorOfSession(id, file) {
+    return colorOfStore(colorsStore, id, path.basename(file));
+  }
+
+  function setColorOfSession(id, file, raw) {
+    const color = parseColor(raw);
+    if (setSessionColor(colorsStore, id, path.basename(file), color)) saveColors();
+    return color;
+  }
+
+  function dropSessionColorOf(id, file) {
+    if (dropSessionColor(colorsStore, id, path.basename(file))) saveColors();
+  }
+
+  function forgetColorsWorkspace(id) {
+    if (dropWorkspaceColors(colorsStore, id)) saveColors();
+  }
+
   const transcriptCache = new Map();
   const TRANSCRIPT_CACHE_MAX = 32 * 1024 * 1024;
   let transcriptCacheBytes = 0;
@@ -513,9 +540,18 @@ export async function serve({
 
   const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0 };
 
-  function listItem(file, scan) {
+  function listItem(file, scan, wsId = null) {
     const s = scan || EMPTY_SCAN;
-    return { file, size: s.size, mtime: s.mtime, id: s.id, name: s.name, preview: s.preview, messages: s.messages };
+    return {
+      file,
+      size: s.size,
+      mtime: s.mtime,
+      id: s.id,
+      name: s.name,
+      preview: s.preview,
+      messages: s.messages,
+      color: wsId ? colorOfSession(wsId, file) : null,
+    };
   }
 
   function dropCachedSessions(pred) {
@@ -691,7 +727,7 @@ export async function serve({
 
     items.sort((a, b) => sortAtOf(b.scan) - sortAtOf(a.scan) || (a.file < b.file ? 1 : -1));
     const shown = limit > 0 ? items.slice(0, limit) : items;
-    const out = { total: items.length, items: shown.map((it) => listItem(it.file, it.scan)) };
+    const out = { total: items.length, items: shown.map((it) => listItem(it.file, it.scan, id)) };
     if (activity) {
       out.activity = items.map((it) => ({ file: it.file, id: it.scan?.id || null, mtime: Number(it.scan?.mtime) || 0 }));
     }
@@ -777,7 +813,7 @@ export async function serve({
       known.add(fold(a.sessionFile));
       items.push(
         withSubagents({
-          ...listItem(a.sessionFile, scanSession(a.sessionFile)),
+          ...listItem(a.sessionFile, scanSession(a.sessionFile), row.instance),
           attached: true,
           streaming: Boolean(a.streaming),
         }),
@@ -790,7 +826,7 @@ export async function serve({
         const a = agentOf.get(fold(s.file));
         items.push(
           withSubagents({
-            ...listItem(s.file, scanSession(s.file)),
+            ...listItem(s.file, scanSession(s.file), row.instance),
             attached: Boolean(a),
             streaming: Boolean(a?.streaming),
           }),
@@ -826,7 +862,8 @@ export async function serve({
       rows = list({ home: root });
     } catch {}
     if (onlyWs) rows = rows.filter((r) => r.instance === onlyWs);
-    const fullId = onlyWs ? (allSessions ? onlyWs : null) : fullWs;
+    const fullAll = !onlyWs && fullWs === '*';
+    const fullId = onlyWs ? (allSessions ? onlyWs : null) : fullWs === '*' ? null : fullWs;
     return {
       home: root,
       pi: exe,
@@ -834,7 +871,9 @@ export async function serve({
       maxAttachmentBytes: MAX_BYTES,
       roles: roleList(),
 
-      workspaces: await Promise.all(rows.map((row) => workspaceRow(row, fullId && row.instance === fullId ? 0 : undefined))),
+      workspaces: await Promise.all(
+        rows.map((row) => workspaceRow(row, fullAll || (fullId && row.instance === fullId) ? 0 : undefined)),
+      ),
     };
   }
 
@@ -1816,6 +1855,7 @@ export async function serve({
             if (fold(realish(key)).startsWith(fold(subPrefix))) subagentPlanCache.delete(key);
           }
           forgetArchivedWorkspace(id);
+          forgetColorsWorkspace(id);
           remove({ home: root, instance: id });
           return json(200, { deleted: true });
         }
@@ -2053,6 +2093,24 @@ export async function serve({
           return json(200, await hub.abort(key));
         }
 
+        if (req.method === 'POST' && action === 'color') {
+          const body = await readRequestBody(req);
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          if (!Object.hasOwn(body, 'color')) return json(400, { error: '缺少 color 参数' });
+          let real;
+          try {
+            real = sessionPathOf(wsDir(id), body.session);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          let color;
+          try {
+            color = setColorOfSession(id, real, body.color);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          return json(200, { ok: true, color });
+        }
         if (req.method === 'POST' && action === 'rename') {
           const body = await readRequestBody(req);
           if (!body.session) return json(400, { error: '缺少 session 参数' });
@@ -2087,6 +2145,7 @@ export async function serve({
           const agent = (await hub.listByWs(id)).find((a) => a.sessionFile && sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           unarchiveSession(id, real);
+          dropSessionColorOf(id, real);
           fs.unlinkSync(real);
           forgetSession(real);
 

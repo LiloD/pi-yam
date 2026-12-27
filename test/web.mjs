@@ -1098,6 +1098,85 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.deepEqual((await (await get('/api/state')).json()).workspaces, []);
 });
 
+test('web：会话颜色能设/改/清、进 state，落盘 .session-colors.json，删会话/删 workspace 会清理', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const startServer = () =>
+    serve({ home, port: 0, pi: FAKE, idleMs: 0, sessionRoot: sessionsRoot, handleSignals: false, quiet: true });
+  let srv = await startServer();
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+  const base = () => `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(base() + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  const get = (p) => fetch(base() + p, { headers: { 'x-yam-token': srv.token } });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
+  const write = (ws, name, id, text) =>
+    writeSession(sessionsRoot, ws, [
+      { type: 'session', version: 3, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: ws },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text }] } },
+    ], name);
+  const a = write(w1, 'a', 'sa', '带颜色的会话');
+  const b = write(w1, 'b', 'sb', '另一条会话');
+  const c = write(w2, 'c', 'sc', '第三个 workspace');
+
+  assert.equal((await get('/session-colors.mjs')).status, 200, '色板模块要能发给浏览器');
+
+  const first = await post('/api/ws/w1/color', { session: a, color: ' Blue ' });
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).color, 'blue');
+
+  const findInState = async (wsId, file) => {
+    const st = await (await get('/api/state')).json();
+    const w = st.workspaces.find((x) => x.id === wsId);
+    return (w?.sessions?.items || []).find((s) => s.file === file);
+  };
+  assert.equal((await findInState('w1', a)).color, 'blue');
+  assert.equal((await findInState('w1', b)).color, null, '没标记的会话颜色为 null');
+  assert.equal((await findInState('w2', c)).color, null);
+  const detail = await (await get('/api/ws/w1')).json();
+  assert.equal(detail.sessionsList.find((s) => s.file === a).color, 'blue');
+
+  const colorsFile = path.join(home, '.session-colors.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(colorsFile, 'utf8')), { w1: { [path.basename(a)]: 'blue' } });
+
+  assert.equal((await post('/api/ws/w1/color', { session: a, color: 'pink' })).status, 400, '未知颜色要拒绝');
+  assert.equal((await post('/api/ws/w1/color', { session: a, color: 1 })).status, 400);
+  assert.equal((await post('/api/ws/w1/color', { session: a })).status, 400, '缺少 color 参数要拒绝');
+  assert.equal((await post('/api/ws/w1/color', { color: 'red' })).status, 400, '缺少 session 参数要拒绝');
+  assert.equal((await post('/api/ws/w1/color', { session: c, color: 'red' })).status, 400, '不能给别的 workspace 的会话标色');
+
+  assert.equal((await (await post('/api/ws/w1/color', { session: a, color: 'red' })).json()).color, 'red');
+  assert.equal((await findInState('w1', a)).color, 'red', '改色立即生效');
+  await post('/api/ws/w2/color', { session: c, color: 'green' });
+  await srv.hub.stopAll();
+  await new Promise((r) => srv.server.close(r));
+  srv = await startServer();
+  assert.equal((await findInState('w1', a)).color, 'red', '重启后颜色还在');
+  assert.equal((await findInState('w2', c)).color, 'green');
+
+  const cleared = await post('/api/ws/w1/color', { session: a, color: null });
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json()).color, null);
+  assert.equal((await findInState('w1', a)).color, null);
+  await post('/api/ws/w1/color', { session: a, color: 'blue' });
+
+  const delSess = await fetch(`${base()}/api/ws/w1/session?session=${encodeURIComponent(a)}`, {
+    method: 'DELETE',
+    headers: { 'x-yam-token': srv.token },
+  });
+  assert.equal(delSess.status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(colorsFile, 'utf8')), { w2: { [path.basename(c)]: 'green' } }, '删会话连带删颜色');
+
+  const delWs = await fetch(`${base()}/api/workspaces/w2`, { method: 'DELETE', headers: { 'x-yam-token': srv.token } });
+  assert.equal(delWs.status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(colorsFile, 'utf8')), {}, '删 workspace 连带删颜色');
+});
+
 test('会话目录名与 pi 的编码逐字一致', () => {
   assert.equal(encodeSessionDir('/Users/x/y'), '--Users-x-y--');
   assert.equal(encodeSessionDir('/tmp/a-b_c'), '--tmp-a-b_c--');
@@ -3156,6 +3235,10 @@ test('web：state 默认只带 12 条会话窗口，显式 all=1 才给全量；
   assert.equal(wsOf(hinted, 'w1').sessions.items.length, 15, 'full=id 让指定 ws 全量、其余 ws 保持列表');
   assert.equal(wsOf(hinted, 'w2').sessions.items.length, 1);
   assert.equal(wsOf(hinted, 'w2').sessions.activity.length, 0);
+
+  const allWs = await (await get('/api/state?full=*')).json();
+  assert.equal(wsOf(allWs, 'w1').sessions.items.length, 15, 'full=* 让所有 ws 都返回全量（已标记会话视图用）');
+  assert.equal(wsOf(allWs, 'w1').sessions.activity.length, 0);
 
   const detail = await (await get('/api/ws/w1')).json();
   assert.equal(detail.sessionsList.length, 15);

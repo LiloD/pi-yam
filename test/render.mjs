@@ -25,7 +25,6 @@ import {
   unquoteQuote,
   composeMessage,
   sessionRows,
-  activeSessions,
   sessionDotOf,
   phaseDelay,
   spinDelay,
@@ -1190,51 +1189,6 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   assert.equal(sessionRows(items, { limit: 2 }).length, 2);
   assert.equal(sessionRows(undefined, { onlyAttached: true }).length, 0);
   assert.equal(items.length, 4, '不该改原数组');
-});
-
-test('activeSessions：只留连着 agent 的，跨 workspace 摊平，正在跑的置顶', () => {
-  const workspaces = [
-    {
-      id: 'w1',
-      sessions: {
-        items: [
-          { file: 'a', attached: true, mtime: 100 },
-          { file: 'b', attached: false, mtime: 500 },
-          { file: 'c', streaming: true, attached: true, mtime: 200 },
-        ],
-      },
-    },
-    { id: 'w2', sessions: { items: [{ file: 'd', attached: true, mtime: 300 }] } },
-    { id: 'w3', sessions: { items: [{ file: 'e', attached: false, mtime: 900 }] } },
-  ];
-  const list = activeSessions(workspaces);
-  assert.deepEqual(
-    list.map((s) => `${s.ws}:${s.file}`),
-    ['w1:c', 'w2:d', 'w1:a'],
-  );
-
-  assert.deepEqual(activeSessions(undefined), []);
-  assert.equal(workspaces[0].sessions.items[0].ws, undefined, '不该改原对象');
-});
-
-test('activeSessions：等 subagent 的会话也算活跃，排在主 agent 在跑之后、其余之前', () => {
-  const workspaces = [
-    {
-      id: 'w1',
-      sessions: {
-        items: [
-          { file: 'idle', attached: true, mtime: 600 },
-          { file: 'wait', attached: true, subagentRunning: 2, mtime: 100 },
-          { file: 'main', streaming: true, attached: true, mtime: 50 },
-        ],
-      },
-    },
-    { id: 'w2', sessions: { items: [{ file: 'detached', subagentRunning: 1, mtime: 700 }] } },
-  ];
-  assert.deepEqual(
-    activeSessions(workspaces).map((s) => `${s.ws}:${s.file}`),
-    ['w1:main', 'w2:detached', 'w1:wait', 'w1:idle'],
-  );
 });
 
 test('sessionDotOf：连接、空闲、主 agent 在跑、等 subagent 分得清', () => {
