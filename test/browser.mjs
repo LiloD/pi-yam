@@ -2879,10 +2879,10 @@ test('web：扩展的对话框、通知、状态、组件和预填文本都能�
 test('web：上一条消息还在收尾时再发下一条不会被丢掉（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
-  // 让 fake pi 把 prompt 的 RPC 响应推迟 1.5s，extension_ui_request 照常立即发：
+  // 让 fake pi 把 prompt 的 RPC 响应推迟 5s（远大于前面几轮 CDP 轮询的耗时，慢机器上也不会退化成假通过），extension_ui_request 照常立即发：
   // 模拟「对话框已经弹出来了、前端那条 prompt 请求还没回来」的收尾窗口。
   const savedDelay = process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS;
-  process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS = '1500';
+  process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS = '5000';
 
   const { base, home } = makeHome();
   const sessionsRoot = path.join(base, 'pi-sessions');

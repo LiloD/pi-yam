@@ -6949,8 +6949,9 @@ async function send() {
 
   // 上一条消息还在收尾（prompt 响应还没回，或新会话那次 detail 还在拉）：不能把用户刚敲好的这条静默丢掉，
   // 记下排队，等这次 send 的 finally 里再发（输入框里的内容期间不动）。
+  // 输入框里没东西时不排队（比如空内容按 Ctrl+Enter 也会进 send()）。
   if (S.sending) {
-    S.sendQueued = true;
+    if (composeMessage(readEditor(), S.quotes, S.atts)) S.sendQueued = true;
     return;
   }
 
@@ -7057,6 +7058,8 @@ async function send() {
     }
     showError(err);
     if (echoed) dropEcho(echoed);
+    // 发送失败后不自动把排队的再发一次（重试交回用户）；草稿在下面写回去让用户自己确认
+    S.sendQueued = false;
 
     if (!readEditor().length) {
       S.draft = draft;
