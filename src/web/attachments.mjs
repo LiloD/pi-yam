@@ -21,10 +21,16 @@ const TEXT_EXT = new Set([
   '.xml', '.toml', '.ini', '.patch', '.diff',
 ]);
 
+const HTML_EXT = new Set(['.html', '.htm']);
+
 const extOf = (file) => path.extname(String(file)).toLowerCase();
 
 export function isImage(file) {
   return INLINE_IMAGE.has(extOf(file));
+}
+
+export function isHtml(file) {
+  return HTML_EXT.has(extOf(file));
 }
 
 export function isViewable(file) {
@@ -32,7 +38,10 @@ export function isViewable(file) {
 }
 
 export function previewTypeOf(file) {
-  return extOf(file) === '.svg' ? 'image/svg+xml' : mimeOf(file);
+  const ext = extOf(file);
+  if (ext === '.svg') return 'image/svg+xml';
+  if (HTML_EXT.has(ext)) return 'text/html; charset=utf-8';
+  return mimeOf(file);
 }
 
 export function mimeOf(file) {
