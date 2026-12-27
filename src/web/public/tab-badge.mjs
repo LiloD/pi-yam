@@ -2,7 +2,7 @@ import { isUnread } from './unread.mjs';
 
 export const BASE_TITLE = 'yam';
 export const FAVICON = '/logo.svg';
-export const FAVICON_UNREAD = '/logo-unread.svg';
+export const FAVICON_UNREAD = '/logo-unread.svg?v=2';
 
 export function countUnread(workspaces = [], seen = {}) {
   const counted = new Set();

@@ -5657,7 +5657,7 @@ test('web：有未读时标签页标题带 (N)、图标带红点，点开会话�
     })()`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.title === '(1) yam'`), '有 1 条未读时标题带 (1)');
-    assert.deepEqual(await state(), { title: '(1) yam', icon: '/logo-unread.svg', badge: true }, '图标换成带红点的，侧栏也标未读');
+    assert.deepEqual(await state(), { title: '(1) yam', icon: '/logo-unread.svg?v=2', badge: true }, '图标换成带红点的，侧栏也标未读');
 
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
     assert.ok(await page.waitFor(`document.title === 'yam'`), '点开会话后标题还原');
