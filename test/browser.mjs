@@ -2876,6 +2876,82 @@ test('web：扩展的对话框、通知、状态、组件和预填文本都能�
   }
 });
 
+test('web：上一条消息还在收尾时再发下一条不会被丢掉（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  // 让 fake pi 把 prompt 的 RPC 响应推迟 1.5s，extension_ui_request 照常立即发：
+  // 模拟「对话框已经弹出来了、前端那条 prompt 请求还没回来」的收尾窗口。
+  const savedDelay = process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS;
+  process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS = '1500';
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, {
+      method: 'POST',
+      headers: H,
+      body: JSON.stringify({ role: 'dev', id: 'w1' }),
+    });
+
+    page = await openBrowser({ tag: 'send-queue', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`));
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+
+    const send = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+    const toastHas = (text) =>
+      page.waitFor(`[...document.querySelectorAll('.toast')].some((x) => x.textContent.includes(${JSON.stringify(text)}))`);
+
+    // 第一条：对话框一弹出来就点掉，此时 prompt 的响应还拖着（上一个 send 仍在收尾）
+    await send('ext-select');
+    assert.ok(await page.waitFor(`!!document.querySelector('.ext-ui-modal')`), '第一条的对话框弹出来了');
+    await page.evaluate(`document.querySelectorAll('.ext-ui-modal .ui-choice')[1].click(), true`);
+    assert.ok(await toastHas('picked:Beta'), '第一条的响应回到了 pi');
+
+    // 紧接着发第二条：不能因为上一条还没收完就被静默吞掉
+    await send('ext-confirm');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.ext-ui-modal')`),
+      '收尾期间发的下一条消息也要弹出来',
+    );
+    assert.ok(
+      await page.evaluate(`document.querySelector('.ext-ui-modal .modal-body').textContent.includes('继续？')`),
+      '弹出的是第二条消息对应的 confirm 对话框',
+    );
+    await page.evaluate(`document.querySelector('.ext-ui-modal button.primary').click(), true`);
+    assert.ok(await toastHas('confirmed:true'), '第二条的响应也回到了 pi');
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS;
+    else process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS = savedDelay;
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：中文输入法组合期间输入框文字要可见，引用高亮不能消失（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 

@@ -340,6 +340,8 @@ const S = {
   compactSeq: 0,
 
   sending: false,
+  // 上一条消息还在收尾时又点了发送：记下来，等这次 send 收尾后自动接着发，不丢用户已经敲进去的内容
+  sendQueued: false,
 
   echoed: null,
 
@@ -1262,6 +1264,7 @@ function resetViewFlags({ preserveMain = false } = {}) {
     S.connectSeq++;
     S.compactSeq++;
     S.sending = false;
+    S.sendQueued = false;
     S.pendingConnect = false;
     S.compacting = false;
     S.echoed = null;
@@ -6944,7 +6947,12 @@ function dropEcho(msg) {
 
 async function send() {
 
-  if (S.sending) return;
+  // 上一条消息还在收尾（prompt 响应还没回，或新会话那次 detail 还在拉）：不能把用户刚敲好的这条静默丢掉，
+  // 记下排队，等这次 send 的 finally 里再发（输入框里的内容期间不动）。
+  if (S.sending) {
+    S.sendQueued = true;
+    return;
+  }
 
   ensureLive();
   if (S.uploading) {
@@ -7067,6 +7075,11 @@ async function send() {
       // pendingConnect 也参与 timelineRunning()：prompt 请求返回前回合可能已经 settled，
       // 清掉 pendingConnect 后补一次重绘，避免最后一轮一直停在运行态（缺动作行）
       schedulePaint();
+      // 收尾期间又点过发送且输入框里还有内容：接着把排队的那条发出去
+      if (S.sendQueued) {
+        S.sendQueued = false;
+        if (composeMessage(readEditor(), S.quotes, S.atts)) send();
+      }
     }
   }
 }
