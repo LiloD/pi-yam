@@ -39,7 +39,7 @@ test('标签页标题：有未读加 (N) 前缀，没未读就是原名', () => 
   assert.equal(tabTitle(undefined), BASE_TITLE);
 });
 
-test('favicon：有未读换成带黄点的图标', () => {
+test('favicon：有未读换成带红点的图标', () => {
   assert.equal(faviconHref(0), FAVICON);
   assert.equal(faviconHref(1), FAVICON_UNREAD);
   assert.equal(faviconHref(undefined), FAVICON);

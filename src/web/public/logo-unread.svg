@@ -12,6 +12,6 @@
     <path d="M112,248.5 L256,326.5 L400,248.5"/>
     <path d="M112,320.5 L256,398.5 L400,320.5"/>
   </g>
-  <circle cx="408" cy="104" r="92" fill="#FFFFFF"/>
-  <circle cx="408" cy="104" r="68" fill="#FFD43B"/>
+  <circle cx="390" cy="122" r="118" fill="#FFFFFF"/>
+  <circle cx="390" cy="122" r="92" fill="#FF2D2D"/>
 </svg>
