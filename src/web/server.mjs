@@ -8,9 +8,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-import { list, paths, prepareWorkspace, roleFileOf, roleAgentsOf, roleMemoryOf, roleSubagentsOf, ensureRoleMemory, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleMemoryOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
 import { sharedPresetsDirOf } from '../subagent-presets.mjs';
-import { rolePromptDirOf, sharedPromptDirOf } from '../runtime.mjs';
+import { sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
@@ -728,20 +728,13 @@ export async function serve({
 
   function resourcesOf(meta) {
     if (!meta) return [];
-    const info = profileInfo(roleFileOf(root, meta.role));
-    if (info.error) return [];
-    return info.profile.resources.map((r) => ({ id: r.id, path: r.root }));
-  }
-
-  function agentsFilesOf(dir) {
-    let role = null;
     try {
-      const meta = readMeta(dir);
-      role = meta ? roleAgentsOf(root, meta.role) : null;
+      const info = profileInfo(roleFileOf(root, meta.role));
+      if (info.error) return [];
+      return info.profile.resources.map((r) => ({ id: r.id, path: r.root }));
     } catch {
-      role = null;
+      return [];
     }
-    return { role, workspace: path.join(dir, 'AGENTS.md') };
   }
 
   async function visibleAgents(id) {
@@ -836,10 +829,8 @@ export async function serve({
     const meta = readMeta(dir);
     const row = await workspaceRow({ instance: id, role: meta?.role || '?', workspace: dir }, 30, { activity: false });
     const agents = await visibleAgents(id);
-    const memory = roleMemoryRoot(meta);
-    const prompts = rolePromptsRoot(meta);
+    const roleDir = roleDirRoot(meta);
     const sharedPrompts = sharedPromptsRoot();
-    const subagents = roleSubagentsRoot(meta);
     const sharedSubagents = sharedSubagentsRoot();
     return {
       ...row,
@@ -849,12 +840,12 @@ export async function serve({
 
       roots: [
         { id: 'workspace', path: realish(dir) },
-        ...(memory ? [{ id: 'memory', path: memory }] : []),
-        ...(prompts ? [{ id: 'prompts', path: prompts }] : []),
-        ...(sharedPrompts ? [{ id: 'shared-prompts', path: sharedPrompts }] : []),
-        ...(subagents ? [{ id: 'subagents', path: subagents }] : []),
-        ...(sharedSubagents ? [{ id: 'shared-subagents', path: sharedSubagents }] : []),
         ...resourcesOf(meta).map((r) => ({ id: r.id, path: realish(r.path) })),
+      ],
+      roleRoots: [
+        ...(roleDir ? [{ id: 'role', path: roleDir }] : []),
+        ...(sharedPrompts ? [{ id: 'global-prompts', path: sharedPrompts }] : []),
+        ...(sharedSubagents ? [{ id: 'global-subagents', path: sharedSubagents }] : []),
       ],
     };
   }
@@ -900,18 +891,6 @@ export async function serve({
     return { ws: id, daemon: daemonStatus(root), watches };
   }
 
-  function roleMemoryRoot(meta) {
-    if (!meta?.role) return null;
-    try {
-      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
-      const dir = roleMemoryOf(root, meta.role);
-      if (!fs.existsSync(dir)) ensureRoleMemory(root, meta.role);
-      return realish(dir);
-    } catch {
-      return null;
-    }
-  }
-
   function existingRootDir(dir) {
     try {
       if (!fs.statSync(dir).isDirectory()) return null;
@@ -921,22 +900,15 @@ export async function serve({
     }
   }
 
-  function roleRootDir(meta, dirOf) {
+  function roleDirRoot(meta) {
     if (!meta?.role) return null;
     try {
-      if (!fs.existsSync(roleFileOf(root, meta.role))) return null;
-      return existingRootDir(dirOf(root, meta.role));
+      const file = roleFileOf(root, meta.role);
+      if (!fs.existsSync(file)) return null;
+      return existingRootDir(path.dirname(file));
     } catch {
       return null;
     }
-  }
-
-  function rolePromptsRoot(meta) {
-    return roleRootDir(meta, rolePromptDirOf);
-  }
-
-  function roleSubagentsRoot(meta) {
-    return roleRootDir(meta, roleSubagentsOf);
   }
 
   function sharedPromptsRoot() {
@@ -957,10 +929,8 @@ export async function serve({
     const roots = [];
     for (const p of [
       dir,
-      roleMemoryRoot(meta),
-      rolePromptsRoot(meta),
+      roleDirRoot(meta),
       sharedPromptsRoot(),
-      roleSubagentsRoot(meta),
       sharedSubagentsRoot(),
       ...resourcesOf(meta).map((r) => r.path),
     ]) {
@@ -1832,19 +1802,6 @@ export async function serve({
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
 
         if (req.method === 'GET' && action === 'watches') return json(200, watchesOf(id));
-        if (req.method === 'GET' && action === 'agents') {
-          const files = agentsFilesOf(wsDir(id));
-          const read = (file) => {
-            if (!file) return null;
-            try {
-
-              return { path: file, display: tilde(file), size: fs.statSync(file).size, text: fs.readFileSync(file, 'utf8') };
-            } catch {
-              return null;
-            }
-          };
-          return json(200, { role: read(files.role), workspace: read(files.workspace) });
-        }
         if (req.method === 'GET' && action === 'transcript') {
           const subagentId = url.searchParams.get('subagent');
           if (subagentId) {
@@ -1893,16 +1850,6 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'open') {
           const body = await readRequestBody(req);
-
-          if (body.which !== undefined) {
-            if (body.which !== 'role' && body.which !== 'workspace') {
-              return json(400, { error: 'which 只能是 role 或 workspace' });
-            }
-            const file = agentsFilesOf(wsDir(id))[body.which];
-            if (!file || !fs.existsSync(file)) return json(404, { error: '这份 AGENTS.md 不在了' });
-            open(file);
-            return json(200, { ok: true, path: file });
-          }
           const real = browsePath(wsDir(id), body.path);
           open(real);
           return json(200, { ok: true, path: real });

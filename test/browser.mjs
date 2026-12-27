@@ -563,7 +563,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
 
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
-      ['对话', 'AGENTS.md', '文件'],
+      ['对话', 'Role', '文件'],
     );
     assert.equal(await page.evaluate(tab), 'chat');
     assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
@@ -608,56 +608,117 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.equal(await page.evaluate(tab), 'chat');
 
+    await page.evaluate(`(() => {
+      window.__origFetch = window.fetch;
+      window.__releaseTree = null;
+      window.fetch = (u, o) => {
+        if (String(u).includes('/tree?') && !window.__heldTree) {
+          window.__heldTree = true;
+          return new Promise((resolve) => {
+            window.__releaseTree = () => resolve(window.__origFetch(u, o));
+          });
+        }
+        return window.__origFetch(u, o);
+      };
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
+    assert.ok(await page.waitFor(`typeof window.__releaseTree === 'function'`), '文件 tab 的目录请求要发出去');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="role"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-role .entry').length > 0`), 'Role tab 要能独立加载完');
+    await page.evaluate(`window.__releaseTree()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`),
+      '跨 tab 并发加载时，被后发请求顶掉的目录不能卡在读取中',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-files #files-refresh').disabled`),
+      false,
+      '加载结束后刷新按钮要恢复可用',
+    );
+    await page.evaluate(`window.fetch = window.__origFetch, true`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+
     await page.evaluate(`(() => { const tl = document.getElementById('timeline'); tl.scrollTop = 0; tl.dispatchEvent(new Event('scroll')); return true; })()`);
     await new Promise((r) => setTimeout(r, 150));
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), 'AGENTS.md 要真读出来');
-    assert.equal(await page.evaluate(shown('.composer')), true, 'AGENTS.md 里也要有输入框');
-    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-refresh')`), true, 'AGENTS.md 有自己的一键重读');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="role"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-role .entry').length > 0`), 'Role tab 要列出 role 目录');
+    assert.equal(await page.evaluate(shown('.composer')), true, 'Role tab 里也要有输入框');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-role #role-refresh')`), true, 'Role tab 有自己的一键重读');
 
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#pane-agents .rootbar button')].map((b) => b.textContent)`),
-      ['role', 'workspace'],
+      await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].map((b) => b.textContent)`),
+      ['role', 'global-prompts', 'global-subagents'],
     );
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#pane-agents .rootbar button.on')].map((b) => b.textContent)`),
+      await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button.on')].map((b) => b.textContent)`),
       ['role'],
-      '默认看 role 那份（它进系统提示）',
+      '默认落在 role 目录',
     );
-
+    const roleNames = () => page.evaluate(`[...document.querySelectorAll('#pane-role .entry .nm')].map((el) => el.textContent)`);
+    for (const name of ['AGENTS.md', 'profile.yaml', 'memory/', 'prompts/', 'subagents/']) {
+      assert.ok((await roleNames()).includes(name), `role 目录里该看到 ${name}`);
+    }
     assert.match(
-      await page.evaluate(`document.querySelector('#pane-agents .filemeta .p').textContent`),
-      /[\\/]roles[\\/]dev[\\/]AGENTS\.md$/,
-      'role 那份要带路径',
+      await page.evaluate(`document.querySelector('#pane-role .crumbs').textContent`),
+      /[\\/]roles[\\/]dev/,
+      '面包屑要落在 role 目录',
     );
-    assert.match(await page.evaluate(`document.querySelector('#pane-agents .fm-note').textContent`), /进系统提示/);
-    assert.match(await page.evaluate(`document.querySelector('#pane-agents .filemeta').textContent`), /\d+(\.\d)?[BKM]/);
-    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents #agents-open')`), true, '要能交给系统打开');
-    assert.equal(await page.evaluate(`!!document.querySelector('#pane-agents pre.fileview')`), true, '正文按原样贴，不渲染 markdown');
 
+    await page.evaluate(`document.querySelector('#pane-role .entry[data-dir$="memory"]').click(), true`);
     assert.ok(
-      await page.evaluate(`document.querySelectorAll('#pane-agents .fileview [class^="hljs-"]').length >= 2`),
+      await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'MEMORY.md')`),
+      'role 目录里的 memory 要能进去',
+    );
+    assert.ok(
+      await page.evaluate(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'notes/')`),
+      'memory 目录里该看到 notes/',
+    );
+
+    await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].find((b) => b.textContent === 'global-prompts').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'review-workflow.md')`),
+      'global prompts 目录里该看到 workflow 模板',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].find((b) => b.textContent === 'global-subagents').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'shared-review.yaml')`),
+      'global subagents 目录里该看到 shared preset yaml',
+    );
+
+    await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].find((b) => b.textContent === 'role').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'prompts/')`), '切回 role 目录');
+    await page.evaluate(`document.querySelector('#pane-role .entry[data-dir$="prompts"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'role-flow.md')`),
+      'role 的 prompts 目录里该看到 workflow 模板',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].find((b) => b.textContent === 'role').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'subagents/')`), '回到 role 目录');
+    await page.evaluate(`document.querySelector('#pane-role .entry[data-dir$="subagents"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'code-review.yaml')`),
+      'role 的 subagents 目录里该看到 preset yaml',
+    );
+    await page.evaluate(`[...document.querySelectorAll('#pane-role .rootbar button')].find((b) => b.textContent === 'role').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#pane-role .entry .nm')].some((el) => el.textContent === 'AGENTS.md')`), '回到 role 目录');
+
+    await page.evaluate(`document.querySelector('#pane-role .entry[data-file$="AGENTS.md"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#pane-role .fileview')?.innerText.includes('测试用')`), 'role 的 AGENTS.md 要读出来');
+    assert.match(
+      await page.evaluate(`document.querySelector('#pane-role .filemeta .p').textContent`),
+      /[\\/]roles[\\/]dev[\\/]AGENTS\.md$/,
+      '要带完整路径',
+    );
+    assert.match(await page.evaluate(`document.querySelector('#pane-role .filemeta').textContent`), /\d+(\.\d)?[BKM]/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-role #role-file-open')`), true, '要能交给系统打开');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-role pre.fileview')`), true, '正文按原样贴，不渲染 markdown');
+    assert.ok(
+      await page.evaluate(`document.querySelectorAll('#pane-role .fileview [class^="hljs-"]').length >= 2`),
       'AGENTS.md 要有语法高亮',
     );
-
-    await page.evaluate(`document.querySelector('#pane-agents .rootbar button[data-agents="workspace"]').click(), true`);
-    assert.ok(
-      await page.waitFor(`document.getElementById('pane-agents').innerText.includes('这里是你的 workspace')`),
-      'workspace 那份要真读出来',
-    );
-    assert.match(
-      await page.evaluate(`document.querySelector('#pane-agents .filemeta .p').textContent`),
-      /[\\/]workspaces[\\/].*[\\/]AGENTS\.md$/,
-      '切过去路径也得换',
-    );
-    assert.match(await page.evaluate(`document.querySelector('#pane-agents .fm-note').textContent`), /按 cwd 自动加载/);
-    assert.doesNotMatch(
-      await page.evaluate(`document.querySelector('#pane-agents').innerText`),
-      /测试用/,
-      '看 workspace 那份时，role 那份的正文不该还留在页上',
-    );
-    await page.evaluate(`document.querySelector('#pane-agents .rootbar button[data-agents="role"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('pane-agents').innerText.includes('测试用')`), '切回去还能看到 role 那份');
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
     assert.equal(await page.evaluate(`Math.round(document.getElementById('timeline').scrollTop)`), 0, '切 tab 回来，时间线该停在原处');
 
@@ -665,7 +726,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .entry').length > 0`), '目录要列出来');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].map((b) => b.textContent)`),
-      ['workspace', 'memory', 'prompts', 'shared-prompts', 'subagents', 'shared-subagents', 'repo'],
+      ['workspace', 'repo'],
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button.on')].map((b) => b.textContent)`),
@@ -683,35 +744,6 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       '面包屑那行要带上根上面那段路径',
     );
 
-    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'memory').click(), true`);
-    assert.ok(
-      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'MEMORY.md')`),
-      'memory 目录里该看到 MEMORY.md',
-    );
-    assert.ok(
-      await page.evaluate(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'notes/')`),
-      'memory 目录里该看到 notes/',
-    );
-    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'prompts').click(), true`);
-    assert.ok(
-      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'role-flow.md')`),
-      'role 的 prompts 目录里该看到 workflow 模板',
-    );
-    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'shared-prompts').click(), true`);
-    assert.ok(
-      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'review-workflow.md')`),
-      '共享 prompts 目录里该看到 workflow 模板',
-    );
-    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'subagents').click(), true`);
-    assert.ok(
-      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'code-review.yaml')`),
-      'role 的 subagents 目录里该看到 preset yaml',
-    );
-    await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'shared-subagents').click(), true`);
-    assert.ok(
-      await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'shared-review.yaml')`),
-      '共享 subagents 目录里该看到 shared preset yaml',
-    );
     await page.evaluate(`[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'workspace').click(), true`);
     assert.ok(
       await page.waitFor(`[...document.querySelectorAll('#pane-files .entry .nm')].some((el) => el.textContent === 'AGENTS.md')`),
@@ -748,11 +780,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
             .map((k) => s[k]).join('|');
         };
         return ['.filemeta', '.filemeta .p', '.fileview']
-          .map((sel) => (pick('#pane-files', sel) === pick('#pane-agents', sel) ? null : pick('#pane-files', sel) + '  ≠  ' + pick('#pane-agents', sel)))
+          .map((sel) => (pick('#pane-files', sel) === pick('#pane-role', sel) ? null : pick('#pane-files', sel) + '  ≠  ' + pick('#pane-role', sel)))
           .filter(Boolean);
       })()`),
       [],
-      'AGENTS.md 和文件 tab 的预览样式不能各走各的',
+      'Role tab 和文件 tab 的预览样式不能各走各的',
     );
 
     assert.equal(
@@ -777,7 +809,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.evaluate(`window.__crumbsStyle`),
       '列目录那行 path 和文件预览那行 path 要在同一个位置（左右上下都不能挪）',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
 
     await page.evaluate(
       `[...document.querySelectorAll('#pane-files .rootbar button')].find((b) => b.textContent === 'repo').click(), true`,
@@ -786,7 +818,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.waitFor(`[...document.querySelectorAll('#pane-files .entry[data-file]')].some((e) => e.dataset.file.endsWith('conf.yaml'))`),
       '切到 repo 要看到它的文件',
     );
-    assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #dir-open')`), true, '目录要能交给系统打开');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-files #files-dir-open')`), true, '目录要能交给系统打开');
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="conf.yaml"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '要能看到文件内容');
 
@@ -810,7 +842,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.evaluate(`document.querySelectorAll('#pane-files .fileview .hljs-attr, #pane-files .fileview .hljs-string').length >= 2`),
       'yaml 要真的高亮出键和值',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
 
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="huge.yaml"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '大文件也要能看');
@@ -819,7 +851,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       0,
       '超过 256KB 就别再高亮了',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="n000.txt"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-files .fileview')`), '要能看到文件内容');
     assert.equal(
@@ -827,7 +859,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       0,
       '认不出来的扩展名不该被硬寒高亮',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
 
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="shot.png"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('#pane-files .fileimg')?.naturalWidth > 0`), 'png 要真显示出来');
@@ -837,7 +869,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       await page.evaluate(`new URL(document.querySelector('#pane-files .fileimg').src).searchParams.get('t')?.length > 0`),
       '图片 URL 要带 token',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
 
     await page.evaluate(`document.querySelector('#pane-files .entry[data-file$="big.png"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('#pane-files .fileimg')?.naturalWidth > 0`), '超过 512KB 的图也要整张显示');
@@ -846,7 +878,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       false,
       '图片不受文本预览那个 512KB 截断的限制',
     );
-    await page.evaluate(`document.querySelector('#pane-files #file-back').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-file-back').click(), true`);
 
     await page.evaluate(`(() => {
       window.__origFetch = window.fetch;
@@ -881,19 +913,19 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
       return true;
     })()`);
 
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#pane-agents #agents-open')`), 'AGENTS.md 也要能交给系统打开');
-    await page.evaluate(`document.querySelector('#pane-agents #agents-open').click(), true`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="role"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-role #role-dir-open')`), 'Role tab 也要能交给系统打开');
+    await page.evaluate(`document.querySelector('#pane-role #role-dir-open').click(), true`);
     assert.ok(
-      await page.waitFor(`window.__opened.some((r) => JSON.parse(r.body).which === 'role')`),
-      '发出去的得是当前那一份（默认 role）',
+      await page.waitFor(`window.__opened.some((r) => (JSON.parse(r.body).path || '').replace(/\\\\/g, '/').endsWith('/roles/dev'))`),
+      '发出去的得是 role 目录',
     );
     assert.ok(
-      await page.waitFor(`document.querySelector('#pane-agents .notice')?.textContent.includes('已交给系统打开')`),
-      'AGENTS.md 这边也要有回执，不能默默什么都没变',
+      await page.waitFor(`document.querySelector('#pane-role .notice')?.textContent.includes('已交给系统打开')`),
+      'Role tab 这边也要有回执，不能默默什么都没变',
     );
     await page.evaluate(`document.querySelector('#tabs-nav [data-pane="files"]').click(), true`);
-    await page.evaluate(`document.querySelector('#pane-files #dir-open').click(), true`);
+    await page.evaluate(`document.querySelector('#pane-files #files-dir-open').click(), true`);
     assert.ok(await page.waitFor(`window.__opened.length > 0`), '按钮要真的发请求');
     assert.ok(
       await page.evaluate(`window.__opened.some((r) => (JSON.parse(r.body).path || '').replace(/\\\\/g, '/').endsWith('/repo'))`),
@@ -3075,20 +3107,22 @@ test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话
 
     await type('共享草稿 ');
 
-    // AGENTS.md 正文选区：只给引用，不切走 tab，引用进共享输入框
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="agents"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#pane-agents .fileview')`), 'AGENTS.md 要读出来');
-    assert.equal(await page.evaluate(tab), 'agents');
-    assert.equal(await page.evaluate(composerShown), true, 'AGENTS.md tab 里也要有输入框');
+    // Role tab 正文选区：只给引用，不切走 tab，引用进共享输入框
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="role"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-role .entry').length > 0`), 'Role tab 要列出 role 目录');
+    await page.evaluate(`document.querySelector('#pane-role .entry[data-file$="AGENTS.md"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-role .fileview')`), 'role 的 AGENTS.md 要读出来');
+    assert.equal(await page.evaluate(tab), 'role');
+    assert.equal(await page.evaluate(composerShown), true, 'Role tab 里也要有输入框');
     assert.equal(await page.evaluate(`document.getElementById('input').value`), '共享草稿 ', '草稿跨 tab 共享');
-    const agentsPick = await selectIn('#pane-agents .fileview');
-    assert.ok(agentsPick.length > 0);
-    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), 'AGENTS.md 里选中要弹出菜单');
+    const rolePick = await selectIn('#pane-role .fileview');
+    assert.ok(rolePick.length > 0);
+    assert.ok(await page.waitFor(`!document.getElementById('qmenu').hidden`), 'Role tab 里选中要弹出菜单');
     assert.equal(await page.evaluate(markHidden), true, '非对话 tab 只给引用，不给高亮');
     assert.equal(
       await page.evaluate(`(() => {
         const m = document.getElementById('qmenu').getBoundingClientRect();
-        const b = document.querySelector('#pane-agents .pane-body').getBoundingClientRect();
+        const b = document.querySelector('#pane-role .pane-body').getBoundingClientRect();
         return m.width > 0 && m.top >= b.top - 1 && m.bottom <= b.bottom + 1;
       })()`),
       true,
@@ -3096,7 +3130,7 @@ test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话
     );
     await page.evaluate(`document.getElementById('q-ref').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#qcards .qcard').length === 1`), '引用卡片要出现');
-    assert.equal(await page.evaluate(tab), 'agents', '点引用不切 tab');
+    assert.equal(await page.evaluate(tab), 'role', '点引用不切 tab');
     assert.ok(await page.evaluate(`document.getElementById('input').value.startsWith('共享草稿 ') && document.getElementById('input').value.includes('<引用')`), '草稿和引用占位符要同时留在输入框里');
     await page.evaluate(`getSelection().removeAllRanges(), true`);
 
@@ -3152,7 +3186,7 @@ test('web：输入框跨 tab 共享，正文选区可引用并发送回主会话
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo:') || false`), '消息要发到当前会话并收到回复');
     const sentText = await page.evaluate(`document.getElementById('timeline').innerText`);
     assert.ok(sentText.includes('共享草稿'), '发出的内容要带上草稿文字');
-    assert.ok(sentText.includes(agentsPick) && sentText.includes(filePick), '发出的内容要带上各 tab 选来的引用');
+    assert.ok(sentText.includes(rolePick) && sentText.includes(filePick), '发出的内容要带上各 tab 选来的引用');
     assert.equal(await page.evaluate(`document.getElementById('input').value`), '', '发送后输入框清空');
     assert.equal(await page.evaluate(`document.getElementById('qcards').hidden`), true, '发送后引用卡片收起');
   } finally {
@@ -3385,7 +3419,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), true, '断开主会话也不能动子代理 timeline');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.dataset.pane)`),
-      ['chat', 'subagents', 'agents', 'files'],
+      ['chat', 'subagents', 'role', 'files'],
       '子代理 tab 里其它 tab 仍然都在',
     );
     assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');

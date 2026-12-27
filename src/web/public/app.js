@@ -226,17 +226,8 @@ const S = {
   pane: {
     tab: 'chat',
     subagent: null,
-    path: null,
-    crumbs: [],
-    entries: [],
-    file: null,
-    error: null,
-    notice: null,
-    truncated: false,
-    agentsMd: undefined,
-    agentsWhich: 'role',
-    loaded: false,
-    loading: false,
+    files: makeBrowser(),
+    role: makeBrowser(),
     watchData: null,
     watchLoading: false,
     watchError: null,
@@ -3197,7 +3188,7 @@ function wireQuoteMenu() {
     }
     if (S.view.subagent) return null;
     const pane = document.getElementById(`pane-${S.pane.tab}`);
-    const target = S.pane.tab === 'files' || S.pane.tab === 'agents' ? el.closest('.fileview') : S.pane.tab === 'marks' ? el.closest('.pane-body') : null;
+    const target = BROWSE_TABS.has(S.pane.tab) ? el.closest('.fileview') : S.pane.tab === 'marks' ? el.closest('.pane-body') : null;
     if (!pane || !target || pane.hidden) return null;
     const body = target.closest('.pane-body');
     if (!body || body.closest('.pane') !== pane) return null;
@@ -4693,7 +4684,7 @@ function renderWorkspaceShell(loading) {
       <div class="timeline" id="timeline"></div>
     </section>
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
-    <section class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" hidden></section>
+    <section class="pane" data-pane="role" id="pane-role" role="tabpanel" aria-labelledby="tab-role" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
     <section class="pane" data-pane="watch" id="pane-watch" role="tabpanel" aria-labelledby="tab-watch" hidden></section>
     <div class="composer">
@@ -5125,9 +5116,25 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-const PANE_TABS = ['chat', 'subagents', 'marks', 'agents', 'files', 'watch'];
-const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', agents: 'AGENTS.md', files: '文件', watch: 'Watch' };
+const PANE_TABS = ['chat', 'subagents', 'marks', 'role', 'files', 'watch'];
+const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', role: 'Role', files: '文件', watch: 'Watch' };
+const BROWSE_TABS = new Set(['role', 'files']);
 const PANE_MEMO_KEY = 'yam-pane';
+
+function makeBrowser(path = null) {
+  return {
+    path,
+    crumbs: [],
+    entries: [],
+    file: null,
+    truncated: false,
+    loaded: false,
+    loading: false,
+    seq: 0,
+    error: null,
+    notice: null,
+  };
+}
 
 let tabsKey = '';
 
@@ -5149,7 +5156,12 @@ const paneKeyOf = (id, session) => (session ? `${id}\u0000${session}` : id);
 function savePaneMemo() {
   if (S.view.kind !== 'ws') return;
   const all = readPaneMemo();
-  const v = { tab: S.pane.tab, subagent: S.pane.subagent || null, path: S.pane.path || null, t: Date.now() };
+  const v = {
+    tab: S.pane.tab,
+    subagent: S.pane.subagent || null,
+    paths: { files: S.pane.files.path || null, role: S.pane.role.path || null },
+    t: Date.now(),
+  };
   all[paneKeyOf(S.view.id, S.view.session)] = v;
 
   all[S.view.id] = v;
@@ -5178,8 +5190,6 @@ function forgetPaneMemo(id, session = null) {
 
 let paneGen = 0;
 
-let treeSeq = 0;
-
 let lastWatchPollAt = 0;
 
 function resetPane(id, session = S.view.session, { keepWatches = false, tab: forcedTab = null } = {}) {
@@ -5190,24 +5200,13 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
   if (tab === 'subagents' && !S.view.subagent) tab = 'chat';
   const prev = S.pane;
   const sameWsWatch = keepWatches && prev?.watchData?.ws === id;
+  const paths = memo?.paths && typeof memo.paths === 'object' ? memo.paths : {};
+  const filesPath = paths.files ?? memo?.path;
   S.pane = {
     tab,
     subagent: typeof memo?.subagent === 'string' && memo.subagent ? memo.subagent : null,
-
-    path: typeof memo?.path === 'string' && memo.path ? memo.path : null,
-    crumbs: [],
-    entries: [],
-    file: null,
-    error: null,
-    notice: null,
-    truncated: false,
-    agentsMd: undefined,
-
-    agentsWhich: 'role',
-
-    loaded: false,
-    loading: false,
-
+    files: makeBrowser(typeof filesPath === 'string' && filesPath ? filesPath : null),
+    role: makeBrowser(typeof paths.role === 'string' && paths.role ? paths.role : null),
     watchData: sameWsWatch ? prev.watchData : null,
     watchLoading: false,
     watchError: sameWsWatch ? prev.watchError : null,
@@ -5241,7 +5240,7 @@ function visibleTabs() {
   const tabs = ['chat'];
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
-  tabs.push('agents', 'files');
+  tabs.push('role', 'files');
   if (sessionWatches().length > 0 || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
     tabs.push('watch');
   }
@@ -5284,7 +5283,7 @@ function setPaneTab(tab) {
   hideQuoteMenu();
   const prevTab = S.pane.tab;
   if (prevTab === 'chat' || prevTab === 'subagents') rememberScroll(document.getElementById('timeline'));
-  S.pane.error = null;
+  if (BROWSE_TABS.has(tab)) browserOf(tab).error = null;
 
   if (prevTab === 'subagents' && S.view.subagent) {
     S.pane.subagent = S.view.subagent;
@@ -5329,21 +5328,30 @@ function ensureSubagentSelected() {
   paintSubagentChrome();
 }
 
+function browserOf(tab) {
+  return tab === 'role' ? S.pane.role : S.pane.files;
+}
+
+function rootsOf(tab) {
+  return (tab === 'role' ? S.detail?.roleRoots : S.detail?.roots) || [];
+}
+
+function defaultRoot(tab = S.pane.tab) {
+  return rootsOf(tab)[0]?.path || null;
+}
+
 function ensurePaneLoaded() {
 
   if (S.pane.watchData === null && !S.pane.watchLoading) loadWatches();
-  if (S.pane.tab === 'agents' && S.pane.agentsMd === undefined) return loadAgentsMd();
 
   if (S.pane.tab === 'watch' && !S.pane.watchLoading) return loadWatches();
 
-  if (S.pane.tab === 'files' && !S.pane.loaded && !S.pane.loading) {
-    const p = S.pane.path || defaultRoot();
-    if (p) loadTree(p);
+  if (BROWSE_TABS.has(S.pane.tab)) {
+    const b = browserOf(S.pane.tab);
+    if (b.loaded || b.loading) return;
+    const p = b.path || defaultRoot(S.pane.tab);
+    if (p) loadTree(S.pane.tab, p);
   }
-}
-
-function defaultRoot() {
-  return (S.detail?.roots || [])[0]?.path || null;
 }
 
 const paneScroll = new Map();
@@ -5352,8 +5360,10 @@ let paintedPaneKey = '';
 function paneKey() {
   if (S.pane.tab === 'subagents') return 'subagents';
   if (S.pane.tab === 'marks') return 'marks';
-  if (S.pane.tab === 'agents') return `agents\u0000${agentsWhich()}`;
-  if (S.pane.tab === 'files') return `files\u0000${S.pane.path || ''}\u0000${S.pane.file?.path || ''}`;
+  if (BROWSE_TABS.has(S.pane.tab)) {
+    const b = browserOf(S.pane.tab);
+    return `${S.pane.tab}\u0000${b.path || ''}\u0000${b.file?.path || ''}`;
+  }
   if (S.pane.tab === 'watch') return 'watch';
   return 'chat';
 }
@@ -5368,7 +5378,7 @@ function renderPane() {
   const onTimeline = S.pane.tab === 'chat' || S.pane.tab === 'subagents';
   if (!onTimeline) hideQuoteMenu();
   const panes = {
-    agents: document.getElementById('pane-agents'),
+    role: document.getElementById('pane-role'),
     files: document.getElementById('pane-files'),
     marks: document.getElementById('pane-marks'),
     watch: document.getElementById('pane-watch'),
@@ -5389,17 +5399,15 @@ function renderPane() {
       if (prev) paneScroll.set(paintedPaneKey, prev.scrollTop);
       if (paneScroll.size > 200) paneScroll.clear();
     }
-    el.innerHTML =
-      S.pane.tab === 'agents'
-        ? renderAgentsView()
-        : S.pane.tab === 'files'
-          ? renderFiles()
-          : S.pane.tab === 'watch'
-            ? renderWatchView()
-            : renderMarksView();
+    el.innerHTML = BROWSE_TABS.has(S.pane.tab)
+      ? renderBrowser(S.pane.tab)
+      : S.pane.tab === 'watch'
+        ? renderWatchView()
+        : renderMarksView();
 
     if (S.pane.tab === 'marks') wireMarks(el);
-    else wirePane(el);
+    else if (BROWSE_TABS.has(S.pane.tab)) wireBrowser(el, S.pane.tab);
+    else wireWatch(el);
     paintedPaneKey = paneKey();
     const next = paneScroller(el);
     const top = paneScroll.get(paintedPaneKey);
@@ -5415,43 +5423,26 @@ function restoreTimelineView() {
   else restoreScroll(box);
 }
 
-function wirePane(el) {
-  for (const r of el.querySelectorAll('[data-root]')) r.onclick = () => loadTree(r.dataset.root);
-  for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(c.dataset.crumb);
-  for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(d.dataset.dir);
-  for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(f.dataset.file);
+function wireBrowser(el, tab) {
+  const b = browserOf(tab);
+  for (const r of el.querySelectorAll('[data-root]')) r.onclick = () => loadTree(tab, r.dataset.root);
+  for (const c of el.querySelectorAll('[data-crumb]')) c.onclick = () => loadTree(tab, c.dataset.crumb);
+  for (const d of el.querySelectorAll('[data-dir]')) d.onclick = () => loadTree(tab, d.dataset.dir);
+  for (const f of el.querySelectorAll('[data-file]')) f.onclick = () => openFile(tab, f.dataset.file);
 
-  el.querySelector('#dir-open')?.addEventListener('click', () => openInOs(S.pane.path || defaultRoot()));
-
-  el.querySelector('#agents-refresh')?.addEventListener('click', () => loadAgentsMd());
-
-  for (const b of el.querySelectorAll('[data-agents]')) b.onclick = () => selectAgentsPart(b.dataset.agents);
-
-  el.querySelector('#agents-open')?.addEventListener('click', () => openInOs({ which: agentsWhich() }));
-
-  el.querySelector('#files-refresh')?.addEventListener('click', () => loadTree(S.pane.path || defaultRoot()));
-  el.querySelector('#watch-refresh')?.addEventListener('click', () => loadWatches());
-  el.querySelector('#file-back')?.addEventListener('click', () => {
-    S.pane.file = null;
+  el.querySelector(`#${tab}-dir-open`)?.addEventListener('click', () => openInOs(tab, b.path || defaultRoot(tab)));
+  el.querySelector(`#${tab}-refresh`)?.addEventListener('click', () => loadTree(tab, b.path || defaultRoot(tab)));
+  el.querySelector(`#${tab}-file-back`)?.addEventListener('click', () => {
+    b.file = null;
     renderPane();
   });
-  el.querySelector('#file-open')?.addEventListener('click', () => openInOs(S.pane.file.path));
+  el.querySelector(`#${tab}-file-open`)?.addEventListener('click', () => openInOs(tab, b.file.path));
   highlightAll(el);
 }
 
-async function loadAgentsMd() {
-  const gen = paneGen;
-  try {
-
-    const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/agents`);
-    if (gen !== paneGen) return;
-    S.pane.agentsMd = { role: r.role, workspace: r.workspace };
-  } catch {
-    if (gen !== paneGen) return;
-
-    S.pane.agentsMd = { role: null, workspace: null };
-  }
-  renderPane();
+function wireWatch(el) {
+  el.querySelector('#watch-refresh')?.addEventListener('click', () => loadWatches());
+  highlightAll(el);
 }
 
 function normPath(p) {
@@ -5461,9 +5452,9 @@ function normPath(p) {
     .replace(/\/+$/, '');
 }
 
-function activeRoot(p = S.pane.path) {
+function activeRoot(tab, p = browserOf(tab).path) {
   if (!p) return null;
-  const roots = S.detail?.roots || [];
+  const roots = rootsOf(tab);
   const target = normPath(p);
   return (
     roots.find((r) => {
@@ -5473,47 +5464,49 @@ function activeRoot(p = S.pane.path) {
   );
 }
 
-async function loadTree(p, { retry = true } = {}) {
+async function loadTree(tab, p, { retry = true } = {}) {
   const gen = paneGen;
-  const seq = ++treeSeq;
-  S.pane.loading = true;
+  const b = browserOf(tab);
+  const seq = ++b.seq;
+  b.loading = true;
   renderPane();
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/tree?path=${encodeURIComponent(p)}`);
-    if (gen !== paneGen || seq !== treeSeq) return;
-    S.pane.path = r.path;
-    S.pane.crumbs = r.crumbs || [];
-    S.pane.entries = r.entries || [];
-    S.pane.truncated = r.truncated;
-    S.pane.file = null;
-    S.pane.error = null;
-    S.pane.loaded = true;
+    if (gen !== paneGen || seq !== b.seq) return;
+    b.path = r.path;
+    b.crumbs = r.crumbs || [];
+    b.entries = r.entries || [];
+    b.truncated = r.truncated;
+    b.file = null;
+    b.error = null;
+    b.loaded = true;
 
     savePaneMemo();
   } catch (err) {
-    if (gen !== paneGen || seq !== treeSeq) return;
+    if (gen !== paneGen || seq !== b.seq) return;
 
-    const fallback = defaultRoot();
-    if (retry && fallback && normPath(p) !== normPath(fallback)) return loadTree(fallback, { retry: false });
-    S.pane.error = err.message;
+    const fallback = defaultRoot(tab);
+    if (retry && fallback && normPath(p) !== normPath(fallback)) return loadTree(tab, fallback, { retry: false });
+    b.error = err.message;
   } finally {
-    if (gen === paneGen && seq === treeSeq) S.pane.loading = false;
+    if (gen === paneGen && seq === b.seq) b.loading = false;
   }
   renderPane();
 }
 
-async function openFile(p) {
+async function openFile(tab, p) {
   const gen = paneGen;
-
-  const seq = ++treeSeq;
+  const b = browserOf(tab);
+  const seq = ++b.seq;
+  b.loading = false;
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/file?path=${encodeURIComponent(p)}`);
-    if (gen !== paneGen || seq !== treeSeq) return;
-    S.pane.file = r;
-    S.pane.error = null;
+    if (gen !== paneGen || seq !== b.seq) return;
+    b.file = r;
+    b.error = null;
   } catch (err) {
-    if (gen !== paneGen || seq !== treeSeq) return;
-    S.pane.error = err.message;
+    if (gen !== paneGen || seq !== b.seq) return;
+    b.error = err.message;
   }
   renderPane();
 }
@@ -5526,32 +5519,33 @@ function kb(n) {
 
 const NOTICE_MS = 5000;
 let noticeTimer = 0;
-function notice(text) {
-  S.pane.notice = text;
-
-  S.pane.error = null;
+function notice(tab, text) {
+  const b = browserOf(tab);
+  b.notice = text;
+  b.error = null;
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => {
 
-    if (S.pane.notice !== text) return;
-    S.pane.notice = null;
+    if (b.notice !== text) return;
+    b.notice = null;
     renderPane();
   }, NOTICE_MS);
   renderPane();
 }
 
-async function openInOs(target) {
+async function openInOs(tab, target) {
   const gen = paneGen;
+  const b = browserOf(tab);
 
   const body = typeof target === 'string' ? { path: target } : target;
   try {
     const r = await api(`/api/ws/${encodeURIComponent(S.view.id)}/open`, { method: 'POST', body: JSON.stringify(body) });
     if (gen !== paneGen) return;
 
-    notice(`已交给系统打开：${r.path || body.path || body.which}`);
+    notice(tab, `已交给系统打开：${r.path || body.path}`);
   } catch (err) {
     if (gen !== paneGen) return;
-    S.pane.error = err.message;
+    b.error = err.message;
     renderPane();
   }
 }
@@ -5560,9 +5554,9 @@ function paneBar(chips, actions = '') {
   return `<div class="panebar"><div class="rootbar">${chips}</div><span class="spacer"></span>${actions}</div>`;
 }
 
-function paneNotice() {
-  if (S.pane.error) return `<div class="banner">${esc(S.pane.error)}</div>`;
-  if (S.pane.notice) return `<div class="notice">${esc(S.pane.notice)}</div>`;
+function paneNotice(b) {
+  if (b.error) return `<div class="banner">${esc(b.error)}</div>`;
+  if (b.notice) return `<div class="notice">${esc(b.notice)}</div>`;
   return '';
 }
 
@@ -5578,71 +5572,26 @@ function paneMeta(file, { actions = '', note = '' } = {}) {
   </div>`;
 }
 
-const AGENTS_PARTS = [
-  { id: 'role', label: 'role', note: '进系统提示 · 同一 role 的所有 workspace 共用', missing: 'role 文件不在了' },
-  { id: 'workspace', label: 'workspace', note: '按 cwd 自动加载 · 所有 workspace 逐字相同', missing: '这个文件被删了' },
-];
+function renderBrowser(tab) {
+  const roots = rootsOf(tab);
+  if (!roots.length) return `<div class="empty">${tab === 'role' ? '没有可浏览的 role 目录' : '没有可浏览的目录'}</div>`;
 
-function agentsWhich() {
-  return S.pane.agentsWhich === 'workspace' ? 'workspace' : 'role';
-}
-
-function selectAgentsPart(which) {
-  const next = which === 'workspace' ? 'workspace' : 'role';
-  if (agentsWhich() === next) return;
-  S.pane.agentsWhich = next;
-  renderPane();
-}
-
-function renderAgentsView() {
-  const both = S.pane.agentsMd;
-  const which = agentsWhich();
-  const part = AGENTS_PARTS.find((p) => p.id === which) || AGENTS_PARTS[0];
-  const chips = AGENTS_PARTS.map(
-    (p) => `<button data-agents="${p.id}" class="${p.id === which ? 'on' : ''}">${p.label}</button>`,
-  ).join('');
-
-  const bar = paneBar(
-    chips,
-    `<button class="icon" id="agents-refresh" title="重新读取这两份文本（不动会话连接）"${
-      both === undefined ? ' disabled' : ''
-    }>↻</button>`,
-  );
-  if (both === undefined) return `${bar}<div class="empty">读取中…</div>`;
-  if (!both.role && !both.workspace) return `${bar}<div class="empty">这个 workspace 里没有 AGENTS.md</div>`;
-
-  const file = both[which];
-
-  if (!file) return `${bar}<div class="pane-body"><div class="empty">没有（${part.missing}）</div></div>`;
-  return `${bar}${paneNotice()}
-    <div class="pane-body">
-      ${paneMeta(file, {
-        actions: '<button id="agents-open" title="用系统默认程序打开这份文本">用系统程序打开</button>',
-        note: part.note,
-      })}
-      ${previewHtmlCached(file)}
-    </div>`;
-}
-
-function renderFiles() {
-  const roots = S.detail?.roots || [];
-  if (!roots.length) return '<div class="empty">没有可浏览的目录</div>';
-
-  const root = activeRoot(S.pane.path || defaultRoot());
+  const b = browserOf(tab);
+  const root = activeRoot(tab, b.path || defaultRoot(tab));
   const chips = roots
     .map((r) => `<button data-root="${esc(r.path)}" class="${root && r.path === root.path ? 'on' : ''}">${esc(r.id)}</button>`)
     .join('');
 
   const bar = paneBar(
     chips,
-    `<button class="icon" id="dir-open" title="用系统程序打开这个目录" aria-label="用系统程序打开这个目录"${
-      S.pane.loading ? ' disabled' : ''
-    }>${ICON_OPEN}</button><button class="icon" id="files-refresh" title="重新读取这个目录"${
-      S.pane.loading ? ' disabled' : ''
+    `<button class="icon" id="${tab}-dir-open" title="用系统程序打开这个目录" aria-label="用系统程序打开这个目录"${
+      b.loading ? ' disabled' : ''
+    }>${ICON_OPEN}</button><button class="icon" id="${tab}-refresh" title="重新读取这个目录"${
+      b.loading ? ' disabled' : ''
     }>↻</button>`,
   );
 
-  const crumbs = S.pane.crumbs || [];
+  const crumbs = b.crumbs;
   const first = crumbs[0];
   const prefix =
     first?.display && first.display.endsWith(first.name) ? first.display.slice(0, -first.name.length) : '';
@@ -5652,27 +5601,27 @@ function renderFiles() {
     (prefix ? `<span class="pre">${esc(prefix)}</span>` : '') +
     crumbs.map((c) => `<button data-crumb="${esc(c.path)}">${esc(c.name)}</button>`).join(`<span class="sep">${sep}</span>`);
 
-  if (S.pane.error) {
-    return `${bar}${paneNotice()}<div class="pane-body"><div class="crumbs">${crumbHtml}</div></div>`;
+  if (b.error) {
+    return `${bar}${paneNotice(b)}<div class="pane-body"><div class="crumbs">${crumbHtml}</div></div>`;
   }
 
-  if (S.pane.loading && !S.pane.entries.length) return `${bar}<div class="empty">读取中…</div>`;
+  if (b.loading && !b.entries.length) return `${bar}<div class="empty">读取中…</div>`;
 
-  if (S.pane.file) {
-    const f = S.pane.file;
+  if (b.file) {
+    const f = b.file;
 
-    return `${bar}${paneNotice()}
+    return `${bar}${paneNotice(b)}
       <div class="pane-body">
         ${paneMeta(f, {
           actions:
-            '<button id="file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>' +
-            '<button id="file-back">← 返回目录</button>',
+            `<button id="${tab}-file-open" title="用系统默认程序打开这个文件">用系统程序打开</button>` +
+            `<button id="${tab}-file-back">← 返回目录</button>`,
         })}
         ${previewHtmlCached(f)}
       </div>`;
   }
 
-  const entries = S.pane.entries
+  const entries = b.entries
     .map(
       (e) => `<div class="entry" ${e.dir ? `data-dir="${esc(e.path)}"` : `data-file="${esc(e.path)}"`}>
         <span class="mark">${e.dir ? '▸' : '·'}</span>
@@ -5682,11 +5631,11 @@ function renderFiles() {
     )
     .join('');
 
-  return `${bar}${paneNotice()}
+  return `${bar}${paneNotice(b)}
     <div class="pane-body">
       <div class="crumbs">${crumbHtml}</div>
       <div class="entries">${entries || '<div class="empty">空目录</div>'}</div>
-      ${S.pane.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
+      ${b.truncated ? '<div class="more">目录太大，只列了前 400 项</div>' : ''}
     </div>`;
 }
 
@@ -7276,7 +7225,7 @@ async function restartAgent() {
     rememberAgentStart(a.key, a.startedAt);
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail?.agents || []).filter((x) => x.key !== a.key)];
-      S.pane.agentsMd = undefined;
+      S.pane.role.loaded = false;
       const detail = await api(`/api/ws/${id}`).catch(() => S.detail);
       if (!sameTarget() || !S.view.subagent) return;
       S.detail = detail;
@@ -7292,7 +7241,7 @@ async function restartAgent() {
     S.live = a.live || null;
     S.streaming = Boolean(a.streaming);
     S.cost = sumCost(S.messages);
-    S.pane.agentsMd = undefined;
+    S.pane.role.loaded = false;
     const detail = await api(`/api/ws/${id}`).catch(() => S.detail);
     if (!sameTarget() || S.view.subagent) return;
     S.detail = detail;
