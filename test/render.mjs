@@ -2037,6 +2037,65 @@ test('render：上一轮的计划快照不进入新一轮无关动作组的折�
   assert.doesNotMatch(waitingRunning, /进行中 1\/2/);
 });
 
+test('render：同一轮里中途的计划快照只挂在最后一组动作折叠摘要上', () => {
+  const plan0 = planOf([
+    { id: '1', title: '做 A', status: 'in_progress' },
+    { id: '2', title: '做 B', status: 'pending' },
+    { id: '3', title: '做 C', status: 'pending' },
+    { id: '4', title: '做 D', status: 'pending' },
+  ]);
+  const plan4 = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '3', title: '做 C', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '4', title: '做 D', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+  ]);
+  const t0 = 1733234401000;
+  const msgs = [
+    userMsg('调研一下', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: { goal: plan0.goal, steps: plan0.steps } }], {
+      timestamp: t0 + 100,
+      durationMs: 10,
+    }),
+    progressResult('c1', plan0, t0 + 200),
+    assistantMsg([{ type: 'toolCall', id: 'b1', name: 'bash', arguments: { command: 'ls' } }], {
+      timestamp: t0 + 300,
+      durationMs: 10,
+    }),
+    toolResult('b1', 'a', t0 + 400),
+    assistantMsg(
+      [{ type: 'toolCall', id: 's1', name: 'subagent_create', arguments: { name: 'dsh-research', prompt: '调研' } }],
+      { timestamp: t0 + 500, durationMs: 10 },
+    ),
+    {
+      role: 'toolResult',
+      toolCallId: 's1',
+      toolName: 'subagent_create',
+      content: [{ type: 'text', text: 'started subagent dsh-research' }],
+      timestamp: t0 + 600,
+    },
+    assistantMsg(
+      [{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: { plan_id: 'p1', goal: plan4.goal, steps: plan4.steps } }],
+      { timestamp: t0 + 700, durationMs: 10 },
+    ),
+    progressResult('c2', plan4, t0 + 800),
+    assistantMsg([{ type: 'text', text: '调研完成' }], { timestamp: t0 + 900, durationMs: 10 }),
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const groups = turn.children.filter((c) => c.includes('class="fold actions"'));
+  assert.equal(groups.length, 2, 'subagent 创建卡把动作分成两组');
+  assert.match(groups[0], /已完成，用时 [^<]+/, '中途组不带计划快照');
+  assert.doesNotMatch(groups[0], /0\/4|验证通过/, '不能把中途快照写成「已完成 0/4 步」');
+  assert.match(groups[1], /已完成 4\/4 步 · 验证 4\/4 通过 · 用时 [^<]+/, '最后一组显示本轮结束时的快照');
+
+  const running = buildTurns(msgs.slice(0, 8), null, true, md).find((t) => t.children);
+  const runningGroups = running.children.filter((c) => c.includes('class="fold actions"'));
+  assert.equal(runningGroups.length, 2);
+  assert.match(runningGroups[0], /已完成，用时 [^<]+/);
+  assert.doesNotMatch(runningGroups[0], /进行中 0\/4|已完成 0\/4/);
+  assert.match(runningGroups[1], /进行中 0\/4 · 当前 1 做 A · 已用时 [^<]+/, '运行中最后一组仍显示运行态进度');
+});
+
 test('render：没有进度清单时等待态也能显示（最小等待条 + 运行中摘要 fallback）', () => {
   assert.equal(waitingStripHtml(null), '');
   assert.equal(waitingStripHtml({}), '');
