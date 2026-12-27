@@ -2682,16 +2682,18 @@ body.row-dragging {
 .sess.on {
   position: relative;
   color: var(--text);
-  background: rgba(122, 162, 247, 0.12);
+  background: rgba(122, 162, 247, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 247, 0.45);
+  font-weight: 600;
 }
 
 .sess.on::before {
   content: '';
   position: absolute;
-  left: 13px;
+  left: 12px;
   top: 4px;
   bottom: 4px;
-  width: 2px;
+  width: 3px;
   border-radius: 2px;
   background: var(--accent);
 }
@@ -2788,14 +2790,14 @@ body.row-dragging {
   border-right-color: var(--mark);
 }
 
-.color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); }
-.color-orange { --mark: #ff9e64; --mark-bg: rgba(255, 158, 100, 0.12); --mark-bg-hover: rgba(255, 158, 100, 0.2); }
-.color-yellow { --mark: #e0af68; --mark-bg: rgba(224, 175, 104, 0.12); --mark-bg-hover: rgba(224, 175, 104, 0.2); }
-.color-green { --mark: #3fb950; --mark-bg: rgba(63, 185, 80, 0.12); --mark-bg-hover: rgba(63, 185, 80, 0.2); }
-.color-cyan { --mark: #22d3ee; --mark-bg: rgba(34, 211, 238, 0.11); --mark-bg-hover: rgba(34, 211, 238, 0.19); }
-.color-blue { --mark: #58a6ff; --mark-bg: rgba(88, 166, 255, 0.12); --mark-bg-hover: rgba(88, 166, 255, 0.2); }
-.color-purple { --mark: #bc8cff; --mark-bg: rgba(188, 140, 255, 0.12); --mark-bg-hover: rgba(188, 140, 255, 0.2); }
-.color-gray { --mark: #8b949e; --mark-bg: rgba(139, 148, 158, 0.13); --mark-bg-hover: rgba(139, 148, 158, 0.21); }
+.color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); --mark-bg-on: rgba(248, 81, 73, 0.26); --mark-line: rgba(248, 81, 73, 0.55); }
+.color-orange { --mark: #ff9e64; --mark-bg: rgba(255, 158, 100, 0.12); --mark-bg-hover: rgba(255, 158, 100, 0.2); --mark-bg-on: rgba(255, 158, 100, 0.26); --mark-line: rgba(255, 158, 100, 0.55); }
+.color-yellow { --mark: #e0af68; --mark-bg: rgba(224, 175, 104, 0.12); --mark-bg-hover: rgba(224, 175, 104, 0.2); --mark-bg-on: rgba(224, 175, 104, 0.26); --mark-line: rgba(224, 175, 104, 0.55); }
+.color-green { --mark: #3fb950; --mark-bg: rgba(63, 185, 80, 0.12); --mark-bg-hover: rgba(63, 185, 80, 0.2); --mark-bg-on: rgba(63, 185, 80, 0.26); --mark-line: rgba(63, 185, 80, 0.55); }
+.color-cyan { --mark: #22d3ee; --mark-bg: rgba(34, 211, 238, 0.11); --mark-bg-hover: rgba(34, 211, 238, 0.19); --mark-bg-on: rgba(34, 211, 238, 0.24); --mark-line: rgba(34, 211, 238, 0.55); }
+.color-blue { --mark: #58a6ff; --mark-bg: rgba(88, 166, 255, 0.12); --mark-bg-hover: rgba(88, 166, 255, 0.2); --mark-bg-on: rgba(88, 166, 255, 0.26); --mark-line: rgba(88, 166, 255, 0.55); }
+.color-purple { --mark: #bc8cff; --mark-bg: rgba(188, 140, 255, 0.12); --mark-bg-hover: rgba(188, 140, 255, 0.2); --mark-bg-on: rgba(188, 140, 255, 0.26); --mark-line: rgba(188, 140, 255, 0.55); }
+.color-gray { --mark: #8b949e; --mark-bg: rgba(139, 148, 158, 0.13); --mark-bg-hover: rgba(139, 148, 158, 0.21); --mark-bg-on: rgba(139, 148, 158, 0.27); --mark-line: rgba(139, 148, 158, 0.55); }
 .sess.marked:not(.on) {
   background: var(--mark-bg);
 }
@@ -2804,7 +2806,8 @@ body.row-dragging {
 }
 .sess.marked.on,
 .sess.marked.on:hover {
-  background: var(--mark-bg);
+  background: var(--mark-bg-on);
+  box-shadow: inset 0 0 0 1px var(--mark-line);
 }
 .sess.marked.on::before {
   background: var(--mark);

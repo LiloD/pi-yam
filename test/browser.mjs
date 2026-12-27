@@ -6019,13 +6019,16 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     );
     const selectedStyle = await page.evaluate(`(() => {
       const row = ${rowExpr(fileA)};
+      const cs = getComputedStyle(row);
       return {
-        bg: getComputedStyle(row).backgroundColor,
+        bg: cs.backgroundColor,
+        ring: cs.boxShadow,
         bar: getComputedStyle(row, '::before').backgroundColor,
       };
     })()`);
     assert.equal(selectedStyle.bar, 'rgb(248, 81, 73)', '标色会话选中时的左竖条用该颜色的高亮版，不是蓝色');
-    assert.equal(selectedStyle.bg, 'rgba(248, 81, 73, 0.12)', '选中时背景仍是该颜色的淡染，不叠蓝色高亮');
+    assert.equal(selectedStyle.bg, 'rgba(248, 81, 73, 0.26)', '选中时背景用该颜色的浓淡版，不叠蓝色高亮');
+    assert.equal(selectedStyle.ring, 'rgba(248, 81, 73, 0.55) 0px 0px 0px 1px inset', '选中时加同色描边环');
 
     // 2b. 连接 agent：标色会话圆点外圈是同色光晕
     const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
@@ -6177,6 +6180,75 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '退出后回到全部 workspace 视图');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 3);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：同色会话选中和未选中在侧栏有结构差异，不只靠文字颜色（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const fileA = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '同色会话一' }] },
+    ], 'same-color-a', 'sa');
+    const fileB = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '同色会话二' }] },
+    ], 'same-color-b', 'sb');
+    for (const file of [fileA, fileB]) {
+      const res = await (await post('/api/ws/w1/color', { session: file, color: 'green' })).json();
+      assert.equal(res.color, 'green');
+    }
+
+    page = await openBrowser({ tag: 'session-selected-style', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '侧栏列出两条同色会话');
+
+    const rowExpr = (file) =>
+      `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)})`;
+    await page.evaluate(`(${rowExpr(fileA)}).click(), true`);
+    assert.ok(
+      await page.waitFor(`(${rowExpr(fileA)})?.classList.contains('on') && (${rowExpr(fileA)})?.classList.contains('color-green')`),
+      '上面那条会话进入选中态',
+    );
+
+    const styleOf = (file) =>
+      page.evaluate(`(() => {
+        const row = ${rowExpr(file)};
+        const cs = getComputedStyle(row);
+        const bar = getComputedStyle(row, '::before');
+        return { bg: cs.backgroundColor, ring: cs.boxShadow, weight: cs.fontWeight, text: cs.color, bar: bar.backgroundColor, barW: bar.width };
+      })()`);
+    const on = await styleOf(fileA);
+    const off = await styleOf(fileB);
+    assert.notEqual(on.bg, off.bg, '选中态背景比未选中更浓');
+    assert.equal(off.ring, 'none', '未选中没有描边环');
+    assert.equal(off.bar, 'rgba(0, 0, 0, 0)', '未选中没有左竖条');
+    assert.equal(off.weight, '400', '未选中不加粗');
+    assert.equal(on.ring, 'rgba(63, 185, 80, 0.55) 0px 0px 0px 1px inset', '选中态有同色描边环');
+    assert.equal(on.bar, 'rgb(63, 185, 80)', '选中态左竖条用会话颜色');
+    assert.equal(on.barW, '3px', '选中态左竖条更粗');
+    assert.equal(on.weight, '600', '选中态文字加粗');
+    assert.notEqual(on.text, off.text, '选中态文字更亮');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
