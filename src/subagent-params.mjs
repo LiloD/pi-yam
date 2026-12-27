@@ -6,6 +6,40 @@ function argsProvided(args) {
   return args !== undefined && args !== null;
 }
 
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBlank(value) {
+  return value === null || (typeof value === 'string' && value.trim() === '');
+}
+
+// 模型常把未使用的可选字段填成空字符串/null；在 Pi schema 校验前按未传清理，
+// 避免 `prompt: "" + preset` 触发 schema 互斥约束（运行时校验同样按 trim 后判空）。
+export function prepareCreateArgs(raw) {
+  if (!isRecord(raw)) return raw;
+  const out = { ...raw };
+  if (isBlank(out.preset)) delete out.preset;
+  for (const key of ['role', 'cwd', 'name', 'description']) {
+    if (isBlank(out[key])) delete out[key];
+  }
+  if (out.args === null || out.args === undefined) delete out.args;
+  if (out.preset && isBlank(out.prompt)) delete out.prompt;
+  return out;
+}
+
+export function prepareSendArgs(raw) {
+  if (!isRecord(raw)) return raw;
+  const out = { ...raw };
+  if (isBlank(out.preset)) delete out.preset;
+  if (out.args === null || out.args === undefined) delete out.args;
+  for (const key of ['mode', 'intent']) {
+    if (isBlank(out[key])) delete out[key];
+  }
+  if (out.preset && isBlank(out.message)) delete out.message;
+  return out;
+}
+
 // 校验 subagent_create 的参数组合；extension 和 manager 共用，避免两处规则漂移。
 export function validateCreateParams(params = {}) {
   const preset = presetNameOf(params?.preset);
