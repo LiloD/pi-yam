@@ -4952,6 +4952,18 @@ function paintHead() {
     b.innerHTML = bannerInner();
     b.hidden = !S.banner;
   }
+  paintConnectBtn();
+  paintCompactBtn();
+  updatePlaceholder();
+}
+
+function paintConnectBtn() {
+  const b = document.getElementById('btn-connect');
+  if (!b) return;
+  const key = mainAgentKey();
+  const label = key ? '断开' : '连接 agent';
+  if (b.textContent !== label) b.textContent = label;
+  b.classList.toggle('primary', !key);
 }
 
 function paintCompactBtn() {

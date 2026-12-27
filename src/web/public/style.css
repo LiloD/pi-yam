@@ -2751,8 +2751,8 @@ body.row-dragging {
   border-color: rgb(0 0 0 / 0.25);
 }
 .sess-dot.on {
-  background: #4a4a4a;
-  box-shadow: 0 0 7px rgb(230 237 243 / 0.55);
+  background: var(--ok);
+  box-shadow: 0 0 7px var(--ok);
 }
 .sess-dot.colored,
 .sess-dot.colored.on {
