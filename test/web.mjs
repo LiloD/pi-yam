@@ -759,7 +759,7 @@ test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发
   assert.equal(cleared, true, 'timeout 之后服务端挂起项要自己清掉');
 });
 
-test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，别端上一份假的', async (t) => {
+test('web：Role tab 的 role 根能浏览 role 目录，坏 role 不越界', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({
     home,
@@ -787,36 +787,29 @@ test('web：/api/ws/:id/agents —— 两份文本各自缺失时要说清楚，
     })
   ).json();
   const wsDir = created.workspace;
+  const roleDir = path.join(home, 'roles', 'dev');
 
-  let both = await (await get('/api/ws/w1/agents')).json();
-  assert.ok(both.role?.text.includes('测试用。'));
-  assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
-  assert.ok(both.role.display.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
+  const detail = await (await get('/api/ws/w1')).json();
+  const roleRoot = detail.roleRoots.find((r) => r.id === 'role');
+  assert.equal(roleRoot?.path && fs.realpathSync.native(roleRoot.path), fs.realpathSync.native(roleDir));
 
-  assert.equal(both.role.size, fs.statSync(path.join(home, 'roles', 'dev', 'AGENTS.md')).size);
+  const roleTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(roleDir)}`)).json();
+  assert.ok(roleTree.entries.some((e) => e.name === 'profile.yaml'));
+  assert.ok(roleTree.entries.some((e) => e.name === 'AGENTS.md'));
+  const profile = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(roleDir, 'profile.yaml'))}`)).json();
+  assert.match(profile.text, /测试用。/);
 
-  const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
+  const roleAgents = path.join(roleDir, 'AGENTS.md');
   fs.rmSync(roleAgents);
-  both = await (await get('/api/ws/w1/agents')).json();
-  assert.equal(both.role, null, '没有就返回 null，不要拿别的文件顶上');
-  assert.ok(both.workspace?.text.includes('这里是你的 workspace'));
-
-  fs.writeFileSync(roleAgents, '重新生成的 role 文本\n', 'utf8');
-  fs.rmSync(path.join(wsDir, 'AGENTS.md'));
-  both = await (await get('/api/ws/w1/agents')).json();
-  assert.ok(both.role?.text.includes('重新生成的 role 文本'));
-  assert.equal(both.workspace, null);
-
-  fs.rmSync(roleAgents);
-  both = await (await get('/api/ws/w1/agents')).json();
-  assert.deepEqual(both, { role: null, workspace: null });
+  const withoutAgents = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(roleDir)}`)).json();
+  assert.equal(withoutAgents.entries.some((e) => e.name === 'AGENTS.md'), false, '不端上一份假的 role 文本');
 
   const metaFile = path.join(wsDir, '.yam.json');
   const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
   fs.writeFileSync(metaFile, JSON.stringify({ ...meta, role: '../..' }), 'utf8');
-  fs.writeFileSync(path.join(home, 'AGENTS.md'), 'HOME 外面的 AGENTS.md\n', 'utf8');
-  both = await (await get('/api/ws/w1/agents')).json();
-  assert.equal(both.role, null, '坏 role 不能变成读到 home 外面那份');
+  const bad = await (await get('/api/ws/w1')).json();
+  assert.equal(bad.roleRoots.some((r) => r.id === 'role'), false, '坏 role 不能变成 role 根');
+  assert.equal((await get(`/api/ws/w1/tree?path=${encodeURIComponent(home)}`)).status, 500, '坏 role 不能读到 home');
 });
 
 test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 state 变化', async (t) => {
@@ -962,40 +955,41 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
       return false;
     }
   };
-  assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在 roots 里');
-  assert.ok(detail.roots.some((r) => r.id === 'memory' && same(r.path, memoryDir)), 'role memory 也要出现在文件 tab 的根里');
+  const roleDir = path.join(home, 'roles', 'dev');
+  assert.ok(detail.roots.some((r) => same(r.path, wsDir)), 'workspace 根应该在文件 tab 的 roots 里');
+  assert.ok(detail.roots.some((r) => r.id === 'repo'), '资源根也在文件 tab 的 roots 里');
+  for (const id of ['memory', 'prompts', 'shared-prompts', 'subagents', 'shared-subagents']) {
+    assert.equal(detail.roots.some((r) => r.id === id), false, `${id} 不该再出现在文件 tab 的 roots 里`);
+  }
+  assert.deepEqual(detail.roleRoots.map((r) => r.id), ['role', 'global-prompts', 'global-subagents']);
+  assert.ok(same(detail.roleRoots.find((r) => r.id === 'role').path, roleDir), 'role 根指向 role 目录');
+  assert.ok(same(detail.roleRoots.find((r) => r.id === 'global-prompts').path, sharedPromptsDir));
+  assert.ok(same(detail.roleRoots.find((r) => r.id === 'global-subagents').path, sharedSubagentsDir));
+
+  const roleTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(roleDir)}`)).json();
+  for (const name of ['AGENTS.md', 'profile.yaml']) {
+    assert.ok(roleTree.entries.some((e) => e.name === name && !e.dir), `role 目录里该看到 ${name}`);
+  }
+  for (const name of ['memory', 'prompts', 'subagents']) {
+    assert.ok(roleTree.entries.some((e) => e.name === name && e.dir), `role 目录里该看到 ${name}/`);
+  }
   const memoryTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(memoryDir)}`)).json();
   assert.ok(memoryTree.entries.some((e) => e.name === 'MEMORY.md'));
   assert.ok(memoryTree.entries.some((e) => e.name === 'notes' && e.dir));
-  assert.ok(detail.roots.some((r) => r.id === 'prompts' && same(r.path, promptsDir)), 'role prompts 目录也要出现在文件 tab 的根里');
   const promptsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(promptsDir)}`)).json();
   assert.ok(promptsTree.entries.some((e) => e.name === 'role-flow.md'));
-  assert.ok(
-    detail.roots.some((r) => r.id === 'shared-prompts' && same(r.path, sharedPromptsDir)),
-    '共享 prompts 目录也要出现在文件 tab 的根里',
-  );
-  const sharedPromptsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(sharedPromptsDir)}`)).json();
-  assert.ok(sharedPromptsTree.entries.some((e) => e.name === 'review-workflow.md'));
-  assert.ok(detail.roots.some((r) => r.id === 'subagents' && same(r.path, subagentsDir)), 'role subagents 目录也要出现在文件 tab 的根里');
   const subagentsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(subagentsDir)}`)).json();
   assert.ok(subagentsTree.entries.some((e) => e.name === 'code-review.yaml'));
-  assert.ok(
-    detail.roots.some((r) => r.id === 'shared-subagents' && same(r.path, sharedSubagentsDir)),
-    '共享 subagent preset 目录也要出现在文件 tab 的根里',
-  );
+  const sharedPromptsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(sharedPromptsDir)}`)).json();
+  assert.ok(sharedPromptsTree.entries.some((e) => e.name === 'review-workflow.md'));
   const sharedSubagentsTree = await (await get(`/api/ws/w1/tree?path=${encodeURIComponent(sharedSubagentsDir)}`)).json();
   assert.ok(sharedSubagentsTree.entries.some((e) => e.name === 'shared-review.yaml'));
 
-  assert.equal(detail.agentsMd, undefined);
-
-  const both = await (await get('/api/ws/w1/agents')).json();
-  assert.ok(both.role.text.includes('### repo'), 'role 那份要带资源地图');
-  assert.ok(both.role.path.endsWith(path.join('roles', 'dev', 'AGENTS.md')));
-  assert.ok(both.workspace.text.includes('worktree add'), 'workspace 那份要讲怎么开副本');
-  assert.doesNotMatch(both.workspace.text, /### repo/, 'workspace 那份不该出现资源小节');
-
-  const agentsMd = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
-  assert.equal(agentsMd.text, both.workspace.text);
+  const roleAgents = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(roleDir, 'AGENTS.md'))}`)).json();
+  assert.ok(roleAgents.text.includes('### repo'), 'role 的 AGENTS.md 要带资源地图');
+  const workspaceAgents = await (await get(`/api/ws/w1/file?path=${encodeURIComponent(path.join(wsDir, 'AGENTS.md'))}`)).json();
+  assert.ok(workspaceAgents.text.includes('worktree add'), 'workspace 的 AGENTS.md 要讲怎么开副本');
+  assert.doesNotMatch(workspaceAgents.text, /### repo/, 'workspace 那份不该出现资源小节');
 
   const outside = path.join(home, '..', 'outside.txt');
   fs.writeFileSync(outside, 'secret');
@@ -2724,23 +2718,16 @@ test('web：/open 只接受范围内的路径，并交 realpath 之后的那一�
     assert.notEqual((await open(path.join(repo, '..', '..'))).status, 200);
     assert.equal(opened.length, 2);
 
-    const openWhich = (which) =>
-      fetch(`${url}/api/ws/w1/open`, { method: 'POST', headers: H, body: JSON.stringify({ which }) });
     const wsAgents = path.join(home, 'workspaces', 'w1', 'AGENTS.md');
-    assert.equal((await openWhich('workspace')).status, 200);
-    assert.equal(opened.at(-1), wsAgents, '交给系统的得是 workspace 里那份');
+    assert.equal((await open(wsAgents)).status, 200);
+    assert.equal(opened.at(-1), fs.realpathSync.native(wsAgents), 'workspace 的 AGENTS.md 也要真的能开');
     const roleAgents = path.join(home, 'roles', 'dev', 'AGENTS.md');
-    assert.equal((await openWhich('role')).status, 200);
-    assert.equal(opened.at(-1), roleAgents, 'role 那份也要真的能开');
+    assert.equal((await open(roleAgents)).status, 200);
+    assert.equal(opened.at(-1), fs.realpathSync.native(roleAgents), 'role 目录里的文件也要真的能开');
 
-    const before400 = opened.length;
-    assert.equal((await openWhich('workspac')).status, 400);
-    assert.equal(opened.length, before400);
-
-    fs.rmSync(roleAgents);
     const before = opened.length;
-    assert.equal((await openWhich('role')).status, 404);
-    assert.equal(opened.length, before);
+    assert.notEqual((await open(path.join(home, 'roles', 'dev', 'nope.md'))).status, 200);
+    assert.equal(opened.length, before, '不存在的文件不能真的去开');
   } finally {
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));

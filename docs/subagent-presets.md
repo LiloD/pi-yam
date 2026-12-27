@@ -8,10 +8,10 @@ subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 
 
 preset 文件可以放在两个地方，文件名去掉 `.yaml` 就是 preset 名：
 
-| 位置 | 作用范围 | Web「文件」tab 里的根 |
+| 位置 | 作用范围 | Web 里的位置 |
 |---|---|---|
-| `~/.yam/roles/<role>/subagents/<name>.yaml` | 只对该 role 可用 | `subagents` |
-| `~/.yam/presets/subagents/<name>.yaml` | 所有 role 共享 | `shared-subagents` |
+| `~/.yam/roles/<role>/subagents/<name>.yaml` | 只对该 role 可用 | Role tab 的 role 目录下 `subagents/` |
+| `~/.yam/presets/subagents/<name>.yaml` | 所有 role 共享 | Role tab 的 `global-subagents` 根 |
 
 - 只读取目录下的 `.yaml` 直接子文件（不递归、不读子目录），文件名必须是安全路径名（字母数字开头，只含字母数字 `.` `_` `-`，不含 `..`，不以 `.` 结尾，不能是 Windows 保留名）。
 - 查找顺序：先找**调用方当前 role** 的 `subagents/`，找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。

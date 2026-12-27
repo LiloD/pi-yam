@@ -118,7 +118,7 @@ role 目录下还可以放可选的 `prompts/` 和 `skills/`：yam 启动 Pi 时
 - yam 级：`~/.yam/presets/prompts/<name>.md`，所有 role 都能用；
 - role 级：`~/.yam/roles/<role>/prompts/<name>.md`，只对当前 role 生效；同名文件覆盖 yam 级。
 
-启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md) 放到 `~/.yam/presets/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent_create` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「文件」tab 会列出 `prompts` 和 `shared-prompts` 根目录。
+启动 Pi 时 yam 会按「role → yam 共享」顺序传 `--prompt-template`，Pi 的同名去重先到先得，因此 role 级优先。模板支持 Pi 的 frontmatter（`description`、`argument-hint`）和参数替换（`$ARGUMENTS`、`$1`、`${1:-default}` 等）。例如把 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md) 放到 `~/.yam/presets/prompts/review-workflow.md`，并把 [`examples/roles/yam/subagents/code-review.yaml`](examples/roles/yam/subagents/code-review.yaml) 放到共享或 role 的 `subagents/` 目录后，直接 `/review-workflow 看 src/` 就会让 agent 按固定流程用 `code-review` preset 调 `subagent_create` / `subagent_send`。动态 subagent 进程也会加载同样的 prompt 模板。Web 的「Role」tab 可以浏览 role 目录（含 `prompts/`），切到 `global-prompts` 根可看 yam 级模板。
 
 也就是说，**worktree 由 agent 按任务自己开**，yam 不管副本和分支。`profile.yaml` 是唯一真源，改完在网页里保存会立刻重渲染。
 
@@ -177,7 +177,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读、连接和运行中的会话数；有未读时浏览器标签页标题带 `(N)` 前缀、图标加红点，点开会话即还原；还能切到「活跃会话」视图；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
-- **AGENTS.md / 文件 / Watch**：查看 agent 实际拿到的两份文本；只读预览 workspace、role memory、role/共享 prompts、role/共享 subagent presets 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态。
+- **Role / 文件 / Watch**：Role tab 浏览 role 目录（`profile.yaml`、`AGENTS.md`、`memory/`、`prompts/`、`subagents/` 等），并可切到 `global-prompts`、`global-subagents` 根查看 yam 级 prompt 模板和 subagent preset；文件 tab 只读预览 workspace 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态。
 - **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
 ## 命令
