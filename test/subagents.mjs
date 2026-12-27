@@ -1602,15 +1602,15 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     const createTool = mainTools.get('subagent_create');
     assert.match(createTool.description, /当前 depth=0，最多 2 层委派，并发上限 3/);
     const spawnGuidelines = createTool.promptGuidelines.join('\n');
-    assert.match(spawnGuidelines, /使用 subagent_create 创建 subagent 去执行需要独立上下文/);
-    assert.match(spawnGuidelines, /subagent 有独立的上下文/);
-    assert.match(spawnGuidelines, /prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求/);
+    assert.match(spawnGuidelines, /需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create/);
+    assert.match(spawnGuidelines, /subagent 有独立上下文/);
+    assert.match(spawnGuidelines, /创建 subagent 时，prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求/);
     assert.match(spawnGuidelines, /共享同一 workspace 文件系统/);
     assert.match(spawnGuidelines, /不隔离文件/);
     assert.match(spawnGuidelines, /检查最终 diff 并运行相关测试/);
     assert.doesNotMatch(spawnGuidelines, /当前 depth=0/);
     const sendGuidelines = mainTools.get('subagent_send').promptGuidelines.join('\n');
-    assert.match(sendGuidelines, /使用 subagent_send 给同一 subagent 树里的 subagent 或 main 发消息/);
+    assert.match(sendGuidelines, /需要给同一 subagent 树的成员或 main 发消息、或复用已有 subagent 续做时，用 subagent_send/);
     assert.match(sendGuidelines, /发给已完成或空闲的 subagent 会恢复原会话继续处理/);
     assert.match(sendGuidelines, /不要轮询或 sleep/);
     assert.match(sendGuidelines, /只剩等结果时结束本轮/);
@@ -1619,7 +1619,7 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(mainTools.get('subagent_send').description, /不要回复 note/);
     assert.match(
       mainTools.get('subagent_list').promptGuidelines.join('\n'),
-      /使用 subagent_list 在创建或复用 subagent 前查看当前树已有的 subagent、状态、容量和可用 preset/,
+      /创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset/,
     );
     assert.equal(mainTools.get('subagent_read').promptGuidelines, undefined);
     assert.equal(mainTools.get('subagent_interrupt').promptGuidelines, undefined);
@@ -1638,7 +1638,7 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.deepEqual([...maxChildTools.keys()].sort(), ['subagent_list', 'subagent_read', 'subagent_send']);
     assert.match(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /给已有 subagent 发消息前/);
     assert.doesNotMatch(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /创建或复用 subagent 前/);
-    assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /给同一 subagent 树里的 subagent 或 main 发消息/);
+    assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /需要给同一 subagent 树的成员或 main 发消息/);
     assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /有新消息会作为 yam msg 唤醒/);
 
     const midChildTools = makeTools(

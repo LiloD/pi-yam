@@ -106,10 +106,10 @@ export default function yamSubagentExtension(pi) {
   const reg = registrationInfo();
   const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
   const listGuideline = reg.canDelegate
-    ? '使用 subagent_list 在创建或复用 subagent 前查看当前树已有的 subagent、状态、容量和可用 preset。'
-    : '使用 subagent_list 在给已有 subagent 发消息前查看当前树已有的 subagent、状态、容量和可用 preset。';
+    ? '创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。'
+    : '给已有 subagent 发消息前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。';
   const sendGuidelines = [
-    '使用 subagent_send 给同一 subagent 树里的 subagent 或 main 发消息；发给已完成或空闲的 subagent 会恢复原会话继续处理。',
+    '需要给同一 subagent 树的成员或 main 发消息、或复用已有 subagent 续做时，用 subagent_send；发给已完成或空闲的 subagent 会恢复原会话继续处理。',
     reg.canDelegate
       ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
       : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
@@ -127,10 +127,10 @@ export default function yamSubagentExtension(pi) {
         `用 prompt 或 preset（可带 args）指定任务；cwd 可指定工作目录；调用立刻返回，不等待完成。${limitLine}`,
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
       promptGuidelines: [
-        '使用 subagent_create 创建 subagent 去执行需要独立上下文、全新独立视角、独立复核或新并行范围的任务；subagent 有独立的上下文。',
-        'subagent_create 的 prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求。',
-        '使用 subagent_create 时，根据使用场景优先使用定义明确的 preset（可带 args）；普通任务可传 role 或省略继承当前 role；并行创建多个 subagent 时给稳定 name 和简短 description，便于后续复用。',
-        '通过 subagent_create 创建的 subagent 与父 agent 共享同一 workspace 文件系统；cwd 只决定其默认工作目录（相对调用方 cwd 或绝对路径，必须存在），不隔离文件；并发写文件前划清范围，整合方检查最终 diff 并运行相关测试。',
+        '需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create；subagent 有独立上下文。',
+        '创建 subagent 时，prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求。',
+        '创建 subagent 时，优先使用定义明确的 preset（可带 args）；普通任务传 role 或省略继承当前 role；并行创建多个时给稳定 name 和简短 description，便于后续复用。',
+        '创建 subagent 时注意：子代理与父 agent 共享同一 workspace 文件系统，cwd 只决定默认工作目录（相对调用方 cwd 或绝对路径，必须存在），不隔离文件；并发写文件前划清范围，整合方检查最终 diff 并运行相关测试。',
       ],
       parameters: {
         type: 'object',

@@ -122,7 +122,7 @@ interface ProgressItem {
 
 ### 5.2 模型可见描述
 
-> §5.2 记录第 1 期的初始模型可见文案；现行 `plan_upsert` 文案见 §15.4，后续命令式精简见 §15.12。
+> §5.2 记录第 1 期的初始模型可见文案；现行 `plan_upsert` 文案见 §15.4，后续命令式精简见 §15.12，触发时机前置见 §15.13。
 
 - `description`：
   `记录或更新当前任务的计划清单（一句话目标 + 可验证步骤及验证状态）。每次调用整体替换上一份清单；steps 传空数组表示清空进度。`
@@ -661,11 +661,11 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 - `promptSnippet`：`提交/更新任务的计划清单（首次调用即创建，后续整表替换；目标、步骤状态与验证结果）`
 - `description`：`提交一份完整的计划清单（一句话目标 + 可验证步骤及验证状态）。首次调用即创建；之后每次调用整体替换上一份清单（需包含全部步骤），继续同一计划时必须传回上次返回的 plan_id，省略或传空 plan_id 表示创建新计划；steps 传空数组表示清空计划。`
-- `promptGuidelines` 精简为 2 条（命令式、工具名前置；常驻 rules 只保留触发时机与最重要的跨轮约束，字段格式/整表替换细节/变更说明由 description、参数 schema、校验错误和 `<yam_plan_notice>` 的 `<hint>` 承担）：
+- `promptGuidelines` 为 2 条（命令式、触发时机前置；常驻 rules 只保留触发时机与最重要的跨轮约束，字段格式/整表替换细节/变更说明由 description、参数 schema、校验错误和 `<yam_plan_notice>` 的 `<hint>` 承担）：
 
   ```text
-  使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
-  使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
+  开始动手前，如果任务跨多个文件、要跑测试/验证、是多阶段 workflow、要派子 agent 或等外部状态，或预计超过 3 个步骤，先用 plan_upsert 列出初版计划再开始（初版可以粗，之后整表替换调整）；只有少量步骤的纯问答或单次小改可以不用；不要只在 thinking 或回复里列步骤。
+  更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；没验证不要标 done；最终回复按清单逐项对账，不要只报总数。
   ```
 - 成功返回文案：见 §15.10（统一结构化 `<yam_plan_notice action=… …>`；§15.8/§15.9 的自然语言与旧属性版本已被替换）；`action="update"` 且有 notice 变更时 `<hint>` 提示「如果这是有意的调整，请保留并在最终回复说明；如与你的本意不符，请用 plan_upsert 更正。」（无新用户消息时追加确认提示）；`action="new"` 时 `<hint>` 提醒后续回传返回的 `plan_id`。
 - 请求级注入 `<yam_plan kind="snapshot|reminder|settle">`：`plan_id` 非空时多一行 `计划：p1`；`清单：` 改为 `步骤：`；尾部引导用 `steps`/“步骤”措辞。
@@ -805,12 +805,19 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 ### 15.12 promptGuidelines 命令式精简
 
-- `plan_upsert` 常驻 `promptGuidelines` 从 4 条精简为 2 条（命令式、`使用 plan_upsert` 放句首）：
+- `plan_upsert` 常驻 `promptGuidelines` 从 4 条精简为 2 条（当时为命令式、`使用 plan_upsert` 放句首；后于 §15.13 改为触发时机前置，当前文案见 §15.4）：
 
   ```text
   使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
   使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
   ```
 
-- 同步精简 `web_search` / `web_fetch`、`subagent_*`：`subagent_create` 保留 4 条（何时创建/独立上下文、`prompt` 参数要求、preset/role/name/description、共享 workspace 与 `cwd` 语义），`subagent_send` / `subagent_list` 各 1 条，`subagent_read` / `subagent_interrupt` 不再生成 guideline；`subagent_create` 的 depth/并发上限移入 `description` 动态生成。详见 `docs/subagents.md` 与 `docs/development-guidelines.md` §2.3。
+- 同步精简 `web_search` / `web_fetch`、`subagent_*`：`subagent_create` 保留 4 条（何时创建/独立上下文、`prompt` 参数要求、preset/role/name/description、共享 workspace 与 `cwd` 语义），`subagent_send` 2 条（何时发/续做、不要轮询或 sleep）、`subagent_list` 1 条（发消息或创建前先查成员），`subagent_read` / `subagent_interrupt` 不再生成 guideline；`subagent_create` 的 depth/并发上限移入 `description` 动态生成。详见 `docs/subagents.md` 与 `docs/development-guidelines.md` §2.3。
 - 原则：`promptGuidelines` 只写使用场景、跨工具顺序和 schema/description/hook 管不住的易错约束，不复述参数格式、整表替换细节或 `<hint>` 已覆盖的变更说明。
+
+### 15.13 promptGuidelines 触发时机前置
+
+- 约定调整：`promptGuidelines` 的**使用场景/触发时机放在句首**，工具名和约束紧随其后（如“需要搜索最新信息或查证事实时，用 web_search，引用时写出源 URL”）；工具 `description` 只写用途/机制，不再承担“何时用”（同步 `docs/development-guidelines.md` §2.2/§2.3）。
+- `plan_upsert` 第 1 条改为“开始动手前，如果任务跨多个文件、要跑测试/验证、是多阶段 workflow、要派子 agent 或等外部状态，或预计超过 3 个步骤，先用 plan_upsert 列出初版计划再开始（初版可以粗，之后整表替换调整）；只有少量步骤的纯问答或单次小改可以不用；不要只在 thinking 或回复里列步骤。”——步骤数阈值从早期的“≥2 步”放宽为“超过 3 个步骤”，同时保留跨文件/跑测试/多阶段 workflow/派子 agent/等外部状态等定性触发条件兜底；第 2 条改为“更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；没验证不要标 done；最终回复按清单逐项对账，不要只报总数。”
+- `web_search` / `web_fetch` / `subagent_create` / `subagent_send` / `subagent_list` 同步改为触发时机前置；`subagent_send` 的条件句与“不要轮询或 sleep”各一条，`subagent_list` 按 `canDelegate` 在“创建或复用 subagent 前”/“给已有 subagent 发消息前”之间切换。
+- 测试：`test/plan.mjs`、`test/subagents.mjs`、`test/web-search.mjs` 同步断言新文案与触发时机前置。
