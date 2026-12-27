@@ -14,7 +14,12 @@ import {
 import { managerRequest, managerStatus } from '../subagent-manager.mjs';
 import { listCallerPresets } from '../subagent-presets.mjs';
 import { truncateUtf8 } from '../message.mjs';
-import { validateCreateParams, validateSendParams } from '../subagent-params.mjs';
+import {
+  validateCreateParams,
+  validateSendParams,
+  prepareCreateArgs,
+  prepareSendArgs,
+} from '../subagent-params.mjs';
 
 function resolveContext(ctx) {
   const home = homeFrom({}, process.env);
@@ -126,6 +131,7 @@ export default function yamSubagentExtension(pi) {
         '派一个动态 subagent 执行独立任务；默认 fresh 上下文（看不到当前对话），完成后结果作为 yam msg 自动送回。' +
         `用 prompt 或 preset（可带 args）指定任务；cwd 可指定工作目录；调用立刻返回，不等待完成。${limitLine}`,
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
+      prepareArguments: prepareCreateArgs,
       promptGuidelines: [
         '需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create；subagent 有独立上下文。',
         '创建 subagent 时，prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求。',
@@ -208,6 +214,7 @@ export default function yamSubagentExtension(pi) {
       '给同一棵 subagent 树里的成员发消息或继续对话：目标是子 agent 的名字/路径/id，或根 agent main。' +
       '消息只在会改变对方下一步行动时发：不要发“收到/谢谢”之类确认，不要回复 note。',
     promptSnippet: '给 subagent 树里的成员发消息或复用已有子 agent 续做',
+    prepareArguments: prepareSendArgs,
     promptGuidelines: sendGuidelines,
     parameters: {
       type: 'object',

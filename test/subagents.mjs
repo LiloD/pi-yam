@@ -160,6 +160,34 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
     assert.deepEqual(send.anyOf, [{ required: ['message'] }, { required: ['preset'] }]);
     assert.deepEqual(send.not, { required: ['message', 'preset'] });
     assert.deepEqual(send.dependentRequired, { args: ['preset'] });
+
+    const prepareCreate = tools.get('subagent_create').prepareArguments;
+    const prepareSend = tools.get('subagent_send').prepareArguments;
+    assert.equal(typeof prepareCreate, 'function');
+    assert.equal(typeof prepareSend, 'function');
+    assert.deepEqual(
+      prepareCreate({
+        prompt: '',
+        description: 'Review plan 契约改动',
+        name: 'review-plan-contract',
+        role: '',
+        cwd: '',
+        preset: 'reviewer',
+        args: { scope: 'x' },
+      }),
+      { description: 'Review plan 契约改动', name: 'review-plan-contract', preset: 'reviewer', args: { scope: 'x' } },
+      '模型把空 prompt/role/cwd 与 preset 同传时，按未传清理后再做 schema 校验',
+    );
+    assert.deepEqual(prepareCreate({ prompt: 'hi', preset: '' }), { prompt: 'hi' });
+    assert.deepEqual(prepareCreate({ prompt: '  ', preset: 'p' }), { preset: 'p' });
+    assert.deepEqual(prepareCreate({ prompt: '', preset: '' }), { prompt: '' }, '没有 preset 时保留空 prompt，让运行时给出明确错误');
+    assert.deepEqual(prepareCreate({ prompt: 'hi', preset: 'p' }), { prompt: 'hi', preset: 'p' }, '非空互斥值仍交给 schema 拒绝');
+    assert.deepEqual(
+      prepareSend({ agent: 'a', message: '', preset: 'p', mode: '', intent: '', args: null }),
+      { agent: 'a', preset: 'p' },
+    );
+    assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', preset: '' }), { agent: 'a', message: 'hi' });
+    assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', mode: '', intent: ' ' }), { agent: 'a', message: 'hi' });
     const sid = 'sess-schema';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
       await assert.rejects(
