@@ -165,6 +165,13 @@ function taskText(message) {
 }
 
 function handle(cmd) {
+  if (cmd.type === 'prompt') {
+    const delay = Number(process.env.FAKE_PI_PROMPT_DELAY_MS || 0);
+    if (delay > 0 && !cmd.__delayedPrompt) {
+      setTimeout(() => handle({ ...cmd, __delayedPrompt: true }), delay);
+      return;
+    }
+  }
 
   if (countFile) {
     try {
