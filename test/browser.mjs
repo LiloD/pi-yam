@@ -397,10 +397,10 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
 
     assert.deepEqual(
       await page.evaluate(`(() => {
-        const c = document.getElementById('agent-chip');
-        return { title: c.title, on: c.classList.contains('on'), dotOn: c.querySelector('.dot').classList.contains('on') };
+        const c = document.getElementById('session-color');
+        return { on: c.classList.contains('on'), dot: c.classList.contains('sess-dot'), connected: c.title.includes('已连接') };
       })()`),
-      { title: '已连接', on: true, dotOn: true },
+      { on: true, dot: true, connected: true },
     );
   } finally {
     if (page) await page.close();
@@ -3411,11 +3411,11 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '子代理 tab 里也能连接主会话 agent');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '连接 agent 后仍留在子代理 tab');
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '连接主会话不能覆盖子代理 timeline');
-    assert.equal(await page.evaluate(`document.getElementById('agent-chip')?.classList.contains('on')`), true, 'header agent chip 要同步为已连接');
+    assert.equal(await page.evaluate(`document.getElementById('session-color')?.classList.contains('on')`), true, 'header 圆点要同步为已连接');
     await page.evaluate(`document.getElementById('btn-connect').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '子代理 tab 里也能断开主会话 agent');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '断开 agent 后仍留在子代理 tab');
-    assert.equal(await page.evaluate(`document.getElementById('agent-chip')?.classList.contains('on')`), false, '断开后 header chip 要同步');
+    assert.equal(await page.evaluate(`document.getElementById('session-color')?.classList.contains('on')`), false, '断开后 header 圆点要同步');
     assert.equal(await page.evaluate(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), true, '断开主会话也不能动子代理 timeline');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.dataset.pane)`),
@@ -4012,7 +4012,7 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.title-actions > *')].map((x) => x.id)`),
       ['btn-side-mode', 'btn-ws-home', 'btn-new-sess'],
-      '单 workspace 视图里活跃会话按钮在小房子左边',
+      '单 workspace 视图里已标记会话按钮在小房子左边',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
     assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '切换 workspace 也切换主区域');
@@ -4074,11 +4074,11 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     );
     assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w2'`), '主区域切到 w2');
 
-    // 切到活跃会话再回来，回到之前的单个 workspace 视图
+    // 切到已标记会话再回来，回到之前的单个 workspace 视图
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('活跃会话')`), '能切到活跃会话视图');
+    assert.ok(await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('已标记会话')`), '能切到已标记会话视图');
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w2'`), '退出活跃会话回到之前的 workspace');
+    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w2'`), '退出已标记会话回到之前的 workspace');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 2);
 
     assert.ok(await openPicker());
@@ -5917,6 +5917,322 @@ test('web：对话里的本地文件路径可点，html 原型能打开、脚本
 
     await page.evaluate(`document.getElementById('go').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('n')?.textContent === '第二页'`), '页内相对链接要能继续点');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨 workspace 展示（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created1 = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const created2 = await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json();
+    const fileA = writeSession(sessionsRoot, created1.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '要标记颜色的会话' }] },
+    ], 'color-a', 'ca');
+    writeSession(sessionsRoot, created1.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '没标记的会话' }] },
+    ], 'color-b', 'cb');
+    const fileC = writeSession(sessionsRoot, created2.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '另一个 workspace 的会话' }] },
+    ], 'color-c', 'cc');
+
+    page = await openBrowser({ tag: 'session-colors', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 3`), '侧栏要列出 3 条会话');
+
+    const rowExpr = (file) =>
+      `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)})`;
+    const colorOf = async (file) => {
+      const st = await (await fetch(`${url}/api/state`, { headers: H })).json();
+      for (const w of st.workspaces) {
+        const s = (w.sessions.items || []).find((x) => x.file === file);
+        if (s) return s.color;
+      }
+      return undefined;
+    };
+
+    // 1. 侧栏调色板：选蓝色
+    await page.evaluate(`(() => { const row = ${rowExpr(fileA)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop')`), '点色块打开预设色板');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#color-pop .color-opt').length`), 8, '8 个预设颜色');
+    await page.evaluate(`document.querySelector('#color-pop [data-color-pick="blue"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#color-pop') && (${rowExpr(fileA)})?.classList.contains('color-blue') && (${rowExpr(fileA)})?.dataset.color === 'blue'`),
+      '选色后行立即变成蓝色标记',
+    );
+    assert.equal(await colorOf(fileA), 'blue', '颜色存到服务端');
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1', '标记计数显示 1');
+
+    // 2. 打开会话，主标题栏也有色块，可改色
+    await page.evaluate(`(${rowExpr(fileA)}).click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('session-color')`), '打开会话后标题栏有圆点');
+    assert.ok(
+      await page.waitFor(`document.getElementById('session-color').classList.contains('color-blue')`),
+      '标题栏圆点显示当前颜色',
+    );
+    const headDotBox = await page.evaluate(`(() => {
+      const el = document.getElementById('session-color');
+      const r = el.getBoundingClientRect();
+      return { w: r.width, h: r.height, radius: getComputedStyle(el).borderRadius };
+    })()`);
+    assert.equal(headDotBox.w, headDotBox.h, '标题栏圆点必须是正圆');
+    assert.equal(headDotBox.radius, '50%');
+    await page.evaluate(`document.getElementById('session-color').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="red"]')`));
+    await page.evaluate(`document.querySelector('#color-pop [data-color-pick="red"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('session-color').classList.contains('color-red') && (${rowExpr(fileA)})?.classList.contains('color-red')`),
+      '改色后标题栏和侧栏都更新',
+    );
+    assert.equal(await colorOf(fileA), 'red');
+    assert.ok(
+      await page.waitFor(`(${rowExpr(fileA)})?.classList.contains('on')`),
+      '当前会话在侧栏保持选中态',
+    );
+    const selectedStyle = await page.evaluate(`(() => {
+      const row = ${rowExpr(fileA)};
+      return {
+        bg: getComputedStyle(row).backgroundColor,
+        bar: getComputedStyle(row, '::before').backgroundColor,
+      };
+    })()`);
+    assert.equal(selectedStyle.bar, 'rgb(248, 81, 73)', '标色会话选中时的左竖条用该颜色的高亮版，不是蓝色');
+    assert.equal(selectedStyle.bg, 'rgba(248, 81, 73, 0.12)', '选中时背景仍是该颜色的淡染，不叠蓝色高亮');
+
+    // 2b. 连接 agent：标色会话圆点外圈是同色光晕
+    const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
+    assert.ok(started.key);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on.colored') !== null`),
+      '连接 agent 后标色圆点进入已连接态',
+    );
+    const halo = await page.evaluate(`(() => {
+      const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
+      const cs = getComputedStyle(dot);
+      return { shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content };
+    })()`);
+    assert.ok(halo.shadow.includes('rgb(248, 81, 73)'), '连接时用会话颜色发光');
+    assert.equal(halo.after, 'none', '有光晕后不再额外画一个描边圆圈');
+
+    // 2c. 正在运行：标色会话转圈弧线用会话颜色
+    const sub = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 'ca', sessionFile: fileA },
+      tree: 'session:ca',
+      prompt: '测试转圈',
+      name: 'spin-worker',
+      role: 'dev',
+    });
+    updateSubagent(home, 'w1', sub.entry.id, (e) => ({ ...e, status: 'running', startedAt: Date.now() }));
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting.colored') !== null`),
+      '正在运行时圆点变成转圈',
+    );
+    const spin = await page.evaluate(`(() => {
+      const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
+      const cs = getComputedStyle(dot);
+      return { top: cs.borderTopColor, anim: cs.animationName, bg: cs.backgroundColor };
+    })()`);
+    assert.equal(spin.top, 'rgb(248, 81, 73)', '转圈弧线用会话颜色');
+    assert.equal(spin.bg, 'rgba(0, 0, 0, 0)', '转圈时圆点不填充实心背景，只是圆环');
+    assert.notEqual(spin.anim, 'none', '转圈要有旋转动画');
+
+    // 3. 给另一个 workspace 的会话标绿色，再切到已标记会话视图
+    await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="green"]')`));
+    await page.evaluate(`document.querySelector('#color-pop [data-color-pick="green"]').click(), true`);
+    assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '2');
+
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('已标记会话') && document.querySelectorAll('[data-sess-file]').length === 2`),
+      '已标记会话视图只列标了颜色的 2 条会话',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('.mark-group-head')].map((x) => x.querySelector('span')?.textContent)`),
+      ['w1', 'w2'],
+      '按 workspace 分组',
+    );
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((x) => x.dataset.sessFile === ${JSON.stringify(fileA)}) && [...document.querySelectorAll('[data-sess-file]')].some((x) => x.dataset.sessFile === ${JSON.stringify(fileC)})`),
+      true,
+      '两个 workspace 的已标记会话都在',
+    );
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((x) => !x.dataset.color || x.dataset.color === '')`),
+      false,
+      '没标记的会话不出现',
+    );
+
+    // 4. 在已标记视图里再点一次当前颜色 -> 清除标记并从列表消失
+    await page.evaluate(`(() => { const row = ${rowExpr(fileA)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="red"]')`));
+    await page.evaluate(`document.querySelector('#color-pop [data-color-pick="red"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#color-pop') && document.querySelectorAll('[data-sess-file]').length === 1`),
+      '再点一次已选颜色会清除标记，列表移除该会话',
+    );
+    assert.equal(await colorOf(fileA), null, '清除后服务端颜色为 null');
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1');
+
+    // 5. 退出已标记视图回到之前的视图
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '退出后回到全部 workspace 视图');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 3);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '测试回合状态' }] },
+    ], 'hold-session', 'h1');
+
+    page = await openBrowser({ tag: 'head-dot-state', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('session-color')`));
+
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = 'hold:1500';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('session-color')?.classList.contains('running')`, { tries: 120 }),
+      '回合进行中标题圆点转圈',
+    );
+    assert.ok(
+      await page.waitFor(
+        `(() => { const el = document.getElementById('session-color'); return !!el && !el.classList.contains('running') && el.classList.contains('on'); })()`,
+        { tries: 200 },
+      ),
+      '回合结束后标题圆点停止转圈并回到已连接空闲态',
+    );
+    assert.ok(
+      await page.evaluate(`document.getElementById('session-color').title.includes('已连接')`),
+      '标题圆点状态说明同步为已连接',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：已标记会话视图能加载默认 12 条窗口外的老会话（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    let oldest = null;
+    for (let i = 0; i < 15; i++) {
+      const file = writeSession(
+        sessionsRoot,
+        created.workspace,
+        [
+          {
+            type: 'message',
+            id: 'm1',
+            parentId: null,
+            timestamp: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+            message: { role: 'user', content: [{ type: 'text', text: `会话 ${i}` }], timestamp: Date.parse(`2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`) },
+          },
+        ],
+        `s${String(i).padStart(2, '0')}`,
+        `sid${String(i).padStart(2, '0')}`,
+      );
+      if (i === 0) oldest = file;
+    }
+    const marked = await (await post('/api/ws/w1/color', { session: oldest, color: 'purple' })).json();
+    assert.equal(marked.color, 'purple');
+
+    page = await openBrowser({ tag: 'marked-full', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`), '侧栏要列出会话');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(oldest)})`),
+      false,
+      '默认窗口里看不到最老的那条',
+    );
+
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.side-title')?.innerText.includes('已标记会话') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(oldest)})`,
+      ),
+      '已标记会话视图要拉到窗口外的老会话',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
