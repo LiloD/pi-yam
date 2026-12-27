@@ -370,9 +370,9 @@ async function ensureOpen(page, file, marker) {
 }
 
 async function ensureAttached(page) {
-  if (await page.evaluate(`!!document.querySelector('#agent-chip.on')`)) return;
+  if (await page.evaluate(`!!document.querySelector('#session-color.on')`)) return;
   await page.evaluate(`document.getElementById('btn-connect').click(), true`);
-  await waitPage(page, `!!document.querySelector('#agent-chip.on')`, 20000);
+  await waitPage(page, `!!document.querySelector('#session-color.on')`, 20000);
   await settle(page);
 }
 
@@ -545,7 +545,7 @@ async function scenarioAgentProgress(ctx) {
   const checks = [];
   await ensureOpen(page, fixture.files.B, 'B-FINAL-OK');
   collector.take();
-  const alreadyAttached = await page.evaluate(`!!document.querySelector('#agent-chip.on')`);
+  const alreadyAttached = await page.evaluate(`!!document.querySelector('#session-color.on')`);
   let attachMs = 0;
   let attachBrowser = null;
   let attachServer = null;
@@ -557,7 +557,7 @@ async function scenarioAgentProgress(ctx) {
     attachMs = await timedAction(
       page,
       `document.getElementById('btn-connect').click()`,
-      `document.querySelector('#agent-chip')?.classList.contains('on') && document.getElementById('timeline')?.textContent.includes(${JSON.stringify('B-FINAL-OK')})`,
+      `document.querySelector('#session-color')?.classList.contains('on') && document.getElementById('timeline')?.textContent.includes(${JSON.stringify('B-FINAL-OK')})`,
       20000,
     );
     await settle(page);
@@ -581,7 +581,7 @@ async function scenarioAgentProgress(ctx) {
   const reattachMs = await timedAction(
     page,
     clickSessionJs(fixture.files.B),
-    `document.getElementById('timeline')?.textContent.includes(${JSON.stringify('B-FINAL-OK')}) && !!document.querySelector('#agent-chip.on')`,
+    `document.getElementById('timeline')?.textContent.includes(${JSON.stringify('B-FINAL-OK')}) && !!document.querySelector('#session-color.on')`,
     20000,
   );
   await settle(page);
