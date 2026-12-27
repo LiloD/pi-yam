@@ -386,7 +386,13 @@ function handle(cmd) {
 
       const extKind = /^ext-([a-z]+)$/.exec(task)?.[1];
       if (extKind) {
-        out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+        // 可选：把 prompt 的 RPC 响应推迟（extension_ui_request 仍然立即发）。
+        // 模拟「服务端收尾慢」：对话框已经弹出来、前端的 prompt 请求却还没回来。
+        const respond = () =>
+          out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'started' } });
+        const responseDelay = Number(process.env.FAKE_PI_PROMPT_RESPONSE_DELAY_MS || 0);
+        if (responseDelay > 0) setTimeout(respond, responseDelay);
+        else respond();
         const finish = (reply = '') => {
           const user = { role: 'user', content: [{ type: 'text', text: cmd.message }], timestamp: Date.now() };
           const assistant = {
