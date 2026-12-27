@@ -122,6 +122,8 @@ interface ProgressItem {
 
 ### 5.2 模型可见描述
 
+> §5.2 记录第 1 期的初始模型可见文案；现行 `plan_upsert` 文案见 §15.4，后续命令式精简见 §15.12。
+
 - `description`：
   `记录或更新当前任务的计划清单（一句话目标 + 可验证步骤及验证状态）。每次调用整体替换上一份清单；steps 传空数组表示清空进度。`
 - `promptSnippet`：`维护当前任务的计划清单（目标、步骤状态、验证结果）`
@@ -769,7 +771,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
    - 省略或传空 `plan_id` + 非空 steps → **创建新计划**（`action="new"`，分配下一个 `p<n>`）；模型不能靠省略来“沿用”旧计划。
    - 传已有 `plan_id` → 更新该计划（`action="update"`），仍整表替换；同 id 恒视为同一计划（`isNewPlanBoundary` 对非空 id 只比较 id，旧无 id 会话保留 `startsNewPlanAfterDone` 兜底）。
    - `steps: []` → `action="delete"`，不要求 plan_id。
-   - guideline 2 / description / schema 已同步：继续同一计划必须带上次返回的 plan_id；新计划省略或传空。
+   - guideline 2 / description / schema 已同步：更新同一计划时传入该计划的 plan_id；新计划省略或传空由系统分配（description / schema 与 `<hint>` 仍提示创建时省略 plan_id）。
    - 更新 diff 时与“该 `plan_id` 最近一份快照”比较（不再假设是最新一份计划），`hasNewUserMessage` 也从该快照之后开始找用户消息。
 2. **`<yam_plan_notice>` 属性精简为必要元信息**：
 
@@ -800,3 +802,15 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 - **修复**：`render.js` 的 `planAt` 增加本轮起始消息下标边界（`turnHtml` 传入 `turn.msgs[0]` 的下标），只有落在本轮里的 `plan_upsert` 快照才进入折叠摘要；本轮没有计划快照时回退到普通文案（`已完成，用时 …` / 运行中 `正在运行中…` 或派生等待态）；历史轮次与运行中一致，本轮内仍按“动作组末尾取当时快照、运行中用最新”。
 - 摘要文案规则本身不变：`已完成 x/y 步 · 验证 p/t 通过` 只在确实有本轮计划快照时出现，Plan strip、归档与等待态规则不受影响。
 - 测试：`test/render.mjs` 新增回归用例，覆盖上一轮已完成/未完成清单都不进入新一轮摘要、新一轮更新计划时显示本轮自己的快照、运行中新一轮不拿旧快照标`进行中`且等待态 fallback 仍生效。
+
+### 15.12 promptGuidelines 命令式精简
+
+- `plan_upsert` 常驻 `promptGuidelines` 从 4 条精简为 2 条（命令式、`使用 plan_upsert` 放句首）：
+
+  ```text
+  使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
+  使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
+  ```
+
+- 同步精简 `web_search` / `web_fetch`、`subagent_*`：`subagent_create` 保留 4 条（何时创建/独立上下文、`prompt` 参数要求、preset/role/name/description、共享 workspace 与 `cwd` 语义），`subagent_send` / `subagent_list` 各 1 条，`subagent_read` / `subagent_interrupt` 不再生成 guideline；`subagent_create` 的 depth/并发上限移入 `description` 动态生成。详见 `docs/subagents.md` 与 `docs/development-guidelines.md` §2.3。
+- 原则：`promptGuidelines` 只写使用场景、跨工具顺序和 schema/description/hook 管不住的易错约束，不复述参数格式、整表替换细节或 `<hint>` 已覆盖的变更说明。
