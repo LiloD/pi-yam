@@ -6111,7 +6111,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
   }
 });
 
-test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲（真浏览器）', async (t) => {
+test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲，发首条消息自动连上（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6150,6 +6150,10 @@ test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲（
     })()`);
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(
+      await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`),
+      '没连接的会话发第一条消息就会连上 agent，按钮同步成「断开」',
+    );
+    assert.ok(
       await page.waitFor(`document.getElementById('session-color')?.classList.contains('running')`, { tries: 120 }),
       '回合进行中标题圆点转圈',
     );
@@ -6164,6 +6168,18 @@ test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲（
       await page.evaluate(`document.getElementById('session-color').title.includes('已连接')`),
       '标题圆点状态说明同步为已连接',
     );
+    assert.equal(await page.evaluate(`document.getElementById('btn-compact')?.disabled`), false, '连上后压缩按钮可用');
+    const dotStyle = await page.evaluate(`(() => {
+      const head = document.getElementById('session-color');
+      const side = document.querySelector('[data-sess-file] .sess-dot');
+      const pick = (el) => { const cs = getComputedStyle(el); return { colored: el.classList.contains('colored'), bg: cs.backgroundColor, shadow: cs.boxShadow }; };
+      return { head: pick(head), side: pick(side) };
+    })()`);
+    for (const [where, st] of Object.entries(dotStyle)) {
+      assert.equal(st.colored, false, `${where} 圆点仍然未标色`);
+      assert.equal(st.bg, 'rgb(108, 195, 138)', `${where} 未标色但已连接的圆点默认显示绿色`);
+      assert.ok(st.shadow.includes('rgb(108, 195, 138)'), `${where} 未标色但已连接的圆点带绿色光晕`);
+    }
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
