@@ -1535,7 +1535,9 @@ function wsBadgesHtml(stats) {
   }</span>`;
 }
 
-function wsSwitcherHtml(ws, focusId, wsStats) {
+// label：下拉按钮上显示的当前视图；selected：菜单里要高亮的 workspace（null 表示不高亮任何一项）；
+// showAll：菜单顶部是否给一个「全部 workspace」入口。
+function wsSwitcherHtml(ws, wsStats, { label, selected = null, showAll = false } = {}) {
   const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0, connected: 0 };
   for (const st of wsStats.values()) {
     total.unread += st.unread;
@@ -1544,11 +1546,10 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
     total.subagentWaiting += st.subagentWaiting || 0;
     total.connected += st.connected || 0;
   }
-  const current = focusId ? ws.find((w) => w.id === focusId) : null;
   const opt = (id, name, stats) => {
-    const selected = (id || '') === (focusId || '');
-    return `<button type="button" class="ws-opt${selected ? ' active' : ''}" role="menuitemradio"
-      aria-checked="${selected}" data-morph="ws-opt" data-ws-pick="${esc(id)}">
+    const active = selected != null && (id || '') === selected;
+    return `<button type="button" class="ws-opt${active ? ' active' : ''}" role="menuitemradio"
+      aria-checked="${active}" data-morph="ws-opt" data-ws-pick="${esc(id)}">
       <span class="ws-opt-name">${esc(name)}</span>
       ${wsBadgesHtml(stats)}
     </button>`;
@@ -1556,7 +1557,7 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
   const menu = S.wsMenuOpen
     ? `<div class="ws-menu" id="ws-menu" role="menu" aria-label="切换 workspace" data-morph="ws-menu">
         ${
-          focusId
+          showAll
             ? `${opt('', '全部 workspace', total)}${ws.length ? '<div class="ws-menu-sep" role="separator"></div>' : ''}`
             : ''
         }
@@ -1566,10 +1567,19 @@ function wsSwitcherHtml(ws, focusId, wsStats) {
   return `<div class="ws-picker" data-morph="ws-picker">
     <button type="button" class="ws-picker-btn${S.wsMenuOpen ? ' open' : ''}" id="ws-picker-btn" data-morph="ws-picker-btn"
       aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="切换 workspace">
-      <span class="ws-picker-label">${esc(current ? current.id : '全部')}</span>
+      <span class="ws-picker-label">${esc(label)}</span>
       <span class="caret"></span>
     </button>
     ${menu}
+  </div>`;
+}
+
+// 侧栏头部三种视图（全部 / 单个 workspace / 已标记会话）共用同一套结构：左边下拉切视图，右边动作按钮，
+// 色板按钮固定在最右边，这样切换视图时头部高度和按钮位置都不动。
+function sideHeadHtml(picker, actions) {
+  return `<div class="side-title ws-head" data-morph="ws-head">
+    ${picker}
+    <span class="title-actions">${actions}</span>
   </div>`;
 }
 
@@ -1631,7 +1641,10 @@ function renderSidebar() {
       )
       .join('');
     wsChanged = setSideHtml('ws', 'ws-list', `
-      <div class="side-title"><span>已标记会话</span><span class="title-actions">${modeBtn}</span></div>
+      ${sideHeadHtml(
+        wsSwitcherHtml(ws, wsStats, { label: '已标记会话', showAll: true }),
+        modeBtn,
+      )}
       ${
         groups ||
         `<div class="item"><span class="sub">还没有标记颜色的会话</span></div>
@@ -1656,18 +1669,18 @@ function renderSidebar() {
     const hidden = Math.max(0, (w?.sessions?.count || 0) - all.length);
 
     wsChanged = setSideHtml('ws', 'ws-list', `
-      <div class="side-title ws-head" data-morph="ws-head">
-        ${wsSwitcherHtml(ws, focusId, wsStats)}
-        <span class="title-actions">
-          ${modeBtn}
-          ${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}
-          ${
-            focusId
-              ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
-              : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
-          }
-        </span>
-      </div>
+      ${sideHeadHtml(
+        wsSwitcherHtml(ws, wsStats, {
+          label: w ? focusId : '全部',
+          selected: w ? focusId : '',
+          showAll: !!focusId,
+        }),
+        `${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}${
+          focusId
+            ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
+            : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
+        }${modeBtn}`,
+      )}
       ${
         rows
           ? rows + (hidden > 0 ? `<div class="sess more">还有 ${hidden} 条更早的会话…</div>` : '')
@@ -1676,16 +1689,16 @@ function renderSidebar() {
     `);
   } else {
     wsChanged = setSideHtml('ws', 'ws-list', `
-      <div class="side-title ws-head" data-morph="ws-head">
-        ${wsSwitcherHtml(ws, null, wsStats)}
-        <span class="title-actions">${modeBtn}${
+      ${sideHeadHtml(
+        wsSwitcherHtml(ws, wsStats, { label: '全部', selected: '' }),
+        `${
           ws.length > 0
             ? `<button class="mini icon" id="btn-expand-all" title="${
                 allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
               }">${allFolded ? '⇊' : '⇈'}</button>`
             : ''
-        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button></span>
-      </div>
+        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${modeBtn}`,
+      )}
       ${ws
         .map((w) => {
           const onWs = S.view.kind === 'ws' && S.view.id === w.id;
