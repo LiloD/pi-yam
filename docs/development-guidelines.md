@@ -155,6 +155,12 @@ Pi 自己往 system prompt 里注入的块都用 XML 风格 tag 包边界（`<ad
 - 失败时给出结构化原因（reason/detail）和可追溯的 id/路径；长内容截断要提供完整内容位置。
 - 管理/调试信息（token、cost、context、内部字段）放在 UI/CLI/API 的合适层，不要全部灌进模型上下文。
 
+### 5.3 Web 控制台组件复用
+
+- 时间线里所有可折叠条目都走 `src/web/public/components.mjs` 的共享组件：`foldDetails`（`details.fold` + `data-k` 折叠壳）、`eventCard`（一行摘要 + 展开正文的事件卡，`tone` 控制蓝/绿/红）、`summaryLine`（`fold-badge` / `fold-title` / `fold-note` / `fold-time`）、`preBody`（`fold-body`）、`rawDetails`（嵌套的原始内容折叠）。新增卡片先看能不能用 `eventCard` / `foldDetails` 拼，不要另写一份 `details` + `summary`。
+- 样式只在 `style.css` 的 `.fold` / `.fold-body` / `.fold-*` / `.event-card` 和 tone 变量里定义一次：箭头、摘要行、代码块正文不要按卡片另写一份，也不要再造 `watch-*` 这类只给单张卡片用的前缀类名。
+- 展开状态由 `app.js` 统一按 `details[data-k]` 记录/恢复，所以新折叠条必须带 `data-k`；懒加载正文用 `data-lazy="1"`，由 `openLazyDetails` 填充。
+
 ## 6. Code Review、文档与 scope 控制
 
 - 提交评审前先明确 scope（绝对路径、精确只读 diff 命令、相关测试/文件）；大范围按独立模块拆给多个并行 reviewer，避免重叠。
@@ -202,6 +208,7 @@ Pi 自己往 system prompt 里注入的块都用 XML 风格 tag 包边界（`<ad
 - [ ] 能力相关指引是否按实际注册状态/深度生成，而不是写在共享静态文件里？
 - [ ] 是否用真实 Pi context probe 验证过工具列表、schema、system/rules、envelope 和长度变化？
 - [ ] 运行时注入块是否用 `yam_*` tag 包边界、外部数据是否转义并标注不是指令？Web 展示是否兼容旧格式？
+- [ ] Web 新增的卡片/折叠条目是否复用 `components.mjs` 与 `.fold` 样式（带 `data-k`），没有重复造摘要行/箭头/正文样式？
 
 **交付**
 - [ ] 是否有成功/失败/边界/旧数据兼容测试？是否跑过真实 Pi e2e 和相关测试？
