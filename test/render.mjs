@@ -1948,6 +1948,87 @@ test('render：旧清单全部完成后，新一轮运行中摘要不显示「�
   assert.match(historical, /已完成 2\/2 步 · 验证 2\/2 通过/);
 });
 
+test('render：上一轮的计划快照不进入新一轮无关动作组的折叠摘要', () => {
+  const donePlan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+  ]);
+  const openPlan = planOf([
+    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', title: '做 B', status: 'in_progress' },
+  ]);
+  const base = [
+    userMsg('上一件事', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', donePlan, 3000),
+    assistantMsg([{ type: 'text', text: '完成了' }], { timestamp: 4000, durationMs: 0 }),
+  ];
+  const nextTurn = [
+    userMsg('新问题', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'echo hi' } }], {
+      timestamp: 6000,
+      durationMs: 100,
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'c2',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'hi' }],
+      isError: false,
+      timestamp: 7000,
+    },
+    assistantMsg([{ type: 'text', text: '答案' }], { timestamp: 8000, durationMs: 0 }),
+  ];
+  const turns = buildTurns([...base, ...nextTurn], null, false, md).filter((t) => t.children);
+  const first = turns[0].children.find((c) => c.includes('class="actions"'));
+  assert.match(first, /已完成 2\/2 步 · 验证 2\/2 通过/);
+  const second = turns[1].children.find((c) => c.includes('class="actions"'));
+  assert.match(second, /已完成，用时 [^<]+/, '新一轮没有 plan_upsert 时回退到普通完成文案');
+  assert.doesNotMatch(second, /已完成 2\/2 步|验证 2\/2 通过/, '上一轮已完成的清单不应出现在这一轮摘要里');
+
+  // 新一轮继续更新计划时，摘要显示本轮自己的快照
+  const nextWithPlan = [
+    userMsg('继续', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: {} }], {
+      timestamp: 6000,
+      durationMs: 100,
+    }),
+    progressResult('c2', openPlan, 7000),
+    assistantMsg([{ type: 'text', text: '继续做' }], { timestamp: 8000, durationMs: 0 }),
+  ];
+  const continued = buildTurns([...base, ...nextWithPlan], null, false, md)
+    .filter((t) => t.children)[1]
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(continued, /已完成 1\/2 步 · 验证通过 1/);
+  assert.doesNotMatch(continued, /2\/2 通过/);
+
+  // 运行中的新一轮沿用上一轮的未完成清单时，也不显示「进行中」或在旧快照上显示等待态
+  const openBase = [
+    userMsg('上一件事', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', openPlan, 3000),
+    assistantMsg([{ type: 'text', text: '先到这里' }], { timestamp: 4000, durationMs: 0 }),
+  ];
+  const runningMsgs = [
+    ...openBase,
+    userMsg('新问题', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'echo hi' } }], {
+      timestamp: 6000,
+      durationMs: 100,
+    }),
+  ];
+  const running = buildTurns(runningMsgs, null, true, md)
+    .filter((t) => t.children)[1]
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.doesNotMatch(running, /进行中 1\/2/, '上一轮的清单不能拿来给这一轮标进行中');
+  const waitingRunning = buildTurns(runningMsgs, null, true, md, { waiting: { subagents: ['worker'] } })
+    .filter((t) => t.children)[1]
+    .children.find((c) => c.includes('class="actions"'));
+  assert.match(waitingRunning, /等待子 agent（worker） · 已用时 [^<]+/);
+  assert.doesNotMatch(waitingRunning, /进行中 1\/2/);
+});
+
 test('render：没有进度清单时等待态也能显示（最小等待条 + 运行中摘要 fallback）', () => {
   assert.equal(waitingStripHtml(null), '');
   assert.equal(waitingStripHtml({}), '');

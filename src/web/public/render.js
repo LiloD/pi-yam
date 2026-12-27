@@ -660,7 +660,13 @@ function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting 
     else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
-  const children = renderTurn(parts, { start: turn.start, end, running: turn.running }, turn.ti, planPointsData, waiting);
+  const children = renderTurn(
+    parts,
+    { start: turn.start, end, running: turn.running, startMi },
+    turn.ti,
+    planPointsData,
+    waiting,
+  );
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -745,13 +751,21 @@ function toolPart(m, ctx, ti, mi = -1) {
   };
 }
 
-function planAt(planPointsData, index, running) {
+function planAt(planPointsData, index, running, minIndex = -1) {
+  const checkpoints = planPointsData?.checkpoints || [];
   const latest = planPointsData?.latest?.plan || null;
   if (!latest) return null;
-  if (running || !Number.isInteger(index)) return latest;
+  // 只认本轮里的快照：上一轮遗留的清单不进入这一轮无关动作组的折叠摘要
+  const inTurn = (checkpoint) => minIndex < 0 || checkpoint.index >= minIndex;
+  if (running || !Number.isInteger(index)) {
+    const last = checkpoints[checkpoints.length - 1];
+    if (!last || !inTurn(last)) return null;
+    return latest;
+  }
   let found = null;
-  for (const checkpoint of planPointsData.checkpoints) {
+  for (const checkpoint of checkpoints) {
     if (checkpoint.index > index) break;
+    if (!inTurn(checkpoint)) continue;
     found = checkpoint.plan;
   }
   return found;
@@ -768,7 +782,7 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
     const start = actions[0].at || turn.start;
     const mis = [...new Set(actions.map((a) => a.mi).filter(Number.isInteger))];
     const endMi = mis.length ? mis[mis.length - 1] : -1;
-    const plan = planAt(planPointsData, endMi, running);
+    const plan = planAt(planPointsData, endMi, running, turn.startMi ?? -1);
 
     const key = `act:${ti}:${gi++}`;
 
