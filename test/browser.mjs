@@ -6022,13 +6022,27 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       const cs = getComputedStyle(row);
       return {
         bg: cs.backgroundColor,
-        ring: cs.boxShadow,
+        bgImage: cs.backgroundImage,
+        ring: getComputedStyle(row, '::after').backgroundImage,
+        ringMaskClip: getComputedStyle(row, '::after').maskClip,
+        boxShadow: cs.boxShadow,
         bar: getComputedStyle(row, '::before').backgroundColor,
       };
     })()`);
     assert.equal(selectedStyle.bar, 'rgb(248, 81, 73)', '标色会话选中时的左竖条用该颜色的高亮版，不是蓝色');
-    assert.equal(selectedStyle.bg, 'rgba(248, 81, 73, 0.26)', '选中时背景用该颜色的浓淡版，不叠蓝色高亮');
-    assert.equal(selectedStyle.ring, 'rgba(248, 81, 73, 0.55) 0px 0px 0px 1px inset', '选中时加同色描边环');
+    assert.equal(
+      selectedStyle.bgImage,
+      'linear-gradient(90deg, rgba(248, 81, 73, 0.42), rgba(248, 81, 73, 0.05))',
+      '选中时背景用该色从左浓到右淡的渐变（同一套渐变只换颜色），不叠蓝色高亮',
+    );
+    assert.equal(selectedStyle.bg, 'rgba(0, 0, 0, 0)', '渐变走 background-image，不再叠一层纯色');
+    assert.equal(selectedStyle.boxShadow, 'none', '描边环不再用 box-shadow（画不了渐变）');
+    assert.equal(
+      selectedStyle.ring,
+      'linear-gradient(90deg, rgba(248, 81, 73, 0.55), rgba(0, 0, 0, 0))',
+      '选中时描边环用该色左浓右淡的渐变',
+    );
+    assert.ok(selectedStyle.ringMaskClip.includes('content-box'), '描边环用 mask 只留 1px 边');
 
     // 2b. 连接 agent：标色会话圆点外圈是同色光晕
     const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
@@ -6188,6 +6202,68 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
   }
 });
 
+test('web：会话选中态背景复用 workspace active 的渐变（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '渐变会话' }] },
+    ], 'gradient-sess', 'g1');
+
+    page = await openBrowser({ tag: 'active-gradient', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.item[data-ws="w1"]')`), '平铺视图列出 w1');
+
+    await page.evaluate(`document.querySelector('.item[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.item[data-ws="w1"].active')`), 'workspace 分组头进入 active');
+    const wsBg = await page.evaluate(
+      `getComputedStyle(document.querySelector('.item[data-ws="w1"].active')).backgroundImage`,
+    );
+    assert.equal(
+      wsBg,
+      'linear-gradient(90deg, rgba(122, 162, 247, 0.38), rgba(122, 162, 247, 0.05))',
+      'workspace active 背景是蓝色左浓右淡渐变',
+    );
+
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '分组展开出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.sess.on')`), '会话进入选中态');
+    const sessStyle = await page.evaluate(`(() => {
+      const cs = getComputedStyle(document.querySelector('.sess.on'));
+      const ring = getComputedStyle(document.querySelector('.sess.on'), '::after');
+      return { image: cs.backgroundImage, color: cs.backgroundColor, ring: ring.backgroundImage };
+    })()`);
+    assert.equal(sessStyle.image, wsBg, '未标色会话选中背景就是 workspace active 那条共享渐变');
+    assert.equal(sessStyle.color, 'rgba(0, 0, 0, 0)', '会话选中不再额外叠一层纯色');
+    assert.equal(
+      sessStyle.ring,
+      'linear-gradient(90deg, rgba(122, 162, 247, 0.75), rgba(122, 162, 247, 0.1))',
+      '未标色会话的描边环用和背景同方向的蓝色渐变',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：同色会话选中和未选中在侧栏有结构差异，不只靠文字颜色（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -6236,15 +6312,22 @@ test('web：同色会话选中和未选中在侧栏有结构差异，不只靠�
         const row = ${rowExpr(file)};
         const cs = getComputedStyle(row);
         const bar = getComputedStyle(row, '::before');
-        return { bg: cs.backgroundColor, ring: cs.boxShadow, weight: cs.fontWeight, text: cs.color, bar: bar.backgroundColor, barW: bar.width };
+        const ring = getComputedStyle(row, '::after');
+        return { bg: cs.backgroundColor, bgImage: cs.backgroundImage, ring: ring.backgroundImage, weight: cs.fontWeight, text: cs.color, bar: bar.backgroundColor, barW: bar.width };
       })()`);
     const on = await styleOf(fileA);
     const off = await styleOf(fileB);
-    assert.notEqual(on.bg, off.bg, '选中态背景比未选中更浓');
+    assert.equal(off.bgImage, 'none', '未选中是纯色底，不铺渐变');
+    assert.equal(off.bg, 'rgba(63, 185, 80, 0.12)', '未选中仍是该色淡染');
+    assert.equal(
+      on.bgImage,
+      'linear-gradient(90deg, rgba(63, 185, 80, 0.42), rgba(63, 185, 80, 0.05))',
+      '选中态铺该色从左浓到右淡的渐变，和未选中的纯色拉开差异',
+    );
     assert.equal(off.ring, 'none', '未选中没有描边环');
     assert.equal(off.bar, 'rgba(0, 0, 0, 0)', '未选中没有左竖条');
     assert.equal(off.weight, '400', '未选中不加粗');
-    assert.equal(on.ring, 'rgba(63, 185, 80, 0.55) 0px 0px 0px 1px inset', '选中态有同色描边环');
+    assert.equal(on.ring, 'linear-gradient(90deg, rgba(63, 185, 80, 0.55), rgba(0, 0, 0, 0))', '选中态有同色渐变描边环');
     assert.equal(on.bar, 'rgb(63, 185, 80)', '选中态左竖条用会话颜色');
     assert.equal(on.barW, '3px', '选中态左竖条更粗');
     assert.equal(on.weight, '600', '选中态文字加粗');
