@@ -1599,19 +1599,30 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     const all = ['subagent_create', 'subagent_interrupt', 'subagent_list', 'subagent_read', 'subagent_send'];
     const mainTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '2', YAM_SUBAGENT_MAX_ACTIVE: '3' }));
     assert.deepEqual([...mainTools.keys()].sort(), all);
-    const spawnGuidelines = mainTools.get('subagent_create').promptGuidelines.join('\n');
-    assert.match(spawnGuidelines, /当前 depth=0，最多 2 层委派，并发上限 3/);
-    assert.match(spawnGuidelines, /prompt 要写成完整自包含的说明/);
-    assert.match(spawnGuidelines, /共享同一个 workspace 文件系统/);
+    const createTool = mainTools.get('subagent_create');
+    assert.match(createTool.description, /当前 depth=0，最多 2 层委派，并发上限 3/);
+    const spawnGuidelines = createTool.promptGuidelines.join('\n');
+    assert.match(spawnGuidelines, /使用 subagent_create 创建 subagent 去执行需要独立上下文/);
+    assert.match(spawnGuidelines, /subagent 有独立的上下文/);
+    assert.match(spawnGuidelines, /prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求/);
+    assert.match(spawnGuidelines, /共享同一 workspace 文件系统/);
+    assert.match(spawnGuidelines, /不隔离文件/);
     assert.match(spawnGuidelines, /检查最终 diff 并运行相关测试/);
+    assert.doesNotMatch(spawnGuidelines, /当前 depth=0/);
     const sendGuidelines = mainTools.get('subagent_send').promptGuidelines.join('\n');
+    assert.match(sendGuidelines, /使用 subagent_send 给同一 subagent 树里的 subagent 或 main 发消息/);
+    assert.match(sendGuidelines, /发给已完成或空闲的 subagent 会恢复原会话继续处理/);
     assert.match(sendGuidelines, /不要轮询或 sleep/);
     assert.match(sendGuidelines, /只剩等结果时结束本轮/);
-    assert.match(sendGuidelines, /结果仍回到它的创建者/);
+    assert.match(sendGuidelines, /结果会作为 yam msg 唤醒/);
     assert.match(mainTools.get('subagent_send').description, /不要发“收到\/谢谢”/);
     assert.match(mainTools.get('subagent_send').description, /不要回复 note/);
-    assert.match(mainTools.get('subagent_list').promptGuidelines.join('\n'), /不要反复轮询 subagent_list/);
-    assert.match(mainTools.get('subagent_list').promptGuidelines.join('\n'), /新建子 agent、复用已有成员或查看可用 preset/);
+    assert.match(
+      mainTools.get('subagent_list').promptGuidelines.join('\n'),
+      /使用 subagent_list 在创建或复用 subagent 前查看当前树已有的 subagent、状态、容量和可用 preset/,
+    );
+    assert.equal(mainTools.get('subagent_read').promptGuidelines, undefined);
+    assert.equal(mainTools.get('subagent_interrupt').promptGuidelines, undefined);
 
     const noDelegateTools = makeTools(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '0' }));
     assert.deepEqual([...noDelegateTools.keys()].sort(), [], '根 agent 禁用委派时不暴露任何 subagent 工具');
@@ -1625,10 +1636,10 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
       baseEnv(home, { YAM_SUBAGENT_ID: 'sub-child', YAM_SUBAGENT_DEPTH: '1', YAM_SUBAGENT_MAX_DEPTH: '1' }),
     );
     assert.deepEqual([...maxChildTools.keys()].sort(), ['subagent_list', 'subagent_read', 'subagent_send']);
-    assert.match(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /给已有成员发消息或查看可用 preset 前/);
-    assert.doesNotMatch(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /新建子 agent/);
-    assert.doesNotMatch(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /创建者|恢复原会话/);
-    assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /目标 main/);
+    assert.match(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /给已有 subagent 发消息前/);
+    assert.doesNotMatch(maxChildTools.get('subagent_list').promptGuidelines.join('\n'), /创建或复用 subagent 前/);
+    assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /给同一 subagent 树里的 subagent 或 main 发消息/);
+    assert.match(maxChildTools.get('subagent_send').promptGuidelines.join('\n'), /有新消息会作为 yam msg 唤醒/);
 
     const midChildTools = makeTools(
       baseEnv(home, {
@@ -1639,10 +1650,8 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
       }),
     );
     assert.deepEqual([...midChildTools.keys()].sort(), all);
-    assert.match(
-      midChildTools.get('subagent_create').promptGuidelines.join('\n'),
-      /当前 depth=1，最多 2 层委派，并发上限 4/,
-    );
+    assert.match(midChildTools.get('subagent_create').description, /当前 depth=1，最多 2 层委派，并发上限 4/);
+    assert.doesNotMatch(midChildTools.get('subagent_create').promptGuidelines.join('\n'), /当前 depth=1/);
     assert.equal(mainTools.has('subagent'), false, '旧工具名不再注册');
   } finally {
     removeDirSync(root);

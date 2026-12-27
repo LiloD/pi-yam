@@ -659,11 +659,12 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 - `promptSnippet`：`提交/更新任务的计划清单（首次调用即创建，后续整表替换；目标、步骤状态与验证结果）`
 - `description`：`提交一份完整的计划清单（一句话目标 + 可验证步骤及验证状态）。首次调用即创建；之后每次调用整体替换上一份清单（需包含全部步骤），继续同一计划时必须传回上次返回的 plan_id，省略或传空 plan_id 表示创建新计划；steps 传空数组表示清空计划。`
-- `promptGuidelines` 由 6 条精简为 4 条（“整表替换”只在 description/返回文本/注入文本里各讲一次，guideline 不重复展开）：
-  1. 开始多步骤、跨文件或预计较长的任务时，先用 `plan_upsert` 创建计划清单（列出可验证步骤；一两步的短任务可不用）；开始某步标 `in_progress`，做完立刻整表更新。
-  2. `plan_upsert` 每次提交完整列表（含所有已完成步骤及其 verification），同一时间最多一个步骤 `in_progress`；清空传 `steps: []`；继续同一计划时必须带上上次返回的 `plan_id`，开始新计划时省略 `plan_id`（或传空）由系统分配新的 `p<n>`。
-  3. `plan_upsert` 的 `status=done` 必须带 `verification`：`state` 为 `passed` 或 `skipped` 且 `summary` 非空（做过的给命令和结果摘要，跳过的写原因），没验证过不要标 done；做不了或要等外部条件时标 `blocked` 并在 `note` 写清原因和下一步。
-  4. 最终回复按 `plan_upsert` 的计划清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数；收到子 agent 完成通知（yam msg）后按结果更新清单；计划可按实际进展调整，改动 goal、步骤标题或删除步骤时，如果不是用户要求的，请在最终回复说明。
+- `promptGuidelines` 精简为 2 条（命令式、工具名前置；常驻 rules 只保留触发时机与最重要的跨轮约束，字段格式/整表替换细节/变更说明由 description、参数 schema、校验错误和 `<yam_plan_notice>` 的 `<hint>` 承担）：
+
+  ```text
+  使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。
+  使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。
+  ```
 - 成功返回文案：见 §15.10（统一结构化 `<yam_plan_notice action=… …>`；§15.8/§15.9 的自然语言与旧属性版本已被替换）；`action="update"` 且有 notice 变更时 `<hint>` 提示「如果这是有意的调整，请保留并在最终回复说明；如与你的本意不符，请用 plan_upsert 更正。」（无新用户消息时追加确认提示）；`action="new"` 时 `<hint>` 提醒后续回传返回的 `plan_id`。
 - 请求级注入 `<yam_plan kind="snapshot|reminder|settle">`：`plan_id` 非空时多一行 `计划：p1`；`清单：` 改为 `步骤：`；尾部引导用 `steps`/“步骤”措辞。
 

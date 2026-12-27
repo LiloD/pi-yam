@@ -290,6 +290,8 @@ test('扩展：注册 web_search / web_fetch，执行时带上当前问题并返
   assert.deepEqual(tools.get('web_fetch').parameters.required, ['url']);
   assert.ok(tools.get('web_search').promptSnippet);
   assert.ok(tools.get('web_search').description.includes('site:'));
+  assert.match(tools.get('web_search').promptGuidelines.join('\n'), /使用 web_search 搜索最新信息或查证事实/);
+  assert.match(tools.get('web_fetch').promptGuidelines.join('\n'), /使用 web_fetch 通过 URL 读取网页全文/);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ext-web-'));
   const requests = [];

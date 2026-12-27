@@ -106,17 +106,14 @@ export default function yamSubagentExtension(pi) {
   const reg = registrationInfo();
   const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
   const listGuideline = reg.canDelegate
-    ? '新建子 agent、复用已有成员或查看可用 preset 时，先用 subagent_list 查成员/状态/容量/presets。'
-    : '给已有成员发消息或查看可用 preset 前，先用 subagent_list 查成员/状态/容量/presets。';
-  const sendGuidelines = reg.canDelegate
-    ? [
-        '续做、复审或补充指令用 subagent_send：done/空闲目标会恢复原会话开始新一轮，结果仍回到它的创建者。',
-        '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。',
-      ]
-    : [
-        '需要通知父 agent（目标 main）或同树成员时用 subagent_send。',
-        '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
-      ];
+    ? '使用 subagent_list 在创建或复用 subagent 前查看当前树已有的 subagent、状态、容量和可用 preset。'
+    : '使用 subagent_list 在给已有 subagent 发消息前查看当前树已有的 subagent、状态、容量和可用 preset。';
+  const sendGuidelines = [
+    '使用 subagent_send 给同一 subagent 树里的 subagent 或 main 发消息；发给已完成或空闲的 subagent 会恢复原会话继续处理。',
+    reg.canDelegate
+      ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
+      : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
+  ];
 
   // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
   if (reg.depth === 0 && reg.limits.maxDepth <= 0) return;
@@ -127,14 +124,13 @@ export default function yamSubagentExtension(pi) {
       label: 'Subagent Create',
       description:
         '派一个动态 subagent 执行独立任务；默认 fresh 上下文（看不到当前对话），完成后结果作为 yam msg 自动送回。' +
-        '用 prompt 或 preset（可带 args）指定任务；cwd 可指定工作目录；调用立刻返回，不等待完成。',
+        `用 prompt 或 preset（可带 args）指定任务；cwd 可指定工作目录；调用立刻返回，不等待完成。${limitLine}`,
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
       promptGuidelines: [
-        '需要并行处理相互独立的任务、隔离上下文或独立复核时，用 subagent_create 派子 agent；prompt 要写成完整自包含的说明。',
-        '只有需要全新独立视角或新的并行范围时才新建子 agent。',
-        limitLine,
-        '需要固定委派标准时用 preset（可带 args）。',
-        '子 agent 与主 agent 共享同一个 workspace 文件系统：并发写文件前先明确写入范围，避免互相覆盖；负责整合的一方要检查最终 diff 并运行相关测试。',
+        '使用 subagent_create 创建 subagent 去执行需要独立上下文、全新独立视角、独立复核或新并行范围的任务；subagent 有独立的上下文。',
+        'subagent_create 的 prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求。',
+        '使用 subagent_create 时，根据使用场景优先使用定义明确的 preset（可带 args）；普通任务可传 role 或省略继承当前 role；并行创建多个 subagent 时给稳定 name 和简短 description，便于后续复用。',
+        '通过 subagent_create 创建的 subagent 与父 agent 共享同一 workspace 文件系统；cwd 只决定其默认工作目录（相对调用方 cwd 或绝对路径，必须存在），不隔离文件；并发写文件前划清范围，整合方检查最终 diff 并运行相关测试。',
       ],
       parameters: {
         type: 'object',
@@ -322,7 +318,6 @@ export default function yamSubagentExtension(pi) {
       description:
         '中断一个正在运行的子 agent：清空队列并 abort 当前运行。结算后子进程默认会被回收（会话保留），stop=true 立刻停掉当前常驻 Pi 子进程。根 agent 可中断树内任意子 agent，子 agent 只能中断自己派生的后代。',
       promptSnippet: '中断运行中的子 agent',
-      promptGuidelines: ['子 agent 跑偏或不再需要时，用 subagent_interrupt 中断它。'],
       parameters: {
         type: 'object',
         properties: {
@@ -367,7 +362,6 @@ export default function yamSubagentExtension(pi) {
     description:
       '只读查询一个 subagent 最近一次完成的回答；如果它还在运行，会说明仍在工作并附上当前轮的中间输出（progress，不是最终回答）。不消费消息、不启动新一轮。',
     promptSnippet: '读取子 agent 最近一次完成的回答',
-    promptGuidelines: ['报告没收到或想知道子 agent 上次回答时，用 subagent_read 只读查询。'],
     parameters: {
       type: 'object',
       properties: {
@@ -439,7 +433,7 @@ export default function yamSubagentExtension(pi) {
     description:
       '列出当前 subagent 树的全部成员、状态（starting / running / done / error）、是否 resident 和并发容量，以及当前 role 可用的 preset 与参数定义。',
     promptSnippet: '查看 subagent 树成员、状态和并发容量',
-    promptGuidelines: [listGuideline, '不要反复轮询 subagent_list；完成会自动以 yam msg 通知。'],
+    promptGuidelines: [listGuideline],
     parameters: {
       type: 'object',
       properties: {},
