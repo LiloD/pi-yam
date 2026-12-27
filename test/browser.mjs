@@ -3299,11 +3299,21 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
 
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .subagent-spawn')`), '主会话时间线里 subagent 创建单独显示');
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .subagent-spawn').closest('details.actions')`), true, '创建块不在折叠动作组里');
-    const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .subagent-spawn').open`), false, '创建卡片默认收起成一行');
+    const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').querySelector('summary').innerText`);
+    assert.match(spawnText, /SUBAGENT/);
     assert.match(spawnText, /创建 subagent · review-cache/);
     assert.match(spawnText, /preset=code-review/);
     assert.match(spawnText, /scope=src\/cache\.js/);
-    assert.match(spawnText, /started subagent review-cache/);
+    assert.equal(spawnText.includes('started subagent review-cache'), false, '收起时摘要不包含结果正文');
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('#timeline .subagent-spawn .watch-note')).whiteSpace`), 'nowrap', '摘要单行不换行');
+    await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .subagent-spawn').open`), '点击摘要能展开创建卡片');
+    const spawnBody = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
+    assert.match(spawnBody, /started subagent review-cache/);
+    assert.match(spawnBody, /参数 JSON/);
+    await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('#timeline .subagent-spawn').open`), '再次点击能收起');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .agent-msg.sent')`), '主会话时间线里给 subagent 发消息也单独显示 MSG 卡片');
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .agent-msg.sent').closest('details.actions')`), true, '发消息卡片不在折叠动作组里');
     const sendText = await page.evaluate(`document.querySelector('#timeline .agent-msg.sent').textContent`);

@@ -571,16 +571,21 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
     assistantMsg([{ type: 'text', text: '已派发 review' }], { timestamp: t0 + 400, durationMs: 10 }),
   ];
   const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
-  const spawn = turn.children.find((c) => c.startsWith('<div class="subagent-spawn"'));
+  const spawn = turn.children.find((c) => c.startsWith('<details class="watch-event subagent-spawn"'));
   assert.ok(spawn, 'subagent 创建是独立的顶层块，不在折叠组里');
   assert.equal(topLevelCount(spawn), 1, '单独块也是一个顶层元素');
-  assert.match(spawn, /创建 subagent · review-cache/);
-  assert.match(spawn, /SUBAGENT/);
+  assert.match(spawn, /data-k="spawn:s1"/);
+  assert.equal(/^<details[^>]*\sopen/.test(spawn), false, 'creator 卡片默认收起，只显示一行摘要');
+  assert.match(spawn, /<summary><span class="watch-badge">SUBAGENT<\/span>/);
+  assert.match(spawn, /class="watch-title">创建 subagent · review-cache<\/span>/);
+  assert.match(spawn, /class="watch-note">preset=code-review · scope=src\/cache\.js · focus=并发<\/span>/);
+  assert.match(spawn, /class="subagent-spawn-body"/);
   assert.match(spawn, /preset<\/span>=code-review/);
   assert.match(spawn, /scope<\/span>=src\/cache\.js/);
   assert.match(spawn, /focus<\/span>=并发/);
   assert.match(spawn, /started subagent review-cache/);
   assert.match(spawn, /参数 JSON/);
+  assert.match(spawn, /data-k="spawn-args:s1"/);
   assert.match(spawn, /&quot;preset&quot;: &quot;code-review&quot;/);
   assert.match(spawn, /data-hl="\d+:r"/);
   assert.equal(spawn.includes('class="actions"'), false, '创建块里不包动作组');
@@ -613,7 +618,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
     true,
     md,
   ).find((t) => t.children);
-  const pendingSpawn = pending.children.find((c) => c.startsWith('<div class="subagent-spawn"'));
+  const pendingSpawn = pending.children.find((c) => c.startsWith('<details class="watch-event subagent-spawn"'));
   assert.ok(pendingSpawn, '没有结果时也单独显示创建块');
   assert.match(pendingSpawn, /review-pending/);
   assert.match(pendingSpawn, /帮我看看并发问题/);

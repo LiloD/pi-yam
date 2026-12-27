@@ -795,51 +795,46 @@ details.actions[open] .sum-row .mark::before {
   padding-left: 0;
 }
 
-.subagent-spawn {
-  border: 1px solid rgba(158, 206, 106, 0.32);
-  border-left: 3px solid #9ece6a;
+details.watch-event.subagent-spawn {
+  border-color: rgba(158, 206, 106, 0.32);
+  border-left-color: #9ece6a;
   background: rgba(158, 206, 106, 0.06);
-  border-radius: 0 6px 6px 0;
-  padding: 6px 10px;
-  margin: 6px 0 4px;
-  font-family: var(--mono);
-  font-size: 12px;
 }
-.subagent-spawn-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-.subagent-spawn-badge {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid rgba(158, 206, 106, 0.55);
-  background: rgba(158, 206, 106, 0.14);
+details.watch-event.subagent-spawn > summary::before {
   color: #9ece6a;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  line-height: 1.5;
 }
-.subagent-spawn-title {
-  color: var(--text);
-  font-weight: 600;
-  overflow-wrap: anywhere;
+details.watch-event.subagent-spawn .watch-badge {
+  border-color: rgba(158, 206, 106, 0.55);
+  background: rgba(158, 206, 106, 0.16);
+  color: #9ece6a;
+}
+details.watch-event.subagent-spawn.err > summary::before {
+  color: var(--err);
+}
+details.watch-event.subagent-spawn.err .watch-badge {
+  border-color: rgba(240, 113, 120, 0.55);
+  background: rgba(240, 113, 120, 0.16);
+  color: var(--err);
 }
 .subagent-spawn-time {
+  flex: none;
   margin-left: auto;
   color: var(--dim);
   font-size: 11px;
   white-space: nowrap;
 }
+.subagent-spawn-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
 .subagent-spawn-tags {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 4px;
   color: var(--dim);
   font-size: 11px;
 }
@@ -856,15 +851,17 @@ details.actions[open] .sum-row .mark::before {
   color: var(--dim);
 }
 .subagent-spawn-prompt {
-  margin-top: 4px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
   color: #c6c6c6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 64px;
-  overflow: hidden;
+  max-height: 320px;
+  overflow: auto;
 }
 .subagent-spawn-result {
-  margin-top: 4px;
   color: var(--dim);
   font-size: 11px;
   overflow-wrap: anywhere;
@@ -873,7 +870,6 @@ details.actions[open] .sum-row .mark::before {
   color: var(--err);
 }
 .subagent-spawn-args {
-  margin-top: 4px;
   color: var(--dim);
   font-size: 11px;
 }

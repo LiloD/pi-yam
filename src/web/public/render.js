@@ -1539,15 +1539,23 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
   const obj = objectArgsOf(args);
   const name = obj?.name ? String(obj.name) : '';
   const tags = [];
-  if (obj?.role) tags.push(['role', String(obj.role)]);
-  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   if (obj?.description) tags.push(['description', String(obj.description)]);
   tags.push(...presetArgTags(obj));
+  if (obj?.role) tags.push(['role', String(obj.role)]);
+  if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   const tagsHtml = tags
     .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipSpawnText(value, 160))}</span>`)
     .join('');
+  const noteParts = [];
+  const descText = String(obj?.description ?? obj?.args?.description ?? '').trim();
+  if (descText) noteParts.push(clipSpawnText(descText, 140));
+  for (const [key, value] of tags) {
+    if (key === 'description') continue;
+    noteParts.push(`${key}=${clipSpawnText(value, 100)}`);
+  }
+  const note = noteParts.join(' · ');
   const prompt = typeof obj?.prompt === 'string' ? obj.prompt : typeof args === 'string' && !obj ? args : '';
-  const promptPreview = prompt.trim() ? `<div class="subagent-spawn-prompt">${esc(clipSpawnText(prompt, 240))}</div>` : '';
+  const promptPreview = prompt.trim() ? `<div class="subagent-spawn-prompt">${esc(prompt.trim())}</div>` : '';
   const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
   const resultHtml = resultText
     ? `<div class="subagent-spawn-result${result?.isError ? ' err' : ''}"><span class="k">${result?.isError ? '失败' : '结果'}</span> · ${esc(clipSpawnText(resultText, 160))}</div>`
@@ -1558,20 +1566,21 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
   else if (args !== undefined && args !== null) detailsBody = JSON.stringify(args, null, 2);
   else detailsBody = fallbackBrief || '{}';
   const time = msgTime(at);
-  return `<div class="subagent-spawn"${anchor}>
-      <div class="subagent-spawn-head">
-        <span class="subagent-spawn-badge">SUBAGENT</span>
-        <span class="subagent-spawn-title">创建 subagent${name ? ` · ${esc(name)}` : ''}</span>
-        ${time ? `<span class="subagent-spawn-time">${esc(time)}</span>` : ''}
-      </div>
+  const key = `spawn:${id || at}`;
+  return `<details class="watch-event subagent-spawn${result?.isError ? ' err' : ''}" data-k="${esc(key)}"${anchor}>
+    <summary><span class="watch-badge">SUBAGENT</span><span class="watch-title">创建 subagent${name ? ` · ${esc(name)}` : ''}</span>${
+      note ? `<span class="watch-note">${esc(note)}</span>` : ''
+    }${time ? `<span class="subagent-spawn-time">${esc(time)}</span>` : ''}</summary>
+    <div class="subagent-spawn-body">
       ${tagsHtml ? `<div class="subagent-spawn-tags">${tagsHtml}</div>` : ''}
       ${promptPreview}
       ${resultHtml}
-      <details class="subagent-spawn-args" data-k="spawn:${esc(id || at)}">
+      <details class="subagent-spawn-args" data-k="${esc(`spawn-args:${id || at}`)}">
         <summary>参数 JSON</summary>
         <pre>${esc(detailsBody)}</pre>
       </details>
-    </div>`;
+    </div>
+  </details>`;
 }
 
 function subagentSendLabel(intent) {
