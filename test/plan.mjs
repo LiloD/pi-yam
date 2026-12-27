@@ -1014,11 +1014,13 @@ test('plan 扩展：注册工具、描述与 guidelines、execute 返回 details
   assert.match(def.promptSnippet, /计划清单/);
   assert.match(def.promptSnippet, /首次调用即创建/);
   assert.equal(def.promptGuidelines.length, 2);
-  assert.match(def.promptGuidelines[0], /使用 plan_upsert 创建和维护多步骤或预计较长任务的计划/);
-  assert.match(def.promptGuidelines[1], /使用 plan_upsert 更新同一计划时传入该计划的 plan_id/);
-  assert.match(def.promptGuidelines[1], /完整的 steps 列表/);
-  assert.match(def.promptGuidelines[1], /未验证不要标 done/);
-  assert.match(def.promptGuidelines[1], /最终回复按计划逐项对账/);
+  assert.match(def.promptGuidelines[0], /^开始动手前，如果任务跨多个文件/);
+  assert.match(def.promptGuidelines[0], /先用 plan_upsert 列出初版计划再开始/);
+  assert.match(def.promptGuidelines[0], /不要只在 thinking 或回复里列步骤/);
+  assert.match(def.promptGuidelines[1], /更新同一计划时，用 plan_upsert 传回上次的 plan_id/);
+  assert.match(def.promptGuidelines[1], /每次提交完整 steps/);
+  assert.match(def.promptGuidelines[1], /没验证不要标 done/);
+  assert.match(def.promptGuidelines[1], /最终回复按清单逐项对账/);
   assert.deepEqual(Object.keys(def.parameters.properties), ['plan_id', 'goal', 'steps']);
   for (const line of def.promptGuidelines) assert.match(line, /plan_upsert/);
   assert.deepEqual(def.parameters.required, ['goal', 'steps']);

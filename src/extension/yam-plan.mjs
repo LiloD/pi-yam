@@ -87,8 +87,8 @@ const PARAMETERS = {
 };
 
 const PROMPT_GUIDELINES = [
-  '使用 plan_upsert 创建和维护多步骤或预计较长任务的计划，短任务可以不用。',
-  '使用 plan_upsert 更新同一计划时传入该计划的 plan_id；每次提交完整的 steps 列表（含所有已完成步骤）；未验证不要标 done；最终回复按计划逐项对账，不要只报总数。',
+  '开始动手前，如果任务跨多个文件、要跑测试/验证、是多阶段 workflow、要派子 agent 或等外部状态，或预计超过 3 个步骤，先用 plan_upsert 列出初版计划再开始（初版可以粗，之后整表替换调整）；只有少量步骤的纯问答或单次小改可以不用；不要只在 thinking 或回复里列步骤。',
+  '更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；没验证不要标 done；最终回复按清单逐项对账，不要只报总数。',
 ];
 
 const SETTLE_TYPES = new Set([PLAN_SETTLE_TYPE, LEGACY_PLAN_SETTLE_TYPE]);

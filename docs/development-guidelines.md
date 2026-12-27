@@ -74,9 +74,9 @@
 
 | 层 | 负责什么 | 不负责什么 |
 |---|---|---|
-| 工具 `description` | 工具用途、何时用、关键行为/约束概览 | 长篇跨工具规则、重复参数细节 |
+| 工具 `description` | 工具用途、关键行为/机制约束概览 | 触发时机/使用场景、长篇跨工具规则、重复参数细节 |
 | 参数 `description` / JSON Schema | 字段含义、默认值、枚举、互斥/依赖约束 | 工具用途、跨工具协作流程 |
-| `promptGuidelines` / prompt 规则 | 跨工具行为规则（复用、委派、等待、消息去噪等），可按 depth/能力动态生成 | 参数格式的完整复述 |
+| `promptGuidelines` / prompt 规则 | 使用场景/触发时机、跨工具行为规则（复用、委派、等待、消息去噪等），可按 depth/能力动态生成 | 参数格式的完整复述 |
 | runtime envelope（运行期注入） | 当前成员身份、父/根、depth/并发限制、返回约定、该角色必须知道的自身约束 | 重复工具 schema 已说明的参数细节 |
 | workspace `AGENTS.md` | workspace 通用工作规则 | 与具体工具/能力强绑定的说明（特别是会随 depth/角色裁剪的工具） |
 | docs / README / examples | 人类可读的完整说明、字段表、迁移/兼容说明 | 当作运行时 prompt 注入 |
@@ -96,7 +96,7 @@
 - 精简不等于越短越好：先列出模型必须知道的事实（能力可用性、默认行为、返回约定、危险/禁止行为、下一步怎么走），再删修饰性重复。
 - 删除历史概念：重命名/移除功能后，检查所有对模型可见文本（description、参数 description、错误文案、prompt template、workspace/role 文件）是否残留旧术语或旧别名，残留会让模型尝试不存在的用法。
 - 用一致的术语和语气；避免跨层矛盾（例如某处说“不能创建”，另一处仍宣传创建工具；或 tool description 说某个字段必填，schema/guideline 说可选）。
-- `promptGuidelines` 写成命令式，把 `使用 <tool>` 放在句首；每个工具尽量一行（最重要的工具可多留几条），只写使用场景、跨工具顺序和 schema/description 管不到的易错约束（如未验证不要标 done、共享 workspace 并发写范围），不要复述参数格式或已有 hook 提醒。
+- `promptGuidelines` 写成命令式，**把使用场景/触发时机放在句首**，再写用哪个工具和约束（如“需要搜索最新信息或查证事实时，用 web_search，引用时写出源 URL”）；每个工具尽量一行（最重要的工具可多留几条），只写使用场景、跨工具顺序和 schema/description 管不到的易错约束（如未验证不要标 done、共享 workspace 并发写范围），不要复述参数格式或已有 hook 提醒。
 
 ### 2.4 用真实 context 验证
 
