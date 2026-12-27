@@ -1,7 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
-import { planChangeText, planHeadline, planPoints, planStats, shortText } from './plan.mjs';
+import { inProgressList, planChangeText, planHeadline, planPoints, planStats, shortText } from './plan.mjs';
 import { clipText, esc, eventCard, foldDetails, preBody, rawDetails, summaryLine } from './components.mjs';
 
 export { esc };
@@ -842,6 +842,8 @@ function summaryHtml(turn, plan = null, waiting = null) {
 const PLAN_STATUS_TEXT = { pending: '待办', in_progress: '进行中', done: '已完成', blocked: '阻塞' };
 const pad2 = (n) => String(n).padStart(2, '0');
 
+const goalText = (goal) => String(goal ?? '').trim() || '（未填写）';
+
 function planUpdateTime(timestamp) {
   const n = Number(timestamp);
   if (!Number.isFinite(n) || n <= 0) return '';
@@ -891,10 +893,14 @@ function planSubagentHtml(row) {
   const bits = [];
   let goal = '';
   if (p && p.total) {
-    goal = `<span class="plan-subagent-goal">${p.planId ? `${esc(p.planId)} · ` : ''}目标：${esc(p.goal)}</span>`;
+    goal = `<span class="plan-subagent-goal">${p.planId ? `${esc(p.planId)} · ` : ''}目标：${esc(goalText(p.goal))}</span>`;
     bits.push(`${Number(p.done) || 0}/${Number(p.total) || 0} 步`);
     if (Number(p.passed) > 0) bits.push(`验证通过 ${Number(p.passed)}`);
-    if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.title, 24)}`);
+    if (Number(p.unverifiedDone) > 0) bits.push(`未验证 ${Number(p.unverifiedDone)}`);
+    if (Number(p.skipped) > 0) bits.push(`跳过 ${Number(p.skipped)}`);
+    if (Number(p.failed) > 0) bits.push(`验证失败 ${Number(p.failed)}`);
+    if (Number(p.inProgress) > 1) bits.push(`进行中 ${Number(p.inProgress)}`);
+    else if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.title, 24)}`);
     if (Number(p.blocked) > 0) bits.push(`阻塞 ${Number(p.blocked)}`);
   } else if (status === 'starting' || status === 'running') {
     bits.push('还没有计划');
@@ -941,8 +947,12 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   const counts = [`${stats.done}/${stats.total} 完成`];
   if (archived) {
     counts.push(`验证 ${stats.passed}/${stats.total} 通过`);
+    if (stats.unverifiedDone > 0) counts.push(`未验证 ${stats.unverifiedDone}`);
+    if (stats.skipped > 0) counts.push(`跳过 ${stats.skipped}`);
+    if (stats.failed > 0) counts.push(`验证失败 ${stats.failed}`);
   } else {
-    if (stats.current) counts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
+    const current = inProgressList(steps, 24);
+    if (current) counts.push(`当前 ${current}`);
     if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
   }
   const unfinished = !archived && stats.done < stats.total;
@@ -967,7 +977,7 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
   return `<details class="fold plan-strip${archived ? ' is-archived' : ''}">
     <summary class="plan-head">
       ${planTag ? `<span class="plan-tag">${esc(planTag)}</span>` : ''}
-      <span class="plan-goal">目标：${esc(plan.goal)}</span>
+      <span class="plan-goal">目标：${esc(goalText(plan.goal))}</span>
       <span class="plan-counts">${esc(counts.join(' · '))}</span>
       ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}
       ${latestNoticeCount ? `<span class="plan-change-warn">计划变更 ${latestNoticeCount}</span>` : ''}

@@ -52,43 +52,40 @@ const PARAMETERS = {
             type: 'string',
             enum: ['pending', 'in_progress', 'done', 'blocked'],
             description:
-              'pending（未开始）| in_progress（正在做，最多一个）| done（已完成且必须写 verification）| blocked（受阻，必须写 note）',
+              'pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，建议在 note 写明原因和下一步）',
           },
           verification: {
             type: 'object',
-            description: '验证结果；status=done 时必填',
+            description: '本次验证的结论；还没有验证结论时省略整个字段',
             properties: {
               state: {
                 type: 'string',
-                enum: ['not_run', 'passed', 'failed', 'skipped'],
-                description: '验证状态；passed/skipped 只能用于 done',
+                enum: ['passed', 'failed', 'skipped'],
+                description: 'passed（验证通过）| failed（尝试验证但未通过）| skipped（跳过验证，需写明原因）',
               },
               command: { type: 'string', description: `验证命令（可选，≤${PLAN_LIMITS.command} 字符）` },
               summary: {
                 type: 'string',
-                description: `结果摘要（passed/failed/skipped 必填，≤${PLAN_LIMITS.summary} 字符）`,
+                description: `结果摘要（必填，≤${PLAN_LIMITS.summary} 字符）`,
               },
             },
-            required: ['state'],
-            additionalProperties: false,
+            required: ['state', 'summary'],
           },
           note: {
             type: 'string',
-            description: `备注；blocked 时必填，写清原因和下一步（≤${PLAN_LIMITS.note} 字符）`,
+            description: `备注（可选；blocked 时写清原因和下一步；其他状态可用于补充说明，如环境限制，≤${PLAN_LIMITS.note} 字符）`,
           },
         },
         required: ['id', 'title', 'status'],
-        additionalProperties: false,
       },
     },
   },
   required: ['goal', 'steps'],
-  additionalProperties: false,
 };
 
 const PROMPT_GUIDELINES = [
   '开始动手前，如果任务跨多个文件、要跑测试/验证、是多阶段 workflow、要派子 agent 或等外部状态，或预计超过 3 个步骤，先用 plan_upsert 列出初版计划再开始（初版可以粗，之后整表替换调整）；只有少量步骤的纯问答或单次小改可以不用；不要只在 thinking 或回复里列步骤。',
-  '更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；没验证不要标 done；最终回复按清单逐项对账，不要只报总数。',
+  '更新同一计划时，用 plan_upsert 传回上次的 plan_id，每次提交完整 steps（含所有已完成步骤）；done 时带上 verification（passed/failed/skipped + summary），没验证不要标 done，验证没过如实标 failed；blocked 时在 note 写明原因和下一步；最终回复按清单逐项对账，不要只报总数。',
 ];
 
 const SETTLE_TYPES = new Set([PLAN_SETTLE_TYPE, LEGACY_PLAN_SETTLE_TYPE]);

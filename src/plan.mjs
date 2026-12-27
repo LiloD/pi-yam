@@ -12,7 +12,8 @@ export const PLAN_SETTLE_MAX_PER_RUN = 2;
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
 const STATUSES = new Set(['pending', 'in_progress', 'done', 'blocked']);
-const VERIFY_STATES = new Set(['not_run', 'passed', 'failed', 'skipped']);
+const VERIFY_STATES = new Set(['passed', 'failed', 'skipped']);
+const LEGACY_VERIFY_STATES = new Set(['not_run', ...VERIFY_STATES]);
 export const PLAN_LIMITS = { planId: 16, goal: 200, steps: 30, id: 16, title: 120, note: 300, command: 200, summary: 200 };
 const CONTEXT_MAX_CHARS = 4000;
 
@@ -31,18 +32,23 @@ const optionalTextField = (value, path, max) => {
   return trimmed || undefined;
 };
 
-const verificationField = (value, i) => {
+const verificationField = (value, i, { legacy = false } = {}) => {
   const path = `steps[${i}].verification`;
   if (!isObject(value)) fail(`${path} 必须是对象`);
   const extra = Object.keys(value).filter((key) => !['state', 'command', 'summary'].includes(key));
   if (extra.length) fail(`${path} 未知字段：${extra.join('、')}`);
-  if (typeof value.state !== 'string' || !VERIFY_STATES.has(value.state)) {
-    fail(`${path}.state 必须是 not_run / passed / failed / skipped`);
+  const states = legacy ? LEGACY_VERIFY_STATES : VERIFY_STATES;
+  if (typeof value.state !== 'string' || !states.has(value.state)) {
+    fail(
+      legacy
+        ? `${path}.state 必须是 not_run / passed / failed / skipped`
+        : `${path}.state 必须是 passed / failed / skipped（还没有验证结论时省略 verification）`,
+    );
   }
   const command = optionalTextField(value.command, `${path}.command`, PLAN_LIMITS.command);
   const summary = optionalTextField(value.summary, `${path}.summary`, PLAN_LIMITS.summary);
   if (value.state !== 'not_run' && !summary) {
-    fail(`${path}.state 非 not_run 时 summary 不能为空`);
+    fail(`${path}.summary 不能为空（state=${value.state} 时必填）`);
   }
   return { state: value.state, ...(command ? { command } : {}), ...(summary ? { summary } : {}) };
 };
@@ -70,11 +76,9 @@ function parsePlan(params, { legacy = false } = {}) {
     fail(`steps 必须是最多 ${PLAN_LIMITS.steps} 项的数组`);
   }
   if (rawSteps.length === 0) return { plan_id: '', goal: '', steps: [] };
-  if (!goal) fail('steps 非空时 goal 不能为空（清空计划请传 steps: []）');
 
   const steps = [];
   const seenIds = new Set();
-  const inProgressIds = [];
 
   rawSteps.forEach((raw, i) => {
     const path = `steps[${i}]`;
@@ -101,23 +105,9 @@ function parsePlan(params, { legacy = false } = {}) {
       fail(`${path}.status 必须是 pending / in_progress / done / blocked`);
     }
     const status = raw.status;
-    if (status === 'in_progress') inProgressIds.push(id);
-
     const note = optionalTextField(raw.note, `${path}.note`, PLAN_LIMITS.note);
     const verification =
-      raw.verification === undefined ? undefined : verificationField(raw.verification, i);
-
-    if (status === 'done') {
-      if (!verification || !['passed', 'skipped'].includes(verification.state) || !verification.summary) {
-        fail(`${path} status=done 必须带 verification，且 state 为 passed 或 skipped、summary 非空`);
-      }
-    }
-    if (verification && ['passed', 'skipped'].includes(verification.state) && status !== 'done') {
-      fail(`verification.state=${verification.state} 只能用于 status=done 的 ${path}`);
-    }
-    if (status === 'blocked' && !note) {
-      fail(`${path} status=blocked 必须在 note 写明原因和下一步`);
-    }
+      raw.verification === undefined ? undefined : verificationField(raw.verification, i, { legacy });
 
     steps.push({
       id,
@@ -128,9 +118,6 @@ function parsePlan(params, { legacy = false } = {}) {
     });
   });
 
-  if (inProgressIds.length > 1) {
-    fail(`同时最多一个步骤处于 in_progress（当前：${inProgressIds.join(', ')}）`);
-  }
   return { plan_id: planId, goal, steps };
 }
 
@@ -212,6 +199,7 @@ export function planStats(plan) {
     failed: 0,
     skipped: 0,
     notRun: 0,
+    unverifiedDone: 0,
     inProgress: 0,
     blocked: 0,
     pending: 0,
@@ -232,7 +220,10 @@ export function planStats(plan) {
     if (state === 'passed') stats.passed += 1;
     else if (state === 'failed') stats.failed += 1;
     else if (state === 'skipped') stats.skipped += 1;
-    else stats.notRun += 1;
+    else {
+      stats.notRun += 1;
+      if (step.status === 'done') stats.unverifiedDone += 1;
+    }
   }
   return stats;
 }
@@ -495,11 +486,9 @@ const changeTagText = (change) => {
 };
 
 /**
- * 模型可见的工具返回：单个结构化 `<yam_plan_notice>` 标签。
+ * 模型可见的工具返回：只带系统生成/系统判断的信息（单次回执不重复模型刚提交的 steps 派生值）。
  * - action: new（创建新计划）| update（更新已有计划）| delete（清空）
  * - plan_id（action != delete 时；新计划由系统分配）
- * - total / done / passed / in_progress / blocked / pending
- * - current_step_id / next_step_id（存在时）
  * - action=update 且有 notice 级变更时，body 里放 `<change .../>` 和 `<hint>`（最多 5 条，超出用 omitted 计数）
  */
 export function planResultText(
@@ -507,26 +496,10 @@ export function planResultText(
   { action = 'update', changes = [], hasNewUserMessage = true } = {},
 ) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
-  const stats = planStats(plan);
   const planId = String(plan?.plan_id ?? '');
-  const attrs = {
-    action,
-    plan_id: planId,
-    total: stats.total,
-    done: stats.done,
-    passed: stats.passed,
-    in_progress: stats.inProgress,
-    blocked: stats.blocked,
-    pending: stats.pending,
-  };
-  if (stats.current) attrs.current_step_id = stats.current.id;
-  if (stats.next) attrs.next_step_id = stats.next.id;
+  const attrs = { action };
+  if (action !== 'delete' && planId) attrs.plan_id = planId;
   const lines = [];
-  if (action === 'new' && planId) {
-    lines.push(
-      `<hint>${escapeTagText(`后续更新同一计划请带上 plan_id="${planId}"；开始新计划时省略 plan_id。`)}</hint>`,
-    );
-  }
   const notices = action === 'update' && steps.length ? noticeChangesOf(changes) : [];
   if (notices.length) {
     const max = 5;
@@ -671,6 +644,7 @@ export function planBrief(plan, updatedAt = 0) {
     passed: stats.passed,
     failed: stats.failed,
     skipped: stats.skipped,
+    unverifiedDone: stats.unverifiedDone,
     inProgress: stats.inProgress,
     blocked: stats.blocked,
     pending: stats.pending,
@@ -678,6 +652,24 @@ export function planBrief(plan, updatedAt = 0) {
     next: stats.next,
   };
 }
+
+const goalText = (goal) => String(goal ?? '').trim() || '（未填写）';
+
+export function inProgressList(steps, titleMax = 24, max = 2) {
+  const items = (Array.isArray(steps) ? steps : []).filter((step) => step?.status === 'in_progress');
+  if (!items.length) return '';
+  const shown = items.slice(0, max).map((step) => `${step.id} ${shortText(step.title, titleMax)}`);
+  const more = items.length > max ? ` 等 ${items.length} 步` : '';
+  return shown.join('、') + more;
+}
+
+const verificationCounts = (stats) => {
+  const bits = [`验证通过 ${stats.passed}`];
+  if (stats.unverifiedDone > 0) bits.push(`未验证 ${stats.unverifiedDone}`);
+  if (stats.skipped > 0) bits.push(`跳过 ${stats.skipped}`);
+  if (stats.failed > 0) bits.push(`验证失败 ${stats.failed}`);
+  return bits.join(' · ');
+};
 
 export function planHeadline(plan, { running = false, waiting = '' } = {}) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
@@ -688,7 +680,8 @@ export function planHeadline(plan, { running = false, waiting = '' } = {}) {
     // 不再把它标成「进行中 x/y」，由调用方回退到等待态或「正在运行中」。
     if (stats.pending === 0 && stats.inProgress === 0) return '';
     const parts = [`进行中 ${stats.done}/${stats.total}`];
-    if (stats.current) parts.push(`当前 ${stats.current.id} ${shortText(stats.current.title, 24)}`);
+    const current = inProgressList(steps, 24);
+    if (current) parts.push(`当前 ${current}`);
     if (stats.blocked > 0) parts.push(`阻塞 ${stats.blocked}`);
     if (waiting) parts.push(waiting);
     return parts.join(' · ');
@@ -696,9 +689,7 @@ export function planHeadline(plan, { running = false, waiting = '' } = {}) {
   if (stats.done === stats.total && stats.passed === stats.total) {
     return `已完成 ${stats.done}/${stats.total} 步 · 验证 ${stats.passed}/${stats.total} 通过`;
   }
-  const parts = [`已完成 ${stats.done}/${stats.total} 步`, `验证通过 ${stats.passed}`];
-  if (stats.skipped > 0) parts.push(`跳过 ${stats.skipped}`);
-  if (stats.failed > 0) parts.push(`验证失败 ${stats.failed}`);
+  const parts = [`已完成 ${stats.done}/${stats.total} 步`, ...verificationCounts(stats).split(' · ')];
   if (stats.blocked > 0) parts.push(`阻塞 ${stats.blocked}`);
   return parts.join(' · ');
 }
@@ -707,7 +698,8 @@ const statusLabel = (step) => {
   if (step.status === 'done') {
     if (step.verification?.state === 'skipped') return '已完成·验证跳过';
     if (step.verification?.state === 'passed') return '已完成·验证通过';
-    return '已完成';
+    if (step.verification?.state === 'failed') return '已完成·验证失败';
+    return '已完成·未验证';
   }
   if (step.status === 'in_progress') return '进行中';
   if (step.status === 'blocked') return '阻塞';
@@ -728,16 +720,17 @@ const contextStepLine = (step) => {
 
 const omittedDoneWarning = (count) => `⚠ 已省略较早的 ${count} 个已完成步骤；无法确认时请保留你知道的步骤，不要虚构`;
 
-const summaryCountsLine = (stats, current, next = null) => {
-  const currentText = current ? `（${current.id} ${shortText(current.title, 40)}）` : '';
-  const nextText = next ? `；下一步 ${next.id} ${shortText(next.title, 40)}` : '';
-  return `进度：${stats.done}/${stats.total} 完成（验证通过 ${stats.passed}） · 进行中 ${stats.inProgress}${currentText} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}${nextText}`;
+const summaryCountsLine = (plan, stats) => {
+  const current = inProgressList(plan?.steps, 40);
+  const currentText = current ? `（${current}）` : '';
+  const nextText = stats.next ? `；下一步 ${stats.next.id} ${shortText(stats.next.title, 40)}` : '';
+  return `进度：${stats.done}/${stats.total} 完成（${verificationCounts(stats)}） · 进行中 ${stats.inProgress}${currentText} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}${nextText}`;
 };
 
 const planMetaLines = (plan, stats) => {
-  const lines = [`目标：${plan.goal}`];
+  const lines = [`目标：${goalText(plan.goal)}`];
   if (plan.plan_id) lines.push(`计划：${plan.plan_id}`);
-  lines.push(summaryCountsLine(stats, stats.current, stats.next));
+  lines.push(summaryCountsLine(plan, stats));
   return lines;
 };
 
@@ -751,7 +744,7 @@ export function planReminderText(plan) {
     escapeTagText(
       [
         ...planMetaLines(plan, stats),
-        '计划已有一段时间没有更新。继续推进前请按实际进度核对：需要更新时用 plan_upsert 提交完整列表（含所有已完成步骤及其 verification），done 必须带验证结果，做不了或要等外部条件时标 blocked 并在 note 写明原因和下一步；如计划已无价值可传 steps: [] 清空。不要把这条提醒原样告诉用户。',
+        '计划已有一段时间没有更新。继续推进前请按实际进度核对：需要更新时用 plan_upsert 提交完整列表（含所有已完成步骤及其 verification），done 时带上 verification（passed/failed/skipped + summary），没验证不要标 done，验证没过如实标 failed；做不了或要等外部条件时标 blocked 并在 note 写明原因和下一步；如计划已无价值可传 steps: [] 清空。不要把这条提醒原样告诉用户。',
       ].join('\n'),
     ),
   );
@@ -778,11 +771,12 @@ export function planContextText(plan) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
   if (!steps.length) return '';
   const stats = planStats(plan);
-  const current = stats.current ? `（${stats.current.id} ${shortText(stats.current.title, 40)}）` : '';
+  const current = inProgressList(steps, 40);
+  const currentText = current ? `（${current}）` : '';
   const header = [
-    `目标：${plan.goal}`,
+    `目标：${goalText(plan.goal)}`,
     ...(plan.plan_id ? [`计划：${plan.plan_id}`] : []),
-    `进度：${stats.done}/${stats.total} 完成（验证通过 ${stats.passed}） · 进行中 ${stats.inProgress}${current} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}`,
+    `进度：${stats.done}/${stats.total} 完成（${verificationCounts(stats)}） · 进行中 ${stats.inProgress}${currentText} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}`,
     '步骤：',
   ];
   const footer =

@@ -14,6 +14,7 @@ import {
   PLAN_SETTLE_TYPE,
   PLAN_TOOL_NAME,
   diffPlans,
+  inProgressList,
   isNewPlanBoundary,
   nextPlanId,
   normalizePlanSnapshot,
@@ -100,7 +101,7 @@ test('plan：校验成功路径会 trim 并规范化可选字段', () => {
       },
       { id: '3', title: '跳过 C', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
       { id: '4', title: '等外部', status: 'blocked', note: ' 等 CI ' },
-      { id: '5', title: '后面做', status: 'pending', note: '   ', verification: { state: 'not_run' } },
+      { id: '5', title: '后面做', status: 'pending', note: '   ' },
     ],
   });
   assert.equal(plan.goal, '目标');
@@ -121,9 +122,78 @@ test('plan：校验成功路径会 trim 并规范化可选字段', () => {
     id: '5',
     title: '后面做',
     status: 'pending',
-    verification: { state: 'not_run' },
   });
   assert.equal('note' in plan.steps[4], false);
+});
+
+test('plan：done 允许如实标 failed，验证结论不限制步骤状态', () => {
+  const plan = normalize({
+    goal: 'g',
+    steps: [
+      {
+        id: '1',
+        title: '完成但环境验证失败',
+        status: 'done',
+        verification: { state: 'failed', command: 'npm test', summary: '1 fail：Windows symlink EPERM' },
+        note: '仅环境用例失败',
+      },
+      { id: '2', title: '进行中已尝试验证', status: 'in_progress', verification: { state: 'passed', summary: 'ok' } },
+      { id: '3', title: '待办记录跳过', status: 'pending', verification: { state: 'skipped', summary: '暂不验证' } },
+    ],
+  });
+  assert.deepEqual(plan.steps[0], {
+    id: '1',
+    title: '完成但环境验证失败',
+    status: 'done',
+    verification: { state: 'failed', command: 'npm test', summary: '1 fail：Windows symlink EPERM' },
+    note: '仅环境用例失败',
+  });
+  assert.equal(plan.steps[1].verification.state, 'passed');
+  assert.equal(plan.steps[2].verification.state, 'skipped');
+  const stats = planStats(plan);
+  assert.equal(stats.done, 1);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.passed, 1);
+  assert.equal(stats.skipped, 1);
+});
+
+test('plan：历史快照仍可读取显式 not_run（等价未验证，done 也接受）', () => {
+  const plan = normalizePlanSnapshot({
+    goal: 'g',
+    steps: [
+      { id: '1', title: 'A', status: 'pending', verification: { state: 'not_run' } },
+      { id: '2', title: 'B', status: 'done', verification: { state: 'failed', summary: 'x' } },
+      { id: '3', title: 'C', status: 'done', verification: { state: 'not_run' } },
+    ],
+  });
+  assert.deepEqual(plan.steps[0], { id: '1', title: 'A', status: 'pending', verification: { state: 'not_run' } });
+  assert.equal(plan.steps[1].verification.state, 'failed');
+  assert.deepEqual(plan.steps[2], { id: '3', title: 'C', status: 'done', verification: { state: 'not_run' } });
+  const stats = planStats(plan);
+  assert.equal(stats.unverifiedDone, 1);
+  assert.equal(stats.notRun, 2);
+});
+
+test('plan：不做跨字段硬校验（多 in_progress、done 无 verification、blocked 无 note、空 goal 均可）', () => {
+  const plan = normalize({
+    goal: '',
+    steps: [
+      { id: '1', title: '完成但未验证', status: 'done' },
+      { id: '2', title: '并行一', status: 'in_progress' },
+      { id: '3', title: '并行二', status: 'in_progress', verification: { state: 'passed', summary: 'ok' } },
+      { id: '4', title: '卡住不写备注', status: 'blocked' },
+    ],
+  });
+  assert.equal(plan.goal, '');
+  assert.equal(plan.steps[0].verification, undefined);
+  assert.equal(plan.steps[3].note, undefined);
+  const stats = planStats(plan);
+  assert.equal(stats.inProgress, 2);
+  assert.equal(stats.current.id, '2');
+  assert.equal(stats.done, 1);
+  assert.equal(stats.unverifiedDone, 1);
+  assert.equal(stats.passed, 1);
+  assert.equal(stats.blocked, 1);
 });
 
 test('plan：steps 为空表示清空，goal 统一为空串', () => {
@@ -144,7 +214,6 @@ test('plan：每条不变量都有具体错误信息', () => {
     [{ goal: 'g' }, /steps 必须是最多 30 项的数组/],
     [{ goal: 'g', steps: 'x' }, /steps 必须是最多 30 项的数组/],
     [{ goal: 'g', steps: Array.from({ length: 31 }, (_, i) => ({ id: `i${i}`, title: `t${i}`, status: 'pending' })) }, /最多 30 项/],
-    [{ goal: '  ', steps: one() }, /steps 非空时 goal 不能为空/],
     [{ goal: 'g', steps: [null] }, /steps\[0\] 必须是对象/],
     [{ goal: 'g', steps: one({ extra: true }) }, /steps\[0\] 未知字段：extra/],
     [{ goal: 'g', steps: one({ id: '-1' }) }, /id 必须匹配/],
@@ -157,40 +226,18 @@ test('plan：每条不变量都有具体错误信息', () => {
     [{ goal: 'g', plan_id: '-bad', steps: one() }, /plan_id 必须匹配/],
     [{ goal: 'g', plan_id: 1, steps: one() }, /plan_id 必须是不超过 16 字符的字符串/],
     [{ goal: 'g', steps: one({ status: 'completed' }) }, /status 必须是 pending \/ in_progress \/ done \/ blocked/],
-    [
-      { goal: 'g', steps: [{ id: '1', title: 'A', status: 'in_progress' }, { id: '2', title: 'B', status: 'in_progress' }] },
-      /最多一个步骤处于 in_progress（当前：1, 2）/,
-    ],
     [{ goal: 'g', steps: one({ note: 1 }) }, /steps\[0\]\.note 必须是不超过 300 字符的字符串/],
     [{ goal: 'g', steps: one({ note: chars(301) }) }, /steps\[0\]\.note 必须是不超过 300 字符的字符串/],
     [{ goal: 'g', steps: one({ verification: 'passed' }) }, /steps\[0\]\.verification 必须是对象/],
     [{ goal: 'g', steps: one({ verification: { state: 'passed', detail: 'x', summary: 's' } }) }, /verification 未知字段：detail/],
-    [{ goal: 'g', steps: one({ verification: {} }) }, /verification\.state 必须是 not_run \/ passed \/ failed \/ skipped/],
-    [{ goal: 'g', steps: one({ verification: { state: 'ok' } }) }, /verification\.state 必须是 not_run \/ passed \/ failed \/ skipped/],
-    [{ goal: 'g', steps: one({ verification: { state: 'not_run', command: 1 } }) }, /verification\.command 必须是不超过 200 字符的字符串/],
-    [{ goal: 'g', steps: one({ verification: { state: 'not_run', command: chars(201) } }) }, /verification\.command 必须是不超过 200 字符的字符串/],
-    [{ goal: 'g', steps: one({ verification: { state: 'not_run', summary: 1 } }) }, /verification\.summary 必须是不超过 200 字符的字符串/],
-    [{ goal: 'g', steps: one({ verification: { state: 'failed' } }) }, /state 非 not_run 时 summary 不能为空/],
+    [{ goal: 'g', steps: one({ verification: {} }) }, /verification\.state 必须是 passed \/ failed \/ skipped/],
+    [{ goal: 'g', steps: one({ verification: { state: 'ok' } }) }, /verification\.state 必须是 passed \/ failed \/ skipped/],
+    [{ goal: 'g', steps: one({ verification: { state: 'not_run', summary: 'x' } }) }, /verification\.state 必须是 passed \/ failed \/ skipped（还没有验证结论时省略 verification）/],
+    [{ goal: 'g', steps: one({ verification: { state: 'failed', command: 1, summary: 's' } }) }, /verification\.command 必须是不超过 200 字符的字符串/],
+    [{ goal: 'g', steps: one({ verification: { state: 'failed', command: chars(201), summary: 's' } }) }, /verification\.command 必须是不超过 200 字符的字符串/],
+    [{ goal: 'g', steps: one({ verification: { state: 'failed', summary: 1 } }) }, /verification\.summary 必须是不超过 200 字符的字符串/],
+    [{ goal: 'g', steps: one({ verification: { state: 'failed' } }) }, /verification\.summary 不能为空（state=failed 时必填）/],
     [{ goal: 'g', steps: one({ verification: { state: 'failed', summary: chars(201) } }) }, /verification\.summary 必须是不超过 200 字符的字符串/],
-    [{ goal: 'g', steps: one({ status: 'done' }) }, /status=done 必须带 verification，且 state 为 passed 或 skipped、summary 非空/],
-    [
-      { goal: 'g', steps: one({ status: 'done', verification: { state: 'failed', summary: 'x' } }) },
-      /status=done 必须带 verification/,
-    ],
-    [
-      { goal: 'g', steps: one({ status: 'done', verification: { state: 'not_run' } }) },
-      /status=done 必须带 verification/,
-    ],
-    [
-      { goal: 'g', steps: one({ status: 'pending', verification: { state: 'passed', summary: 'x' } }) },
-      /verification\.state=passed 只能用于 status=done 的 steps\[0\]/,
-    ],
-    [
-      { goal: 'g', steps: one({ status: 'in_progress', verification: { state: 'skipped', summary: 'x' } }) },
-      /verification\.state=skipped 只能用于 status=done 的 steps\[0\]/,
-    ],
-    [{ goal: 'g', steps: one({ status: 'blocked' }) }, /status=blocked 必须在 note 写明原因和下一步/],
-    [{ goal: 'g', steps: one({ status: 'blocked', note: '   ' }) }, /status=blocked 必须在 note 写明原因和下一步/],
   ];
   for (const [params, pattern] of cases) {
     assert.throws(() => normalize(params), pattern, JSON.stringify(params)?.slice(0, 120));
@@ -210,7 +257,7 @@ test('plan：planFromMessage 忽略失败结果和畸形快照', () => {
   assert.equal(planFromMessage(progressMessage(plan, { isError: true })), null);
   assert.equal(planFromMessage(progressMessage(plan, { toolName: 'bash' })), null);
   assert.equal(planFromMessage({ role: 'assistant', details: { plan } }), null);
-  assert.equal(planFromMessage(progressMessage({ goal: 'g', steps: [{ id: '1', title: 'A', status: 'done' }] })), null);
+  assert.equal(planFromMessage(progressMessage({ goal: 'g', steps: [{ id: '1', title: 'A', status: 'done', extra: 1 }] })), null);
   assert.equal(planFromMessage(progressMessage(null)), null);
   assert.equal(planFromMessage(progressMessage({ goal: 'g', steps: [{ id: '1', title: 'A', status: 'pending' }] }, { details: null })), null);
 });
@@ -424,17 +471,11 @@ test('plan：planResultText 输出精简结构化 yam_plan_notice 标签', () =>
       { id: '3', title: '下一步的任务标题', status: 'pending' },
     ],
   });
-  assert.equal(
-    planResultText(plan, { action: 'new' }),
-    '<yam_plan_notice action="new" plan_id="p1" total="3" done="1" passed="1" in_progress="1" blocked="0" pending="1" current_step_id="2" next_step_id="3">\n<hint>后续更新同一计划请带上 plan_id="p1"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
-  );
-  assert.equal(
-    planResultText(plan, { action: 'update' }),
-    '<yam_plan_notice action="update" plan_id="p1" total="3" done="1" passed="1" in_progress="1" blocked="0" pending="1" current_step_id="2" next_step_id="3"/>',
-  );
+  assert.equal(planResultText(plan, { action: 'new' }), '<yam_plan_notice action="new" plan_id="p1"/>');
+  assert.equal(planResultText(plan, { action: 'update' }), '<yam_plan_notice action="update" plan_id="p1"/>');
   assert.equal(
     planResultText({ plan_id: '', goal: '', steps: [] }, { action: 'delete' }),
-    '<yam_plan_notice action="delete" total="0" done="0" passed="0" in_progress="0" blocked="0" pending="0"/>',
+    '<yam_plan_notice action="delete"/>',
   );
   const noCurrentOrNext = normalize({
     plan_id: 'p1',
@@ -443,7 +484,7 @@ test('plan：planResultText 输出精简结构化 yam_plan_notice 标签', () =>
   });
   assert.equal(
     planResultText(noCurrentOrNext, { action: 'update' }),
-    '<yam_plan_notice action="update" plan_id="p1" total="1" done="1" passed="0" in_progress="0" blocked="0" pending="0"/>',
+    '<yam_plan_notice action="update" plan_id="p1"/>',
   );
 
   const escaped = planResultText(plan, {
@@ -473,6 +514,39 @@ test('plan：planHeadline 覆盖全通过/部分/运行中', () => {
   });
   assert.equal(planHeadline(allDone), '已完成 2/2 步 · 验证 2/2 通过');
   assert.equal(planHeadline(allDone, { running: true }), '', '已完成的旧清单不应在运行中摘要显示为进行中');
+
+  const doneWithFailure = normalize({
+    goal: 'g',
+    steps: [
+      { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: 'B', status: 'done', verification: { state: 'failed', summary: 'npm test 环境失败' } },
+    ],
+  });
+  assert.equal(planHeadline(doneWithFailure), '已完成 2/2 步 · 验证通过 1 · 验证失败 1');
+
+  const doneUnverified = normalize({
+    goal: 'g',
+    steps: [
+      { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: 'B', status: 'done' },
+    ],
+  });
+  assert.equal(planHeadline(doneUnverified), '已完成 2/2 步 · 验证通过 1 · 未验证 1');
+
+  const multiRunning = normalize({
+    goal: 'g',
+    steps: [
+      { id: '1', title: '做 A', status: 'in_progress' },
+      { id: '2', title: '做 B', status: 'in_progress' },
+      { id: '3', title: '做 C', status: 'in_progress' },
+      { id: '4', title: '做 D', status: 'pending' },
+    ],
+  });
+  assert.equal(inProgressList(multiRunning.steps, 24), '1 做 A、2 做 B 等 3 步');
+  assert.equal(
+    planHeadline(multiRunning, { running: true }),
+    '进行中 0/4 · 当前 1 做 A、2 做 B 等 3 步',
+  );
 
   const blockedOnly = normalize({
     goal: 'g',
@@ -553,6 +627,22 @@ test('plan：diffPlans 区分普通变更与需要提示的变更', () => {
   assert.ok(summary.includes('verification_changed:notice:1'));
   assert.ok(summary.includes('verification_changed:normal:3'));
   assert.ok(summary.includes('verification_changed:notice:4'));
+
+  const donePassed = normalize({
+    plan_id: 'p1',
+    goal: 'g',
+    steps: [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  });
+  const doneFailed = normalize({
+    plan_id: 'p1',
+    goal: 'g',
+    steps: [{ id: '1', title: 'A', status: 'done', verification: { state: 'failed', summary: '1 fail' } }],
+  });
+  const downgraded = diffPlans(donePassed, doneFailed).changes;
+  assert.deepEqual(downgraded, [
+    { kind: 'verification_changed', severity: 'notice', id: '1', before: 'passed', after: 'failed' },
+  ]);
+  assert.equal(donePassed.plan_id, 'p1');
   const removed = changes.find((c) => c.kind === 'step_removed' && c.id === '2');
   assert.equal(removed.before, '将被删除');
   assert.equal(removed.status, 'pending');
@@ -805,7 +895,7 @@ test('plan：计划变更文本、提示语境与条数上限', () => {
   const text = planResultText(planForNotice, { action: 'update', changes });
   assert.match(
     text,
-    /^<yam_plan_notice action="update" plan_id="p1" total="1" done="0" passed="0" in_progress="0" blocked="0" pending="1" next_step_id="1" omitted="1">\n/,
+    /^<yam_plan_notice action="update" plan_id="p1" omitted="1">\n/,
   );
   assert.match(text, /<change kind="goal_changed" before="旧" after="新"\/>/);
   assert.match(text, /<change kind="title_changed" step_id="1" before="A" after="B"\/>/);
@@ -909,12 +999,36 @@ test('plan：planContextText 包含全部条目与 verification/note，并提示
   assert.match(text, /^<yam_plan kind="snapshot">\n/);
   assert.match(text, /\n<\/yam_plan>$/);
   assert.match(text, /目标：给 yam Web 加进度清单/);
-  assert.match(text, /进度：2\/5 完成（验证通过 1） · 进行中 1（3 接入 Web） · 阻塞 1 · 待办 1/);
+  assert.match(text, /进度：2\/5 完成（验证通过 1 · 跳过 1 · 验证失败 1） · 进行中 1（3 接入 Web） · 阻塞 1 · 待办 1/);
   assert.match(text, /- 1 \[已完成·验证通过\] 实现共享模块（验证：passed · node scripts\/test\.mjs test\/plan.mjs · 42 pass）/);
   assert.match(text, /- 2 \[已完成·验证跳过\] 实现扩展（验证：skipped · 已由上一项覆盖）/);
   assert.match(text, /- 3 \[进行中\] 接入 Web（验证：failed · 1 fail）/);
   assert.match(text, /- 4 \[阻塞\] 等 CI（备注：等流水线通过）/);
   assert.match(text, /- 5 \[待办\] 写文档/);
+
+  const doneFailed = normalize({
+    plan_id: 'p1',
+    goal: 'g',
+    steps: [
+      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '做 B', status: 'done', verification: { state: 'failed', summary: 'npm test 1 fail' } },
+    ],
+  });
+  assert.match(planContextText(doneFailed), /- 2 \[已完成·验证失败\] 做 B（验证：failed · npm test 1 fail）/);
+
+  const relaxed = normalize({
+    plan_id: 'p1',
+    goal: '',
+    steps: [
+      { id: '1', title: '做 A', status: 'done' },
+      { id: '2', title: '做 B', status: 'in_progress' },
+      { id: '3', title: '做 C', status: 'in_progress' },
+    ],
+  });
+  const relaxedText = planContextText(relaxed);
+  assert.match(relaxedText, /目标：（未填写）/);
+  assert.match(relaxedText, /进度：1\/3 完成（验证通过 0 · 未验证 1） · 进行中 2（2 做 B、3 做 C）/);
+  assert.match(relaxedText, /- 1 \[已完成·未验证\] 做 A/);
   assert.match(text, /步骤：\n- 1 \[已完成·验证通过\]/);
   assert.match(text, /plan_upsert 是整表替换：更新时请提交完整列表（含所有已完成步骤及其 verification），不要只提交未完成步骤。\n<\/yam_plan>$/);
   assert.ok([...text].length <= 4000);
@@ -1019,12 +1133,16 @@ test('plan 扩展：注册工具、描述与 guidelines、execute 返回 details
   assert.match(def.promptGuidelines[0], /不要只在 thinking 或回复里列步骤/);
   assert.match(def.promptGuidelines[1], /更新同一计划时，用 plan_upsert 传回上次的 plan_id/);
   assert.match(def.promptGuidelines[1], /每次提交完整 steps/);
+  assert.match(def.promptGuidelines[1], /done 时带上 verification/);
   assert.match(def.promptGuidelines[1], /没验证不要标 done/);
+  assert.match(def.promptGuidelines[1], /blocked 时在 note 写明原因和下一步/);
   assert.match(def.promptGuidelines[1], /最终回复按清单逐项对账/);
   assert.deepEqual(Object.keys(def.parameters.properties), ['plan_id', 'goal', 'steps']);
   for (const line of def.promptGuidelines) assert.match(line, /plan_upsert/);
   assert.deepEqual(def.parameters.required, ['goal', 'steps']);
-  assert.equal(def.parameters.additionalProperties, false);
+  assert.equal(def.parameters.additionalProperties, undefined);
+  assert.equal(def.parameters.properties.steps.items.additionalProperties, undefined);
+  assert.equal(def.parameters.properties.steps.items.properties.verification.additionalProperties, undefined);
   assert.deepEqual(def.parameters.properties.steps.items.properties.status.enum, [
     'pending',
     'in_progress',
@@ -1032,32 +1150,68 @@ test('plan 扩展：注册工具、描述与 guidelines、execute 返回 details
     'blocked',
   ]);
   assert.deepEqual(def.parameters.properties.steps.items.properties.verification.properties.state.enum, [
-    'not_run',
     'passed',
     'failed',
     'skipped',
   ]);
+  assert.deepEqual(def.parameters.properties.steps.items.properties.verification.required, ['state', 'summary']);
 
   const params = { goal: '目标', steps: [{ id: '1', title: '做 A', status: 'pending' }] };
   const res = await def.execute('c1', params, null, () => {}, ext.ctx);
   assert.equal(res.content[0].type, 'text');
-  assert.equal(
-    res.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p1" total="1" done="0" passed="0" in_progress="0" blocked="0" pending="1" next_step_id="1">\n<hint>后续更新同一计划请带上 plan_id="p1"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
-  );
+  assert.equal(res.content[0].text, '<yam_plan_notice action="new" plan_id="p1"/>');
   assert.deepEqual(res.details, { plan: { plan_id: 'p1', ...params } });
 
   const cleared = await def.execute('c2', { goal: '随便', steps: [] }, null, () => {}, ext.ctx);
-  assert.equal(
-    cleared.content[0].text,
-    '<yam_plan_notice action="delete" total="0" done="0" passed="0" in_progress="0" blocked="0" pending="0"/>',
-  );
+  assert.equal(cleared.content[0].text, '<yam_plan_notice action="delete"/>');
   assert.deepEqual(cleared.details, { plan: { plan_id: '', goal: '', steps: [] } });
   await assert.rejects(() => def.execute('c2', null, null, () => {}, ext.ctx), /参数必须是对象/);
+
+  const relaxed = {
+    goal: '',
+    steps: [
+      { id: '1', title: 'A', status: 'done' },
+      { id: '2', title: 'B', status: 'in_progress' },
+      { id: '3', title: 'C', status: 'in_progress' },
+      { id: '4', title: 'D', status: 'blocked' },
+    ],
+  };
+  const relaxedRes = await def.execute('c3', relaxed, null, () => {}, ext.ctx);
+  assert.equal(relaxedRes.details.plan.steps.length, 4);
+  assert.equal(relaxedRes.details.plan.steps[0].verification, undefined);
+  assert.equal(relaxedRes.details.plan.steps[3].note, undefined);
   await assert.rejects(
-    () => def.execute('c3', { goal: 'g', steps: [{ id: '1', title: 'A', status: 'done' }] }, null, () => {}, ext.ctx),
-    /status=done 必须带 verification/,
+    () =>
+      def.execute(
+        'c4',
+        {
+          goal: 'g',
+          steps: [
+            {
+              id: '1',
+              title: 'A',
+              status: 'done',
+              verification: { state: 'passed', summary: 'ok', note: '放错层' },
+            },
+          ],
+        },
+        null,
+        () => {},
+        ext.ctx,
+      ),
+    /steps\[0\]\.verification 未知字段：note/,
   );
+  const failedDone = await def.execute(
+    'c5',
+    {
+      goal: 'g',
+      steps: [{ id: '1', title: 'A', status: 'done', verification: { state: 'failed', summary: '1 fail' } }],
+    },
+    null,
+    () => {},
+    ext.ctx,
+  );
+  assert.deepEqual(failedDone.details.plan.steps[0].verification, { state: 'failed', summary: '1 fail' });
 });
 
 test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示且不改 details', async () => {
@@ -1083,7 +1237,7 @@ test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示
   const ext = makeExtension({ branch: base });
   const def = ext.tools.get(PLAN_TOOL_NAME);
   const res = await def.execute('c1', nextInput, null, () => {}, ext.ctx);
-  assert.match(res.content[0].text, /^<yam_plan_notice action="update" plan_id="p1" total="2" /);
+  assert.match(res.content[0].text, /^<yam_plan_notice action="update" plan_id="p1">\n/);
   assert.match(res.content[0].text, /<change kind="goal_changed" before="旧目标" after="新目标"\/>/);
   assert.match(res.content[0].text, /<change kind="title_changed" step_id="1" before="做 A" after="做 A2"\/>/);
   assert.match(res.content[0].text, /<change kind="step_removed" step_id="3" before="做 C"\/>/);
@@ -1119,14 +1273,13 @@ test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示
   const normalRes = await normalExtra.tools
     .get(PLAN_TOOL_NAME)
     .execute('c3', normalInput, null, () => {}, normalExtra.ctx);
-  assert.match(normalRes.content[0].text, /^<yam_plan_notice action="update" plan_id="p1" total="1" /);
-  assert.match(normalRes.content[0].text, /\/>$/);
+  assert.equal(normalRes.content[0].text, '<yam_plan_notice action="update" plan_id="p1"/>');
   assert.doesNotMatch(normalRes.content[0].text, /<change /, '普通状态推进无变更标签');
 
   const clearedRes = await normalExtra.tools
     .get(PLAN_TOOL_NAME)
     .execute('c4', { goal: '清空', steps: [] }, null, () => {}, normalExtra.ctx);
-  assert.match(clearedRes.content[0].text, /^<yam_plan_notice action="delete" total="0"/);
+  assert.equal(clearedRes.content[0].text, '<yam_plan_notice action="delete"/>');
 
   const noPrev = makeExtension({ branch: branchEntries([{ role: 'user', content: '开始' }]) });
   const firstRes = await noPrev.tools
@@ -1140,7 +1293,7 @@ test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示
     );
   assert.equal(
     firstRes.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p1" total="2" done="0" passed="0" in_progress="1" blocked="0" pending="1" current_step_id="1" next_step_id="2">\n<hint>后续更新同一计划请带上 plan_id="p1"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
+    '<yam_plan_notice action="new" plan_id="p1"/>',
   );
 
   const completedPrev = normalize({
@@ -1163,7 +1316,7 @@ test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示
     .execute('c6', freshInput, null, () => {}, completedExt.ctx);
   assert.equal(
     freshRes.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p1" total="2" done="0" passed="0" in_progress="1" blocked="0" pending="1" current_step_id="1" next_step_id="2">\n<hint>后续更新同一计划请带上 plan_id="p1"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
+    '<yam_plan_notice action="new" plan_id="p1"/>',
   );
   assert.deepEqual(freshRes.details, { plan: { ...normalize(freshInput), plan_id: 'p1' } });
 });
@@ -1384,13 +1537,14 @@ test('plan：二期文本与 brief 辅助函数', () => {
   assert.equal(brief.inProgress, 1);
   assert.equal(brief.blocked, 1);
   assert.equal(brief.pending, 1);
+  assert.equal(brief.unverifiedDone, 0);
   assert.deepEqual(brief.current, { id: '3', title: '接入 Web' });
   assert.deepEqual(brief.next, { id: '5', title: '写文档' });
 
   const reminder = planReminderText(plan);
   assert.match(reminder, /^<yam_plan kind="reminder">\n/);
   assert.match(reminder, /目标：给 yam Web 加进度清单/);
-  assert.match(reminder, /2\/5 完成（验证通过 1）/);
+  assert.match(reminder, /2\/5 完成（验证通过 1 · 跳过 1 · 验证失败 1）/);
   assert.match(reminder, /下一步 5 写文档/);
   assert.match(reminder, /plan_upsert 提交完整列表/);
   assert.ok([...reminder].length <= 1200);
@@ -2378,10 +2532,7 @@ test('plan 扩展：省略 plan_id 创建新计划，传已有 plan_id 更新，
   const baseInput = { goal: '目标一', steps: [{ id: '1', title: '做 A', status: 'in_progress' }] };
   const r1 = await def.execute('c1', baseInput, null, () => {}, ext.ctx);
   assert.equal(r1.details.plan.plan_id, 'p1', '省略 plan_id 首次调用分配 p1');
-  assert.equal(
-    r1.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p1" total="1" done="0" passed="0" in_progress="1" blocked="0" pending="0" current_step_id="1">\n<hint>后续更新同一计划请带上 plan_id="p1"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
-  );
+  assert.equal(r1.content[0].text, '<yam_plan_notice action="new" plan_id="p1"/>');
 
   const putResult = (plan) => {
     ext.state.branch = [
@@ -2402,10 +2553,7 @@ test('plan 扩展：省略 plan_id 创建新计划，传已有 plan_id 更新，
     ext.ctx,
   );
   assert.equal(r2.details.plan.plan_id, 'p1', '带已有 plan_id 继续更新同一计划');
-  assert.equal(
-    r2.content[0].text,
-    '<yam_plan_notice action="update" plan_id="p1" total="1" done="1" passed="1" in_progress="0" blocked="0" pending="0"/>',
-  );
+  assert.equal(r2.content[0].text, '<yam_plan_notice action="update" plan_id="p1"/>');
   putResult(r2.details.plan);
 
   const r3 = await def.execute(
@@ -2416,10 +2564,7 @@ test('plan 扩展：省略 plan_id 创建新计划，传已有 plan_id 更新，
     ext.ctx,
   );
   assert.equal(r3.details.plan.plan_id, 'p2', '省略 plan_id 在已有计划后创建新计划分配 p2');
-  assert.equal(
-    r3.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p2" total="1" done="0" passed="0" in_progress="1" blocked="0" pending="0" current_step_id="1">\n<hint>后续更新同一计划请带上 plan_id="p2"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
-  );
+  assert.equal(r3.content[0].text, '<yam_plan_notice action="new" plan_id="p2"/>');
   putResult(r3.details.plan);
 
   await assert.rejects(
@@ -2437,10 +2582,7 @@ test('plan 扩展：省略 plan_id 创建新计划，传已有 plan_id 更新，
 
   const cleared = await def.execute('c5', { goal: '', steps: [] }, null, () => {}, ext.ctx);
   assert.deepEqual(cleared.details.plan, { plan_id: '', goal: '', steps: [] });
-  assert.equal(
-    cleared.content[0].text,
-    '<yam_plan_notice action="delete" total="0" done="0" passed="0" in_progress="0" blocked="0" pending="0"/>',
-  );
+  assert.equal(cleared.content[0].text, '<yam_plan_notice action="delete"/>');
   putResult(cleared.details.plan);
   const r6 = await def.execute(
     'c6',
@@ -2450,10 +2592,7 @@ test('plan 扩展：省略 plan_id 创建新计划，传已有 plan_id 更新，
     ext.ctx,
   );
   assert.equal(r6.details.plan.plan_id, 'p3', '清空后新计划按已出现过的 p<n> 递增');
-  assert.equal(
-    r6.content[0].text,
-    '<yam_plan_notice action="new" plan_id="p3" total="1" done="0" passed="0" in_progress="0" blocked="0" pending="1" next_step_id="1">\n<hint>后续更新同一计划请带上 plan_id="p3"；开始新计划时省略 plan_id。</hint>\n</yam_plan_notice>',
-  );
+  assert.equal(r6.content[0].text, '<yam_plan_notice action="new" plan_id="p3"/>');
 });
 
 test('plan 扩展：未知 plan_id 被拒绝；传入已有 plan_id 的重复提交无变更 body', async () => {
@@ -2468,7 +2607,7 @@ test('plan 扩展：未知 plan_id 被拒绝；传入已有 plan_id 的重复提
     () => {},
     ext.ctx,
   );
-  assert.match(first.content[0].text, /^<yam_plan_notice action="new" plan_id="p1" /);
+  assert.equal(first.content[0].text, '<yam_plan_notice action="new" plan_id="p1"/>');
   ext.state.branch = [
     ...ext.state.branch,
     ...branchEntries([progressMessage(first.details.plan)], `b${ext.state.branch.length}_`),
@@ -2480,8 +2619,7 @@ test('plan 扩展：未知 plan_id 被拒绝；传入已有 plan_id 的重复提
     () => {},
     ext.ctx,
   );
-  assert.match(again.content[0].text, /^<yam_plan_notice action="update" plan_id="p1" /);
-  assert.match(again.content[0].text, /\/>$/);
+  assert.equal(again.content[0].text, '<yam_plan_notice action="update" plan_id="p1"/>');
 });
 
 test('plan 扩展：历史旧 settle 类型仍参与同快照去重与压缩过滤', async () => {

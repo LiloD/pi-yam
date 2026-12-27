@@ -2880,6 +2880,7 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
     passed: 1,
     failed: 0,
     skipped: 0,
+    unverifiedDone: 0,
     inProgress: 1,
     blocked: 1,
     pending: 0,
