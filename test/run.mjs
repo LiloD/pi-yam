@@ -590,6 +590,25 @@ test('两份文本各归各位：workspace 那份对所有 role 逐字相同', (
   }
 });
 
+test('prepareWorkspace：只重写 workspace AGENTS.md，不碰 .yam.json', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ws-rewrite-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'dev', ['prompt: hi']);
+    const { workspace } = init({ home, role: 'dev', as: 'w1' });
+    const metaFile = path.join(workspace, '.yam.json');
+    const metaBefore = fs.readFileSync(metaFile, 'utf8');
+    fs.writeFileSync(path.join(workspace, 'AGENTS.md'), '被改坏了', 'utf8');
+
+    prepareWorkspace(home, workspace);
+
+    assert.match(wsMd(workspace), /这里是你的 workspace/);
+    assert.equal(fs.readFileSync(metaFile, 'utf8'), metaBefore, '.yam.json 只在 init 时写，启动时不重写');
+  } finally {
+    removeDirSync(root);
+  }
+});
+
 test('role memory：AGENTS.md 只给路由，不内联正文，不覆盖已有内容', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-memory-'));
   try {

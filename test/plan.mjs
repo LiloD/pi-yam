@@ -1126,13 +1126,12 @@ test('plan 扩展：注册工具、描述与 guidelines、execute 返回 details
   assert.ok(def);
   assert.match(def.description, /整体替换上一份清单/);
   assert.match(def.promptSnippet, /计划清单/);
-  assert.match(def.promptSnippet, /首次调用即创建/);
+  assert.ok([...def.promptSnippet].length <= 40, 'promptSnippet 是一行摘要，不重复 description');
   assert.equal(def.promptGuidelines.length, 2);
   assert.match(def.promptGuidelines[0], /^开始动手前，如果任务跨多个文件/);
   assert.match(def.promptGuidelines[0], /先用 plan_upsert 列出初版计划再开始/);
   assert.match(def.promptGuidelines[0], /不要只在 thinking 或回复里列步骤/);
-  assert.match(def.promptGuidelines[1], /更新同一计划时，用 plan_upsert 传回上次的 plan_id/);
-  assert.match(def.promptGuidelines[1], /每次提交完整 steps/);
+  assert.match(def.promptGuidelines[1], /更新已有计划时用 plan_upsert 传回上次返回的 plan_id/);
   assert.match(def.promptGuidelines[1], /done 时带上 verification/);
   assert.match(def.promptGuidelines[1], /没验证不要标 done/);
   assert.match(def.promptGuidelines[1], /blocked 时在 note 写明原因和下一步/);
