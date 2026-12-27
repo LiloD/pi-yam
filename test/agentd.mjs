@@ -187,7 +187,7 @@ test('agentd：鉴权失败、未启动时 stop 不报错', async () => {
 test('agentd：idle 回收跳过 streaming / pendingUi，空闲 agent 会被停掉', async () => {
   const { home, dir } = makeHome();
   try {
-    await ensureAgentd(home, { pi: FAKE, idleMs: 150 });
+    await ensureAgentd(home, { pi: FAKE, idleMs: 0 });
     const c = new AgentdClient({ home });
     try {
       await c.connect();
@@ -196,10 +196,12 @@ test('agentd：idle 回收跳过 streaming / pendingUi，空闲 agent 会被停�
       const streaming = await c.request('start', { ws: 'w', dir, session: null, fresh: true, snapshot: false });
       await c.request('prompt', { key: streaming.key, message: 'slow' });
       await waitFor(async () => (await c.request('status', { key: streaming.key }))?.streaming === true);
+      await c.request('set_idle', { idleMs: 150 });
       await new Promise((r) => setTimeout(r, 1500));
       const stillStreaming = await c.request('status', { key: streaming.key });
       assert.ok(stillStreaming, 'streaming 中的 agent 不能被 idle 回收');
       assert.equal(stillStreaming.streaming, true);
+      await c.request('set_idle', { idleMs: 0 });
       await c.request('abort', { key: streaming.key });
       await c.request('stop', { key: streaming.key });
 
@@ -209,6 +211,7 @@ test('agentd：idle 回收跳过 streaming / pendingUi，空闲 agent 会被停�
         const s = await c.request('status', { key: ui.key });
         return s?.pendingUi?.length ? s : null;
       });
+      await c.request('set_idle', { idleMs: 150 });
       await new Promise((r) => setTimeout(r, 1500));
       const stillUi = await c.request('status', { key: ui.key });
       assert.ok(stillUi, '等 pendingUi 回答的 agent 不能被 idle 回收');
@@ -219,6 +222,60 @@ test('agentd：idle 回收跳过 streaming / pendingUi，空闲 agent 会被停�
       assert.ok(await c.request('status', { key: idle.key }));
       await waitFor(async () => !(await c.request('status', { key: idle.key })), { timeoutMs: 20000 });
       await waitFor(async () => !(await c.request('status', { key: ui.key })), { timeoutMs: 20000 });
+    } finally {
+      c.close();
+    }
+  } finally {
+    await stopAgentd(home).catch(() => {});
+  }
+});
+
+test('agentd：启动慢于 idleMs 时不会被 idle 回收', async () => {
+  const { home, dir } = makeHome();
+  try {
+    await ensureAgentd(home, { pi: FAKE, idleMs: 150 });
+    const c = new AgentdClient({ home });
+    try {
+      await c.connect();
+      // get_state 延迟 1200ms 跨过至少一次 idle sweep：旧代码会在启动途中把 pi 停掉
+      const started = await c.request('start', {
+        ws: 'w',
+        dir,
+        session: null,
+        fresh: true,
+        snapshot: false,
+        env: { ...process.env, FAKE_PI_GET_STATE_DELAY_MS: '1200' },
+      });
+      assert.ok(started?.key, '启动返回了 agent');
+      assert.ok(started?.pid, '启动完成后 pi 仍在运行');
+    } finally {
+      c.close();
+    }
+  } finally {
+    await stopAgentd(home).catch(() => {});
+  }
+});
+
+test('agentd：prompt 请求在途时不会被 idle 回收', async () => {
+  const { home, dir } = makeHome();
+  try {
+    await ensureAgentd(home, { pi: FAKE, idleMs: 0 });
+    const c = new AgentdClient({ home });
+    try {
+      await c.connect();
+      const a = await c.request('start', {
+        ws: 'w',
+        dir,
+        session: null,
+        fresh: true,
+        snapshot: false,
+        env: { ...process.env, FAKE_PI_PROMPT_DELAY_MS: '1200' },
+      });
+      await c.request('set_idle', { idleMs: 150 });
+      // prompt 往返延迟 1200ms 跨过至少一次 idle sweep：旧代码会把在途请求的 pi 停掉
+      const res = await c.request('prompt', { key: a.key, message: 'hello' });
+      assert.ok(res, 'prompt 请求完成');
+      assert.ok(await c.request('status', { key: a.key }), 'prompt 期间 agent 没有被回收');
     } finally {
       c.close();
     }

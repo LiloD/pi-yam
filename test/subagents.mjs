@@ -1156,6 +1156,35 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
   }
 });
 
+test('subagent：启动收尾慢于 idleMs 时不会被提前回收，初始 prompt 照常跑完', async () => {
+  const { root, home } = makeHome();
+  try {
+    const tools = makeTools();
+    const sid = 'sess-parent-slow-setup';
+    await withEnv(
+      baseEnv(home, {
+        PI_SESSION_ID: sid,
+        YAM_SUBAGENT_TIMEOUT_MS: '5000',
+        YAM_SUBAGENT_IDLE_MS: '80',
+        FAKE_PI_SESSION_STATS_DELAY_MS: '200',
+      }),
+      async () => {
+        await tools.get('subagent_create').execute('c1', { prompt: 'hello', name: 'slow-setup' }, null, () => {}, parentCtx(sid));
+        await waitFor(
+          () => {
+            const entry = listSubagents(home, 'w1')[0];
+            return entry?.status === 'done';
+          },
+          { timeout: 20000 },
+        );
+        assert.equal(listSubagents(home, 'w1')[0].result, 'echo: hello');
+      },
+    );
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
 test('subagent：CLI ls 从运行中的 manager 读取 resident 状态', async () => {
   const { root, home } = makeHome();
   try {

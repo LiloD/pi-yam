@@ -665,6 +665,8 @@ export class SubagentManager {
       externalRun: false,
       ready: false,
       starting: true,
+      // 启动收尾（refreshStats / 初始 prompt / 队列 flush）完成前不能被 idle sweep 回收
+      setup: true,
       stopping: false,
       exited: false,
       queue: [],
@@ -807,7 +809,11 @@ export class SubagentManager {
           fresh: !(latest.runInputs && latest.runInputs.length > 0),
         });
       }
-      if (!runtime.stopping && !this.closing) await this.flushQueue(ws, id, runtime);
+      if (!runtime.stopping && !this.closing) {
+        await this.flushQueue(ws, id, runtime);
+        runtime.setup = false;
+        runtime.lastActiveAt = Date.now();
+      }
     } catch (err) {
       if (runtime.stopping || this.closing) return;
       const error = 'prompt 失败：' + err.message;
@@ -1112,7 +1118,7 @@ export class SubagentManager {
   }
 
   releaseRuntimeIfIdle(ws, id, runtime) {
-    if (this.closing || runtime.stopping || runtime.starting || runtime.runActive || runtime.streaming) return;
+    if (this.closing || runtime.stopping || runtime.starting || runtime.setup || runtime.runActive || runtime.streaming) return;
     if (runtime.queue.length || !runtime.rpc || runtime.rpc.exited) return;
     if (this.runtimes.get(this.key(ws, id)) !== runtime) return;
     const idleMs = Number.isFinite(runtime.limits?.idleMs) ? runtime.limits.idleMs : this.defaultLimits.idleMs;
@@ -1745,7 +1751,7 @@ export class SubagentManager {
     if (this.closing) return;
     const now = Date.now();
     for (const runtime of [...this.runtimes.values()]) {
-      if (runtime.stopping || runtime.starting || runtime.runActive || runtime.streaming) continue;
+      if (runtime.stopping || runtime.starting || runtime.setup || runtime.runActive || runtime.streaming) continue;
       if (runtime.queue.length) continue;
       if (!runtime.rpc || runtime.rpc.exited) continue;
       const idleMs = Number.isFinite(runtime.limits?.idleMs) ? runtime.limits.idleMs : this.defaultLimits.idleMs;

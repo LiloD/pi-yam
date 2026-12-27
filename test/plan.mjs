@@ -45,6 +45,11 @@ import { addWatch, removeWatch } from '../src/watch.mjs';
 import { subagentToolArgs, withYamTools } from '../src/extensions.mjs';
 import { removeDirSync } from './helpers.mjs';
 
+// agent_before_settle 会按 YAM_HOME 查当前 watch / 子 agent；本文件用独立 home，避免被本机正在跑的状态干扰。
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-plan-home-'));
+process.env.YAM_HOME = testHome;
+test.after(() => removeDirSync(testHome));
+
 const chars = (n, ch = '字') => ch.repeat(n);
 
 const normalize = (params) => validatePlanInput(params);

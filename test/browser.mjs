@@ -2370,7 +2370,15 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
       await page.evaluate(`document.getElementById('btn-send').click(), true`);
     };
     await say('新问');
-    assert.ok(await wait(page, `document.getElementById('timeline').innerText.includes('echo: 新问')`), '这一轮要跑完');
+    // 等这一轮真的收尾：新回复的 turn（第二个 .msg.assistant.turn）渲染出动作行，
+    // 且 live 增量块已消失；回合未 settled 时整轮会重绘，按坐标发出的点击会被吞掉。
+    assert.ok(
+      await wait(
+        page,
+        `document.getElementById('timeline').innerText.includes('echo: 新问') && document.querySelectorAll('.msg.assistant.turn').length === 2 && document.querySelectorAll('.msg.assistant.turn .msg-actions [data-act="copy"]').length === 2 && !document.querySelector('#timeline [id^="live-b-"]')`,
+      ),
+      '这一轮要跑完并收尾',
+    );
     assert.ok(await wait(page, `document.querySelectorAll('[data-act="fork"]').length === 2`), '刚发的那句也要有入口');
 
     const row = await page.evaluate(`(() => {

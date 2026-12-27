@@ -165,6 +165,13 @@ function taskText(message) {
 }
 
 function handle(cmd) {
+  if (cmd.type === 'prompt') {
+    const delay = Number(process.env.FAKE_PI_PROMPT_DELAY_MS || 0);
+    if (delay > 0 && !cmd.__delayedPrompt) {
+      setTimeout(() => handle({ ...cmd, __delayedPrompt: true }), delay);
+      return;
+    }
+  }
 
   if (countFile) {
     try {
@@ -319,25 +326,33 @@ function handle(cmd) {
       return out({ id: cmd.id, type: 'response', command: 'set_session_name', success: true, data: { sessionName: cmd.name } });
     }
 
-    case 'get_session_stats':
-      return out({
-        id: cmd.id,
-        type: 'response',
-        command: 'get_session_stats',
-        success: true,
-        data: {
-          sessionFile,
-          sessionId,
-          userMessages: 1,
-          assistantMessages: 1,
-          toolCalls: 0,
-          toolResults: 0,
-          totalMessages: messages.length,
-          tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
-          cost: 0.0001,
-          contextUsage: { tokens: 15, contextWindow: 1000, percent: 1.5 },
-        },
-      });
+    case 'get_session_stats': {
+      const sendStats = () =>
+        out({
+          id: cmd.id,
+          type: 'response',
+          command: 'get_session_stats',
+          success: true,
+          data: {
+            sessionFile,
+            sessionId,
+            userMessages: 1,
+            assistantMessages: 1,
+            toolCalls: 0,
+            toolResults: 0,
+            totalMessages: messages.length,
+            tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
+            cost: 0.0001,
+            contextUsage: { tokens: 15, contextWindow: 1000, percent: 1.5 },
+          },
+        });
+      const delay = Number(process.env.FAKE_PI_SESSION_STATS_DELAY_MS || 0);
+      if (delay > 0) {
+        setTimeout(sendStats, delay);
+        return;
+      }
+      return sendStats();
+    }
 
     case 'prompt': {
       const task = taskText(cmd.message);

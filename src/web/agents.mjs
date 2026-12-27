@@ -201,6 +201,18 @@ export class AgentHub {
     }
   }
 
+  // 正在启动或请求在途时不能当作空闲回收：streaming 要等 pi 事件才置位，请求往返期间仍是 false。
+  async _active(a, fn) {
+    a.busy = (a.busy || 0) + 1;
+    a.lastAt = Date.now();
+    try {
+      return await fn();
+    } finally {
+      a.busy = Math.max(0, (a.busy || 1) - 1);
+      a.lastAt = Date.now();
+    }
+  }
+
   listByWs(ws) {
     return [...this.agents.values()].filter((a) => a.ws === ws);
   }
@@ -353,6 +365,7 @@ export class AgentHub {
       model: null,
       startedAt: Date.now(),
       lastAt: Date.now(),
+      busy: 1,
       stopping: false,
 
       snapshotMessages: null,
@@ -478,6 +491,9 @@ export class AgentHub {
       }
       releaseWorkspaceLock();
       throw new Error(`pi 启动失败：${err.message}${rpc.getStderr() ? `\n${rpc.getStderr().slice(-800)}` : ''}`);
+    } finally {
+      agent.busy = 0;
+      agent.lastAt = Date.now();
     }
   }
 
@@ -573,28 +589,32 @@ export class AgentHub {
   async prompt(key, message) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
-    a.lastAt = Date.now();
-
-    invalidateSnapshot(a);
-    const res = await a.rpc.request('prompt', { message, streamingBehavior: 'steer' });
-    if (!res.success) throw new Error(res.error || 'prompt 失败');
-    return res.data;
+    return this._active(a, async () => {
+      invalidateSnapshot(a);
+      const res = await a.rpc.request('prompt', { message, streamingBehavior: 'steer' });
+      if (!res.success) throw new Error(res.error || 'prompt 失败');
+      return res.data;
+    });
   }
 
   async compact(key, customInstructions) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
-    a.lastAt = Date.now();
-    const params = customInstructions ? { customInstructions } : {};
-    const res = await a.rpc.request('compact', params, { timeoutMs: COMPACT_TIMEOUT_MS });
-    if (!res.success) throw new Error(res.error || '压缩失败');
-    return res.data;
+    return this._active(a, async () => {
+      const params = customInstructions ? { customInstructions } : {};
+      const res = await a.rpc.request('compact', params, { timeoutMs: COMPACT_TIMEOUT_MS });
+      if (!res.success) throw new Error(res.error || '压缩失败');
+      return res.data;
+    });
   }
 
-  async fork(key, timestamp) {
+  fork(key, timestamp) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
-    a.lastAt = Date.now();
+    return this._active(a, () => this._fork(a, timestamp));
+  }
+
+  async _fork(a, timestamp) {
     const entryId = await this._userEntryId(a, timestamp);
     const res = await a.rpc.request('fork', { entryId });
     if (!res.success) throw new Error(res.error || 'fork 失败');
@@ -650,13 +670,13 @@ export class AgentHub {
   async abort(key) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');
-    a.lastAt = Date.now();
-
-    const cleared = await a.rpc.request('clear_queue').catch(() => null);
-    const res = await a.rpc.request('abort');
-    if (!res.success) throw new Error(res.error || 'abort 失败');
-    const data = cleared?.success ? cleared.data || {} : {};
-    return { steering: data.steering || [], followUp: data.followUp || [] };
+    return this._active(a, async () => {
+      const cleared = await a.rpc.request('clear_queue').catch(() => null);
+      const res = await a.rpc.request('abort');
+      if (!res.success) throw new Error(res.error || 'abort 失败');
+      const data = cleared?.success ? cleared.data || {} : {};
+      return { steering: data.steering || [], followUp: data.followUp || [] };
+    });
   }
 
   async stop(key) {
@@ -704,7 +724,7 @@ export class AgentHub {
     try {
       const now = Date.now();
       for (const [key, a] of [...this.agents]) {
-        if (a.stopping || a.streaming || a.pendingUi.size > 0 || now - a.lastAt < this.idleMs) continue;
+        if (a.stopping || a.streaming || a.busy > 0 || a.pendingUi.size > 0 || now - a.lastAt < this.idleMs) continue;
         await this.stop(key);
         this.onEvent({ ws: a.ws, key, type: 'agent_idle_stop', startedAt: a.startedAt });
       }
