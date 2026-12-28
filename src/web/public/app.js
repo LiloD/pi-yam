@@ -1991,7 +1991,7 @@ function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, role = 
   const colorTitle = color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色';
   const dotDelay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
   const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''} · ${colorTitle}（点击${color ? '改色' : '标色'}）`;
-  const dotHtml = `<button type="button" class="dot sess-dot ${dot.cls}${color ? ' colored' : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
+  const dotHtml = `<button type="button" class="dot sess-dot${dot.cls ? ` ${dot.cls}` : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
   if (!inbox) {
     return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
     data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
@@ -6242,7 +6242,7 @@ function paintHead() {
       { ...(rec || {}), attached: headerAgentOn(), streaming, subagentRunning: rec?.subagentRunning || 0 },
       { busy: streaming },
     );
-    colorBtn.className = `dot sess-dot header-dot${dot.cls ? ` ${dot.cls}` : ''}${color ? ` colored color-${color}` : ''}`;
+    colorBtn.className = `dot sess-dot header-dot${dot.cls ? ` ${dot.cls}` : ''}${color ? ` color-${color}` : ''}`;
     colorBtn.style.animationDelay = dot.delay || '';
     const title = `${dot.title} · ${color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色'}（点击${color ? '改色' : '标色'}）`;
     colorBtn.title = title;

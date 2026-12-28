@@ -5918,6 +5918,7 @@ test('web：有未读时标签页标题带 (N)、图标带红点，点开会话�
       const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
       for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
       localStorage.setItem('yam-seen', JSON.stringify(seen));
+      localStorage.removeItem('yam-last-view');
       return true;
     })()`);
     await page.navigate(`${url}/?t=${srv.token}`);
@@ -6062,10 +6063,28 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="blue"]').click(), true`);
     assert.ok(
       await page.waitFor(`!document.querySelector('#color-pop') && (${rowExpr(fileA)})?.classList.contains('color-blue') && (${rowExpr(fileA)})?.dataset.color === 'blue'`),
-      '选色后行立即变成蓝色标记',
+      '选色后行带上蓝色标记',
     );
     assert.equal(await colorOf(fileA), 'blue', '颜色存到服务端');
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1', '标记计数显示 1');
+    const markedIdle = await page.evaluate(`(() => {
+      const row = ${rowExpr(fileA)};
+      const dot = row.querySelector('.sess-dot');
+      const rcs = getComputedStyle(row);
+      const dcs = getComputedStyle(dot);
+      return {
+        rowBg: rcs.backgroundColor,
+        rowBgImage: rcs.backgroundImage,
+        dotBg: dcs.backgroundColor,
+        dotShadow: dcs.boxShadow,
+        dotCls: dot.className,
+      };
+    })()`);
+    assert.equal(markedIdle.rowBg, 'rgba(88, 166, 255, 0.12)', '标色仍会染行背景');
+    assert.equal(markedIdle.rowBgImage, 'none', '未选中时只铺纯色背景');
+    assert.equal(markedIdle.dotBg, 'rgb(74, 74, 74)', '未连接 agent 的统一是灰色圆点');
+    assert.equal(markedIdle.dotShadow, 'none', '未连接 agent 时圆点不带光晕');
+    assert.equal(markedIdle.dotCls, 'dot sess-dot', '圆点不带标色相关 class');
 
     // 2. 打开会话，主标题栏也有色块，可改色
     await page.evaluate(`(${rowExpr(fileA)}).click(), true`);
@@ -6073,6 +6092,11 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(
       await page.waitFor(`document.getElementById('session-color').classList.contains('color-blue')`),
       '标题栏圆点显示当前颜色',
+    );
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.getElementById('session-color')).backgroundColor`),
+      'rgb(74, 74, 74)',
+      '标题栏圆点未连接 agent 时同样是灰色',
     );
     const headDotBox = await page.evaluate(`(() => {
       const el = document.getElementById('session-color');
@@ -6120,23 +6144,49 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     );
     assert.ok(selectedStyle.ringMaskClip.includes('content-box'), '描边环用 mask 只留 1px 边');
 
-    // 2b. 连接 agent：标色会话圆点外圈是同色光晕
+    // 2b. 连接 agent：圆点统一显示绿色，不跟标色走
     const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
     assert.ok(started.key);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on.colored') !== null`),
-      '连接 agent 后标色圆点进入已连接态',
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on') !== null`),
+      '连接 agent 后圆点进入已连接态',
     );
     const halo = await page.evaluate(`(() => {
       const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
       const cs = getComputedStyle(dot);
-      return { shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content };
+      return { bg: cs.backgroundColor, shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content, cls: dot.className };
     })()`);
-    assert.ok(halo.shadow.includes('rgb(248, 81, 73)'), '连接时用会话颜色发光');
+    assert.equal(halo.bg, 'rgb(108, 195, 138)', '连接后未运行的圆点统一是绿色');
+    assert.ok(halo.shadow.includes('rgb(108, 195, 138)'), '连接时用绿色发光');
     assert.equal(halo.after, 'none', '有光晕后不再额外画一个描边圆圈');
+    assert.equal(halo.cls, 'dot sess-dot on', '标色不影响已连接圆点的样式 class');
 
-    // 2c. 正在运行：标色会话转圈弧线用会话颜色
+    // 2b-2. 运行结束未读：已连接空闲 + 未读 -> 橙色；未连接 + 未读仍是灰色
+    await page.evaluate(`(() => {
+      const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
+      for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
+      localStorage.setItem('yam-seen', JSON.stringify(seen));
+      localStorage.removeItem('yam-last-view');
+      return true;
+    })()`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`(${rowExpr(fileA)})?.classList.contains('unread')`), '标色已连接会话进入未读');
+    const unreadDots = await page.evaluate(`(() => {
+      const pick = (file) => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === file);
+        const dot = row?.querySelector('.sess-dot');
+        const cs = dot ? getComputedStyle(dot) : null;
+        return dot ? { cls: dot.className, bg: cs.backgroundColor, shadow: cs.boxShadow } : null;
+      };
+      return { connected: pick(${JSON.stringify(fileA)}), idle: pick(${JSON.stringify(fileC)}) };
+    })()`);
+    assert.equal(unreadDots.connected.bg, 'rgb(255, 158, 100)', '连接后未读的圆点是橙色');
+    assert.ok(unreadDots.connected.shadow.includes('rgba(255, 158, 100'), '未读圆点带橙色光晕');
+    assert.equal(unreadDots.idle.bg, 'rgb(74, 74, 74)', '未连接会话即使未读，圆点也统一灰色');
+    assert.equal(unreadDots.idle.shadow, 'none');
+
+    // 2c. 正在等子代理运行：转圈也归位运行绿色
     const sub = createSubagent({
       home,
       workspace: 'w1',
@@ -6149,15 +6199,15 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     updateSubagent(home, 'w1', sub.entry.id, (e) => ({ ...e, status: 'running', startedAt: Date.now() }));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting.colored') !== null`),
-      '正在运行时圆点变成转圈',
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting') !== null`),
+      '子代理运行时圆点变成转圈',
     );
     const spin = await page.evaluate(`(() => {
       const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
       const cs = getComputedStyle(dot);
       return { top: cs.borderTopColor, anim: cs.animationName, bg: cs.backgroundColor };
     })()`);
-    assert.equal(spin.top, 'rgb(248, 81, 73)', '转圈弧线用会话颜色');
+    assert.equal(spin.top, 'rgb(108, 195, 138)', '等子代理的转圈弧线归位运行绿色');
     assert.equal(spin.bg, 'rgba(0, 0, 0, 0)', '转圈时圆点不填充实心背景，只是圆环');
     assert.notEqual(spin.anim, 'none', '转圈要有旋转动画');
 
@@ -6167,6 +6217,11 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="green"]').click(), true`);
     assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '2');
+    assert.equal(
+      await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; const dot = row.querySelector('.sess-dot'); return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on'); })()`),
+      'rgba(63, 185, 80, 0.12)|rgb(74, 74, 74)|false',
+      '另一条未连接 agent 的标色会话仍染绿色背景，但圆点保持灰色',
+    );
 
     const headBox = () =>
       page.evaluate(`(() => {

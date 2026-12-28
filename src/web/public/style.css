@@ -3332,19 +3332,15 @@ body.inbox-dragging .sess.inbox-row {
 .sess-dot:hover {
   filter: brightness(1.18);
 }
-.sess-dot.colored {
-  border-color: rgb(0 0 0 / 0.25);
-}
 .sess-dot.on {
   background: var(--ok);
   box-shadow: 0 0 7px var(--ok);
 }
-.sess-dot.colored,
-.sess-dot.colored.on {
-  background: var(--mark);
-}
-.sess-dot.colored.on {
-  box-shadow: 0 0 8px var(--mark);
+/* 圆点不跟标色走：未连接灰、连接绿、运行/等子代理绿色转圈、连接后未读橙。 */
+.sess-dot.waiting {
+  border-color: rgba(108, 195, 138, 0.25);
+  border-top-color: var(--ok);
+  border-right-color: var(--ok);
 }
 .header-dot {
   width: 10px;
@@ -3364,13 +3360,6 @@ body.inbox-dragging .sess.inbox-row {
 .head > button.header-dot.waiting {
   width: var(--spin-size);
   height: var(--spin-size);
-}
-.sess-dot.colored.running,
-.sess-dot.colored.waiting {
-  background: none;
-  border-color: var(--mark-bg-hover);
-  border-top-color: var(--mark);
-  border-right-color: var(--mark);
 }
 
 .color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); --mark-bg-on: rgba(248, 81, 73, 0.42); --mark-on-end: rgba(248, 81, 73, 0.05); --mark-line: rgba(248, 81, 73, 0.55); }
@@ -3473,13 +3462,10 @@ body.inbox-dragging .sess.inbox-row {
   color: var(--text);
 }
 
-.sess.unread .dot:not(.running):not(.waiting),
+.sess.unread .sess-dot.on:not(.running):not(.waiting),
 .ov-row.unread .dot:not(.running):not(.waiting) {
   background: var(--unread);
   box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
-}
-.sess.unread .sess-dot.colored:not(.running):not(.waiting) {
-  background: var(--mark);
 }
 .sess.unread .t,
 .ov-row.unread .ov-title {
