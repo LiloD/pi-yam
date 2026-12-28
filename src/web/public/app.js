@@ -600,7 +600,9 @@ const S = {
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
   models: null,
   modelsDefault: null,
+  modelsDefaultWs: null,
   selectedModel: null,
+  selectedModelExplicit: false,
 
   rolesOpen: false,
 
@@ -2754,19 +2756,27 @@ function modelKeyOf(m) {
 }
 function ensureSelectedModel() {
   const list = modelList();
-  if (!list.length) return;
-  if (S.selectedModel && list.some((m) => modelKeyOf(m) === S.selectedModel)) return;
+  const def = S.modelsDefault || S.state?.defaultModel;
+  if (S.selectedModelExplicit) {
+    if (S.selectedModel && (list.some((m) => modelKeyOf(m) === S.selectedModel) || S.selectedModel.includes('/'))) return;
+    S.selectedModelExplicit = false;
+  }
   let saved = '';
   try {
     saved = localStorage.getItem(NEW_SESSION_MODEL_KEY) || '';
   } catch {}
   if (saved && list.some((m) => modelKeyOf(m) === saved)) {
     S.selectedModel = saved;
+    S.selectedModelExplicit = true;
     return;
   }
-  const def = S.modelsDefault || S.state?.defaultModel;
-  const match = def && list.find((m) => m.provider === def.provider && m.id === def.id);
-  S.selectedModel = modelKeyOf(match || list[0]);
+  if (def && def.id) {
+    const key = `${def.provider || ''}/${def.id}`.replace(/^\//, '');
+    const match = list.find((m) => modelKeyOf(m) === key);
+    S.selectedModel = match ? modelKeyOf(match) : key;
+    return;
+  }
+  if (list.length) S.selectedModel = modelKeyOf(list[0]);
 }
 function selectedModelInfo() {
   ensureSelectedModel();
@@ -2867,8 +2877,10 @@ function paintSessionModelButton() {
 async function changeSessionModel(key) {
   const info = modelInfoFromKey(key);
   if (!info || S.view.kind !== 'ws' || !S.view.id) return;
+  if (S.view.subagent) return;
   if (!S.view.session) {
     S.selectedModel = key;
+    S.selectedModelExplicit = true;
     try {
       localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
     } catch {}
@@ -2915,13 +2927,19 @@ function wireSessionModelButton() {
     });
   };
 }
-async function loadModels(force = false) {
-  if (!force && Array.isArray(S.models)) return S.models;
-  if (modelsLoading) return modelsLoading;
-  modelsLoading = api('/api/models')
+async function loadModels(wsId = null) {
+  if (modelsLoading) {
+    try {
+      await modelsLoading;
+    } catch {}
+    if (!wsId || S.modelsDefaultWs === wsId) return modelList();
+  }
+  if (Array.isArray(S.models) && S.modelsDefaultWs === wsId) return S.models;
+  const request = api(`/api/models${wsId ? `?ws=${encodeURIComponent(wsId)}` : ''}`)
     .then((r) => {
       S.models = Array.isArray(r?.models) ? r.models : [];
       S.modelsDefault = r?.defaultModel || S.state?.defaultModel || null;
+      S.modelsDefaultWs = wsId;
       ensureSelectedModel();
       paintNewSessionModelButton();
       paintSessionModelButton();
@@ -2929,14 +2947,16 @@ async function loadModels(force = false) {
     })
     .catch(() => {
       S.models = [];
+      S.modelsDefaultWs = wsId;
       paintNewSessionModelButton();
       paintSessionModelButton();
       return S.models;
     })
     .finally(() => {
-      modelsLoading = null;
+      if (modelsLoading === request) modelsLoading = null;
     });
-  return modelsLoading;
+  modelsLoading = request;
+  return request;
 }
 function closeNewSessionModelMenu() {
   if (newSessModelCleanup) {
@@ -3029,6 +3049,7 @@ function toggleNewSessionModelMenu(anchor, opts = {}) {
       return;
     }
     S.selectedModel = key;
+    S.selectedModelExplicit = true;
     try {
       localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
     } catch {}
@@ -3057,6 +3078,7 @@ function toggleNewSessionModelMenu(anchor, opts = {}) {
   });
   menu.addEventListener('keydown', (e) => {
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       closeNewSessionModelMenu();
@@ -3246,6 +3268,7 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
   });
   menu.addEventListener('keydown', (e) => {
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       closeNewSessionMenu();
@@ -4158,6 +4181,7 @@ async function selectSession(file) {
   const wsId = S.view.id;
   S.view.session = file;
   S.view.fresh = false;
+  S.view.newPage = false;
   S.view.subagent = null;
   const sig = currentViewSig();
   rememberView();
@@ -7158,7 +7182,7 @@ function renderNewSessionPage(loading) {
   paintStatus();
   paintExtWidgets();
   paintHead();
-  if (!Array.isArray(S.models)) void loadModels();
+  if (!Array.isArray(S.models) || S.modelsDefaultWs !== id) void loadModels(id);
 }
 
 function renderWorkspaceShell(loading) {
@@ -9340,6 +9364,7 @@ async function send() {
 
     const selectedModel = !S.view.session
       ? !S.agentKey &&
+        S.selectedModelExplicit &&
         S.selectedModel &&
         modelList().some((m) => modelKeyOf(m) === S.selectedModel)
         ? S.selectedModel

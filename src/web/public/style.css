@@ -1702,6 +1702,9 @@ details.event-card.err {
   margin-top: 6px;
   padding: 0 2px;
 }
+.new-session-model[hidden] {
+  display: none;
+}
 .new-session-model {
   flex: 0 1 auto;
   min-width: 0;

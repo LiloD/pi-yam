@@ -172,7 +172,6 @@ export async function serve({
   home,
   port = 7777,
   pi,
-  modelPi = null,
   idleMs = null,
   sessionRoot,
   handleSignals = true,
@@ -202,7 +201,6 @@ export async function serve({
   setAttachmentRoot(paths(root).attachments);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
-  const modelExe = modelPi || exe;
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
 
   const tokenFile = path.join(root, '.token');
@@ -898,12 +896,20 @@ export async function serve({
     return view;
   }
 
-  function piDefaultModel() {
+  function piDefaultModel(wsId = null) {
     try {
       const raw = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
       const agentDir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
-      const settings = readJsonFile(path.join(agentDir, 'settings.json'));
-      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+      let settings = readJsonFile(path.join(agentDir, 'settings.json'));
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) settings = {};
+      if (wsId) {
+        try {
+          const projectSettings = readJsonFile(path.join(wsDir(wsId), '.pi', 'settings.json'));
+          if (projectSettings && typeof projectSettings === 'object' && !Array.isArray(projectSettings)) {
+            settings = { ...settings, ...projectSettings };
+          }
+        } catch {}
+      }
       const id = typeof settings.defaultModel === 'string' && settings.defaultModel.trim() ? settings.defaultModel.trim() : null;
       if (!id) return null;
       const provider =
@@ -944,13 +950,16 @@ export async function serve({
   }
 
   let piModelsCache = null;
+  let piModelsInflight = null;
   async function listPiModels() {
     const now = Date.now();
-    if (piModelsCache && now - piModelsCache.at < 60_000) return piModelsCache.models;
-    const models = await new Promise((resolve) => {
+    const ttl = piModelsCache?.models.length ? 60_000 : 10_000;
+    if (piModelsCache && now - piModelsCache.at < ttl) return piModelsCache.models;
+    if (piModelsInflight) return piModelsInflight;
+    piModelsInflight = new Promise((resolve) => {
       let child;
       try {
-        const spec = spawnSpec(modelExe, ['--list-models']);
+        const spec = spawnSpec(exe, ['--list-models']);
         child = spawn(spec.cmd, spec.args, {
           env: process.env,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -966,7 +975,9 @@ export async function serve({
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve(value);
+        const models = Array.isArray(value) ? value : [];
+        piModelsCache = { at: Date.now(), models };
+        resolve(models);
       };
       const timer = setTimeout(() => {
         try {
@@ -977,11 +988,13 @@ export async function serve({
       child.stdout?.on('data', (buf) => {
         out += String(buf);
       });
+      child.stderr?.resume();
       child.on('error', () => finish([]));
       child.on('close', () => finish(parsePiModels(out)));
+    }).finally(() => {
+      piModelsInflight = null;
     });
-    if (models.length) piModelsCache = { at: now, models };
-    return models;
+    return piModelsInflight;
   }
 
   async function state(onlyWs = null, allSessions = false, fullWs = null, includeArchived = false) {
@@ -1242,6 +1255,10 @@ export async function serve({
     } finally {
       fs.closeSync(fd);
     }
+  }
+
+  function parseRequestedModel(raw) {
+    return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : null;
   }
 
   async function startAgent(id, { session, fresh = false, snapshot = true, model = null } = {}) {
@@ -1813,7 +1830,7 @@ export async function serve({
       }
 
       if (req.method === 'GET' && parts[1] === 'models') {
-        const defaultModel = piDefaultModel();
+        const defaultModel = piDefaultModel(url.searchParams.get('ws') || null);
         let models = await listPiModels();
         if (!models.length && defaultModel) {
           models = [{ provider: defaultModel.provider || '', id: defaultModel.id, context: '', maxOut: '', thinking: false, images: false }];
@@ -2101,7 +2118,7 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), model: body.model || null });
+          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), model: parseRequestedModel(body.model) });
 
           if (body.v && snap?.version && snap.version === body.v) {
             const { messages: _messages, ...rest } = snap;
@@ -2212,7 +2229,7 @@ export async function serve({
               session: body.session,
               fresh: Boolean(body.fresh),
               snapshot: false,
-              model: typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 200) : null,
+              model: parseRequestedModel(body.model),
             }));
 
           let key = agent.key;
@@ -2292,8 +2309,8 @@ export async function serve({
         if (req.method === 'POST' && action === 'model') {
           const body = await readRequestBody(req).catch(() => ({}));
           const key = typeof body.key === 'string' ? body.key : '';
-          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
-          const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+          const provider = typeof body.provider === 'string' ? body.provider.trim().slice(0, 200) : '';
+          const modelId = typeof body.modelId === 'string' ? body.modelId.trim().slice(0, 200) : '';
           if (!key || !provider || !modelId) return json(400, { error: '缺少模型参数' });
           const byKey = await hub.status(key).catch(() => null);
           if (!byKey || byKey.ws !== id || byKey.stopping) return json(409, { error: '这个会话还没连上 agent' });
