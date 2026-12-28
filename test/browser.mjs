@@ -7557,7 +7557,30 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     );
     assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText || ''`), /2/, 'Settled 计数不变');
 
-    // 6) 小视口打开筛选面板：固定头部内部可滚，不把会话滚动区压成 0 / 裁掉面板底部
+    // 5b) inbox 模式打开 workspace 下拉菜单：固定头部不能是滚动裁剪盒
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('ws-menu')`), 'inbox 模式能打开 workspace 下拉菜单');
+    const menuBox = await page.evaluate(`(() => {
+      const fixed = document.querySelector('.inbox-fixed');
+      const menu = document.getElementById('ws-menu');
+      const fr = fixed.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      return {
+        fixedOverflowY: getComputedStyle(fixed).overflowY,
+        fixedBottom: fr.bottom,
+        menuHeight: mr.height,
+        menuBottom: mr.bottom,
+        options: menu.querySelectorAll('[data-ws-pick]').length,
+        lastVisible: menu.querySelector('[data-ws-pick]:last-child')?.getBoundingClientRect().bottom <= window.innerHeight,
+      };
+    })()`);
+    assert.equal(menuBox.fixedOverflowY, 'visible', '固定头部不裁剪下拉菜单');
+    assert.ok(menuBox.menuBottom > menuBox.fixedBottom + 1, '下拉菜单延伸到固定头部之外也不会被裁剪');
+    assert.ok(menuBox.options >= 2 && menuBox.menuHeight > 30 && menuBox.lastVisible, '菜单各项都在视口内');
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '收起 workspace 下拉菜单');
+
+    // 6) 小视口打开筛选面板：面板内部滚动，不把会话滚动区压成 0 / 裁掉面板底部
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1000, height: 320, deviceScaleFactor: 1, mobile: false });
     assert.ok(await page.waitFor(`window.innerHeight === 320`));
     await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
@@ -7565,25 +7588,33 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     const small = await page.evaluate(`(() => {
       const fixed = document.querySelector('.inbox-fixed');
       const scroll = document.getElementById('inbox-scroll');
+      const panel = document.getElementById('inbox-filter-panel');
+      const groups = document.querySelector('.inbox-filter-groups');
       return {
-        fixedClient: fixed.clientHeight,
-        fixedScroll: fixed.scrollHeight,
         fixedOverflowY: getComputedStyle(fixed).overflowY,
+        fixedClient: fixed.clientHeight,
+        panelClient: panel.clientHeight,
+        panelScroll: panel.scrollHeight,
+        groupsClient: groups.clientHeight,
+        groupsScroll: groups.scrollHeight,
         scrollClient: scroll.clientHeight,
       };
     })()`);
-    assert.equal(small.fixedOverflowY, 'auto', '固定头部自己可滚');
-    assert.ok(small.fixedScroll > small.fixedClient, '筛选面板内容高于固定头部上限');
+    assert.equal(small.fixedOverflowY, 'visible', '固定头部保持可见但自身不滚动');
+    assert.ok(small.panelClient <= 101, '小视口下筛选面板高度被限制');
+    assert.ok(small.groupsScroll > small.groupsClient, '筛选选项区内部可滚');
     assert.ok(small.scrollClient > 0, '会话滚动区仍保留高度');
-    await page.evaluate(`(() => { const f = document.querySelector('.inbox-fixed'); f.scrollTop = f.scrollHeight; f.dispatchEvent(new Event('scroll')); return true; })()`);
+    await page.evaluate(`(() => { const g = document.querySelector('.inbox-filter-groups'); g.scrollTop = g.scrollHeight; g.dispatchEvent(new Event('scroll')); return true; })()`);
     const footVisible = await page.evaluate(`(() => {
-      const f = document.querySelector('.inbox-fixed');
+      const fixed = document.querySelector('.inbox-fixed');
+      const panel = document.getElementById('inbox-filter-panel');
       const foot = document.querySelector('.inbox-filter-foot');
-      const fr = f.getBoundingClientRect();
+      const fr = fixed.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
       const r = foot.getBoundingClientRect();
-      return r.bottom <= fr.bottom + 1 && r.top >= fr.top - 1;
+      return pr.bottom <= fr.bottom + 1 && r.bottom <= pr.bottom + 1 && r.top >= pr.top - 1 && r.bottom <= window.innerHeight;
     })()`);
-    assert.equal(footVisible, true, '滚到底后筛选面板底部可见，不被外层裁剪');
+    assert.equal(footVisible, true, '筛选面板底部可见且不被外层裁剪');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
