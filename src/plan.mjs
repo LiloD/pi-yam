@@ -767,6 +767,27 @@ export function planSettleText(plan) {
   );
 }
 
+export function planArchivedText(plan) {
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  if (!steps.length) return '';
+  const stats = planStats(plan);
+  const summary =
+    stats.blocked > 0
+      ? `已完成 ${stats.done}/${stats.total} 步，阻塞 ${stats.blocked} 步`
+      : `已完成 ${stats.done}/${stats.total} 步`;
+  const stateLabel = stats.blocked > 0 ? '已归档' : '已完成并归档';
+  return tagBlock(
+    'yam_plan',
+    { kind: 'archived' },
+    escapeTagText(
+      [
+        `旧计划${stateLabel}（${summary}），可忽略，无需维护或清空。`,
+        '请先分析用户当前需求，再决定是否开始新计划；如需新计划，省略 plan_id 即可创建。',
+      ].join('\n'),
+    ),
+  );
+}
+
 export function planContextText(plan) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
   if (!steps.length) return '';
@@ -780,7 +801,7 @@ export function planContextText(plan) {
     '步骤：',
   ];
   const footer =
-    'plan_upsert 是整表替换：更新时请提交完整列表（含所有已完成步骤及其 verification），不要只提交未完成步骤。';
+    'plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所有已完成步骤及其 verification），不要只提交未完成步骤。此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表。';
   const render = (lines, warning) =>
     tagBlock(
       'yam_plan',
