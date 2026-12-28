@@ -3461,7 +3461,7 @@ button.sess.more:hover {
   color: #b3bcc9;
   font-size: 12px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 1.4;
   letter-spacing: 0.01em;
   text-transform: none;
   text-align: left;
@@ -3485,6 +3485,8 @@ button.sess.more:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 行高要留出 descender 的空间，否则 overflow: hidden 会把 Working 的 g 下缘裁掉 */
+  line-height: 1.4;
 }
 .shelf-count {
   flex: none;
