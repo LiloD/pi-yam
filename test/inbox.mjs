@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  INBOX_ACTIVE_INITIAL_COUNT,
   INBOX_SETTLED_AFTER_DAYS,
   buildInboxView,
+  inboxActiveSlice,
   inboxDropVerb,
   inboxScopeActive,
   inboxSearchResults,
@@ -625,4 +627,30 @@ test('搜索：匹配标题/预览/workspace/role，多词 AND，跨架子按活
     '结果按活动时间倒序',
   );
   assert.deepEqual(inboxSearchResults(view, '不存在'), []);
+});
+
+
+test('Active 预览：默认只露前 N 条，当前选中行始终保留，展开后全部显示', () => {
+  const keys = (n) => Array.from({ length: n }, (_, i) => ({ key: `k${String(i).padStart(2, '0')}` }));
+  const rows = keys(12);
+  assert.equal(INBOX_ACTIVE_INITIAL_COUNT, 8);
+  const first = inboxActiveSlice(rows);
+  assert.deepEqual(first.rows.map((r) => r.key), rows.slice(0, 8).map((r) => r.key));
+  assert.equal(first.hidden, 4);
+
+  const selected = inboxActiveSlice(rows, { currentKey: 'k10' });
+  assert.deepEqual(selected.rows.map((r) => r.key), [...rows.slice(0, 8).map((r) => r.key), 'k10']);
+  assert.equal(selected.hidden, 3, '当前行提到末尾显示，不占预览名额');
+
+  const selectedInside = inboxActiveSlice(rows, { currentKey: 'k02' });
+  assert.deepEqual(selectedInside.rows.map((r) => r.key), rows.slice(0, 8).map((r) => r.key));
+  assert.equal(selectedInside.hidden, 4);
+
+  const all = inboxActiveSlice(rows, { expanded: true });
+  assert.equal(all.rows.length, 12);
+  assert.equal(all.hidden, 0);
+
+  const small = inboxActiveSlice(rows.slice(0, 3));
+  assert.equal(small.rows.length, 3);
+  assert.equal(small.hidden, 0);
 });

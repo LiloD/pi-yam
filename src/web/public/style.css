@@ -236,6 +236,66 @@ body.dragging {
   flex: 1;
   min-height: 0;
 }
+#ws-list.inbox-mode {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.inbox-fixed {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  padding: 8px 10px 0;
+  background: var(--side);
+}
+.inbox-scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 10px 8px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  scrollbar-color: transparent transparent;
+}
+#ws-list.inbox-mode > .inbox-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.inbox-scroll.fade-top {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
+}
+.inbox-scroll.fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 12px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 12px), transparent 100%);
+}
+.inbox-scroll.fade-top.fade-bottom {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 12px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 12px),
+    transparent 100%
+  );
+}
+.inbox-rows {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 #role-list {
   flex: none;
   display: flex;
@@ -2944,38 +3004,57 @@ button.sess.more:hover {
   background: var(--bg-3);
 }
 .shelf-head {
+  flex: none;
   width: 100%;
+  min-height: 30px;
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 4px 8px 2px;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 0 8px;
   background: none;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 6px;
-  color: var(--dim);
-  font-size: 10.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  color: #b3bcc9;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  text-transform: none;
   text-align: left;
+  cursor: pointer;
 }
 .shelf-head:hover {
   color: var(--text);
+  background: var(--bg-2);
   border-color: transparent;
+}
+.shelf-head:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.shelf-head.shelf-dock {
+  margin-top: auto;
 }
 .shelf-name {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .shelf-count {
   flex: none;
+  color: #8f98a6;
+  font-size: 11px;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
-  opacity: 0.8;
 }
 .shelf-head .caret {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   margin-left: 0;
+  color: #7c8594;
 }
 .shelf-head:hover .caret {
   color: var(--text);
@@ -3080,18 +3159,23 @@ button.mini.inbox-tool.cur {
   background: var(--accent);
 }
 .inbox-filter-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: clamp(96px, calc(100vh - 220px), 240px);
   margin: 0 2px 6px;
   padding: 6px;
+  overflow: hidden;
   background: var(--bg-2);
   border: 1px solid var(--line);
   border-radius: 8px;
   font-size: 11px;
 }
 .inbox-filter-groups {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 220px;
   overflow-y: auto;
 }
 .inbox-filter-title {
@@ -3146,6 +3230,7 @@ button.mini.inbox-tool.cur {
   padding-bottom: 4px;
 }
 .inbox-filter-foot {
+  flex: none;
   display: flex;
   justify-content: flex-end;
   padding: 4px 2px 0;
@@ -3255,19 +3340,15 @@ body.inbox-dragging .sess.inbox-row {
 .sess-dot:hover {
   filter: brightness(1.18);
 }
-.sess-dot.colored {
-  border-color: rgb(0 0 0 / 0.25);
-}
 .sess-dot.on {
   background: var(--ok);
   box-shadow: 0 0 7px var(--ok);
 }
-.sess-dot.colored,
-.sess-dot.colored.on {
-  background: var(--mark);
-}
-.sess-dot.colored.on {
-  box-shadow: 0 0 8px var(--mark);
+/* 圆点不跟标色走：未连接灰、连接绿、运行/等子代理绿色转圈、连接后未读橙。 */
+.sess-dot.waiting {
+  border-color: rgba(108, 195, 138, 0.25);
+  border-top-color: var(--ok);
+  border-right-color: var(--ok);
 }
 .header-dot {
   width: 10px;
@@ -3287,13 +3368,6 @@ body.inbox-dragging .sess.inbox-row {
 .head > button.header-dot.waiting {
   width: var(--spin-size);
   height: var(--spin-size);
-}
-.sess-dot.colored.running,
-.sess-dot.colored.waiting {
-  background: none;
-  border-color: var(--mark-bg-hover);
-  border-top-color: var(--mark);
-  border-right-color: var(--mark);
 }
 
 .color-red { --mark: #f85149; --mark-bg: rgba(248, 81, 73, 0.12); --mark-bg-hover: rgba(248, 81, 73, 0.2); --mark-bg-on: rgba(248, 81, 73, 0.42); --mark-on-end: rgba(248, 81, 73, 0.05); --mark-line: rgba(248, 81, 73, 0.55); }
@@ -3396,13 +3470,10 @@ body.inbox-dragging .sess.inbox-row {
   color: var(--text);
 }
 
-.sess.unread .dot:not(.running):not(.waiting),
+.sess.unread .sess-dot.on:not(.running):not(.waiting),
 .ov-row.unread .dot:not(.running):not(.waiting) {
   background: var(--unread);
   box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
-}
-.sess.unread .sess-dot.colored:not(.running):not(.waiting) {
-  background: var(--mark);
 }
 .sess.unread .t,
 .ov-row.unread .ov-title {

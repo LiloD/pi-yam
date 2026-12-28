@@ -5918,6 +5918,7 @@ test('web：有未读时标签页标题带 (N)、图标带红点，点开会话�
       const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
       for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
       localStorage.setItem('yam-seen', JSON.stringify(seen));
+      localStorage.removeItem('yam-last-view');
       return true;
     })()`);
     await page.navigate(`${url}/?t=${srv.token}`);
@@ -6062,10 +6063,28 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="blue"]').click(), true`);
     assert.ok(
       await page.waitFor(`!document.querySelector('#color-pop') && (${rowExpr(fileA)})?.classList.contains('color-blue') && (${rowExpr(fileA)})?.dataset.color === 'blue'`),
-      '选色后行立即变成蓝色标记',
+      '选色后行带上蓝色标记',
     );
     assert.equal(await colorOf(fileA), 'blue', '颜色存到服务端');
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1', '标记计数显示 1');
+    const markedIdle = await page.evaluate(`(() => {
+      const row = ${rowExpr(fileA)};
+      const dot = row.querySelector('.sess-dot');
+      const rcs = getComputedStyle(row);
+      const dcs = getComputedStyle(dot);
+      return {
+        rowBg: rcs.backgroundColor,
+        rowBgImage: rcs.backgroundImage,
+        dotBg: dcs.backgroundColor,
+        dotShadow: dcs.boxShadow,
+        dotCls: dot.className,
+      };
+    })()`);
+    assert.equal(markedIdle.rowBg, 'rgba(88, 166, 255, 0.12)', '标色仍会染行背景');
+    assert.equal(markedIdle.rowBgImage, 'none', '未选中时只铺纯色背景');
+    assert.equal(markedIdle.dotBg, 'rgb(74, 74, 74)', '未连接 agent 的统一是灰色圆点');
+    assert.equal(markedIdle.dotShadow, 'none', '未连接 agent 时圆点不带光晕');
+    assert.equal(markedIdle.dotCls, 'dot sess-dot', '圆点不带标色相关 class');
 
     // 2. 打开会话，主标题栏也有色块，可改色
     await page.evaluate(`(${rowExpr(fileA)}).click(), true`);
@@ -6073,6 +6092,11 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(
       await page.waitFor(`document.getElementById('session-color').classList.contains('color-blue')`),
       '标题栏圆点显示当前颜色',
+    );
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.getElementById('session-color')).backgroundColor`),
+      'rgb(74, 74, 74)',
+      '标题栏圆点未连接 agent 时同样是灰色',
     );
     const headDotBox = await page.evaluate(`(() => {
       const el = document.getElementById('session-color');
@@ -6120,23 +6144,49 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     );
     assert.ok(selectedStyle.ringMaskClip.includes('content-box'), '描边环用 mask 只留 1px 边');
 
-    // 2b. 连接 agent：标色会话圆点外圈是同色光晕
+    // 2b. 连接 agent：圆点统一显示绿色，不跟标色走
     const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
     assert.ok(started.key);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on.colored') !== null`),
-      '连接 agent 后标色圆点进入已连接态',
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on') !== null`),
+      '连接 agent 后圆点进入已连接态',
     );
     const halo = await page.evaluate(`(() => {
       const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
       const cs = getComputedStyle(dot);
-      return { shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content };
+      return { bg: cs.backgroundColor, shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content, cls: dot.className };
     })()`);
-    assert.ok(halo.shadow.includes('rgb(248, 81, 73)'), '连接时用会话颜色发光');
+    assert.equal(halo.bg, 'rgb(108, 195, 138)', '连接后未运行的圆点统一是绿色');
+    assert.ok(halo.shadow.includes('rgb(108, 195, 138)'), '连接时用绿色发光');
     assert.equal(halo.after, 'none', '有光晕后不再额外画一个描边圆圈');
+    assert.equal(halo.cls, 'dot sess-dot on', '标色不影响已连接圆点的样式 class');
 
-    // 2c. 正在运行：标色会话转圈弧线用会话颜色
+    // 2b-2. 运行结束未读：已连接空闲 + 未读 -> 橙色；未连接 + 未读仍是灰色
+    await page.evaluate(`(() => {
+      const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
+      for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
+      localStorage.setItem('yam-seen', JSON.stringify(seen));
+      localStorage.removeItem('yam-last-view');
+      return true;
+    })()`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`(${rowExpr(fileA)})?.classList.contains('unread')`), '标色已连接会话进入未读');
+    const unreadDots = await page.evaluate(`(() => {
+      const pick = (file) => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === file);
+        const dot = row?.querySelector('.sess-dot');
+        const cs = dot ? getComputedStyle(dot) : null;
+        return dot ? { cls: dot.className, bg: cs.backgroundColor, shadow: cs.boxShadow } : null;
+      };
+      return { connected: pick(${JSON.stringify(fileA)}), idle: pick(${JSON.stringify(fileC)}) };
+    })()`);
+    assert.equal(unreadDots.connected.bg, 'rgb(255, 158, 100)', '连接后未读的圆点是橙色');
+    assert.ok(unreadDots.connected.shadow.includes('rgba(255, 158, 100'), '未读圆点带橙色光晕');
+    assert.equal(unreadDots.idle.bg, 'rgb(74, 74, 74)', '未连接会话即使未读，圆点也统一灰色');
+    assert.equal(unreadDots.idle.shadow, 'none');
+
+    // 2c. 正在等子代理运行：转圈也归位运行绿色
     const sub = createSubagent({
       home,
       workspace: 'w1',
@@ -6149,15 +6199,15 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     updateSubagent(home, 'w1', sub.entry.id, (e) => ({ ...e, status: 'running', startedAt: Date.now() }));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting.colored') !== null`),
-      '正在运行时圆点变成转圈',
+      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting') !== null`),
+      '子代理运行时圆点变成转圈',
     );
     const spin = await page.evaluate(`(() => {
       const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
       const cs = getComputedStyle(dot);
       return { top: cs.borderTopColor, anim: cs.animationName, bg: cs.backgroundColor };
     })()`);
-    assert.equal(spin.top, 'rgb(248, 81, 73)', '转圈弧线用会话颜色');
+    assert.equal(spin.top, 'rgb(108, 195, 138)', '等子代理的转圈弧线归位运行绿色');
     assert.equal(spin.bg, 'rgba(0, 0, 0, 0)', '转圈时圆点不填充实心背景，只是圆环');
     assert.notEqual(spin.anim, 'none', '转圈要有旋转动画');
 
@@ -6167,6 +6217,11 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="green"]').click(), true`);
     assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '2');
+    assert.equal(
+      await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; const dot = row.querySelector('.sess-dot'); return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on'); })()`),
+      'rgba(63, 185, 80, 0.12)|rgb(74, 74, 74)|false',
+      '另一条未连接 agent 的标色会话仍染绿色背景，但圆点保持灰色',
+    );
 
     const headBox = () =>
       page.evaluate(`(() => {
@@ -7314,6 +7369,252 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
       undefined,
       '运行中的行不会被写入 settled 覆盖',
     );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与分区标题（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) => writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const activeFiles = [];
+    for (let i = 0; i < 20; i += 1) {
+      activeFiles.push(write(`active-${String(i).padStart(2, '0')}`, `s-active-${i}`, `活跃会话 ${i}`));
+    }
+    const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+    const oldA = write('old-a', 's-old-a', '旧会话 A');
+    const oldB = write('old-b', 's-old-b', '旧会话 B');
+    fs.utimesSync(oldA, old, old);
+    fs.utimesSync(oldB, old, old);
+    const archived = write('archived', 's-archived', '归档会话');
+    assert.equal((await post('/api/ws/w1/archive', { session: archived })).status, 200);
+
+    page = await openBrowser({ tag: 'inbox-sidebar-polish', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`));
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && !!document.getElementById('inbox-scroll') && !!document.getElementById('inbox-shelf-settled')`,
+      ),
+      '进入跨 workspace 视图，头部与列表分区存在',
+    );
+
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('btn-inbox-more-active')?.innerText.includes('12') && document.getElementById('inbox-shelf-archived')?.innerText.includes('1')`,
+      ),
+      '等跨 workspace 全量状态拉回来',
+    );
+    const rowCount = () => page.evaluate(`document.querySelectorAll('#inbox-rows [data-sess-file]').length`);
+    const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].map((el) => el.dataset.sessFile)`);
+
+    // 1) Active 默认只露 8 条，可展开/收起
+    assert.equal(await rowCount(), 8, 'Active 默认只展示前 8 条');
+    assert.match(
+      await page.evaluate(`document.getElementById('btn-inbox-more-active')?.innerText || ''`),
+      /还有 12 条活跃会话/,
+      '超出部分有「还有 N 条」入口',
+    );
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-less-active')`), false);
+    await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`), '点击后展开全部活跃会话');
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-less-active')`), '展开后提供收起入口');
+
+    // 行菜单监听的是新的内部滚动容器：滚列表时会收起
+    await page.evaluate(`document.querySelector('#inbox-rows [data-row-menu-ws]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`), '打开行菜单');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 40; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), '滚动内部列表时行菜单收起');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 0; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    await page.evaluate(`document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
+
+    // 2) 固定搜索/筛选栏 + 隐藏原生滚动条 + 上下渐隐
+    assert.equal(await page.evaluate(`document.getElementById('ws-list').classList.contains('inbox-mode')`), true);
+    assert.equal(await page.evaluate(`!!document.querySelector('.inbox-fixed #inbox-search-input') && !!document.querySelector('.inbox-fixed #btn-inbox-filter') && !!document.querySelector('.inbox-fixed #btn-inbox-new')`), true, '搜索/筛选/新建在固定头部里');
+    const metrics = await page.evaluate(`(() => {
+      const s = document.getElementById('inbox-scroll');
+      const bar = document.querySelector('.inbox-bar').getBoundingClientRect();
+      return { scrollHeight: s.scrollHeight, clientHeight: s.clientHeight, scrollbarWidth: getComputedStyle(s).scrollbarWidth, barTop: bar.top, wsScrollTop: document.getElementById('ws-list').scrollTop };
+    })()`);
+    assert.ok(metrics.scrollHeight > metrics.clientHeight, '20 条活跃会话超出滚动区');
+    assert.equal(metrics.scrollbarWidth, 'none', '侧栏滚动条隐藏');
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-bottom') && !document.getElementById('inbox-scroll').classList.contains('fade-top')`),
+      '顶部时只有底部渐隐',
+    );
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 160; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-top') && document.getElementById('inbox-scroll').classList.contains('fade-bottom')`),
+      '滚到中间上下都渐隐',
+    );
+    const afterScroll = await page.evaluate(`(() => {
+      const s = document.getElementById('inbox-scroll');
+      return {
+        barTop: document.querySelector('.inbox-bar').getBoundingClientRect().top,
+        wsScrollTop: document.getElementById('ws-list').scrollTop,
+        mask: getComputedStyle(s).maskImage,
+      };
+    })()`);
+    assert.equal(afterScroll.barTop, metrics.barTop, '滚动时搜索/筛选栏位置不动');
+    assert.equal(afterScroll.wsScrollTop, 0, '外层 #ws-list 不再滚动');
+    assert.match(afterScroll.mask, /linear-gradient/, '滚动区带渐隐 mask');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = s.scrollHeight; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-top') && !document.getElementById('inbox-scroll').classList.contains('fade-bottom')`),
+      '滚到底部只剩顶部渐隐',
+    );
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 0; s.dispatchEvent(new Event('scroll')); return true; })()`);
+
+    // 3) 架头样式与贴底标记
+    const headStyle = await page.evaluate(`(() => {
+      const el = document.getElementById('inbox-shelf-settled');
+      const cs = getComputedStyle(el);
+      return {
+        height: el.getBoundingClientRect().height,
+        fontSize: cs.fontSize,
+        fontWeight: cs.fontWeight,
+        textTransform: cs.textTransform,
+        color: cs.color,
+        dock: el.classList.contains('shelf-dock'),
+        archivedDock: document.getElementById('inbox-shelf-archived')?.classList.contains('shelf-dock'),
+      };
+    })()`);
+    assert.ok(headStyle.height >= 28, '架头热区高度至少 28px');
+    assert.equal(headStyle.fontSize, '12px');
+    assert.equal(headStyle.fontWeight, '500');
+    assert.equal(headStyle.textTransform, 'none');
+    assert.notEqual(headStyle.color, 'rgb(124, 133, 148)', '架头颜色比行内 meta 更亮');
+    assert.equal(headStyle.dock, true, '第一个可见架子带贴底类');
+    assert.equal(headStyle.archivedDock, false, '后续架子不重复贴底');
+
+    // 4) 收起后仍保留当前选中的活跃会话
+    await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 8`), '收起回前 8 条');
+    const shown = await visibleFiles();
+    const hiddenFile = activeFiles.find((f) => !shown.includes(f));
+    assert.ok(hiddenFile, '存在被预览截断的活跃会话');
+    await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`));
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)}); row.click(); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`), '打开被截断的活跃会话');
+    await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 9`), '收起后保留前 8 条 + 当前会话');
+    assert.equal(await rowCount(), 9, '收起后保留前 8 条 + 当前会话');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)})`), true, '当前选中的会话在收起时仍保留');
+
+    // 5) 拖到「还有 N 条 / 收起」按钮上时不可投放，不能穿透成下一个架子的沉淀/置顶动作
+    const mouse = (type, x, y, extra = {}) => page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    const dragRow = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => !el.classList.contains('on'));
+      const r = row.getBoundingClientRect();
+      return { x: r.left + 60, y: r.top + r.height / 2, file: row.dataset.sessFile, ws: row.dataset.sessWs };
+    })()`);
+    const moreRect = await page.evaluate(`(() => { const r = document.getElementById('btn-inbox-more-active').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await mouse('mouseMoved', dragRow.x, dragRow.y, { button: 'none', buttons: 0 });
+    await mouse('mousePressed', dragRow.x, dragRow.y, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseMoved', dragRow.x, dragRow.y + 8, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`), '开始拖拽出现提示');
+    await mouse('mouseMoved', moreRect.x, moreRect.y, { button: 'left', buttons: 1 });
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-drag-tip')?.hidden === true && !document.querySelector('.sess.drop-action, .sess.drop-before, .sess.drop-after, .shelf-head.drop-hot')`,
+      ),
+      '指针在「更多/收起」按钮上时没有落点',
+    );
+    await mouse('mouseReleased', moreRect.x, moreRect.y, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-drag-tip')`), '松手结束拖拽');
+    assert.equal(
+      await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(dragRow.file)}); return row?.dataset.shelf; })()`),
+      'active',
+      '拖到更多按钮松手后会话仍留在 Active',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`${dragRow.ws}\n${dragRow.file}`)}]`),
+      undefined,
+      '拖到更多按钮不会误写 settled 状态',
+    );
+    assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText || ''`), /2/, 'Settled 计数不变');
+
+    // 5b) inbox 模式打开 workspace 下拉菜单：固定头部不能是滚动裁剪盒
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('ws-menu')`), 'inbox 模式能打开 workspace 下拉菜单');
+    const menuBox = await page.evaluate(`(() => {
+      const fixed = document.querySelector('.inbox-fixed');
+      const menu = document.getElementById('ws-menu');
+      const fr = fixed.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      return {
+        fixedOverflowY: getComputedStyle(fixed).overflowY,
+        fixedBottom: fr.bottom,
+        menuHeight: mr.height,
+        menuBottom: mr.bottom,
+        options: menu.querySelectorAll('[data-ws-pick]').length,
+        lastVisible: menu.querySelector('[data-ws-pick]:last-child')?.getBoundingClientRect().bottom <= window.innerHeight,
+      };
+    })()`);
+    assert.equal(menuBox.fixedOverflowY, 'visible', '固定头部不裁剪下拉菜单');
+    assert.ok(menuBox.menuBottom > menuBox.fixedBottom + 1, '下拉菜单延伸到固定头部之外也不会被裁剪');
+    assert.ok(menuBox.options >= 2 && menuBox.menuHeight > 30 && menuBox.lastVisible, '菜单各项都在视口内');
+    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '收起 workspace 下拉菜单');
+
+    // 6) 小视口打开筛选面板：面板内部滚动，不把会话滚动区压成 0 / 裁掉面板底部
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1000, height: 320, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await page.waitFor(`window.innerHeight === 320`));
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-filter-panel')`), '小视口下能打开筛选面板');
+    const small = await page.evaluate(`(() => {
+      const fixed = document.querySelector('.inbox-fixed');
+      const scroll = document.getElementById('inbox-scroll');
+      const panel = document.getElementById('inbox-filter-panel');
+      const groups = document.querySelector('.inbox-filter-groups');
+      return {
+        fixedOverflowY: getComputedStyle(fixed).overflowY,
+        fixedClient: fixed.clientHeight,
+        panelClient: panel.clientHeight,
+        panelScroll: panel.scrollHeight,
+        groupsClient: groups.clientHeight,
+        groupsScroll: groups.scrollHeight,
+        scrollClient: scroll.clientHeight,
+      };
+    })()`);
+    assert.equal(small.fixedOverflowY, 'visible', '固定头部保持可见但自身不滚动');
+    assert.ok(small.panelClient <= 101, '小视口下筛选面板高度被限制');
+    assert.ok(small.groupsScroll > small.groupsClient, '筛选选项区内部可滚');
+    assert.ok(small.scrollClient > 0, '会话滚动区仍保留高度');
+    await page.evaluate(`(() => { const g = document.querySelector('.inbox-filter-groups'); g.scrollTop = g.scrollHeight; g.dispatchEvent(new Event('scroll')); return true; })()`);
+    const footVisible = await page.evaluate(`(() => {
+      const fixed = document.querySelector('.inbox-fixed');
+      const panel = document.getElementById('inbox-filter-panel');
+      const foot = document.querySelector('.inbox-filter-foot');
+      const fr = fixed.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
+      const r = foot.getBoundingClientRect();
+      return pr.bottom <= fr.bottom + 1 && r.bottom <= pr.bottom + 1 && r.top >= pr.top - 1 && r.bottom <= window.innerHeight;
+    })()`);
+    assert.equal(footVisible, true, '筛选面板底部可见且不被外层裁剪');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
