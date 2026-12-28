@@ -4095,7 +4095,7 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '下拉按钮停在被选 workspace');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.title-actions > *')].map((x) => x.id)`),
-      ['btn-ws-home', 'btn-new-sess', 'btn-side-mode'],
+      ['btn-ws-home', 'btn-new-sess', 'btn-side-inbox', 'btn-side-mode'],
       '单 workspace 视图里色板按钮固定在最右边（和全部 / 已标记视图对齐）',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
@@ -6554,6 +6554,766 @@ test('web：已标记会话视图能加载默认 12 条窗口外的老会话（�
     );
     assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、分页（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created1 = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const created2 = await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json();
+    const write = (ws, name, id, text) =>
+      writeSession(sessionsRoot, ws, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const old = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    const makeOld = (file) => fs.utimesSync(file, old, old);
+
+    const w1Active = write(created1.workspace, 'w1-active', 's-w1a', 'w1 活跃');
+    const w1Old = write(created1.workspace, 'w1-old', 's-w1o', 'w1 旧的');
+    makeOld(w1Old);
+    const w1Pin = write(created1.workspace, 'w1-old-pin', 's-w1p', 'w1 旧的待置顶');
+    makeOld(w1Pin);
+    const w1Arch = write(created1.workspace, 'w1-arch', 's-w1x', 'w1 已归档');
+    assert.equal((await post('/api/ws/w1/archive', { session: w1Arch })).status, 200);
+
+    const w2Active = write(created2.workspace, 'w2-active', 's-w2a', 'w2 活跃');
+    const w2Old = write(created2.workspace, 'w2-old', 's-w2o', 'w2 旧的');
+    makeOld(w2Old);
+    for (let i = 0; i < 12; i += 1) {
+      const f = write(created2.workspace, `w2-old-${String(i).padStart(2, '0')}`, `s-w2-${i}`, `w2 旧会话 ${i}`);
+      makeOld(f);
+    }
+
+    page = await openBrowser({ tag: 'inbox-view', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`), '默认视图列出会话');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1Arch)})`),
+      false,
+      '默认视图不列归档会话',
+    );
+
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && !!document.getElementById('inbox-shelf-settled') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w2Active)})`,
+      ),
+      '切到跨 workspace 会话视图，出现已沉淀架子并拉到全部 workspace 的会话',
+    );
+    const rowCall = (file, fn) => `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)}); return row ? (${fn}) : null; })()`;
+    const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile)`);
+    const rowMenuAction = async (file, action) => {
+      await page.evaluate(`(${rowCall(file, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
+      assert.ok(
+        await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="${action}"]')`),
+        `行菜单里有 ${action}`,
+      );
+      await page.evaluate(`document.querySelector('#row-menu [data-row-action="${action}"]').click(), true`);
+    };
+
+    assert.deepEqual((await visibleFiles()).sort(), [w1Active, w2Active].sort(), '收起时只列活跃会话');
+    assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-working')`), false, '没有运行中的会话就不摆 Working 架');
+    assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('15')`), true, 'Settled 架只算自动沉淀，显示 15');
+    assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-archived')?.innerText.includes('1')`), true, '归档会话单独收进 Archived 架，显示 1');
+    assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-ws')?.innerText`)), 'w1 · dev', '第一行显示 workspace 与 role');
+    assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-title')?.innerText`)), 'w1 活跃', '标题单独占第二行');
+    assert.match(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-when')?.innerText`)), /刚刚|分钟前|小时前/, '第一行右侧显示相对时间');
+    assert.equal(await page.evaluate(rowCall(w1Active, `row.classList.contains('recede')`)), false, '活跃/置顶的未选中行不再整行淡出');
+    assert.equal(await page.evaluate(rowCall(w1Active, `getComputedStyle(row).opacity`)), '1');
+    assert.equal(
+      await page.evaluate(rowCall(w1Active, `getComputedStyle(row.querySelector('.sess-title')).color`)),
+      'rgb(232, 232, 232)',
+      '未选中已读会话的标题保持正常前景色',
+    );
+    assert.equal(
+      await page.evaluate(rowCall(w1Active, `getComputedStyle(row.querySelector('.sess-when')).color`)),
+      'rgb(124, 133, 148)',
+      '眉题/时间用更暗的次级文字色，和标题拉开层次',
+    );
+    assert.equal(
+      await page.evaluate(rowCall(w1Active, `getComputedStyle(row.querySelector('.sess-title')).fontWeight`)),
+      '400',
+      '未选中行标题不加粗（避免选中/未选中切换时字重变化抖动）',
+    );
+    assert.equal(
+      await page.evaluate(
+        rowCall(w1Active, `!!row.querySelector('[data-row-menu-ws]') && !row.querySelector('[data-pin-sess-ws]') && !row.querySelector('[data-archive-sess-ws]')`),
+      ),
+      true,
+      '行上只留一个更多操作按钮，不再并排摆置顶/归档',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-archived')?.getAttribute('aria-expanded') === 'false'`), true, 'Archived 默认收起');
+
+    const pressKey = (key, opts = '') =>
+      page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}${opts} })), true`);
+    const [firstRowFile, secondRowFile] = await visibleFiles();
+    await pressKey('ArrowDown');
+    assert.ok(await page.waitFor(`document.querySelector('.sess.kbd')?.dataset.sessFile === ${JSON.stringify(firstRowFile)}`), '方向键把焦点落到第一行');
+    await pressKey('ArrowDown');
+    assert.ok(await page.waitFor(`document.querySelector('.sess.kbd')?.dataset.sessFile === ${JSON.stringify(secondRowFile)}`), '方向键在行间移动焦点');
+    await pressKey('Escape');
+    assert.ok(await page.waitFor(`!document.querySelector('.sess.kbd')`), 'Esc 清掉键盘焦点');
+    await pressKey('ArrowDown');
+    await pressKey('ContextMenu');
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`), '键盘菜单键也能打开行菜单');
+    await pressKey('Escape');
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), 'Esc 收起菜单');
+    await pressKey('ArrowDown');
+    await pressKey('F2');
+    assert.ok(await page.waitFor(`document.querySelector('.modal .modal-title')?.innerText === '重命名会话'`), 'F2 打开重命名');
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`), 'Esc 关掉重命名弹窗');
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1Active)}); row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 })); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`), '右键行也打开同一个菜单');
+    await page.evaluate(`document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), '点外面收起行菜单');
+
+    // 键盘导航只接管侧栏上下文：按钮上的 Enter 不被拦；点过主内容后方向键回到页面自身用途
+    await pressKey('ArrowDown');
+    assert.ok(await page.waitFor(`!!document.querySelector('.sess.kbd')`), '默认仍可用方向键选侧栏行');
+    assert.equal(
+      await page.evaluate(`(() => { const btn = document.getElementById('btn-side-mode'); btn.focus(); const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); btn.dispatchEvent(ev); return ev.defaultPrevented; })()`),
+      false,
+      '焦点在按钮上时 Enter 不被侧栏键盘导航拦截',
+    );
+    assert.equal(
+      await page.evaluate(`(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); document.getElementById('main').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); const ev = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }); document.dispatchEvent(ev); return ev.defaultPrevented; })()`),
+      false,
+      '点过主内容后方向键不再被侧栏拦截',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('.sess.kbd')`), false, '点主内容会清掉侧栏键盘高亮');
+
+    await page.evaluate(`document.getElementById('inbox-shelf-settled').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1Old)})`), '展开 Settled 列出沉淀会话');
+    assert.equal(await page.evaluate(rowCall(w1Old, `row.classList.contains('recede')`)), true, 'Settled 里的会话保持整行压暗');
+    assert.equal(await page.evaluate(rowCall(w1Old, `getComputedStyle(row).opacity`)), '0.72');
+    assert.equal((await visibleFiles()).length, 12, 'Settled 默认只展开 10 条，加 2 条活跃');
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-more-settled')`), '还有更多时给出分页按钮');
+    assert.match(await page.evaluate(`document.getElementById('btn-inbox-more-settled').innerText`), /还有 5 条更早的会话/);
+    assert.equal((await visibleFiles()).includes(w1Arch), false, '归档会话不混进 Settled');
+
+    await page.evaluate(`document.getElementById('btn-inbox-more-settled').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 17`), '分页加载全部 Settled 会话');
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-more-settled')`), false, '全部加载完就不再显示分页按钮');
+
+    await page.evaluate(`(${rowCall(w1Pin, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
+    assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`), '点 ⋯ 打开行菜单');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#row-menu [data-row-action]')].map((el) => el.dataset.rowAction)`),
+      ['pin', 'wake', 'rename', 'archive'],
+      '已沉淀会话的行菜单归置顶 / 唤醒 / 重命名 / 归档',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), 'Esc 收起行菜单');
+    await rowMenuAction(w1Pin, 'pin');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1Pin)}`), '置顶会话排到列表最前');
+    assert.equal(await page.evaluate(`!document.getElementById('row-menu')`), true, '选完菜单收起');
+    assert.equal(await page.evaluate(rowCall(w1Pin, `!!row.querySelector('.pin-mark')`)), true, '置顶行显示置顶标记');
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-pins') || '{}')[${JSON.stringify(`w1\n${w1Pin}`)}] !== undefined`),
+      true,
+      '置顶状态存到 localStorage',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('14')`), true, '置顶后不算沉淀');
+
+    await rowMenuAction(w1Active, 'pin');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1Active)}`), '新置顶的排到最前');
+    assert.deepEqual((await visibleFiles()).slice(0, 2), [w1Active, w1Pin], '置顶区按顺序键排');
+
+    await page.evaluate(`document.getElementById('inbox-shelf-archived').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1Arch)})`), '展开 Archived 才列出归档会话');
+    assert.equal(await page.evaluate(rowCall(w1Arch, `row.querySelector('.sess-archived')?.innerText`)), '已归档', '归档行常显已归档标记');
+    assert.equal(await page.evaluate(rowCall(w1Arch, `getComputedStyle(row.querySelector('[data-row-menu-ws]')).opacity`)), '1', '归档行的更多操作按钮常显');
+    assert.equal(await page.evaluate(rowCall(w1Arch, `!row.querySelector('.pin-mark') && !row.querySelector('.x')`)), true, '归档行不再摆行内置顶/归档按钮');
+
+    await page.evaluate(`(${rowCall(w1Arch, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="unarchive"]')`), '归档行菜单给取消归档');
+    assert.equal(await page.evaluate(`!!document.querySelector('#row-menu [data-row-action="pin"]')`), false, '归档行菜单不给置顶');
+    await page.evaluate(`document.querySelector('#row-menu [data-row-action="unarchive"]').click(), true`);
+    assert.ok(await page.waitFor(`(${rowCall(w1Arch, `!row.querySelector('.sess-archived') && !!row.querySelector('[data-row-menu-ws]')`)})`), '取消归档后回到活跃行');
+    assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-archived')`), false, '没有归档会话后 Archived 架消失');
+    assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('14')`), true, '取消归档不影响 Settled 计数');
+
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '全部会话'`), '刷新后仍在跨 workspace 视图');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1Active)}`), '刷新后置顶状态与顺序仍在');
+    assert.deepEqual((await visibleFiles()).slice(0, 2), [w1Active, w1Pin], '刷新后置顶区顺序不变');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1Old)})`), true, '刷新后 Settled 架的展开状态仍在');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 14, '刷新后 Settled 展开但回到默认每页 10 条');
+
+    await pressKey('ArrowDown');
+    await pressKey('Enter');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(w1Active)}`),
+      '回车打开键盘焦点所在会话',
+    );
+
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '再点按钮回到按 workspace 分组的旧视图');
+    assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-settled')`), false);
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+
+test('web：跨 workspace 视图的拖拽重排/拖架动作 + 搜索/筛选/新建（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const opsDir = path.join(home, 'roles', 'ops');
+  fs.mkdirSync(opsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(opsDir, 'profile.yaml'),
+    `id: ops\nprompt: 运维用。\nresources:\n  - id: repo\n    root: ${path.join(base, 'repo').replace(/\\/g, '/')}\n    when: 总是\n`,
+    'utf8',
+  );
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created1 = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const created2 = await (await post('/api/workspaces', { role: 'ops', id: 'w2' })).json();
+    const write = (ws, name, id, text) =>
+      writeSession(sessionsRoot, ws, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const setMtime = (file, ms) => fs.utimesSync(file, new Date(ms), new Date(ms));
+    const DAY = 24 * 3600 * 1000;
+    const NOW = Date.now();
+    const w1a = write(created1.workspace, 'w1-alpha', 's-w1a', 'Alpha 搜索');
+    setMtime(w1a, new Date(NOW - 1000));
+    const w1b = write(created1.workspace, 'w1-beta', 's-w1b', 'Beta 第二个');
+    setMtime(w1b, new Date(NOW - 2000));
+    const w2c = write(created2.workspace, 'w2-gamma', 's-w2c', 'Gamma 搜索角色');
+    setMtime(w2c, new Date(NOW - 3000));
+    const w2Old = write(created2.workspace, 'w2-old', 's-w2o', 'Delta 很旧');
+    setMtime(w2Old, new Date(NOW - 20 * DAY));
+    const w2Arch = write(created2.workspace, 'w2-arch', 's-w2x', 'Archived 已归档');
+    assert.equal((await post('/api/ws/w2/archive', { session: w2Arch })).status, 200);
+
+    page = await openBrowser({ tag: 'inbox-dnd-search', width: 1000, height: 900, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`));
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1a)})`,
+      ),
+    );
+
+    const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile)`);
+    const rectOf = (file) =>
+      page.evaluate(`(() => {
+        const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(file)});
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top, bottom: r.bottom, height: r.height };
+      })()`);
+    const mouse = (type, x, y, extra = {}) =>
+      page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    const startDrag = async (file) => {
+      const r = await rectOf(file);
+      assert.ok(r, `要能拖 ${file}`);
+      await mouse('mouseMoved', r.x, r.y, { button: 'none', buttons: 0 });
+      await mouse('mousePressed', r.x, r.y, { button: 'left', buttons: 1, clickCount: 1 });
+      await mouse('mouseMoved', r.x, r.y + 8, { button: 'left', buttons: 1 });
+      assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`, { tries: 60 }), '拖起来后出现落点提示');
+      return r;
+    };
+    const moveTo = (x, y) => mouse('mouseMoved', x, y, { button: 'left', buttons: 1 });
+    const release = (x, y) => mouse('mouseReleased', x, y, { button: 'left', buttons: 0, clickCount: 1 });
+    const targetRect = (selector) =>
+      page.evaluate(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.hidden) return null;
+        const r = el.getBoundingClientRect();
+        return r.width || r.height ? { x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top, bottom: r.bottom } : null;
+      })()`);
+    assert.deepEqual(await visibleFiles(), [w1a, w1b, w2c], '初始活跃会话按时间倒序');
+    assert.equal(
+      await page.evaluate(
+        `!!document.getElementById('inbox-search-input') && !!document.getElementById('btn-inbox-filter') && !!document.getElementById('btn-inbox-new')`,
+      ),
+      true,
+      '侧栏顶部有搜索、筛选、新建',
+    );
+
+    // 1) Active 内拖拽重排：w1b 拖到 w1a 上方
+    const aTopBefore = (await rectOf(w1a)).top;
+    const r1 = await startDrag(w1b);
+    assert.equal((await rectOf(w1a)).top, aTopBefore, '拖拽开始时不插入占位，列表高度不跳');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.inbox-drop-zone').length`), 0, '拖拽时不出现额外的置顶落点块');
+    const a1 = await rectOf(w1a);
+    await moveTo(a1.x, a1.top + 3);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.drop-before')?.dataset.sessFile === ${JSON.stringify(w1a)}`),
+      '拖到行上半部显示插入线',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '重排');
+    await release(a1.x, a1.top + 3);
+    assert.ok(await page.waitFor(`JSON.stringify([...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile).slice(0, 3)) === ${JSON.stringify(JSON.stringify([w1b, w1a, w2c]))}`), '松手后 Active 顺序变成 w1b、w1a、w2c');
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}')[${JSON.stringify(`w1\n${w1b}`)}]?.shelf`),
+      'active',
+      'Active 手动顺序存 localStorage',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('.sess.on')?.dataset.sessFile || ''`), '', '拖拽不会误触打开会话');
+
+    // 行菜单置顶/取消置顶也要清掉 Active 手动顺序（和拖拽路径一致）
+    const openRowMenuFor = async (file, action) => {
+      await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+      assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="${action}"]')`));
+      await page.evaluate(`document.querySelector('#row-menu [data-row-action="${action}"]').click(), true`);
+    };
+    await openRowMenuFor(w1b, 'pin');
+    assert.ok(
+      await page.waitFor(
+        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); return row?.dataset.shelf === 'pinned'; })()`,
+      ),
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}')[${JSON.stringify(`w1
+${w1b}`)}]`),
+      undefined,
+      '行菜单置顶清掉 Active 手动 rank',
+    );
+    await openRowMenuFor(w1b, 'unpin');
+    assert.ok(
+      await page.waitFor(
+        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); return row?.dataset.shelf === 'active' && !row.querySelector('.pin-mark'); })()`,
+      ),
+      '取消置顶后回到 Active',
+    );
+    assert.deepEqual((await visibleFiles()).slice(0, 3), [w1b, w1a, w2c], '取消置顶不会回到旧的 Active 手动位置');
+
+    // 刷新后顺序仍在
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1b)}`,
+      ),
+      '刷新后 Active 手动顺序还在',
+    );
+    assert.deepEqual((await visibleFiles()).slice(0, 3), [w1b, w1a, w2c]);
+
+    // 2) Pinned 为空时不再弹“置顶落点块”：置顶走 ⋯ 菜单
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`));
+    await page.evaluate(`document.querySelector('#row-menu [data-row-action="pin"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'pinned' && !!row.querySelector('.pin-mark'); })()`,
+      ),
+      '用行菜单一步置顶并显示图钉',
+    );
+    assert.equal(await page.evaluate(`Object.keys(JSON.parse(localStorage.getItem('yam-inbox-pins') || '{}')).length`), 1);
+
+    // 3) 拖到已有 Pinned 行的下半部：按落点排在后面
+    await startDrag(w2c);
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('.inbox-drop-zone').length`),
+      0,
+      '拖拽时不再出现额外的落点块',
+    );
+    const aRow = await rectOf(w1a);
+    await moveTo(aRow.x, aRow.bottom - 2);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.drop-action')?.dataset.sessFile === ${JSON.stringify(w1a)}`), '落到别的架子时高亮目标行');
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '置顶');
+    await release(aRow.x, aRow.bottom - 2);
+    assert.ok(
+      await page.waitFor(
+        `JSON.stringify([...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile).slice(0, 2)) === ${JSON.stringify(JSON.stringify([w1a, w2c]))}`,
+      ),
+      'w2c 置顶到 w1a 后面',
+    );
+
+    // 4) Pinned 内重排：w2c 拖到 w1a 前面
+    const r2 = await startDrag(w2c);
+    const aRow2 = await rectOf(w1a);
+    await moveTo(aRow2.x, aRow2.top + 3);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.drop-before')?.dataset.sessFile === ${JSON.stringify(w1a)}`));
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '重排');
+    await release(r2.x, aRow2.top + 3);
+    assert.ok(
+      await page.waitFor(
+        `JSON.stringify([...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile).slice(0, 2)) === ${JSON.stringify(JSON.stringify([w2c, w1a]))}`,
+      ),
+      'Pinned 内顺序变成 w2c、w1a',
+    );
+
+    // 5) 从 Pinned 拖到 Active 行下方：取消置顶并落在该位置
+    await startDrag(w1a);
+    const bRow = await rectOf(w1b);
+    await moveTo(bRow.x, bRow.bottom - 2);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.drop-action')?.dataset.sessFile === ${JSON.stringify(w1b)}`));
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '取消置顶');
+    await release(bRow.x, bRow.bottom - 2);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const rows = [...document.querySelectorAll('[data-sess-file]')]; const row = rows.find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'active' && !row.querySelector('.pin-mark') && rows.findIndex((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}) > rows.findIndex((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); })()`,
+      ),
+      '取消置顶后落在 w1b 后面',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${w1a}`)}]?.state`),
+      'active',
+      '取消置顶会记录 active 覆盖，避免旧会话又掉回 Settled',
+    );
+
+    // 6) 行菜单里有沉淀；并检查活跃行的菜单动作
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`));
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#row-menu [data-row-action]')].map((el) => el.dataset.rowAction)`),
+      ['pin', 'settle', 'rename', 'archive'],
+      '活跃行菜单有置顶 / 沉淀 / 重命名 / 归档',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
+
+    // 7) 拖到 Settled 架：手动沉淀
+    await startDrag(w1a);
+    const settledHead = await targetRect('#inbox-shelf-settled');
+    assert.ok(settledHead, 'Settled 架标题存在');
+    await moveTo(settledHead.x, settledHead.y);
+    assert.ok(await page.waitFor(`!!document.querySelector('#inbox-shelf-settled.drop-hot')`));
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '沉淀');
+    await release(settledHead.x, settledHead.y);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'settled'; })()`,
+      ),
+      '拖到 Settled 后进入沉淀架并自动展开',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${w1a}`)}]?.state`),
+      'settled',
+    );
+    assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled').innerText`), /2/, 'Settled 计数变成 2');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#inbox-shelf-settled').getAttribute('aria-expanded') === 'true'`),
+      '沉淀后自动展开 Settled 方便看到结果',
+    );
+
+    // 已沉淀行的菜单给唤醒
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="wake"]')`), '已沉淀行的菜单是唤醒');
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
+
+    // 8) 拖回 Active：唤醒并落在落点
+    await startDrag(w1a);
+    const bRow2 = await rectOf(w1b);
+    await moveTo(bRow2.x, bRow2.bottom - 2);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.drop-action')?.dataset.sessFile === ${JSON.stringify(w1b)}`));
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '唤醒');
+    await release(bRow2.x, bRow2.bottom - 2);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const rows = [...document.querySelectorAll('[data-sess-file]')]; const row = rows.find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'active' && rows.findIndex((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}) > rows.findIndex((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); })()`,
+      ),
+      '唤醒后回到 Active 并落在 w1b 后面',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${w1a}`)}]?.state`),
+      'active',
+    );
+
+    // 9) 搜索（纯前端）：标题/预览/role/workspace；搜索时保持输入框焦点
+    await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.focus(); el.value = '搜索'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    assert.ok(await page.waitFor(`document.getElementById('inbox-search-input')?.value === '搜索'`));
+    assert.equal(await page.evaluate(`document.activeElement?.id`), 'inbox-search-input', '重渲染后搜索框仍保持焦点');
+    assert.deepEqual(await visibleFiles(), [w1a, w2c], '搜索「搜索」命中 w1a 和 w2c（按活动倒序）');
+    assert.match(await page.evaluate(`document.querySelector('.inbox-summary')?.innerText`), /找到 2 条会话/);
+    assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-settled')`), false, '搜索时拍平结果，不显示架子');
+
+    await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.value = 'ops 搜索'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    assert.ok(await page.waitFor(`JSON.stringify([...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile)) === ${JSON.stringify(JSON.stringify([w2c]))}`), '多词按 workspace/role + 标题 AND 匹配');
+
+    // 搜索框里按 ↓ 移动焦点，Esc 清空并保留焦点
+    await page.evaluate(`document.getElementById('inbox-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.kbd')?.dataset.sessFile === ${JSON.stringify(w2c)}`), '搜索框 ↓ 高亮第一条结果');
+    await page.evaluate(`document.getElementById('inbox-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.inbox-summary') && !!document.getElementById('inbox-shelf-settled')`), 'Esc 清空搜索回到架子视图');
+    assert.equal(await page.evaluate(`document.activeElement?.id === 'inbox-search-input'`), true, 'Esc 清空后焦点留在搜索框');
+
+    await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.value = 'Delta'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w2Old)}`), '能搜到收起在 Settled 里的老会话');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w2Old)})?.querySelector('.sess-archived')?.innerText`),
+      '已沉淀',
+      '搜索结果带架子标记',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.inbox-summary') && !!document.getElementById('inbox-shelf-settled')`), '清除按钮清掉搜索');
+
+    // 10) 范围筛选：项目 workspace + role，持久化，全不选给空态与清除
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-filter-panel')`), '打开筛选面板');
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-filter-kind="workspaces"]').length`), 2);
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-filter-kind="roles"]').length`), 2);
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-workspaces:w2"] .inbox-filter-count')?.innerText`),
+      '2',
+      'workspace 计数不把归档会话算进去（w2 有 2 条未归档 + 1 条归档）',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-roles:ops"] .inbox-filter-count')?.innerText`),
+      '2',
+      'role 计数与 workspace 口径一致（不把归档会话算进去）',
+    );
+
+    await page.evaluate(`document.querySelector('[data-filter-kind="workspaces"][data-filter-id="w2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `(() => { const rows = [...document.querySelectorAll('[data-sess-file]')]; return rows.length > 0 && rows.every((el) => el.dataset.sessWs === 'w1'); })()`,
+      ),
+      '取消勾选 w2 后只剩 w1 的会话',
+    );
+    assert.deepEqual(JSON.parse(await page.evaluate(`localStorage.getItem('yam-inbox-scope')`)), { workspaces: ['w1'], roles: null });
+    assert.equal(await page.evaluate(`document.getElementById('btn-inbox-filter').classList.contains('cur')`), true, '筛选按钮显示激活态');
+
+    await page.evaluate(`document.querySelector('[data-filter-kind="roles"][data-filter-id="dev"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('[data-sess-file]')].length === 0 && document.querySelector('#inbox-rows .item .sub')?.innerText === '没有符合筛选的会话'`,
+      ),
+      'workspace w1 + role ops 没有交集时给空态',
+    );
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-empty-clear')`));
+
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && [...document.querySelectorAll('[data-sess-file]')].length === 0 && document.querySelector('#inbox-rows .item .sub')?.innerText === '没有符合筛选的会话'`,
+      ),
+      '刷新后范围筛选仍生效',
+    );
+    assert.equal(await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-scope') || '{}').workspaces?.[0]`), 'w1');
+    await page.evaluate(`document.getElementById('btn-inbox-empty-clear').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].length >= 3`), '清除筛选后全部会话回来');
+    assert.deepEqual(JSON.parse(await page.evaluate(`localStorage.getItem('yam-inbox-scope')`)), { workspaces: null, roles: null });
+
+    // 刷新后拖拽产生的 Pinned / Active 顺序也还在
+    assert.deepEqual((await visibleFiles()).slice(0, 3), [w2c, w1b, w1a], '刷新后 Pinned 与 Active 顺序保持');
+
+    // 11) 新建按钮：没有当前 workspace 时弹出 workspace 菜单
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-new-menu')`), '新建按钮在跨 workspace 视图给出 workspace 选择');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#inbox-new-menu [data-new-ws]')].map((el) => el.dataset.newWs).sort()`),
+      ['w1', 'w2'],
+    );
+    await page.evaluate(`document.querySelector('#inbox-new-menu [data-new-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '选 workspace 后进入新建会话输入框');
+    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部会话', '新建后仍留在跨 workspace 视图');
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-new-menu')`));
+
+    // 12) 搜索框里回车打开结果
+    await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.focus(); el.value = 'Gamma'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w2c)}`));
+    await page.evaluate(`document.getElementById('inbox-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(w2c)}`),
+      '搜索框回车打开第一条匹配会话',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('inbox-search-input')?.value`), '', '打开后清空搜索');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    idleMs: 0,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) =>
+      writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const idleA = write('idle-a', 's-idle-a', '空闲会话');
+    const runB = write('run-b', 's-run-b', '运行中会话');
+    const oldAuto = write('old-auto', 's-old', '很旧的自动沉淀');
+    const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+    fs.utimesSync(oldAuto, old, old);
+
+    page = await openBrowser({ tag: 'inbox-settle', width: 1000, height: 900, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length >= 2`));
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '全部会话'`));
+
+    const rowSel = (file) => `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)})`;
+    const rowCall = (file, fn) => `(() => { const row = ${rowSel(file)}; return row ? (${fn}) : null; })()`;
+    const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile)`);
+    const agentsOn = async (file) => {
+      const want = fs.realpathSync.native(file);
+      const list = await srv.hub.listByWs('w1');
+      return list.filter((a) => a.sessionFile && fs.realpathSync.native(a.sessionFile) === want);
+    };
+    const waitAgents = async (file, pred, label) => {
+      for (let i = 0; i < 100; i += 1) {
+        if (pred(await agentsOn(file))) return true;
+        await sleep(50);
+      }
+      return false;
+    };
+    const mouse = (type, x, y, extra = {}) =>
+      page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-shelf-settled')`), '有旧的自动沉淀会话，Settled 架头存在');
+
+    // 1) 连接空闲会话 idleA：进入会话页点「连接 agent」
+    await page.evaluate(`(${rowCall(idleA, `row.click(), 1`)})`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`));
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '已连接 agent');
+    assert.ok(await waitAgents(idleA, (list) => list.length === 1, '连接后 hub 里应有 agent'));
+
+    // 2) 空闲已连接的行拖到 Settled：落位 + 自动断开
+    const rowRect = await page.evaluate(`(() => { const r = ${rowSel(idleA)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    const headRect = await page.evaluate(`(() => { const r = document.getElementById('inbox-shelf-settled').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await mouse('mouseMoved', rowRect.x, rowRect.y, { button: 'none', buttons: 0 });
+    await mouse('mousePressed', rowRect.x, rowRect.y, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseMoved', rowRect.x, rowRect.y + 8, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`));
+    await mouse('mouseMoved', headRect.x, headRect.y, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.querySelector('#inbox-shelf-settled.drop-hot')`), '空闲行拖到 Settled 有沉淀高亮');
+    assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '沉淀');
+    await mouse('mouseReleased', headRect.x, headRect.y, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.ok(
+      await page.waitFor(`(${rowCall(idleA, `row.dataset.shelf === 'settled'`)})`),
+      '空闲已连接会话 settle 后落入 Settled',
+    );
+    assert.ok(
+      await waitAgents(idleA, (list) => list.length === 0, '空闲会话 settle 后应自动断开 pi agent'),
+      'settle 后 hub 里 idleA 的 agent 被断开',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`),
+      '正在看的会话 settle 后界面也清掉连接状态（按钮回到连接 agent）',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${idleA}`)}]?.state`),
+      'settled',
+    );
+
+    // 3) 运行中的会话：先跑起来，再置顶（进入可拖拽的 Pinned 区）并验证不能 settle
+    await sleep(350);
+    await page.evaluate(`(${rowCall(runB, `row.click(), 1`)})`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(runB)} && !!document.getElementById('input')`),
+      '切到 runB 会话',
+    );
+    await page.evaluate(
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'hold:60000'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    );
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(
+      await page.waitFor(`(() => { const row = ${rowSel(runB)}; return row?.dataset.shelf === 'working' && !!document.getElementById('inbox-shelf-working'); })()`, { tries: 150 }),
+      '运行中的会话进入 Working 架',
+    );
+    assert.equal(
+      await page.evaluate(`(${rowCall(runB, `!!row.querySelector('.sess-dot.running')`)})`),
+      true,
+      '运行中的点状态还在转',
+    );
+    // 置顶它：仍然在跑，但行到了 Pinned（可以拖）
+    await page.evaluate(`(${rowCall(runB, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`));
+    await page.evaluate(`document.querySelector('#row-menu [data-row-action="pin"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`(${rowCall(runB, `row.dataset.shelf === 'pinned' && !!row.querySelector('.pin-mark')`)})`),
+      '置顶运行中的会话到 Pinned，状态仍是运行中',
+    );
+
+    // 运行中的行菜单：沉淀禁用并带提示
+    await page.evaluate(`(${rowCall(runB, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="settle"]')`));
+    assert.deepEqual(
+      await page.evaluate(`(() => { const b = document.querySelector('#row-menu [data-row-action="settle"]'); return { disabled: b.disabled, text: b.innerText, title: b.title }; })()`),
+      { disabled: true, text: '沉淀', title: '还在运行，先中止或等它跑完再沉淀' },
+      '运行中行的沉淀菜单被禁用并说明原因',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
+
+    // 运行中的 Pinned 行拖到 Settled：不出现沉淀落点，松开不生效
+    const runRect = await page.evaluate(`(() => { const r = ${rowSel(runB)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await mouse('mouseMoved', runRect.x, runRect.y, { button: 'none', buttons: 0 });
+    await mouse('mousePressed', runRect.x, runRect.y, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseMoved', runRect.x, runRect.y + 8, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`));
+    await mouse('mouseMoved', headRect.x, headRect.y, { button: 'left', buttons: 1 });
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-drag-tip')?.hidden === true && !document.querySelector('.shelf-head.drop-hot')`,
+      ),
+      '运行中的行拖到 Settled 时不显示沉淀落点/浮标',
+    );
+    await mouse('mouseReleased', headRect.x, headRect.y, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.equal(
+      await page.evaluate(rowCall(runB, `row.dataset.shelf`)),
+      'pinned',
+      '运行中的行松开后仍留在 Pinned',
+    );
+    assert.deepEqual(await visibleFiles().then((list) => list.includes(runB)), true);
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${runB}`)}]`),
+      undefined,
+      '运行中的行不会被写入 settled 覆盖',
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

@@ -1,0 +1,516 @@
+import { isUnread } from './unread.mjs';
+import { isValidOrderKey, orderKeyBetween, topOrderKey } from './order-key.mjs';
+
+export const INBOX_SETTLED_AFTER_DAYS = 7;
+export const INBOX_SETTLED_INITIAL_COUNT = 10;
+export const INBOX_SETTLED_PAGE_COUNT = 25;
+
+const DAY_MS = 24 * 3600 * 1000;
+const PINS_KEY = 'yam-inbox-pins';
+const SHELVES_KEY = 'yam-inbox-shelves';
+const ORDERS_KEY = 'yam-inbox-orders';
+const MANUAL_KEY = 'yam-inbox-manual';
+const SCOPE_KEY = 'yam-inbox-scope';
+const MANUAL_STATES = new Set(['settled', 'active']);
+const ORDER_SHELVES = new Set(['active']);
+const REORDERABLE_SHELVES = new Set(['pinned', 'active']);
+const SHELF_NAMES = ['pinned', 'active', 'working', 'settled', 'archived'];
+
+function defaultStorage() {
+  try {
+    return globalThis.localStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+function readJson(storage, key) {
+  if (!storage) return null;
+  try {
+    return JSON.parse(storage.getItem(key) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function writeJson(storage, key, value) {
+  if (!storage) return;
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+export function inboxSessionKey(wsId, file) {
+  return `${wsId}\n${file}`;
+}
+
+export function readPins(storage = defaultStorage()) {
+  const raw = readJson(storage, PINS_KEY);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, order] of Object.entries(raw)) {
+    if (typeof order === 'string' && isValidOrderKey(order)) out[key] = order;
+  }
+  return out;
+}
+
+export function writePins(pins, storage = defaultStorage()) {
+  writeJson(storage, PINS_KEY, pins || {});
+}
+
+export function isPinned(pins, key) {
+  return Boolean(pins) && Object.prototype.hasOwnProperty.call(pins, key);
+}
+
+export function pinSession(pins, key) {
+  const next = { ...(pins || {}) };
+  const top = topOrderKey(Object.values(next));
+  if (top) next[key] = top;
+  return next;
+}
+
+export function unpinSession(pins, key) {
+  const next = { ...(pins || {}) };
+  delete next[key];
+  return next;
+}
+
+export function readInboxShelves(storage = defaultStorage()) {
+  const raw = readJson(storage, SHELVES_KEY);
+  return {
+    working: raw?.working === true,
+    settled: raw?.settled === true,
+    archived: raw?.archived === true,
+  };
+}
+
+export function writeInboxShelves(shelves, storage = defaultStorage()) {
+  writeJson(storage, SHELVES_KEY, {
+    working: shelves?.working === true,
+    settled: shelves?.settled === true,
+    archived: shelves?.archived === true,
+  });
+}
+
+// ---------- 手动顺序（Active / Working） ----------
+
+export function readInboxOrders(storage = defaultStorage()) {
+  const raw = readJson(storage, ORDERS_KEY);
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== 'object') continue;
+    if (!ORDER_SHELVES.has(value.shelf)) continue;
+    if (!Number.isFinite(value.rank) || !Number.isFinite(value.at)) continue;
+    out[key] = { shelf: value.shelf, rank: value.rank, at: value.at };
+  }
+  return out;
+}
+
+export function writeInboxOrders(orders, storage = defaultStorage()) {
+  writeJson(storage, ORDERS_KEY, orders || {});
+}
+
+export function setInboxOrder(orders, key, shelf, rank, at) {
+  return { ...(orders || {}), [key]: { shelf, rank, at } };
+}
+
+export function clearInboxOrder(orders, key) {
+  const next = { ...(orders || {}) };
+  delete next[key];
+  return next;
+}
+
+// ---------- 手动沉淀 / 唤醒 ----------
+
+export function readInboxManual(storage = defaultStorage()) {
+  const raw = readJson(storage, MANUAL_KEY);
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== 'object') continue;
+    if (!MANUAL_STATES.has(value.state)) continue;
+    if (!Number.isFinite(value.at)) continue;
+    out[key] = { state: value.state, at: value.at };
+  }
+  return out;
+}
+
+export function writeInboxManual(manual, storage = defaultStorage()) {
+  writeJson(storage, MANUAL_KEY, manual || {});
+}
+
+export function setManualSettled(manual, key, at) {
+  return { ...(manual || {}), [key]: { state: 'settled', at } };
+}
+
+export function setManualActive(manual, key, at) {
+  return { ...(manual || {}), [key]: { state: 'active', at } };
+}
+
+export function clearManual(manual, key) {
+  const next = { ...(manual || {}) };
+  delete next[key];
+  return next;
+}
+
+// ---------- 范围筛选（workspace / role） ----------
+
+export function readInboxScope(storage = defaultStorage()) {
+  const raw = readJson(storage, SCOPE_KEY);
+  const list = (value) =>
+    Array.isArray(value) ? value.filter((v) => typeof v === 'string' && v.length > 0) : null;
+  return {
+    workspaces: list(raw?.workspaces),
+    roles: list(raw?.roles),
+  };
+}
+
+export function writeInboxScope(scope, storage = defaultStorage()) {
+  const list = (value) => (Array.isArray(value) ? [...new Set(value.filter((v) => typeof v === 'string' && v))] : null);
+  writeJson(storage, SCOPE_KEY, {
+    workspaces: list(scope?.workspaces),
+    roles: list(scope?.roles),
+  });
+}
+
+/** null 表示不筛选（全选），数组表示只留这些。不认识的 id 自动丢掉，全选又归一成 null。 */
+export function normalizeInboxScope(scope, { workspaces = [], roles = [] } = {}) {
+  const norm = (value, options) => {
+    if (!Array.isArray(value)) return null;
+    const set = new Set(value.filter((v) => options.includes(v)));
+    if (options.length > 0 && set.size === options.length) return null;
+    return [...set];
+  };
+  return {
+    workspaces: norm(scope?.workspaces, workspaces),
+    roles: norm(scope?.roles, roles),
+  };
+}
+
+export function inboxScopeActive(scope) {
+  return Array.isArray(scope?.workspaces) || Array.isArray(scope?.roles);
+}
+
+// ---------- 搜索 ----------
+
+export function matchesInboxQuery(row, query) {
+  const tokens = String(query || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!tokens.length) return true;
+  const hay = [row?.name, row?.preview, row?.wsId, row?.role, row?.file]
+    .filter((v) => v != null)
+    .join('\n')
+    .toLowerCase();
+  return tokens.every((token) => hay.includes(token));
+}
+
+/** 跨所有架子搜，结果拍平按活动时间倒序（只搜前端已经拿到的数据）。 */
+export function inboxSearchResults(view, query) {
+  const rows = [];
+  for (const shelf of SHELF_NAMES) {
+    for (const row of view?.[shelf] || []) if (matchesInboxQuery(row, query)) rows.push(row);
+  }
+  rows.sort((a, b) => b.at - a.at || compareKey(a, b));
+  return rows;
+}
+
+// ---------- 分区与排序 ----------
+
+function activityAtOf(s) {
+  return Math.max(Number(s?.mtime) || 0, Number(s?.createdAt) || 0, Number(s?.sentAt) || 0);
+}
+
+function sendAtOf(s) {
+  return Math.max(Number(s?.createdAt) || 0, Number(s?.sentAt) || 0) || activityAtOf(s);
+}
+
+function compareKey(a, b) {
+  return a.key.localeCompare(b.key);
+}
+
+function comparePinned(a, b) {
+  return (
+    (a.pinOrder < b.pinOrder ? -1 : a.pinOrder > b.pinOrder ? 1 : 0) || compareKey(a, b)
+  );
+}
+
+function comparePlainKey(a, b) {
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+function freshManualRank(row, shelf, orders) {
+  const entry = orders?.[row.key];
+  if (!entry || entry.shelf !== shelf) return null;
+  // 拖拽后的新活动会盖掉手动位置，让会话回到按时间排的队头。
+  if (entry.at < row.at) return null;
+  return Number.isFinite(entry.rank) ? entry.rank : null;
+}
+
+function effectiveRank(row, shelf, orders) {
+  const manual = freshManualRank(row, shelf, orders);
+  if (manual !== null) return manual;
+  return row.activeAt ?? row.at;
+}
+
+function activeClockOf(key, at, manual) {
+  const entry = manual?.[key];
+  if (entry && entry.state === 'active' && Number.isFinite(entry.at)) {
+    return Math.max(at, entry.at);
+  }
+  return at;
+}
+
+export function buildInboxView({
+  workspaces = [],
+  seen = {},
+  pins = {},
+  orders = {},
+  manual = {},
+  now = Date.now(),
+  settledAfterDays = INBOX_SETTLED_AFTER_DAYS,
+} = {}) {
+  const settledBefore = now - settledAfterDays * DAY_MS;
+  const shelves = { pinned: [], active: [], working: [], settled: [], archived: [] };
+  for (const w of workspaces || []) {
+    for (const s of w?.sessions?.items || []) {
+      const key = inboxSessionKey(w.id, s.file);
+      const pinned = isPinned(pins, key);
+      const at = activityAtOf(s);
+      const entry = manual?.[key];
+      const manualSettled = Boolean(entry && entry.state === 'settled' && at <= entry.at);
+      const woken = Boolean(entry && entry.state === 'active');
+      const row = {
+        ...s,
+        wsId: w.id,
+        role: w.role || null,
+        key,
+        at,
+        sentAt: sendAtOf(s),
+        activeAt: activeClockOf(key, at, manual),
+        unread: isUnread(seen, s),
+        pinned,
+        pinOrder: pinned ? pins[key] : null,
+        archived: Boolean(s.archived),
+        manualSettled,
+        settledAt: manualSettled ? entry.at : at,
+        woken,
+      };
+      const working = Boolean(row.streaming) || (Number(row.subagentRunning) || 0) > 0;
+      let shelf;
+      if (row.archived) shelf = 'archived';
+      else if (pinned) shelf = 'pinned';
+      else if (manualSettled) shelf = 'settled';
+      else if (working) shelf = 'working';
+      else if (row.activeAt < settledBefore) shelf = 'settled';
+      else shelf = 'active';
+      row.shelf = shelf;
+      shelves[shelf].push(row);
+    }
+  }
+  shelves.pinned.sort(comparePinned);
+  shelves.working.sort((a, b) => b.sentAt - a.sentAt || compareKey(a, b));
+  shelves.active.sort(
+    (a, b) => effectiveRank(b, 'active', orders) - effectiveRank(a, 'active', orders) || compareKey(a, b),
+  );
+  shelves.settled.sort((a, b) => b.settledAt - a.settledAt || comparePlainKey(a, b));
+  shelves.archived.sort((a, b) => b.at - a.at || comparePlainKey(a, b));
+  return {
+    ...shelves,
+    counts: {
+      pinned: shelves.pinned.length,
+      active: shelves.active.length,
+      working: shelves.working.length,
+      settled: shelves.settled.length,
+      archived: shelves.archived.length,
+    },
+  };
+}
+
+// ---------- 拖拽落点规划 ----------
+
+export function inboxDropVerb(fromShelf, toShelf, { allowSettle = true } = {}) {
+  if (!fromShelf || !toShelf) return null;
+  // Working 是自动状态区：不能拖进/拖出，也不能手动排序。
+  if (fromShelf === 'working' || toShelf === 'working') return null;
+  if (fromShelf === toShelf) return REORDERABLE_SHELVES.has(fromShelf) ? 'reorder' : null;
+  if (toShelf === 'archived') return null;
+  if (toShelf === 'pinned') return 'pin';
+  if (toShelf === 'settled') return allowSettle ? 'settle' : null;
+  if (toShelf === 'active') {
+    if (fromShelf === 'pinned') return 'unpin';
+    if (fromShelf === 'settled') return 'wake';
+    return null;
+  }
+  return null;
+}
+
+function findRow(view, key) {
+  for (const shelf of SHELF_NAMES) {
+    const row = (view?.[shelf] || []).find((r) => r.key === key);
+    if (row) return row;
+  }
+  return null;
+}
+
+/** 把 movedKey 放进 Pinned 的指定位置：返回新的 pins（含顺序键），放不进去返回 null。 */
+export function pinAt(pins, movedKey, targetKey = null, placement = 'before') {
+  const others = Object.keys(pins || {})
+    .filter((k) => k !== movedKey && isValidOrderKey(pins[k]))
+    .sort((a, b) => (pins[a] < pins[b] ? -1 : pins[a] > pins[b] ? 1 : 0));
+  let index;
+  if (!targetKey) {
+    index = 0;
+  } else {
+    const at = others.indexOf(targetKey);
+    index = at < 0 ? 0 : at + (placement === 'after' ? 1 : 0);
+  }
+  const before = index > 0 ? pins[others[index - 1]] : null;
+  const after = index < others.length ? pins[others[index]] : null;
+  const key = orderKeyBetween(before, after);
+  if (key !== null) return { ...(pins || {}), [movedKey]: key };
+  // 间隔被写满了：整段重排成递增的顺序键。
+  const order = [...others.slice(0, index), movedKey, ...others.slice(index)];
+  const next = {};
+  let prev = null;
+  for (const k of order) {
+    const v = prev === null ? 'n' : orderKeyBetween(prev, null);
+    if (!v) return null;
+    next[k] = v;
+    prev = v;
+  }
+  return next;
+}
+
+function rankBetween(aboveRank, belowRank, now) {
+  if (aboveRank == null && belowRank == null) return now;
+  if (aboveRank == null) return Math.max(now, belowRank + 1);
+  if (belowRank == null) return aboveRank - 1;
+  return (aboveRank + belowRank) / 2;
+}
+
+function topRankOf(rows, shelf, orders, now) {
+  let max = -Infinity;
+  for (const row of rows || []) {
+    const rank = effectiveRank(row, shelf, orders);
+    if (rank > max) max = rank;
+  }
+  return Number.isFinite(max) ? Math.max(now, max + 1) : now;
+}
+
+function reorderShelfRank(view, shelf, movedKey, targetKey, placement, orders, now) {
+  const rows = (view?.[shelf] || []).filter((r) => r.key !== movedKey);
+  let index;
+  if (!targetKey) {
+    index = 0;
+  } else {
+    const at = rows.findIndex((r) => r.key === targetKey);
+    if (at < 0) return null;
+    index = at + (placement === 'after' ? 1 : 0);
+  }
+  const above = index > 0 ? rows[index - 1] : null;
+  const below = index < rows.length ? rows[index] : null;
+  const rank = rankBetween(
+    above ? effectiveRank(above, shelf, orders) : null,
+    below ? effectiveRank(below, shelf, orders) : null,
+    now,
+  );
+  return setInboxOrder(orders, movedKey, shelf, rank, now);
+}
+
+/**
+ * 计算一次拖拽落点的改动。`view` 是未过滤搜索/范围的全量分区（尺寸小，直接算）。
+ * `target = { shelf, key, placement }`，`placement` 为 'before' | 'after' | 'end'；
+ * 落在架子/空位（key 为 null）时：Pinned / Active 放最前，Settled 触发沉淀。
+ */
+export function planInboxDrop({
+  view,
+  pins = {},
+  orders = {},
+  manual = {},
+  fromKey,
+  target,
+  now = Date.now(),
+  allowSettle = true,
+} = {}) {
+  const fromRow = findRow(view, fromKey);
+  if (!fromRow || fromRow.shelf === 'archived' || fromRow.shelf === 'working') return { kind: 'none' };
+  const toShelf = target?.shelf;
+  const verb = inboxDropVerb(fromRow.shelf, toShelf, { allowSettle });
+  if (!verb) return { kind: 'none' };
+  if (toShelf === fromRow.shelf && target.key === fromKey) return { kind: 'none' };
+
+  if (verb === 'reorder') {
+    if (fromRow.shelf === 'pinned') {
+      const nextPins = pinAt(pins, fromKey, target.key || null, target.placement || 'before');
+      if (!nextPins) return { kind: 'none' };
+      return { kind: 'reorder-pinned', verb, pins: nextPins, orders, manual };
+    }
+    const nextOrders = reorderShelfRank(
+      view,
+      fromRow.shelf,
+      fromKey,
+      target.key || null,
+      target.placement || 'before',
+      orders,
+      now,
+    );
+    if (!nextOrders) return { kind: 'none' };
+    return { kind: 'reorder', verb, pins, orders: nextOrders, manual };
+  }
+
+  if (verb === 'pin') {
+    const nextPins = pinAt(pins, fromKey, target.key || null, target.placement || 'before');
+    if (!nextPins) return { kind: 'none' };
+    return {
+      kind: 'pin',
+      verb,
+      pins: nextPins,
+      orders: clearInboxOrder(orders, fromKey),
+      manual: clearManual(manual, fromKey),
+    };
+  }
+
+  if (verb === 'settle') {
+    return {
+      kind: 'settle',
+      verb,
+      pins: unpinSession(pins, fromKey),
+      orders: clearInboxOrder(orders, fromKey),
+      manual: setManualSettled(manual, fromKey, now),
+    };
+  }
+
+  if (verb === 'unpin' || verb === 'wake') {
+    const activeRows = (view.active || []).filter((r) => r.key !== fromKey);
+    let nextOrders = orders;
+    let rank = null;
+    if (target.key) {
+      const at = activeRows.findIndex((r) => r.key === target.key);
+      if (at >= 0) {
+        const index = at + (target.placement === 'after' ? 1 : 0);
+        const above = index > 0 ? activeRows[index - 1] : null;
+        const below = index < activeRows.length ? activeRows[index] : null;
+        rank = rankBetween(
+          above ? effectiveRank(above, 'active', orders) : null,
+          below ? effectiveRank(below, 'active', orders) : null,
+          now,
+        );
+      }
+    }
+    if (rank === null) rank = topRankOf(view.active || [], 'active', orders, now);
+    nextOrders = setInboxOrder(nextOrders, fromKey, 'active', rank, now);
+    return {
+      kind: verb === 'unpin' ? 'unpin' : 'wake',
+      verb,
+      pins: verb === 'unpin' ? unpinSession(pins, fromKey) : pins,
+      orders: nextOrders,
+      manual: setManualActive(manual, fromKey, now),
+    };
+  }
+
+  return { kind: 'none' };
+}

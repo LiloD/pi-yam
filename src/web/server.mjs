@@ -542,6 +542,9 @@ export async function serve({
 
   function listItem(file, scan, wsId = null) {
     const s = scan || EMPTY_SCAN;
+    const mtime = Number(s.mtime) || 0;
+    const createdAt = Number(s.headerAt) || 0;
+    const sentAt = Number(s.lastPromptAt) || 0;
     return {
       file,
       size: s.size,
@@ -550,6 +553,9 @@ export async function serve({
       name: s.name,
       preview: s.preview,
       messages: s.messages,
+      createdAt,
+      sentAt,
+      at: Math.max(mtime, createdAt, sentAt),
       color: wsId ? colorOfSession(wsId, file) : null,
     };
   }
@@ -705,7 +711,7 @@ export async function serve({
 
   const sortAtOf = (s) => Math.max(s.headerAt || 0, s.lastPromptAt || 0);
 
-  function listSessions(id, limit = 30, { activity = false } = {}) {
+  function listSessions(id, limit = 30, { activity = false, includeArchived = false } = {}) {
     const sdir = sessionDir(wsDir(id));
     let names;
     try {
@@ -713,7 +719,7 @@ export async function serve({
     } catch {
       return { total: 0, items: [], ...(activity ? { activity: [] } : {}) };
     }
-    const files = names.filter((n) => n.endsWith('.jsonl') && !isArchived(id, n));
+    const files = names.filter((n) => n.endsWith('.jsonl') && (includeArchived || !isArchived(id, n)));
 
     const live = new Set(files.map((n) => fold(path.join(sdir, n))));
     forgetMissingInDir(sdir, live);
@@ -727,9 +733,19 @@ export async function serve({
 
     items.sort((a, b) => sortAtOf(b.scan) - sortAtOf(a.scan) || (a.file < b.file ? 1 : -1));
     const shown = limit > 0 ? items.slice(0, limit) : items;
-    const out = { total: items.length, items: shown.map((it) => listItem(it.file, it.scan, id)) };
+    const withArchivedFlag = (item, file) =>
+      includeArchived ? { ...item, archived: isArchived(id, file) } : item;
+    const out = {
+      total: includeArchived ? items.filter((it) => !isArchived(id, it.file)).length : items.length,
+      items: shown.map((it) => withArchivedFlag(listItem(it.file, it.scan, id), it.file)),
+    };
     if (activity) {
-      out.activity = items.map((it) => ({ file: it.file, id: it.scan?.id || null, mtime: Number(it.scan?.mtime) || 0 }));
+      out.activity = items.map((it) =>
+        withArchivedFlag(
+          { file: it.file, id: it.scan?.id || null, mtime: Number(it.scan?.mtime) || 0 },
+          it.file,
+        ),
+      );
     }
     return out;
   }
@@ -793,10 +809,10 @@ export async function serve({
     return agents.filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
   }
 
-  async function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true } = {}) {
+  async function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true, includeArchived = false } = {}) {
     const meta = readMeta(row.workspace);
     const resources = resourcesOf(meta);
-    const sessions = listSessions(row.instance, sessionLimit, { activity: withActivity });
+    const sessions = listSessions(row.instance, sessionLimit, { activity: withActivity, includeArchived });
     const agents = await visibleAgents(row.instance);
 
     const agentOf = new Map(agents.filter((a) => a.sessionFile).map((a) => [fold(a.sessionFile), a]));
@@ -856,7 +872,7 @@ export async function serve({
     };
   }
 
-  async function state(onlyWs = null, allSessions = false, fullWs = null) {
+  async function state(onlyWs = null, allSessions = false, fullWs = null, includeArchived = false) {
     let rows = [];
     try {
       rows = list({ home: root });
@@ -872,7 +888,11 @@ export async function serve({
       roles: roleList(),
 
       workspaces: await Promise.all(
-        rows.map((row) => workspaceRow(row, fullAll || (fullId && row.instance === fullId) ? 0 : undefined)),
+        rows.map((row) =>
+          workspaceRow(row, fullAll || (fullId && row.instance === fullId) ? 0 : undefined, {
+            includeArchived,
+          }),
+        ),
       ),
     };
   }
@@ -1668,7 +1688,15 @@ export async function serve({
 
       if (req.method === 'GET' && parts[1] === 'state') {
         const ws = url.searchParams.get('ws') || null;
-        return json(200, await state(ws, url.searchParams.get('all') === '1', url.searchParams.get('full') || null));
+        return json(
+          200,
+          await state(
+            ws,
+            url.searchParams.get('all') === '1',
+            url.searchParams.get('full') || null,
+            url.searchParams.get('archived') === '1',
+          ),
+        );
       }
 
       if (parts[1] === 'update') {
@@ -2136,6 +2164,13 @@ export async function serve({
           const agent = (await hub.listByWs(id)).find((a) => a.sessionFile && sameFile(a.sessionFile, real));
           if (agent) await hub.stop(agent.key);
           return json(200, { archived: true });
+        }
+        if (req.method === 'POST' && action === 'unarchive') {
+          const body = await readRequestBody(req);
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), body.session);
+          unarchiveSession(id, real);
+          return json(200, { archived: false });
         }
         if (req.method === 'DELETE' && action === 'session') {
           const file = url.searchParams.get('session');

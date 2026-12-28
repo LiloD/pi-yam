@@ -10,7 +10,7 @@ export function countUnread(workspaces = [], seen = {}) {
   for (const w of workspaces || []) {
     for (const s of [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])]) {
       const file = s?.file;
-      if (!file || counted.has(file)) continue;
+      if (!file || s.archived || counted.has(file)) continue;
       counted.add(file);
       if (isUnread(seen, s)) n++;
     }

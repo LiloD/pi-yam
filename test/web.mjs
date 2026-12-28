@@ -1057,7 +1057,11 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
 
   const stateNow = await (await get('/api/state')).json();
   const w1State = stateNow.workspaces.find((w) => w.id === 'w1');
-  assert.ok(w1State.sessions.items.some((s) => s.file === sessionFile), 'state 里要列出磁盘上的会话');
+  const listedSession = w1State.sessions.items.find((s) => s.file === sessionFile);
+  assert.ok(listedSession, 'state 里要列出磁盘上的会话');
+  assert.equal(listedSession.createdAt, Date.parse('2026-01-01T00:00:00.000Z'));
+  assert.equal(listedSession.sentAt, Date.parse('2026-01-01T00:00:01.000Z'));
+  assert.ok(listedSession.at >= listedSession.sentAt);
 
   assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
 
@@ -1066,6 +1070,20 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(fs.existsSync(sessionFile), true, '归档不能删 pi 的会话文件');
   assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
   assert.equal((await (await get('/api/state')).json()).workspaces[0].sessions.items.some((s) => s.file === sessionFile), false);
+
+  const withArchived = await (await get('/api/state?full=*&archived=1')).json();
+  const w1Archived = withArchived.workspaces.find((w) => w.id === 'w1');
+  assert.ok(w1State.sessions.items.every((s) => !('archived' in s)), '不带 archived=1 时不下发归档标记');
+  assert.equal(w1Archived.sessions.count, 0, '计数仍只算没归档的会话');
+  assert.equal(w1Archived.sessions.items.find((s) => s.file === sessionFile)?.archived, true, 'archived=1 时列出归档会话并带标记');
+
+  const unarchived = await post('/api/ws/w1/unarchive', { session: sessionFile });
+  assert.equal(unarchived.status, 200);
+  assert.equal((await unarchived.json()).archived, false);
+  assert.ok(
+    (await (await get('/api/state')).json()).workspaces[0].sessions.items.some((s) => s.file === sessionFile),
+    '取消归档后会话回到列表',
+  );
 
   const stopped = await (await post('/api/ws/w1/stop', { key: started.key })).json();
   assert.equal(stopped.stopped, true);
