@@ -64,7 +64,7 @@ function requestPayload(c, over = {}) {
     workspace: c.workspace,
     tree: c.tree,
     pi: process.env.YAM_PI || 'pi',
-    limits: resolveSubagentLimits(null, process.env),
+    limits: resolveSubagentLimits(null, process.env, c.home),
     ...over,
   };
 }
@@ -107,21 +107,30 @@ function rootAgentNameError(targetRef) {
   return null;
 }
 
-export default function yamSubagentExtension(pi) {
-  const reg = registrationInfo();
-  const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
-  const listGuideline = reg.canDelegate
-    ? '创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。'
-    : '给已有 subagent 发消息前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。';
-  const sendGuidelines = [
-    '需要给同一 subagent 树的成员或 main 发消息、或复用已有 subagent 续做时，用 subagent_send；发给已完成或空闲的 subagent 会恢复原会话继续处理。',
-    reg.canDelegate
-      ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
-      : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
-  ];
+const ALL_SUBAGENT_TOOL_NAMES = [
+  'subagent_create',
+  'subagent_send',
+  'subagent_interrupt',
+  'subagent_read',
+  'subagent_list',
+];
+const PROTOCOL_TOOL_NAMES = ['subagent_send', 'subagent_read', 'subagent_list'];
 
-  // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
-  if (reg.depth === 0 && reg.limits.maxDepth <= 0) return;
+export default function yamSubagentExtension(pi) {
+  const installTools = (reg) => {
+    const limitLine = `当前 depth=${reg.depth}，最多 ${reg.limits.maxDepth} 层委派，并发上限 ${reg.limits.maxActive}。`;
+    const listGuideline = reg.canDelegate
+      ? '创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。'
+      : '给已有 subagent 发消息前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset。';
+    const sendGuidelines = [
+      '需要给同一 subagent 树的成员或 main 发消息、或复用已有 subagent 续做时，用 subagent_send；发给已完成或空闲的 subagent 会恢复原会话继续处理。',
+      reg.canDelegate
+        ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
+        : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
+    ];
+
+    // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
+    if (reg.depth === 0 && reg.limits.maxDepth <= 0) return [];
 
   if (reg.canDelegate) {
     pi.registerTool({
@@ -456,7 +465,7 @@ export default function yamSubagentExtension(pi) {
         capacity = live.capacity;
       } else {
         rows = listSubagents(c.home, c.workspace, { tree: c.tree }).map((row) => subagentListRow(row));
-        const limits = resolveSubagentLimits(null, process.env);
+        const limits = resolveSubagentLimits(null, process.env, c.home);
         capacity = subagentCapacity(c.home, c.workspace, c.tree, { maxActive: limits.maxActive });
       }
       let presets = [];
@@ -523,5 +532,37 @@ export default function yamSubagentExtension(pi) {
         })),
       });
     },
+  });
+
+    return reg.canDelegate ? ALL_SUBAGENT_TOOL_NAMES : PROTOCOL_TOOL_NAMES;
+  };
+
+  const initial = registrationInfo();
+  installTools(initial);
+  if (typeof pi.on !== 'function') return;
+
+  const signatureOf = (info) =>
+    `${info.depth}:${info.limits.maxDepth}:${info.limits.maxActive}:${info.canDelegate ? 1 : 0}`;
+  const activateFor = (info, names) => {
+    if (typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
+    const wanted = new Set(names);
+    const active = pi.getActiveTools();
+    const next = active.filter((name) => !ALL_SUBAGENT_TOOL_NAMES.includes(name) || wanted.has(name));
+    for (const name of names) if (!next.includes(name)) next.push(name);
+    pi.setActiveTools(next);
+  };
+  let signature = signatureOf(initial);
+  pi.on('before_agent_start', () => {
+    const next = registrationInfo();
+    const nextSignature = signatureOf(next);
+    if (nextSignature === signature) return;
+    signature = nextSignature;
+    installTools(next);
+    const names = next.depth === 0 && next.limits.maxDepth <= 0
+      ? []
+      : next.canDelegate
+        ? ALL_SUBAGENT_TOOL_NAMES
+        : PROTOCOL_TOOL_NAMES;
+    activateFor(next, names);
   });
 }

@@ -37,7 +37,7 @@ function requireApiKey() {
   const key = resolveApiKey();
   if (key) return key;
   throw new Error(
-    '未配置 DeepSeek API Key：设置环境变量 DEEPSEEK_API_KEY，或在 Pi 里用 /login 登录 DeepSeek。' +
+    '未配置 DeepSeek API Key：在 Web 设置的「联网搜索」里填写、设置环境变量 DEEPSEEK_API_KEY，或在 Pi 里用 /login 登录 DeepSeek。' +
       'web_search/web_fetch 调用 DeepSeek Search 与 Fetch API，按成功请求计费（各 5 元 / 1000 次）。',
   );
 }

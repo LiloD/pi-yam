@@ -2,7 +2,6 @@ import {
   LEGACY_PLAN_SETTLE_TYPE,
   PLAN_CONTEXT_TYPE,
   PLAN_LIMITS,
-  PLAN_REMINDER_INTERVAL,
   PLAN_REMINDER_TYPE,
   PLAN_SETTLE_MAX_PER_RUN,
   PLAN_SETTLE_TYPE,
@@ -22,6 +21,7 @@ import {
   validatePlanInput,
 } from '../plan.mjs';
 import { activeWaitForPlan } from '../plan-wait.mjs';
+import { resolvePlanReminderInterval } from '../settings.mjs';
 
 const PARAMETERS = {
   type: 'object',
@@ -146,10 +146,7 @@ export default function yamPlanExtension(pi) {
   let cached = { key: null, state: null };
   let reminderState = { key: '', reminded: false };
 
-  const reminderInterval = () => {
-    const raw = Number(process.env.YAM_PLAN_REMINDER_INTERVAL);
-    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : PLAN_REMINDER_INTERVAL;
-  };
+  const reminderInterval = () => resolvePlanReminderInterval(process.env);
 
   const planToolActive = () => {
     const active = typeof pi.getActiveTools === 'function' ? pi.getActiveTools() : null;

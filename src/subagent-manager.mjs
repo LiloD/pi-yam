@@ -34,6 +34,7 @@ import {
   INPUT_PREVIEW_CHARS,
 } from './subagents.mjs';
 import { validateCreateParams, validateSendParams } from './subagent-params.mjs';
+import { readStoredSettings } from './settings.mjs';
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'yam.mjs');
 const LOCK_NAME = 'daemon.lock';
@@ -42,6 +43,13 @@ const LOG_NAME = 'daemon.log';
 const MAX_CRASHES = 5;
 const IDLE_ZERO_FALLBACK_MS = 2000;
 const CRASH_WINDOW_MS = 60_000;
+const SETTINGS_TO_LIMITS = {
+  subagentMaxDepth: 'maxDepth',
+  subagentMaxActive: 'maxActive',
+  subagentTimeoutMinutes: 'timeoutMs',
+  subagentIdleMinutes: 'idleMs',
+  subagentManagerIdleMinutes: 'managerIdleMs',
+};
 
 function lockFile(home) {
   return path.join(subagentsRoot(home), LOCK_NAME);
@@ -286,7 +294,8 @@ export class SubagentManager {
     this.timer = null;
     this.lastActivityAt = Date.now();
     this.inboxCheckAt = 0;
-    const lim = resolveSubagentLimits(null, env);
+    this.lastStoredSettings = readStoredSettings(this.home);
+    const lim = resolveSubagentLimits(null, env, this.home);
     this.managerIdleMs = lim.managerIdleMs;
     this.defaultLimits = lim;
     const base = lim.idleMs > 0 ? lim.idleMs : 1000;
@@ -299,6 +308,26 @@ export class SubagentManager {
 
   touch() {
     this.lastActivityAt = Date.now();
+  }
+
+  refreshLimitsFromSettings() {
+    const stored = readStoredSettings(this.home);
+    const previous = this.lastStoredSettings || {};
+    this.lastStoredSettings = stored;
+    const current = resolveSubagentLimits(null, this.env, this.home);
+    const changed = new Set();
+    for (const [settingKey, limitKey] of Object.entries(SETTINGS_TO_LIMITS)) {
+      if (JSON.stringify(previous[settingKey]) !== JSON.stringify(stored[settingKey])) changed.add(limitKey);
+    }
+    if (changed.size) {
+      for (const runtime of this.runtimes.values()) {
+        if (!runtime.limits) runtime.limits = {};
+        for (const key of changed) runtime.limits[key] = current[key];
+      }
+    }
+    this.managerIdleMs = current.managerIdleMs;
+    this.defaultLimits = current;
+    return current;
   }
 
   async refreshStats(ws, id, runtime, { model = null } = {}) {
@@ -652,7 +681,7 @@ export class SubagentManager {
     if (!entry) throw new Error('找不到 subagent: ' + id);
     if (this.runtimes.has(key)) return;
 
-    const effective = resolveSubagentLimits(limits, this.env);
+    const effective = resolveSubagentLimits(limits, this.env, this.home);
     const resume = opts.resume === true || (entry.pendingResume && Boolean(entry.sessionFile));
     const runtime = {
       workspace: ws,
@@ -1272,7 +1301,7 @@ export class SubagentManager {
     this.touch();
     const ws = payload.workspace;
     if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
-    const limits = resolveSubagentLimits(payload.limits, this.env);
+    const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
     const { preset: presetName } = validateCreateParams(payload);
     let prompt = payload.prompt;
     let role = payload.role ?? null;
@@ -1334,7 +1363,7 @@ export class SubagentManager {
 
   async send(payload) {
     this.touch();
-    const limits = resolveSubagentLimits(payload.limits, this.env);
+    const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
     const ws = payload.workspace;
     const { preset: presetName } = validateSendParams(payload);
     let rawMessage = presetName ? '' : payload.message;
@@ -1351,6 +1380,7 @@ export class SubagentManager {
       key = this.key(ws, entry.id);
       runtime = this.runtimes.get(key);
     }
+    if (runtime) runtime.limits = { ...(runtime.limits || {}), ...limits };
     if (presetName) {
       if (entry.preset !== presetName) {
         throw new Error(
@@ -1619,7 +1649,7 @@ export class SubagentManager {
     this.touch();
     const ws = payload.workspace;
     const tree = payload.tree || null;
-    const limits = resolveSubagentLimits(payload.limits, this.env);
+    const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
     const rows = listSubagents(this.home, ws, { tree }).map((row) => {
       const runtime = this.runtimes.get(this.key(ws, row.id));
       return subagentListRow(row, {
@@ -1750,6 +1780,7 @@ export class SubagentManager {
   async sweep() {
     if (this.closing) return;
     const now = Date.now();
+    this.refreshLimitsFromSettings();
     for (const runtime of [...this.runtimes.values()]) {
       if (runtime.stopping || runtime.starting || runtime.setup || runtime.runActive || runtime.streaming) continue;
       if (runtime.queue.length) continue;

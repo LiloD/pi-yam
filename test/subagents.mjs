@@ -801,6 +801,45 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
   }
 });
 
+test('subagent：设置里的结算后常驻实时作用于已常驻进程', async () => {
+  const { root, home } = makeHome();
+  const settingsFile = path.join(home, '.settings.json');
+  try {
+    const sid = 'sess-settings-idle';
+    const tree = `session:${sid}`;
+    fs.writeFileSync(settingsFile, JSON.stringify({ subagentIdleMinutes: 1 }), 'utf8');
+    const limits = { maxDepth: 1, maxActive: 8, timeoutMs: 5000, idleMs: 60_000, managerIdleMs: 60_000 };
+    const env = { ...process.env, ...baseEnv(home, { PI_SESSION_ID: sid }) };
+    const created = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: sid, sessionFile: null },
+      tree,
+      prompt: 'first run',
+      name: 'idle-settings',
+      role: 'dev',
+      pi: FAKE,
+      limits,
+    });
+    const manager = new SubagentManager({ home, env, log: () => {} });
+    await withEnv(env, async () => {
+      try {
+        await manager.start();
+        await manager.kickStart('w1', created.entry.id, limits);
+        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+        const key = manager.key('w1', created.entry.id);
+        assert.ok(manager.runtimes.get(key), '结算后先按旧设置保持常驻');
+        fs.writeFileSync(settingsFile, JSON.stringify({ subagentIdleMinutes: 0 }), 'utf8');
+        await waitFor(() => !manager.runtimes.get(key), { timeoutMs: 10_000 });
+      } finally {
+        await manager.close();
+      }
+    });
+  } finally {
+    removeDirSync(root);
+  }
+});
+
 test('subagent：intent 区分通知和提问，subagent_read 只读查最近完成回答', async () => {
   const { root, home } = makeHome();
   try {
@@ -1710,6 +1749,52 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(midChildTools.get('subagent_create').description, /当前 depth=1，最多 2 层委派，并发上限 4/);
     assert.doesNotMatch(midChildTools.get('subagent_create').promptGuidelines.join('\n'), /当前 depth=1/);
     assert.equal(mainTools.has('subagent'), false, '旧工具名不再注册');
+  } finally {
+    removeDirSync(root);
+  }
+});
+
+test('subagent：设置里的最大委派深度在下一轮动态刷新工具可见性', async () => {
+  const { root, home } = makeHome();
+  try {
+    const settingsFile = path.join(home, '.settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ subagentMaxDepth: 0 }), 'utf8');
+    const all = ['subagent_create', 'subagent_interrupt', 'subagent_list', 'subagent_read', 'subagent_send'];
+    await withEnv(baseEnv(home, { YAM_SUBAGENT_MAX_DEPTH: '', YAM_SUBAGENT_MAX_ACTIVE: '' }), () => {
+      const tools = new Map();
+      const active = [];
+      const handlers = new Map();
+      const pi = {
+        registerTool(def) {
+          tools.set(def.name, def);
+          if (!active.includes(def.name)) active.push(def.name);
+        },
+        on(event, fn) {
+          if (!handlers.has(event)) handlers.set(event, []);
+          handlers.get(event).push(fn);
+          return () => {};
+        },
+        getActiveTools: () => [...active],
+        setActiveTools(names) {
+          active.splice(0, active.length, ...names.filter((name) => tools.has(name)));
+        },
+      };
+      yamSubagentExtension(pi);
+      const fire = () => {
+        for (const fn of handlers.get('before_agent_start') || []) fn({});
+      };
+      assert.deepEqual([...tools.keys()], [], 'maxDepth=0 的根 agent 启动时不注册 subagent 工具');
+      fs.writeFileSync(settingsFile, JSON.stringify({ subagentMaxDepth: 1 }), 'utf8');
+      fire();
+      assert.deepEqual([...tools.keys()].sort(), all, '调大 maxDepth 后下一轮自动注册工具');
+      assert.deepEqual([...active].sort(), all, '调大 maxDepth 后下一轮工具变为可见');
+      fs.writeFileSync(settingsFile, JSON.stringify({ subagentMaxDepth: 2, subagentMaxActive: 3 }), 'utf8');
+      fire();
+      assert.match(tools.get('subagent_create').description, /当前 depth=0，最多 2 层委派，并发上限 3/);
+      fs.writeFileSync(settingsFile, JSON.stringify({ subagentMaxDepth: 0 }), 'utf8');
+      fire();
+      assert.deepEqual(active, [], '调回 maxDepth=0 后下一轮隐藏所有 subagent 工具');
+    });
   } finally {
     removeDirSync(root);
   }

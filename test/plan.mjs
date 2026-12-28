@@ -1677,6 +1677,27 @@ test('plan 扩展：YAM_PLAN_REMINDER_INTERVAL 可覆写提醒间隔', async () 
   }
 });
 
+test('plan 扩展：设置里的提醒间隔覆盖环境变量', async () => {
+  const file = path.join(testHome, '.settings.json');
+  const savedEnv = process.env.YAM_PLAN_REMINDER_INTERVAL;
+  fs.writeFileSync(file, JSON.stringify({ planReminderInterval: 3 }), 'utf8');
+  process.env.YAM_PLAN_REMINDER_INTERVAL = '99';
+  try {
+    const plan = samplePlan();
+    const ext = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+    const visible = [progressMessage(plan)];
+    withAssistants(ext, 2);
+    assert.equal(await ext.emit('context', { type: 'context', messages: visible }, ext.ctx), undefined);
+    withAssistants(ext, 1);
+    const out = await ext.emit('context', { type: 'context', messages: visible }, ext.ctx);
+    assert.ok(out?.messages.some((m) => m.customType === PLAN_REMINDER_TYPE));
+  } finally {
+    fs.rmSync(file, { force: true });
+    if (savedEnv === undefined) delete process.env.YAM_PLAN_REMINDER_INTERVAL;
+    else process.env.YAM_PLAN_REMINDER_INTERVAL = savedEnv;
+  }
+});
+
 test('plan 扩展：全部完成/只有 blocked/工具未激活都不发提醒', async () => {
   const done = normalize({
     goal: '已做完',

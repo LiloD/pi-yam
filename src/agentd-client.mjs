@@ -5,9 +5,9 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readJson, sleep, writeJsonAtomic } from './fsutil.mjs';
+import { resolveAgentWake } from './settings.mjs';
 
 export const AGENTD_IDLE_EXIT_ENV = 'YAM_AGENTD_IDLE_EXIT_MS';
-export const AGENT_WAKE_ENV = 'YAM_AGENT_WAKE';
 
 export function agentsRoot(home) {
   return path.join(path.resolve(home), 'agents');
@@ -389,7 +389,7 @@ export class AgentdClient {
 
 export async function wakeAgentSession({ home, sessionId, watchId = null, ensure = true } = {}) {
   const root = path.resolve(home);
-  if (process.env[AGENT_WAKE_ENV] === '0') return { woke: false, reason: 'disabled' };
+  if (!resolveAgentWake(root, process.env)) return { woke: false, reason: 'disabled' };
   if (!sessionId) return { woke: false, reason: 'no-session' };
   if (ensure) await ensureAgentd(root);
   const st = daemonStatus(root);
