@@ -43,6 +43,7 @@ import {
   setImageToken,
   stripAttachmentPaths,
   planStripHtml,
+  planMetricsHtml,
   waitingStripHtml,
 } from './render.js';
 import { planStats, extendPlanHistory, extendPlanScan, planHistoryFromState, planPointsFromScan } from './plan.mjs';
@@ -677,6 +678,9 @@ const S = {
     watchData: null,
     watchLoading: false,
     watchError: null,
+    planMetrics: null,
+    planMetricsLoading: false,
+    planMetricsError: null,
   },
 };
 
@@ -1107,6 +1111,7 @@ function init() {
     if (ensureLive() >= RESYNC_MS) resyncFromServer();
     paintTab();
     if (S.view.kind === 'ws' && S.pane.tab === 'watch') loadWatches();
+    if (S.view.kind === 'ws' && S.pane.tab === 'plan') loadPlanMetrics();
     if (Date.now() - updateCheckedAt > 60_000) void refreshUpdateBadge();
   });
   connect();
@@ -1125,6 +1130,7 @@ function init() {
   setInterval(tickLive, 1_000);
   setInterval(tickWatches, 2_000);
   setInterval(tickSubagents, 2_000);
+  setInterval(tickPlanMetrics, 2_000);
 }
 
 function checkLive() {
@@ -4604,6 +4610,8 @@ async function selectSubagent(id) {
   rememberView();
   S.pane.tab = 'subagents';
   S.pane.subagent = id;
+  S.pane.planMetrics = null;
+  S.pane.planMetricsError = null;
   savePaneMemo();
   S.messages = [];
   S.live = null;
@@ -7304,6 +7312,7 @@ function renderWorkspaceShell(loading) {
       <div class="timeline" id="timeline"></div>
     </section>
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
+    <section class="pane" data-pane="plan" id="pane-plan" role="tabpanel" aria-labelledby="tab-plan" hidden></section>
     <section class="pane" data-pane="role" id="pane-role" role="tabpanel" aria-labelledby="tab-role" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
     <section class="pane" data-pane="watch" id="pane-watch" role="tabpanel" aria-labelledby="tab-watch" hidden></section>
@@ -7759,8 +7768,8 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-const PANE_TABS = ['chat', 'subagents', 'marks', 'role', 'files', 'watch'];
-const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', role: 'Role', files: '文件', watch: 'Watch' };
+const PANE_TABS = ['chat', 'subagents', 'marks', 'plan', 'role', 'files', 'watch'];
+const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', plan: '计划', role: 'Role', files: '文件', watch: 'Watch' };
 const BROWSE_TABS = new Set(['role', 'files']);
 const PANE_MEMO_KEY = 'yam-pane';
 
@@ -7834,6 +7843,7 @@ function forgetPaneMemo(id, session = null) {
 let paneGen = 0;
 
 let lastWatchPollAt = 0;
+let lastPlanMetricsPollAt = 0;
 
 function resetPane(id, session = S.view.session, { keepWatches = false, tab: forcedTab = null } = {}) {
   paneGen++;
@@ -7853,8 +7863,12 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
     watchData: sameWsWatch ? prev.watchData : null,
     watchLoading: false,
     watchError: sameWsWatch ? prev.watchError : null,
+    planMetrics: null,
+    planMetricsLoading: false,
+    planMetricsError: null,
   };
   if (!sameWsWatch) lastWatchPollAt = 0;
+  lastPlanMetricsPollAt = 0;
 
   S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
@@ -7883,7 +7897,7 @@ function visibleTabs() {
   const tabs = ['chat'];
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
-  tabs.push('role', 'files');
+  tabs.push('plan', 'role', 'files');
   if (sessionWatches().length > 0 || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
     tabs.push('watch');
   }
@@ -7988,6 +8002,7 @@ function ensurePaneLoaded() {
   if (S.pane.watchData === null && !S.pane.watchLoading) loadWatches();
 
   if (S.pane.tab === 'watch' && !S.pane.watchLoading) return loadWatches();
+  if (S.pane.tab === 'plan' && !S.pane.planMetricsLoading) return loadPlanMetrics();
 
   if (BROWSE_TABS.has(S.pane.tab)) {
     const b = browserOf(S.pane.tab);
@@ -8008,6 +8023,7 @@ function paneKey() {
     return `${S.pane.tab}\u0000${b.path || ''}\u0000${b.file?.path || ''}`;
   }
   if (S.pane.tab === 'watch') return 'watch';
+  if (S.pane.tab === 'plan') return 'plan';
   return 'chat';
 }
 
@@ -8024,6 +8040,7 @@ function renderPane() {
     role: document.getElementById('pane-role'),
     files: document.getElementById('pane-files'),
     marks: document.getElementById('pane-marks'),
+    plan: document.getElementById('pane-plan'),
     watch: document.getElementById('pane-watch'),
   };
   for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) {
@@ -8044,11 +8061,15 @@ function renderPane() {
     }
     el.innerHTML = BROWSE_TABS.has(S.pane.tab)
       ? renderBrowser(S.pane.tab)
-      : S.pane.tab === 'watch'
-        ? renderWatchView()
-        : renderMarksView();
+      : S.pane.tab === 'plan'
+        ? renderPlanMetricsView()
+        : S.pane.tab === 'watch'
+          ? renderWatchView()
+          : renderMarksView();
+    restoreOpen(el);
 
     if (S.pane.tab === 'marks') wireMarks(el);
+    else if (S.pane.tab === 'plan') wirePlanMetrics(el);
     else if (BROWSE_TABS.has(S.pane.tab)) wireBrowser(el, S.pane.tab);
     else wireWatch(el);
     paintedPaneKey = paneKey();
@@ -8085,6 +8106,11 @@ function wireBrowser(el, tab) {
 
 function wireWatch(el) {
   el.querySelector('#watch-refresh')?.addEventListener('click', () => loadWatches());
+  highlightAll(el);
+}
+
+function wirePlanMetrics(el) {
+  el.querySelector('#plan-metrics-refresh')?.addEventListener('click', () => loadPlanMetrics());
   highlightAll(el);
 }
 
@@ -8324,6 +8350,77 @@ function tickWatches() {
 
   if (S.pane.tab !== 'watch' && Date.now() - lastWatchPollAt < 5000) return;
   loadWatches();
+}
+
+function renderPlanMetricsView() {
+  const noSession = !S.view.session;
+  const bar = paneBar(
+    '<span class="watch-tip">这个会话的 plan 过程指标 · 实时刷新</span>',
+    `<button class="icon" id="plan-metrics-refresh" title="立刻刷新 plan 数据"${S.pane.planMetricsLoading || noSession ? ' disabled' : ''}>↻</button>`,
+  );
+  const notice = S.pane.planMetricsError ? `<div class="banner">${esc(S.pane.planMetricsError)}</div>` : '';
+  const data = S.pane.planMetrics;
+  if (!data) {
+    if (noSession) return `${bar}${notice}<div class="empty">这个 workspace 还没选中会话，点开一条会话或发第一条消息后再看计划数据</div>`;
+    return `${bar}${notice}${S.pane.planMetricsError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
+  }
+  if (!data.metrics) return `${bar}${notice}<div class="empty">读不到这个会话的 plan 数据</div>`;
+  return `${bar}${notice}<div class="pane-body">${planMetricsHtml(data.metrics)}</div>`;
+}
+
+function paintPlanMetricsRefresh() {
+  const btn = document.getElementById('plan-metrics-refresh');
+  if (!btn) return;
+  btn.disabled = Boolean(S.pane.planMetricsLoading) || !S.view.session;
+}
+
+async function loadPlanMetrics() {
+  if (S.view.kind !== 'ws' || S.pane.planMetricsLoading) return;
+  const gen = paneGen;
+  const ws = S.view.id;
+  const sess = S.view.session || null;
+  if (!sess) return;
+  const stale = () => gen !== paneGen || S.view.id !== ws || (S.view.session || null) !== sess;
+  const prevVersion = S.pane.planMetrics?.version;
+  const hadError = Boolean(S.pane.planMetricsError);
+  S.pane.planMetricsLoading = true;
+  paintPlanMetricsRefresh();
+  lastPlanMetricsPollAt = Date.now();
+  let changed = false;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/plan-metrics?session=${encodeURIComponent(sess)}`);
+    if (stale()) return;
+    changed = prevVersion !== r.version || hadError || !S.pane.planMetrics;
+    S.pane.planMetrics = r;
+    S.pane.planMetricsError = null;
+  } catch (err) {
+    if (stale()) return;
+    changed = true;
+    S.pane.planMetricsError = err.message;
+  } finally {
+    if (gen === paneGen && S.view.id === ws) {
+      S.pane.planMetricsLoading = false;
+      paintPlanMetricsRefresh();
+    }
+  }
+  if (stale()) return;
+  if (changed && S.pane.tab === 'plan') renderPane();
+}
+
+let planMetricsTimer = null;
+function schedulePlanMetrics() {
+  if (planMetricsTimer) return;
+  planMetricsTimer = setTimeout(() => {
+    planMetricsTimer = null;
+    if (S.view.kind === 'ws' && S.pane.tab === 'plan') loadPlanMetrics();
+  }, 150);
+}
+
+function tickPlanMetrics() {
+  if (S.view.kind !== 'ws' || S.pane.tab !== 'plan' || S.pane.planMetricsLoading) return;
+  if (document.visibilityState === 'hidden') return;
+  if (Date.now() - lastPlanMetricsPollAt < 1500) return;
+  loadPlanMetrics();
 }
 
 let paintQueued = false;
@@ -9149,6 +9246,14 @@ function onEvent(ev) {
       (ev.type === 'message_end' && ev.message?.role === 'toolResult'))
   ) {
     scheduleSubagents();
+  }
+  if (
+    S.view.kind === 'ws' &&
+    ev.ws === S.view.id &&
+    S.pane.tab === 'plan' &&
+    (ev.type === 'message_end' || ev.type === 'agent_settled' || ev.type === 'compaction_end')
+  ) {
+    schedulePlanMetrics();
   }
   const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   const stale = isStaleAgentEvent(ev);

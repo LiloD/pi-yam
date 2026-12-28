@@ -50,6 +50,7 @@ import {
   fmtTokens,
   msgTime,
   planStripHtml,
+  planMetricsHtml,
   waitingStripHtml,
 } from '../src/web/public/render.js';
 import { briefOfToolCall } from '../src/web/public/messages.mjs';
@@ -2452,4 +2453,219 @@ test('render：subagent transcript 的懒取地址用 subagent 参数，不带 s
   assert.equal(img.searchParams.get('subagent'), 'sub-1');
   assert.equal(img.searchParams.get('session'), null);
   assert.equal(sessionTextPath({ ws: 'w1', subagent: null, session: null, message: msg, block: 0 }), null);
+});
+
+test('render：planMetricsHtml 展示概览、计划进度、验证分布与最近变更并转义', () => {
+  const metrics = {
+    version: 1,
+    session: {
+      messages: 12,
+      userTurns: 2,
+      requests: 4,
+      toolCalls: 7,
+      planToolCalls: 3,
+      settleEntries: 1,
+      durationMs: 65_000,
+      tokens: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 1500, cost: 0.0123 },
+    },
+    plans: {
+      hasPlan: true,
+      planCount: 1,
+      planIds: ['p1'],
+      snapshots: 3,
+      nonEmptySnapshots: 2,
+      deletes: 1,
+      failedCalls: 1,
+      firstPlanAfterRequests: 2,
+      cleared: false,
+      latestPlan: {
+        planId: 'p1',
+        goal: '目标 <b>& "引号"',
+        updatedAt: 1_800_000_000_000,
+        totalSteps: 3,
+        done: 2,
+        inProgress: 0,
+        blocked: 0,
+        pending: 1,
+        passed: 1,
+        failed: 1,
+        skipped: 0,
+        unverified: 0,
+        donePassed: 1,
+        doneFailed: 1,
+        doneSkipped: 0,
+        doneUnverified: 0,
+        blockedWithoutNote: 0,
+      },
+    },
+    changes: {
+      events: 1,
+      notices: 2,
+      silentEvents: 1,
+      silentNotices: 1,
+      userEvents: 0,
+      userNotices: 1,
+      reopened: 1,
+      removed: 0,
+      goalChanged: 0,
+      titleChanged: 0,
+      verificationDowngraded: 1,
+    },
+    recentChanges: [
+      {
+        index: 5,
+        timestamp: 1_800_000_000_000,
+        planId: 'p1',
+        hasNewUserMessage: false,
+        texts: ['步骤 1 状态从 已完成 改为 进行中', '步骤 <x> 验证状态降级'],
+      },
+    ],
+  };
+  const html = planMetricsHtml(metrics);
+  assert.match(html, /模型请求/);
+  assert.match(html, /1\.5k/);
+  assert.match(html, /\$0\.0123/);
+  assert.match(html, /计划概况/);
+  assert.match(html, /目标：目标 &lt;b&gt;&amp; &quot;引号&quot;/);
+  assert.match(html, /2\/3 完成/);
+  assert.match(html, /验证通过 1 \(50%\)/);
+  assert.match(html, /验证失败 1 \(50%\)/);
+  assert.match(html, /未验证 0 \(0%\)/);
+  assert.match(html, /静默改计划/);
+  assert.match(html, /无新用户消息/);
+  assert.match(html, /步骤 &lt;x&gt; 验证状态降级/);
+  assert.match(html, /第 2 个请求/);
+  assert.match(html, /清空 1/);
+  assert.match(html, /失败调用 1/);
+
+  const noPlan = planMetricsHtml({
+    session: { requests: 2, userTurns: 1, toolCalls: 1, settleEntries: 0, durationMs: 0, tokens: { total: 10, cost: 0 } },
+    plans: { hasPlan: false, planCount: 0, planIds: [], snapshots: 0, deletes: 0, failedCalls: 0, firstPlanAfterRequests: null, cleared: false, latestPlan: null },
+    changes: { events: 0, notices: 0, silentEvents: 0, silentNotices: 0, userEvents: 0, userNotices: 0, reopened: 0, removed: 0, goalChanged: 0, titleChanged: 0, verificationDowngraded: 0 },
+    recentChanges: [],
+  });
+  assert.match(noPlan, /还没有 plan_upsert 快照/);
+  assert.equal(planMetricsHtml(null), '');
+});
+
+test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨迹、每计划变更）', () => {
+  const t0 = 1_800_000_000_000;
+  const metrics = {
+    version: 1,
+    session: {
+      messages: 9,
+      userTurns: 2,
+      requests: 4,
+      toolCalls: 6,
+      planToolCalls: 4,
+      settleEntries: 0,
+      durationMs: 60_000,
+      tokens: { total: 1000, cost: 0.01 },
+    },
+    plans: {
+      hasPlan: true,
+      planCount: 2,
+      planIds: ['p1', 'p2'],
+      snapshots: 4,
+      nonEmptySnapshots: 4,
+      deletes: 0,
+      failedCalls: 0,
+      firstPlanAfterRequests: 1,
+      cleared: false,
+      timeline: [
+        {
+          planId: 'p1',
+          goal: '旧目标 <b>',
+          status: 'superseded',
+          complete: false,
+          createdRequest: 1,
+          lastUpdatedRequest: 2,
+          snapshots: 2,
+          cleared: false,
+          totalSteps: 2,
+          done: 1,
+          inProgress: 1,
+          blocked: 0,
+          pending: 0,
+          donePassed: 1,
+          doneFailed: 0,
+          doneSkipped: 0,
+          doneUnverified: 0,
+          notices: 2,
+          silentNotices: 1,
+          userNotices: 1,
+          progress: [
+            { request: 1, timestamp: t0, done: 0, total: 2 },
+            { request: 2, timestamp: t0 + 1000, done: 1, total: 2 },
+          ],
+          changes: [{ request: 2, timestamp: t0 + 1000, hasNewUserMessage: false, texts: ['目标从「旧目标」改为「新目标」'] }],
+          lastUpdatedAt: t0 + 1000,
+        },
+        {
+          planId: 'p2',
+          goal: '新目标',
+          status: 'complete',
+          complete: true,
+          createdRequest: 3,
+          lastUpdatedRequest: 4,
+          snapshots: 2,
+          cleared: true,
+          totalSteps: 1,
+          done: 1,
+          inProgress: 0,
+          blocked: 0,
+          pending: 0,
+          donePassed: 1,
+          doneFailed: 0,
+          doneSkipped: 0,
+          doneUnverified: 0,
+          notices: 0,
+          silentNotices: 0,
+          userNotices: 0,
+          progress: [
+            { request: 3, timestamp: t0 + 2000, done: 0, total: 1 },
+            { request: 4, timestamp: t0 + 3000, done: 1, total: 1 },
+          ],
+          changes: [],
+          lastUpdatedAt: t0 + 3000,
+        },
+      ],
+      latestPlan: {
+        planId: 'p2',
+        goal: '新目标',
+        updatedAt: t0 + 3000,
+        totalSteps: 1,
+        done: 1,
+        donePassed: 1,
+      },
+    },
+    changes: {
+      events: 1,
+      notices: 2,
+      silentEvents: 1,
+      silentNotices: 1,
+      userEvents: 0,
+      userNotices: 1,
+      reopened: 0,
+      removed: 0,
+      goalChanged: 1,
+      titleChanged: 0,
+      verificationDowngraded: 0,
+    },
+    recentChanges: [],
+  };
+  const html = planMetricsHtml(metrics);
+  assert.match(html, /全部计划时间线（2）/);
+  assert.match(html, /目标：旧目标 &lt;b&gt;/);
+  assert.match(html, /被新计划替换/);
+  assert.match(html, /已完成/);
+  assert.match(html, /第 1 个请求创建/);
+  assert.match(html, /最后更新第 2 个请求/);
+  assert.match(html, /之后被清空/);
+  assert.match(html, /pm-snap done/);
+  assert.match(html, /第 2 个请求 · /);
+  assert.match(html, /data-k="pm-tl-changes:p1:1"/, 'details 带 data-k 供展开态恢复');
+  assert.match(html, /计划变更 2（无新用户消息 1）/);
+  assert.match(html, /无新用户消息/);
+  assert.match(html, /目标从「旧目标」改为「新目标」/);
 });

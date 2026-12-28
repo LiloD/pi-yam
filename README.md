@@ -17,7 +17,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
 - **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
-- **长任务计划（Plan）**：agent 用 `plan_upsert` 维护整表替换的计划清单（目标 + 可验证步骤 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走。
+- **长任务计划（Plan）**：agent 用 `plan_upsert` 维护整表替换的计划清单（目标 + 可验证步骤 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走；主区域还有「计划」tab 实时展示这个会话的 plan 过程指标。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
 
 ## 安装
@@ -158,6 +158,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **Web**：有进度时对话顶部出现固定 Plan strip（计划短 id、目标、完成计数、当前进行中步骤列表（多个并列）、可展开看全部步骤/验证/备注、最近计划变更）；最新计划全部完成且之后出现新的用户消息时，Plan strip 折叠为 `上次计划 <plan_id>` 一行归档摘要（默认收起，点开仍可看全部细节；有未验证/跳过/失败时追加 `未验证 n` / `跳过 n` / `验证失败 n`）；折叠的动作组摘要显示 `已完成 3/3 步 · 验证 3/3 通过 · 用时 …`，非全通过时追加 `未验证 n` / `跳过 n` / `验证失败 n` / `阻塞 n`，运行中有可推进项时显示 `进行中 1/3 · 当前 … · 已用时 …`（旧清单已完成或仅剩阻塞时回退为等待态/正在运行中），历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
 - **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有计划清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）；清单全部完成时 Plan strip 不再显示派生等待态，活跃 watch 仍可在 Watch 面板查看。展开 Plan strip 的「计划 / 最近变更」tab 可切换查看当前步骤与变更记录，「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
 - **变更展示**：同一 `plan_id` 内最新快照包含需要提示的变更（改 goal / 标题、删步骤、完成或验证状态降级；换 `plan_id` 视为新计划不提示）时，Plan strip 头部显示 `计划变更 N`，展开区列出最近 5 次变更（时间、是否发生在有新用户消息之后、具体变更），普通状态推进不刷屏。
+- **过程指标（「计划」tab）**：Web 主区域固定有「计划」tab（没选中会话时显示空态提示；在子 agent 只读视图里点它会离开子 agent、按主会话显示），实时展示当前会话的 plan 过程指标：模型请求/用户轮/工具调用/tokens/时长/settle 续轮，计划数与快照数、首次建计划的请求序号、最新计划的步骤与验证分布（通过/失败/跳过/未验证、阻塞无 note），提示级变更与静默改计划（无新用户消息的 notice 变更）、重开已完成步骤/删步骤/改目标/改标题/验证降级、最近变更文本，以及**全部计划时间线**（按出现顺序列出会话里每个计划：创建/最后更新在第几个请求、快照数、状态（已完成/进行中/被新计划替换/已清空）、每次快照的完成度轨迹、该计划自己的变更）；随 SSE 事件与 2 秒轮询自动刷新。口径定义、基线数字与局限见 [`docs/plan-metrics.md`](docs/plan-metrics.md)；命令行用 `node scripts/plan-metrics.mjs [--all] [--json] [路径...]` 直接扫 Pi 会话 JSONL 出基线表。
 - **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，自最近一次计划更新或用户输入/唤醒边界以来累计 40 条 assistant message 没有更新，会在下一次请求前注入一条紧凑提醒（请求级，不落盘；同一份快照每个用户轮最多提醒一次，新用户消息或下次计划更新后重新计数；阈值可在 Web 设置里改（也可用 `YAM_PLAN_REMINDER_INTERVAL` 覆写，设置优先）；settle 续轮自己的 assistant 回复不计入步数）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
 - **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
 - **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `plan_upsert`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`，写旧名 `progress_write` 也等价）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/plans.md`](docs/plans.md)。
@@ -181,7 +182,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读、连接和运行中的会话数（平铺视图里选中的 workspace 分组头、下拉菜单里的当前 workspace 是蓝色左浓右淡渐变 + 左侧亮蓝竖条）；有未读时浏览器标签页标题带 `(N)` 前缀、图标加红点，点开会话即还原；可以手动给会话标一个预设颜色（8 色，存 `~/.yam/.session-colors.json`，不动 Pi 会话文件）：侧栏会话行左侧的圆点就是选色入口，点它打开调色板（再点当前色或「清除标记」取消），圆点显示所选颜色，未标色为灰点；有 agent 连接时圆点带一层光晕（未标色的会话默认显示绿色圆点 + 绿色光晕，标了色的会话用同色光晕，不再额外画描边圆圈），正在工作时变成转圈（标了色的会话转圈弧线用该颜色）；会话标题右边也有一个同样的圆点（颜色、连接光晕、转圈逻辑一致，点它也能改色）；选中标色会话时行背景是该色左浓右淡的渐变（和 workspace 选中行、下拉里当前 workspace 共用同一条渐变，只是换成会话颜色；未标色会话用蓝色那条）+ 同色渐变描边环（和背景同方向，左浓右淡）+ 加粗标题 + 同色粗左竖条（未选中只有该色淡染），同色会话之间也能一眼看出哪条被选中；侧栏顶部的色板按钮（带标记数量，固定在头部最右边）切到「已标记会话」视图，按 workspace 分组跨 workspace 展示所有标色会话；三种侧栏视图共用同一个头部：左边是下拉栏（已标记视图里显示「已标记会话」，同样能展开菜单切回全部或任意 workspace），右边是动作按钮，切换视图时头部高度和按钮位置不变；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示，本地文件路径（markdown 里的 `file://` / 绝对路径 / 相对路径，以及行内代码里的绝对路径）点开就是新标签里的只读预览，html 会在沙箱里按页面渲染（内联脚本/样式能跑，页内相对链接可以继续点）；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
-- **Role / 文件 / Watch**：Role tab 浏览 role 目录（`profile.yaml`、`AGENTS.md`、`memory/`、`prompts/`、`subagents/` 等），并可切到 `global-prompts`、`global-subagents` 根查看 yam 级 prompt 模板和 subagent preset；文件 tab 只读预览 workspace 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态。
+- **Role / 文件 / Watch / 计划**：Role tab 浏览 role 目录（`profile.yaml`、`AGENTS.md`、`memory/`、`prompts/`、`subagents/` 等），并可切到 `global-prompts`、`global-subagents` 根查看 yam 级 prompt 模板和 subagent preset；文件 tab 只读预览 workspace 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态；计划 tab 实时展示当前会话（或子 agent）的 plan 过程指标仪表盘。
 - **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收（可在 Web 设置里改）；`--idle 0` 可临时关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
 ## 命令
@@ -261,7 +262,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 
 ## 开发
 
-设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务计划清单设计（第 1–3 期）：[`docs/plans.md`](docs/plans.md)。
+设计与实现规范（含 API、context/prompt、验证、评审与协作约定，人和 agent 都适用）：[`docs/development-guidelines.md`](docs/development-guidelines.md)；长任务计划清单设计（第 1–3 期）：[`docs/plans.md`](docs/plans.md)；plan 过程指标口径与基线：[`docs/plan-metrics.md`](docs/plan-metrics.md)。
 
 ```bash
 npm test                  # 全量：逻辑 + HTTP + 真浏览器
