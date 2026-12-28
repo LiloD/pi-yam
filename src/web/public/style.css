@@ -2262,7 +2262,17 @@ body.row-dragging {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.composer .row button {
+  flex: none;
+  white-space: nowrap;
+}
+.composer .row .cost {
+  flex: none;
+  white-space: nowrap;
+}
 .composer .row .session-model {
+  flex: 0 1 auto;
+  min-width: 0;
   height: 22px;
   padding: 0 4px;
   max-width: min(320px, 55%);
