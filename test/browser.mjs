@@ -2529,15 +2529,23 @@ test('web：点 fork 时时间线不跳，编辑器留在原地（真浏览器�
       tl.scrollTop = Math.round((tl.scrollHeight - tl.clientHeight) * 0.45);
       const box = tl.getBoundingClientRect();
       const bubbles = [...document.querySelectorAll('.msg.user')];
+      const forks = [...document.querySelectorAll('[data-act="fork"]')];
       for (let i = bubbles.length - 1; i >= 0; i--) {
         const r = bubbles[i].getBoundingClientRect();
-        if (r.top > box.top + 4 && r.bottom < box.bottom - 4) {
+        const f = forks[i]?.getBoundingClientRect();
+        if (
+          f &&
+          r.top > box.top + 4 &&
+          r.bottom < box.bottom - 4 &&
+          f.top >= box.top + 2 &&
+          f.bottom <= box.bottom - 2
+        ) {
           return { i, top: r.top, scrollTop: tl.scrollTop };
         }
       }
       return null;
     })()`);
-    assert.ok(target, '要能找到一条整块可见的用户消息');
+    assert.ok(target, '要能找到一条整块可见、且 fork 按钮也可点的用户消息');
     assert.ok(target.scrollTop > 20, '先得真的滚起来，否则测不出跳');
 
     const btn = await page.evaluate(
