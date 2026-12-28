@@ -7523,6 +7523,67 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 9`), '收起后保留前 8 条 + 当前会话');
     assert.equal(await rowCount(), 9, '收起后保留前 8 条 + 当前会话');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)})`), true, '当前选中的会话在收起时仍保留');
+
+    // 5) 拖到「还有 N 条 / 收起」按钮上时不可投放，不能穿透成下一个架子的沉淀/置顶动作
+    const mouse = (type, x, y, extra = {}) => page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    const dragRow = await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => !el.classList.contains('on'));
+      const r = row.getBoundingClientRect();
+      return { x: r.left + 60, y: r.top + r.height / 2, file: row.dataset.sessFile, ws: row.dataset.sessWs };
+    })()`);
+    const moreRect = await page.evaluate(`(() => { const r = document.getElementById('btn-inbox-more-active').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await mouse('mouseMoved', dragRow.x, dragRow.y, { button: 'none', buttons: 0 });
+    await mouse('mousePressed', dragRow.x, dragRow.y, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseMoved', dragRow.x, dragRow.y + 8, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`), '开始拖拽出现提示');
+    await mouse('mouseMoved', moreRect.x, moreRect.y, { button: 'left', buttons: 1 });
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-drag-tip')?.hidden === true && !document.querySelector('.sess.drop-action, .sess.drop-before, .sess.drop-after, .shelf-head.drop-hot')`,
+      ),
+      '指针在「更多/收起」按钮上时没有落点',
+    );
+    await mouse('mouseReleased', moreRect.x, moreRect.y, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-drag-tip')`), '松手结束拖拽');
+    assert.equal(
+      await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(dragRow.file)}); return row?.dataset.shelf; })()`),
+      'active',
+      '拖到更多按钮松手后会话仍留在 Active',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`${dragRow.ws}\n${dragRow.file}`)}]`),
+      undefined,
+      '拖到更多按钮不会误写 settled 状态',
+    );
+    assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText || ''`), /2/, 'Settled 计数不变');
+
+    // 6) 小视口打开筛选面板：固定头部内部可滚，不把会话滚动区压成 0 / 裁掉面板底部
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1000, height: 320, deviceScaleFactor: 1, mobile: false });
+    assert.ok(await page.waitFor(`window.innerHeight === 320`));
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-filter-panel')`), '小视口下能打开筛选面板');
+    const small = await page.evaluate(`(() => {
+      const fixed = document.querySelector('.inbox-fixed');
+      const scroll = document.getElementById('inbox-scroll');
+      return {
+        fixedClient: fixed.clientHeight,
+        fixedScroll: fixed.scrollHeight,
+        fixedOverflowY: getComputedStyle(fixed).overflowY,
+        scrollClient: scroll.clientHeight,
+      };
+    })()`);
+    assert.equal(small.fixedOverflowY, 'auto', '固定头部自己可滚');
+    assert.ok(small.fixedScroll > small.fixedClient, '筛选面板内容高于固定头部上限');
+    assert.ok(small.scrollClient > 0, '会话滚动区仍保留高度');
+    await page.evaluate(`(() => { const f = document.querySelector('.inbox-fixed'); f.scrollTop = f.scrollHeight; f.dispatchEvent(new Event('scroll')); return true; })()`);
+    const footVisible = await page.evaluate(`(() => {
+      const f = document.querySelector('.inbox-fixed');
+      const foot = document.querySelector('.inbox-filter-foot');
+      const fr = f.getBoundingClientRect();
+      const r = foot.getBoundingClientRect();
+      return r.bottom <= fr.bottom + 1 && r.top >= fr.top - 1;
+    })()`);
+    assert.equal(footVisible, true, '滚到底后筛选面板底部可见，不被外层裁剪');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

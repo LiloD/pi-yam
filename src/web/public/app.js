@@ -2998,9 +2998,16 @@ function wireInboxDrag() {
         key: inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile),
       });
     }
+    // 「还有 N 条 / 收起」这类非会话行是投放禁区，不能穿透到下面的分区架头。
+    for (const el of list.querySelectorAll('.sess.more')) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      items.push({ el, rect, kind: 'blocker', shelf: '', key: null });
+    }
     items.sort((a, b) => a.rect.top - b.rect.top);
     for (const item of items) {
       if (y < item.rect.top || y > item.rect.bottom) continue;
+      if (item.kind === 'blocker') return null;
       if (item.kind === 'row') {
         const placement = y < item.rect.top + item.rect.height / 2 ? 'before' : 'after';
         return { shelf: item.shelf, key: item.key, placement, el: item.el, kind: 'row' };
@@ -3009,12 +3016,14 @@ function wireInboxDrag() {
     }
     const below = items.find((item) => item.rect.top > y);
     if (below) {
+      if (below.kind === 'blocker') return null;
       if (below.kind === 'row')
         return { shelf: below.shelf, key: below.key, placement: 'before', el: below.el, kind: 'row' };
       return { shelf: below.shelf, key: null, placement: 'end', el: below.el, kind: below.kind };
     }
     const above = [...items].reverse().find((item) => item.rect.bottom <= y);
     if (above) {
+      if (above.kind === 'blocker') return null;
       if (above.kind === 'row')
         return { shelf: above.shelf, key: above.key, placement: 'after', el: above.el, kind: 'row' };
       return { shelf: above.shelf, key: null, placement: 'end', el: above.el, kind: above.kind };
