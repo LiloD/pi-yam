@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { settingWithSource } from './settings.mjs';
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com';
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -14,7 +15,7 @@ const MAX_FETCH_URL_CHARS = 8192;
 
 const HTTP_HINTS = {
   400: '请求参数不合法',
-  401: 'DeepSeek API Key 缺失或无效（检查 DEEPSEEK_API_KEY，或在 Pi 里登录 DeepSeek）',
+  401: 'DeepSeek API Key 缺失或无效（在设置或 DEEPSEEK_API_KEY 中配置，或在 Pi 里登录 DeepSeek）',
   402: 'DeepSeek 账号余额不足',
   403: 'Fetch 请求被安全策略拒绝',
   404: 'Fetch 未能获取可用的网页内容',
@@ -34,18 +35,22 @@ function agentDirFrom(env) {
   return dir ? path.resolve(expandTilde(dir)) : path.join(os.homedir(), '.pi', 'agent');
 }
 
-export function resolveApiKey(env = process.env) {
-  const fromEnv = typeof env.DEEPSEEK_API_KEY === 'string' ? env.DEEPSEEK_API_KEY.trim() : '';
-  if (fromEnv) return fromEnv;
+export function resolveApiKeyInfo(env = process.env) {
+  const configured = settingWithSource(null, 'deepseekApiKey', env);
+  if (configured.value) return { key: configured.value, source: configured.source };
   try {
     const raw = fs.readFileSync(path.join(agentDirFrom(env), 'auth.json'), 'utf8').replace(/^\uFEFF/, '');
     const credential = JSON.parse(raw)?.deepseek;
-    if (credential?.type !== 'api_key' || typeof credential.key !== 'string') return '';
+    if (credential?.type !== 'api_key' || typeof credential.key !== 'string') return { key: '', source: null };
     const key = credential.key.trim();
-    return key.startsWith('!') ? '' : key;
+    return key.startsWith('!') ? { key: '', source: null } : { key, source: 'pi-auth' };
   } catch {
-    return '';
+    return { key: '', source: null };
   }
+}
+
+export function resolveApiKey(env = process.env) {
+  return resolveApiKeyInfo(env).key;
 }
 
 function apiError(apiName, status, payload) {

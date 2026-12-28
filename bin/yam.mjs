@@ -264,7 +264,7 @@ async function main(argv) {
         }
         if (!allRows) allRows = listSubagents(home, id).map((row) => subagentListRow(row));
         if (!capacity) {
-          const limits = resolveSubagentLimits(null, process.env);
+          const limits = resolveSubagentLimits(null, process.env, home);
           capacity = subagentCapacity(home, id, null, { maxActive: limits.maxActive });
         }
         const rows = allRows;
@@ -301,7 +301,7 @@ async function main(argv) {
         await serve({
           home,
           port: restartPort > 0 ? restartPort : values.port ? Number(values.port) : 7777,
-          idleMs: values.idle === undefined ? 60 * 60_000 : Number(values.idle) * 60_000,
+          idleMs: values.idle === undefined ? null : Number(values.idle) * 60_000,
           pi: values.pi,
         });
         return;

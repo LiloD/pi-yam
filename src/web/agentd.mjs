@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { AgentHub } from './agents.mjs';
 import { findExe, roleAgentsOf } from '../commands.mjs';
 import { readJson } from '../fsutil.mjs';
+import { resolveAgentIdleMs, resolveAgentWake } from '../settings.mjs';
 import { specFile } from '../watch.mjs';
 import { isSessionLockedByOther, workspaceLockTarget } from '../session-lock.mjs';
 import {
@@ -22,14 +23,6 @@ const MAX_CONCURRENT = 4;
 
 function logWithTime(line) {
   process.stdout.write(`[${new Date().toISOString()}] ${line}\n`);
-}
-
-function idleMsFromEnv(fallback = 60 * 60_000) {
-  const raw = process.env.YAM_AGENT_IDLE_MS;
-  if (raw === undefined || raw === '') return fallback;
-  const n = Number(raw);
-  if (Number.isFinite(n) && n >= 0) return n;
-  return fallback;
 }
 
 function idleExitMsFromEnv() {
@@ -82,7 +75,7 @@ export async function runAgentd({
   const hub = new AgentHub({
     pi: exe,
     home: root,
-    idleMs: idleMs ?? idleMsFromEnv(),
+    idleMs: idleMs ?? resolveAgentIdleMs(root, env),
     onEvent: (ev) => {
       const line = `${JSON.stringify({ type: 'event', event: Object.assign({ ws: ev.ws }, ev) })}\n`;
       for (const sock of subscribed) {
@@ -94,7 +87,7 @@ export async function runAgentd({
   });
 
   const wakeSession = async ({ sessionId, watchId = null } = {}) => {
-    if (env.YAM_AGENT_WAKE === '0') return { woke: false, reason: 'disabled' };
+    if (!resolveAgentWake(root, env)) return { woke: false, reason: 'disabled' };
     if (!watchId) return { woke: false, reason: 'no-watch' };
     let spec = null;
     try {

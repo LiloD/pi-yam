@@ -158,7 +158,7 @@ yam 不管理主 agent 的会话和 worktree：Pi 按 cwd 把主会话存在 `~/
 - **Web**：有进度时对话顶部出现固定 Plan strip（计划短 id、目标、完成计数、当前进行中步骤列表（多个并列）、可展开看全部步骤/验证/备注、最近计划变更）；最新计划全部完成且之后出现新的用户消息时，Plan strip 折叠为 `上次计划 <plan_id>` 一行归档摘要（默认收起，点开仍可看全部细节；有未验证/跳过/失败时追加 `未验证 n` / `跳过 n` / `验证失败 n`）；折叠的动作组摘要显示 `已完成 3/3 步 · 验证 3/3 通过 · 用时 …`，非全通过时追加 `未验证 n` / `跳过 n` / `验证失败 n` / `阻塞 n`，运行中有可推进项时显示 `进行中 1/3 · 当前 … · 已用时 …`（旧清单已完成或仅剩阻塞时回退为等待态/正在运行中），历史轮次按当时的快照显示。子 agent 的只读视图显示它自己的清单。
 - **等待态与子任务**：root 的 Plan strip 与运行中折叠摘要显示 `等待子 agent（…）`（有运行中的 subagent）和 `等待外部（watch id）`（当前会话的活跃 watch）；没有计划清单但有等待态时也会显示最小等待条（运行中摘要 fallback 也会带等待文案）；清单全部完成时 Plan strip 不再显示派生等待态，活跃 watch 仍可在 Watch 面板查看。展开 Plan strip 的「计划 / 最近变更」tab 可切换查看当前步骤与变更记录，「子任务」区只读聚合各子 agent 的清单（目标、完成/验证计数、当前项、阻塞数），不需要逐个点子 agent tab。子 agent 失败/中断也显示自己的 partial 状态；不共享写清单。
 - **变更展示**：同一 `plan_id` 内最新快照包含需要提示的变更（改 goal / 标题、删步骤、完成或验证状态降级；换 `plan_id` 视为新计划不提示）时，Plan strip 头部显示 `计划变更 N`，展开区列出最近 5 次变更（时间、是否发生在有新用户消息之后、具体变更），普通状态推进不刷屏。
-- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，自最近一次计划更新或用户输入/唤醒边界以来累计 40 条 assistant message 没有更新，会在下一次请求前注入一条紧凑提醒（请求级，不落盘；同一份快照每个用户轮最多提醒一次，新用户消息或下次计划更新后重新计数；阈值可用 `YAM_PLAN_REMINDER_INTERVAL` 覆写；settle 续轮自己的 assistant 回复不计入步数）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
+- **提醒与收尾对账**：清单还有 `pending` / `in_progress` 时，自最近一次计划更新或用户输入/唤醒边界以来累计 40 条 assistant message 没有更新，会在下一次请求前注入一条紧凑提醒（请求级，不落盘；同一份快照每个用户轮最多提醒一次，新用户消息或下次计划更新后重新计数；阈值可在 Web 设置里改（也可用 `YAM_PLAN_REMINDER_INTERVAL` 覆写，设置优先）；settle 续轮自己的 assistant 回复不计入步数）；模型准备结束时（`agent_before_settle`）如果还有待办/进行中项，会追加一条隐藏提醒并续轮，同一份快照只续一次（跨用户轮不重复；快照真正变化或清空重建后可再续）、同一轮 run 最多续轮 2 次（避免死循环，旧 settle 消息在新用户轮次从模型上下文清掉）；有活跃 watch 或运行中子 agent 时等待期间跳过 settle；被 abort/error 不强制续轮；compaction 摘要输入会过滤掉隐藏 settle 消息。
 - **上下文恢复**：上下文被压缩（或恢复后的会话上下文里没有当前快照）后，扩展通过 `context` hook 临时注入一份完整清单摘要（≤4000 字符，不落盘），让模型能整表重发；平时不注入，不增加 token。
 - **启用**：所有 yam 启动的 agent（root 和 subagent）都带 `plan_upsert`，preset 的 `tools` 白名单会自动补入它（要排除用 `exclude_tools`，写旧名 `progress_write` 也等价）。多步骤/长任务建议用，短任务可不用。设计和边界见 [`docs/plans.md`](docs/plans.md)。
 
@@ -172,13 +172,17 @@ yam web --idle 0     # 关闭空闲回收（默认 60 分钟回收 agent）
 
 token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 
+- **设置**：侧栏底部的「··· 更多」→「设置」打开设置弹窗，修改自动保存并立即生效（正在运行的 subagent 当前轮超时计时不会中途重设，下一轮按新值；命令行显式传的 `yam web --idle` 只覆盖本次运行）。配置存在 `~/.yam/.settings.json`；同一项优先用设置，没设置时回退到对应环境变量，再回退默认值。当前可配置：
+  - Agent：空闲回收（`agentIdleMinutes`，默认 60 分钟，0 表示不回收，对应 `YAM_AGENT_IDLE_MS`）、外部事件自动唤醒（`agentWake`，默认开，对应 `YAM_AGENT_WAKE`）、计划提醒间隔（`planReminderInterval`，默认 40 条，对应 `YAM_PLAN_REMINDER_INTERVAL`）。
+  - Subagent：最大委派深度（`subagentMaxDepth` 默认 1，`YAM_SUBAGENT_MAX_DEPTH`）、并发上限（`subagentMaxActive` 默认 8，`YAM_SUBAGENT_MAX_ACTIVE`）、单轮超时（`subagentTimeoutMinutes` 默认 30，`YAM_SUBAGENT_TIMEOUT_MS`）、结算后常驻（`subagentIdleMinutes` 默认 0，`YAM_SUBAGENT_IDLE_MS`）、Manager 空闲退出（`subagentManagerIdleMinutes` 默认 10，`YAM_SUBAGENT_MANAGER_IDLE_MS`）。
+  - 联网搜索：`deepseekApiKey`（对应 `DEEPSEEK_API_KEY`；保存后界面只显示已配置，不回传明文）。
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
 - **更新并重启**：只有远端真有新提交（且能 fast-forward），或者 yam 源码 HEAD 已比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮（要求 yam 是 git checkout；需要 pull 时工作区必须干净）。源码已经更新时跳过 `git pull` 直接重启；其它情况先执行 `git pull --ff-only`，然后重启 `yam web`、`agentd` 及运行中的 subagent manager / watchd。正在运行的 agent 会被中断，会话保留。
 - **workspace 与会话**：侧栏顶部的下拉框可以切换「全部 workspace」（平铺、拖动排序、一键收起/展开）或只看某一个 workspace 的全部会话（单 workspace 视图里 `⌂` 返回全部 workspace，`+` 在该 workspace 下新建对话），并能按 workspace 聚合显示未读、连接和运行中的会话数（平铺视图里选中的 workspace 分组头、下拉菜单里的当前 workspace 是蓝色左浓右淡渐变 + 左侧亮蓝竖条）；有未读时浏览器标签页标题带 `(N)` 前缀、图标加红点，点开会话即还原；可以手动给会话标一个预设颜色（8 色，存 `~/.yam/.session-colors.json`，不动 Pi 会话文件）：侧栏会话行左侧的圆点就是选色入口，点它打开调色板（再点当前色或「清除标记」取消），圆点显示所选颜色，未标色为灰点；有 agent 连接时圆点带一层光晕（未标色的会话默认显示绿色圆点 + 绿色光晕，标了色的会话用同色光晕，不再额外画描边圆圈），正在工作时变成转圈（标了色的会话转圈弧线用该颜色）；会话标题右边也有一个同样的圆点（颜色、连接光晕、转圈逻辑一致，点它也能改色）；选中标色会话时行背景是该色左浓右淡的渐变（和 workspace 选中行、下拉里当前 workspace 共用同一条渐变，只是换成会话颜色；未标色会话用蓝色那条）+ 同色渐变描边环（和背景同方向，左浓右淡）+ 加粗标题 + 同色粗左竖条（未选中只有该色淡染），同色会话之间也能一眼看出哪条被选中；侧栏顶部的色板按钮（带标记数量，固定在头部最右边）切到「已标记会话」视图，按 workspace 分组跨 workspace 展示所有标色会话；三种侧栏视图共用同一个头部：左边是下拉栏（已标记视图里显示「已标记会话」，同样能展开菜单切回全部或任意 workspace），右边是动作按钮，切换视图时头部高度和按钮位置不变；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示，本地文件路径（markdown 里的 `file://` / 绝对路径 / 相对路径，以及行内代码里的绝对路径）点开就是新标签里的只读预览，html 会在沙箱里按页面渲染（内联脚本/样式能跑，页内相对链接可以继续点）；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
 - **Role / 文件 / Watch**：Role tab 浏览 role 目录（`profile.yaml`、`AGENTS.md`、`memory/`、`prompts/`、`subagents/` 等），并可切到 `global-prompts`、`global-subagents` 根查看 yam 级 prompt 模板和 subagent preset；文件 tab 只读预览 workspace 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态。
-- **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收；`--idle 0` 可关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
+- **连接方式**：网页和终端共用同一个 workspace 会话；pi 进程由独立常驻的 `agentd` 托管，**关掉浏览器或重启 `yam web` 不会停掉正在跑的 agent**（进行中的一轮、等待回答的对话框都会保留，重新打开网页接着看）。agent 只在没有 streaming、没有待回答对话框且空闲超过 60 分钟时才回收（可在 Web 设置里改）；`--idle 0` 可临时关闭空闲回收。要手动停止所有托管 agent 用 `yam agent stop`（web 下次有实际动作时会按需重新拉起 agentd）。
 
 ## 命令
 
@@ -202,7 +206,7 @@ yam subagent ls [<workspace>] [--json]
 
 ## watch
 
-让 agent 等外部状态时，路由到 `yam watch`：agent 用 `yam watch add` 登记检查脚本然后结束本轮；yam daemon 定时跑脚本，输出变化就把事件投递回对应会话——空闲立刻叫醒，正忙排在当前轮之后。**没有连接时（浏览器/web 都关着，甚至那个会话的 agent 已经被回收）也会自动叫醒**：watchd 写 inbox 后通知 agentd，必要时拉起 agentd 并用 `--session` 冷启动对应会话，pi 里的 `yam-watch` 扩展读到 inbox 未读事件后触发一轮。只有真正产生事件的变化才唤醒（ttl 过期不唤醒，连续失败标 broken 的 error 事件会唤醒）；无人连接时自动唤醒默认开启，怕意外花 token 可设 `YAM_AGENT_WAKE=0` 关闭（事件仍留在 inbox 等连接后补送）。若该会话正被终端 `yam up` 占用（会话锁），wake 会跳过，事件留给终端里的 pi 消费。daemon 由 `watch add` 自动拉起，不依赖 `yam web`。
+让 agent 等外部状态时，路由到 `yam watch`：agent 用 `yam watch add` 登记检查脚本然后结束本轮；yam daemon 定时跑脚本，输出变化就把事件投递回对应会话——空闲立刻叫醒，正忙排在当前轮之后。**没有连接时（浏览器/web 都关着，甚至那个会话的 agent 已经被回收）也会自动叫醒**：watchd 写 inbox 后通知 agentd，必要时拉起 agentd 并用 `--session` 冷启动对应会话，pi 里的 `yam-watch` 扩展读到 inbox 未读事件后触发一轮。只有真正产生事件的变化才唤醒（ttl 过期不唤醒，连续失败标 broken 的 error 事件会唤醒）；无人连接时自动唤醒默认开启，怕意外花 token 可在 Web 设置里关闭「外部事件自动唤醒」或设 `YAM_AGENT_WAKE=0`（事件仍留在 inbox 等连接后补送）。若该会话正被终端 `yam up` 占用（会话锁），wake 会跳过，事件留给终端里的 pi 消费。daemon 由 `watch add` 自动拉起，不依赖 `yam web`。
 
 ```bash
 # 检查脚本 stdout 只打印判定所需的稳定内容（别带时间戳；列表先排序）
@@ -220,7 +224,7 @@ yam watch pause <id> / resume <id> / rm <id> / stop
 
 yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网搜索，返回标题、URL、日期与摘要）和 `web_fetch`（抓取单个网页的 Markdown 正文），直接调用 DeepSeek 官方的 [Search 与 Fetch API](https://api-docs.deepseek.com/zh-cn/guides/search/)。
 
-- 凭证：优先读环境变量 `DEEPSEEK_API_KEY`，没有时读 Pi 的 `auth.json` 里的 DeepSeek key（`PI_CODING_AGENT_DIR` 可改目录）。两者都没有时工具会报错提示。
+- 凭证：优先读 Web 设置里的 DeepSeek API Key，其次读环境变量 `DEEPSEEK_API_KEY`，没有时读 Pi 的 `auth.json` 里的 DeepSeek key（`PI_CODING_AGENT_DIR` 可改目录）。都没有时工具会报错提示。
 - 计费：按成功请求计费（Search / Fetch 各 5 元 / 1000 次），失败、搜索无结果不计费。`count` 只影响返回条数，不影响价格。
 - `query` 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
 
@@ -247,6 +251,7 @@ yam 启动的每个 workspace 都自带两个 Pi 工具：`web_search`（联网�
 ├── attachments/                # 网页粘贴/拖入的附件
 ├── .archived-sessions.json     # 网页上归档的会话（只影响显示，不删 Pi 会话）
 ├── .session-colors.json        # 会话颜色标记（yam 侧元数据，按 workspace + 会话文件名存）
+├── .settings.json              # Web 设置（JSON，权限 0600；优先于对应环境变量）
 └── .token                      # 控制台 token
 ```
 

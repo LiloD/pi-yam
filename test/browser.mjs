@@ -7622,3 +7622,142 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     removeDirSync(base);
   }
 });
+
+test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(base, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    page = await openBrowser({ tag: 'settings', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-side-more')`), '侧栏 footer 有更多按钮');
+
+    const layout = await page.evaluate(`(() => {
+      const side = document.getElementById('side').getBoundingClientRect();
+      const btn = document.getElementById('btn-side-more').getBoundingClientRect();
+      return {
+        gap: side.bottom - btn.bottom,
+        text: document.getElementById('btn-side-more').innerText.trim(),
+        expanded: document.getElementById('btn-side-more').getAttribute('aria-expanded'),
+        menuHidden: document.getElementById('side-more-menu').hidden,
+      };
+    })()`);
+    assert.match(layout.text, /更多/);
+    assert.equal(layout.expanded, 'false');
+    assert.equal(layout.menuHidden, true);
+    assert.ok(layout.gap <= 24, `更多按钮应贴在侧栏底部，实际距底部 ${layout.gap}px`);
+
+    await page.evaluate(`document.getElementById('btn-side-more').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('side-more-menu').hidden && document.getElementById('btn-side-more').getAttribute('aria-expanded') === 'true'`),
+      '点更多展开菜单',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('#side-more-menu')?.innerText.includes('设置')`),
+      '更多菜单里有设置',
+    );
+    const menuPos = await page.evaluate(`(() => {
+      const menu = document.getElementById('side-more-menu').getBoundingClientRect();
+      const btn = document.getElementById('btn-side-more').getBoundingClientRect();
+      return { gap: btn.top - menu.bottom, left: menu.left - btn.left };
+    })()`);
+    assert.ok(menuPos.gap >= 0, '更多菜单浮在按钮上方');
+    assert.ok(menuPos.left >= -1, '更多菜单和按钮左对齐');
+
+    await page.evaluate(`document.getElementById('btn-open-settings').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay .settings-panel')`), '点设置打开设置弹窗');
+    assert.equal(await page.evaluate(`document.querySelector('#side-more-menu').hidden`), true, '打开设置后更多菜单收起');
+
+    const nav = await page.evaluate(`[...document.querySelectorAll('#settings-overlay [data-settings-section]')].map((b) => b.innerText.trim())`);
+    assert.deepEqual(nav, ['Agent', 'Subagent', '联网搜索']);
+    const agentFields = await page.evaluate(`[...document.querySelectorAll('#settings-overlay [data-setting-key]')].map((el) => ({
+      key: el.dataset.settingKey,
+      value: el.type === 'checkbox' ? el.checked : el.value,
+    }))`);
+    assert.deepEqual(agentFields, [
+      { key: 'agentIdleMinutes', value: '60' },
+      { key: 'agentWake', value: true },
+      { key: 'planReminderInterval', value: '40' },
+    ]);
+
+    await page.evaluate(`document.querySelector('#settings-overlay [data-settings-section="subagent"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay [data-setting-key="subagentMaxDepth"]')`));
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="subagentMaxActive"]');
+      el.focus();
+      el.value = '0';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#settings-status')?.innerText.includes('不能小于') && document.querySelector('#settings-overlay [data-setting-key="subagentMaxActive"]')?.value === '8'`,
+      ),
+      '校验失败时恢复输入框为已保存值并显示错误',
+    );
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="subagentMaxDepth"]');
+      el.__saveMarker = 'keep';
+      el.focus();
+      el.value = '2';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('settings-status')?.innerText === '已保存'`), '数字项修改后自动保存');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).subagentMaxDepth, 2);
+    assert.equal(
+      await page.evaluate(`(() => {
+        const el = document.querySelector('#settings-overlay [data-setting-key="subagentMaxDepth"]');
+        return el?.__saveMarker === 'keep' && document.activeElement === el;
+      })()`),
+      true,
+      '保存不重建弹窗 DOM，不打断当前输入/焦点',
+    );
+
+    await page.evaluate(`document.querySelector('#settings-overlay [data-settings-section="agent"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay [data-setting-key="agentWake"]')`));
+    await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="agentWake"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('settings-status')?.innerText === '已保存' && document.querySelector('#settings-overlay [data-setting-key="agentWake"]')?.checked === false`,
+      ),
+      '开关切换后自动保存',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).agentWake, false);
+
+    await page.evaluate(`document.querySelector('#settings-overlay [data-settings-section="search"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay [data-setting-key="deepseekApiKey"]')`));
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="deepseekApiKey"]');
+      el.value = 'sk-browser';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#settings-overlay .settings-pill')?.innerText.includes('已配置')`),
+      '保存 secret 后只显示已配置状态',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).deepseekApiKey, 'sk-browser');
+    assert.equal(await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="deepseekApiKey"]')?.value`), '', '输入框不保留明文 key');
+    assert.equal(await page.evaluate(`document.body.innerText.includes('sk-browser')`), false, '页面上不出现 secret 明文');
+
+    await page.evaluate(`document.querySelector('#settings-overlay .settings-panel').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('settings-overlay')`), 'Esc 关闭设置');
+  } finally {
+    if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});

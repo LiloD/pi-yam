@@ -160,6 +160,7 @@ prompt: |
 - **空闲后的外部事件**：子 agent 的进程已被回收后，如果它的会话 inbox（watch 或 agent mailbox）出现未读事件，manager 会重新拉起它的会话，让 yam-watch 消费并唤醒它。
 - **删除 workspace**：`yam rm` 和 Web 删除 workspace 会先通过 manager 停掉该 workspace 的运行中/常驻子 agent，再删除 store、workspace 目录和 `~/.yam/sessions/<workspace>/`。
 - **限制**：`YAM_SUBAGENT_MAX_DEPTH=1`（子 agent 默认不能再派子 agent）、`YAM_SUBAGENT_MAX_ACTIVE=8`（同一棵树并发上限）。生效值会传入子进程，工具按当前 depth 裁剪，工具描述和 runtime 信封里的限制也来自实际环境。
+- **设置入口**：上面的并发、深度、超时、结算后常驻和 manager 空闲退出都可以在 Web 设置的「Subagent」分区里配置（存 `~/.yam/.settings.json`）；同一项优先用设置，没设置时回退到同名环境变量再回退默认值。
 
 运行时数据：
 

@@ -596,6 +596,8 @@ const S = {
   pins: readPins(),
   sideWs: null,
   wsMenuOpen: false,
+  moreOpen: false,
+  settings: { open: false, data: null, active: '', status: null, pending: 0 },
 
   rolesOpen: false,
 
@@ -1002,6 +1004,17 @@ function init() {
     }
   });
 
+  document.addEventListener('pointerdown', (e) => {
+    if (!S.moreOpen) return;
+    if (e.target instanceof Element && e.target.closest('.side-more')) return;
+    closeSideMore();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!S.moreOpen || e.key !== 'Escape') return;
+    closeSideMore();
+    document.getElementById('btn-side-more')?.focus();
+  });
+
   window.addEventListener('resize', () => {
     if (S.wsMenuOpen) fitWsMenu();
   });
@@ -1051,6 +1064,7 @@ function init() {
   wireResizer();
   wireUpdate();
   wireQuoteMenu();
+  wireSideMore();
   wireFollow();
   wireLightbox();
   wireQuoteView();
@@ -1285,6 +1299,18 @@ function build() {
         <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
         <div class="side-section" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
+        <div class="side-foot" id="side-foot">
+          <div class="side-more" id="side-more">
+            <div class="side-more-menu" id="side-more-menu" role="menu" hidden>
+              <button type="button" class="side-more-item" id="btn-open-settings" role="menuitem">
+                <span class="side-more-glyph" aria-hidden="true">⚙</span><span>设置</span>
+              </button>
+            </div>
+            <button type="button" class="side-more-btn" id="btn-side-more" title="更多" aria-haspopup="menu" aria-expanded="false">
+              <span class="side-more-dots" aria-hidden="true">···</span><span>更多</span>
+            </button>
+          </div>
+        </div>
       </aside>
       <div class="resizer" id="resizer" title="拖动调整侧栏宽度"></div>
       <main class="main" id="main"></main>
@@ -4152,6 +4178,313 @@ const confirmModal = async (title, body = '', okText = '确定') => (await openM
 const alertModal = async (body, title = '出错了') => {
   await openModal({ title, body, okText: '确定', cancelText: null });
 };
+
+function openSideMore() {
+  const menu = document.getElementById('side-more-menu');
+  const btn = document.getElementById('btn-side-more');
+  if (!menu || !btn) return;
+  S.moreOpen = true;
+  menu.hidden = false;
+  btn.setAttribute('aria-expanded', 'true');
+  document.getElementById('btn-open-settings')?.focus();
+}
+
+function closeSideMore() {
+  if (!S.moreOpen) return;
+  S.moreOpen = false;
+  const menu = document.getElementById('side-more-menu');
+  const btn = document.getElementById('btn-side-more');
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function wireSideMore() {
+  const btn = document.getElementById('btn-side-more');
+  if (!btn) return;
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    if (S.moreOpen) closeSideMore();
+    else openSideMore();
+  };
+  const openSettingsBtn = document.getElementById('btn-open-settings');
+  if (openSettingsBtn) {
+    openSettingsBtn.onclick = (e) => {
+      e.stopPropagation();
+      closeSideMore();
+      void openSettings();
+    };
+  }
+}
+
+function settingsSourceText(field) {
+  if (field.source === 'settings') return '来自设置';
+  if (field.source === 'env') return '来自环境变量';
+  if (field.source === 'pi-auth') return '来自 Pi 登录';
+  return '';
+}
+
+function settingsFieldPills(field) {
+  const pills = [];
+  if (field.overridden) pills.push('<span class="settings-pill override">本次由 --idle 覆盖</span>');
+  if (field.secret) {
+    const label = field.configured ? `已配置 · ${settingsSourceText(field) || '已保存'}` : '未配置';
+    pills.push(`<span class="settings-pill${field.configured ? ' ok' : ''}">${esc(label)}</span>`);
+    return pills.join('');
+  }
+  const sourceText = settingsSourceText(field);
+  if (sourceText) {
+    pills.push(`<span class="settings-pill${field.source === 'settings' ? ' ok' : ''}">${esc(sourceText)}</span>`);
+  }
+  return pills.join('');
+}
+
+function settingsFieldExtra(field) {
+  if (!field.secret) return '';
+  return field.configured && field.source === 'settings'
+    ? `<button type="button" class="settings-clear" data-setting-clear="${esc(field.key)}">清除</button>`
+    : '';
+}
+
+function settingsFieldHtml(field) {
+  const id = `setting-${field.key}`;
+  const pills = `<span class="settings-pill-slot" data-setting-pill="${esc(field.key)}">${settingsFieldPills(field)}</span>`;
+  if (field.type === 'toggle') {
+    return `<label class="settings-row" for="${id}">
+      <span class="settings-row-text">
+        <span class="settings-row-label">${esc(field.label)}${pills}</span>
+        <span class="settings-row-desc">${esc(field.description)}</span>
+      </span>
+      <span class="settings-control settings-toggle-control">
+        <input class="settings-toggle" id="${id}" type="checkbox" data-setting-key="${esc(field.key)}"${field.value ? ' checked' : ''} />
+        <span class="settings-toggle-track" aria-hidden="true"></span>
+      </span>
+    </label>`;
+  }
+  if (field.secret) {
+    return `<label class="settings-row" for="${id}">
+      <span class="settings-row-text">
+        <span class="settings-row-label">${esc(field.label)}${pills}</span>
+        <span class="settings-row-desc">${esc(field.description)}</span>
+      </span>
+      <span class="settings-control settings-control-text">
+        <input class="settings-input settings-secret" id="${id}" type="password" data-setting-key="${esc(field.key)}"
+          placeholder="${esc(field.configured ? '输入新的 Key（留空不修改）' : field.placeholder || '输入 API Key')}"
+          autocomplete="off" spellcheck="false" />
+        <span class="settings-extra" data-setting-extra="${esc(field.key)}">${settingsFieldExtra(field)}</span>
+      </span>
+    </label>`;
+  }
+  const attrs = [
+    field.min !== undefined ? `min="${esc(String(field.min))}"` : '',
+    field.max !== undefined ? `max="${esc(String(field.max))}"` : '',
+    field.step !== undefined ? `step="${esc(String(field.step))}"` : '',
+    field.integer ? 'inputmode="numeric"' : 'inputmode="decimal"',
+  ].filter(Boolean).join(' ');
+  return `<label class="settings-row" for="${id}">
+    <span class="settings-row-text">
+      <span class="settings-row-label">${esc(field.label)}${pills}</span>
+      <span class="settings-row-desc">${esc(field.description)}</span>
+    </span>
+    <span class="settings-control">
+      <input class="settings-input" id="${id}" type="number" data-setting-key="${esc(field.key)}" value="${esc(String(field.value))}" ${attrs} />
+      ${field.unit ? `<span class="settings-unit">${esc(field.unit)}</span>` : ''}
+    </span>
+  </label>`;
+}
+
+function findSettingField(data, key) {
+  for (const section of data?.sections || []) {
+    for (const field of section.fields || []) {
+      if (field.key === key) return field;
+    }
+  }
+  return null;
+}
+
+function replaceSettingField(data, field) {
+  for (const section of data?.sections || []) {
+    const index = (section.fields || []).findIndex((item) => item.key === field.key);
+    if (index >= 0) {
+      section.fields[index] = field;
+      return field;
+    }
+  }
+  return field;
+}
+
+function paintSettingStatus() {
+  const el = document.getElementById('settings-status');
+  if (!el) return;
+  const status = S.settings.status;
+  el.className = `settings-status${status?.kind === 'err' ? ' err' : status?.kind === 'ok' ? ' ok' : ''}`;
+  el.textContent = status?.text || '修改自动保存';
+}
+
+function paintSettingField(field, { force = false } = {}) {
+  const overlay = document.getElementById('settings-overlay');
+  if (!overlay) return;
+  const pill = overlay.querySelector(`[data-setting-pill="${field.key}"]`);
+  if (pill) pill.innerHTML = settingsFieldPills(field);
+  const extra = overlay.querySelector(`[data-setting-extra="${field.key}"]`);
+  if (extra) extra.innerHTML = settingsFieldExtra(field);
+  const input = document.getElementById(`setting-${field.key}`);
+  if (!input) return;
+  if (field.secret) {
+    input.value = '';
+    input.placeholder = field.configured ? '输入新的 Key（留空不修改）' : field.placeholder || '输入 API Key';
+    return;
+  }
+  if (field.type === 'toggle') {
+    input.checked = Boolean(field.value);
+    return;
+  }
+  if ((force || document.activeElement !== input) && input.value !== String(field.value)) input.value = String(field.value);
+  if (!force && document.activeElement === input && input.value.trim() === '') input.value = String(field.value);
+}
+
+function renderSettingsModal() {
+  const state = S.settings;
+  let overlay = document.getElementById('settings-overlay');
+  if (!state.open || !state.data) {
+    overlay?.remove();
+    return;
+  }
+  const sections = state.data.sections || [];
+  const active = sections.find((section) => section.id === state.active) || sections[0] || null;
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'settings-overlay';
+    overlay.className = 'settings-overlay';
+    document.body.appendChild(overlay);
+  }
+  const status = state.status || { kind: '', text: '修改自动保存' };
+  overlay.innerHTML = `
+    <div class="settings-mask" data-settings-close aria-hidden="true"></div>
+    <div class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1">
+      <div class="settings-side">
+        <div class="settings-title" id="settings-title">设置</div>
+        <nav class="settings-nav" aria-label="设置分区">
+          ${sections
+            .map(
+              (section) =>
+                `<button type="button" class="settings-nav-item${section.id === active?.id ? ' active' : ''}" data-settings-section="${esc(section.id)}">${esc(section.label)}</button>`,
+            )
+            .join('')}
+        </nav>
+      </div>
+      <div class="settings-main">
+        <div class="settings-head">
+          <div class="settings-head-title">${esc(active?.label || '')}</div>
+          <button type="button" class="settings-close" data-settings-close title="关闭（Esc）" aria-label="关闭">×</button>
+        </div>
+        <div class="settings-body">
+          ${active?.description ? `<div class="settings-section-desc">${esc(active.description)}</div>` : ''}
+          <div class="settings-group">
+            ${(active?.fields || []).map(settingsFieldHtml).join('')}
+          </div>
+        </div>
+        <div class="settings-foot">
+          <span class="settings-status${status.kind === 'err' ? ' err' : status.kind === 'ok' ? ' ok' : ''}" id="settings-status">${esc(status.text)}</span>
+          <span class="settings-note">${esc('~/.yam/.settings.json')}</span>
+        </div>
+      </div>
+    </div>`;
+  overlay.onclick = (e) => {
+    if (e.target instanceof Element && e.target.closest('[data-settings-close]')) {
+      closeSettings();
+      return;
+    }
+    const nav = e.target instanceof Element ? e.target.closest('[data-settings-section]') : null;
+    if (nav) {
+      state.active = nav.dataset.settingsSection;
+      state.status = null;
+      renderSettingsModal();
+      document.querySelector('#settings-overlay [data-settings-section].active')?.focus();
+      return;
+    }
+    const clear = e.target instanceof Element ? e.target.closest('[data-setting-clear]') : null;
+    if (clear) {
+      void saveSetting(clear.dataset.settingClear, null);
+    }
+  };
+  overlay.onkeydown = (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeSettings();
+  };
+  for (const input of overlay.querySelectorAll('[data-setting-key]')) {
+    input.addEventListener('change', () => {
+      const key = input.dataset.settingKey;
+      if (input.type === 'checkbox') {
+        void saveSetting(key, input.checked);
+        return;
+      }
+      const text = input.value.trim();
+      if (input.type === 'number' && text === '') {
+        void saveSetting(key, null);
+        return;
+      }
+      if (!text) {
+        if (input.classList.contains('settings-secret')) input.value = '';
+        return;
+      }
+      void saveSetting(key, input.type === 'number' ? Number(text) : text);
+    });
+  }
+}
+
+async function openSettings(sectionId = null) {
+  closeSideMore();
+  try {
+    const data = await api('/api/settings');
+    const sections = data.sections || [];
+    const active = sectionId && sections.some((section) => section.id === sectionId) ? sectionId : sections[0]?.id || '';
+    S.settings = { open: true, data, active, status: null, pending: 0 };
+    renderSettingsModal();
+    document.querySelector('#settings-overlay .settings-panel')?.focus();
+  } catch (err) {
+    await alertModal(err.message || String(err), '读取设置失败');
+  }
+}
+
+function closeSettings() {
+  if (!S.settings.open) return;
+  S.settings.open = false;
+  S.settings.status = null;
+  renderSettingsModal();
+  document.getElementById('btn-side-more')?.focus();
+}
+
+async function saveSetting(key, value) {
+  const state = S.settings;
+  if (!state.open) return;
+  state.pending = (state.pending || 0) + 1;
+  state.status = { kind: 'saving', text: '保存中…' };
+  paintSettingStatus();
+  try {
+    const data = await api('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ values: { [key]: value } }),
+    });
+    if (!state.open || S.settings !== state) return;
+    const field = findSettingField(data, key);
+    if (field) {
+      replaceSettingField(state.data, field);
+      paintSettingField(field);
+    }
+    state.pending = Math.max(0, (state.pending || 1) - 1);
+    state.status = state.pending > 0 ? { kind: 'saving', text: '保存中…' } : { kind: 'ok', text: '已保存' };
+    paintSettingStatus();
+  } catch (err) {
+    if (!state.open || S.settings !== state) return;
+    const current = findSettingField(state.data, key);
+    if (current) paintSettingField(current, { force: true });
+    state.pending = Math.max(0, (state.pending || 1) - 1);
+    state.status = { kind: 'err', text: err.message || String(err) };
+    paintSettingStatus();
+  }
+}
 
 function uiKey(ws, key, name) {
   return `${ws}\0${key}\0${name}`;

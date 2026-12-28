@@ -28,6 +28,8 @@ import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager
 import { readFileRange, readJson as readJsonFile, realpathOr, writeFileAtomic, writeJsonAtomic } from '../fsutil.mjs';
 import { parseColor, normalizeColorsStore, colorOf as colorOfStore, setSessionColor, dropSessionColor, dropWorkspaceColors } from '../session-colors.mjs';
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
+import { resolveAgentIdleMs, saveSettings, settingsView } from '../settings.mjs';
+import { resolveApiKeyInfo } from '../web-search.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -169,7 +171,7 @@ export async function serve({
   home,
   port = 7777,
   pi,
-  idleMs = 60 * 60_000,
+  idleMs = null,
   sessionRoot,
   handleSignals = true,
   quiet = false,
@@ -190,6 +192,9 @@ export async function serve({
   restart = restartSelf,
 } = {}) {
   const root = path.resolve(home);
+  const cliIdleMs = idleMs === null || idleMs === undefined ? null : Number(idleMs);
+  const hasCliIdle = cliIdleMs !== null && Number.isFinite(cliIdleMs);
+  const effectiveIdleMs = () => (hasCliIdle ? cliIdleMs : resolveAgentIdleMs(root, process.env));
   const metric = onMetric ? (name, data) => onMetric({ name, ...data }) : null;
   const metricElapsed = onMetric ? (started) => performance.now() - started : null;
   setAttachmentRoot(paths(root).attachments);
@@ -322,10 +327,11 @@ export async function serve({
       for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt++) {
         if (shuttingDown) throw new Error('web 正在关闭');
         try {
-          await ensureAgentd(root, { pi: exe, idleMs });
+          const nextIdleMs = effectiveIdleMs();
+          await ensureAgentd(root, { pi: exe, idleMs: nextIdleMs });
           await client.connect();
           await client.subscribe();
-          await client.request('set_idle', { idleMs }).catch(() => {});
+          await client.request('set_idle', { idleMs: nextIdleMs }).catch(() => {});
           return;
         } catch (err) {
           lastErr = err;
@@ -870,6 +876,20 @@ export async function serve({
       agent: { count: agents.length, running: agents.length > 0, streaming: agents.some((a) => a.streaming) },
       error: meta ? null : `${row.workspace} 里没有 ${META}`,
     };
+  }
+
+  function settingsPayload() {
+    const view = settingsView(root, process.env);
+    const keyInfo = resolveApiKeyInfo({ ...process.env, YAM_HOME: root });
+    for (const section of view.sections) {
+      for (const field of section.fields) {
+        if (field.key === 'agentIdleMinutes' && hasCliIdle) field.overridden = true;
+        if (!field.secret) continue;
+        field.configured = Boolean(keyInfo.key);
+        field.source = keyInfo.source || null;
+      }
+    }
+    return view;
   }
 
   async function state(onlyWs = null, allSessions = false, fullWs = null, includeArchived = false) {
@@ -1697,6 +1717,27 @@ export async function serve({
             url.searchParams.get('archived') === '1',
           ),
         );
+      }
+
+      if (parts[1] === 'settings') {
+        if (req.method === 'GET') return json(200, settingsPayload());
+        if (req.method === 'PATCH') {
+          const body = await readRequestBody(req).catch(() => null);
+          const patch = body && typeof body === 'object' && !Array.isArray(body) ? body.values : null;
+          if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+            return json(400, { error: '缺少 values 对象' });
+          }
+          try {
+            saveSettings(root, patch, process.env);
+          } catch (err) {
+            return json(400, { error: err.message || String(err) });
+          }
+          if (Object.prototype.hasOwnProperty.call(patch, 'agentIdleMinutes') && agentdStatus(root).running) {
+            await call('set_idle', { idleMs: effectiveIdleMs() }, { spawn: false }).catch(() => {});
+          }
+          return json(200, settingsPayload());
+        }
+        return json(405, { error: '只支持 GET / PATCH' });
       }
 
       if (parts[1] === 'update') {

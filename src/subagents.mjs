@@ -6,16 +6,13 @@ import { createMessageEvent, agentMailboxId, MESSAGE_TEXT_MAX, MESSAGE_DATA_MAX,
 import { isSafePathName, randomSuffix } from './ids.mjs';
 import { DEFAULT_AGENT_NAME } from './runtime.mjs';
 import { escapeTagText, tagBlock } from './tags.mjs';
+import { readSettingValues } from './settings.mjs';
 
 const RESERVED_NAMES = new Set(['lead', 'main']);
 const NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const nullMap = () => Object.create(null);
 
-export const DEFAULT_MAX_DEPTH = 1;
 export const DEFAULT_MAX_ACTIVE = 8;
-export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
-export const DEFAULT_IDLE_MS = 0;
-export const DEFAULT_MANAGER_IDLE_MS = 10 * 60_000;
 export const INPUT_PREVIEW_CHARS = 160;
 export const RUN_INPUTS_LIMIT = 50;
 const DROPPED_NOTICE_MAX = 20;
@@ -25,30 +22,19 @@ export function isSubagentName(name) {
   return typeof name === 'string' && NAME_RE.test(name) && !RESERVED_NAMES.has(name);
 }
 
-function envInt(env, name) {
-  const raw = env?.[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
-  const n = Number(raw);
-  return Number.isInteger(n) ? n : null;
-}
-
-export function subagentLimitsFromEnv(env = process.env) {
-  const depth = envInt(env, 'YAM_SUBAGENT_MAX_DEPTH');
-  const active = envInt(env, 'YAM_SUBAGENT_MAX_ACTIVE');
-  const timeout = envInt(env, 'YAM_SUBAGENT_TIMEOUT_MS');
-  const idle = envInt(env, 'YAM_SUBAGENT_IDLE_MS');
-  const managerIdle = envInt(env, 'YAM_SUBAGENT_MANAGER_IDLE_MS');
+export function subagentLimitsFromEnv(env = process.env, home = null) {
+  const values = readSettingValues(home, env);
   return {
-    maxDepth: depth !== null && depth >= 0 ? depth : DEFAULT_MAX_DEPTH,
-    maxActive: active !== null && active > 0 ? active : DEFAULT_MAX_ACTIVE,
-    timeoutMs: timeout !== null && timeout > 0 ? Math.max(1000, timeout) : DEFAULT_TIMEOUT_MS,
-    idleMs: idle !== null && idle >= 0 ? idle : DEFAULT_IDLE_MS,
-    managerIdleMs: managerIdle !== null && managerIdle >= 0 ? managerIdle : DEFAULT_MANAGER_IDLE_MS,
+    maxDepth: values.subagentMaxDepth,
+    maxActive: values.subagentMaxActive,
+    timeoutMs: Math.max(1000, Math.round(values.subagentTimeoutMinutes * 60_000)),
+    idleMs: Math.max(0, Math.round(values.subagentIdleMinutes * 60_000)),
+    managerIdleMs: Math.max(0, Math.round(values.subagentManagerIdleMinutes * 60_000)),
   };
 }
 
-export function resolveSubagentLimits(limits, env = process.env) {
-  const base = subagentLimitsFromEnv(env);
+export function resolveSubagentLimits(limits, env = process.env, home = null) {
+  const base = subagentLimitsFromEnv(env, home);
   if (!limits || typeof limits !== 'object') return base;
   const out = { ...base };
   for (const key of ['maxDepth', 'maxActive', 'timeoutMs', 'idleMs', 'managerIdleMs']) {
@@ -505,7 +491,7 @@ export function createSubagent({
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt 不能为空');
   const meta = workspaceMetaOf(home, workspace);
   if (!meta) throw new Error(`没有这个 workspace: ${workspace}`);
-  const lim = resolveSubagentLimits(limits);
+  const lim = resolveSubagentLimits(limits, process.env, home);
 
   return withSubagentLock(home, workspace, () => {
     const store = readSubagentStore(home, workspace);
