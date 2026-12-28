@@ -24,6 +24,11 @@ test('未读计数：items 和 activity 都算，流式会话不算，没记录�
   assert.equal(countUnread(ws, seen), 2, 'a、d 有更新，b 在跑，c/e 已读');
 });
 
+test('未读计数：归档的会话不算未读', () => {
+  const ws = [{ sessions: { items: [{ file: 'a', mtime: 20, archived: true }, { file: 'b', mtime: 20 }], activity: [] } }];
+  assert.equal(countUnread(ws, { a: 10, b: 10 }), 1);
+});
+
 test('未读计数：空数据不炸', () => {
   assert.equal(countUnread(), 0);
   assert.equal(countUnread([], {}), 0);

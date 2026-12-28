@@ -3,6 +3,7 @@ import { marked, Tokenizer } from './vendor/marked.esm.js';
 import {
   esc,
   textOf,
+  ago,
   formatDuration,
   buildTurns,
   tailWindow,
@@ -61,6 +62,34 @@ import {
   textHash,
 } from './marks.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
+import {
+  INBOX_SETTLED_INITIAL_COUNT,
+  INBOX_SETTLED_PAGE_COUNT,
+  buildInboxView,
+  clearInboxOrder,
+  clearManual,
+  inboxDropVerb,
+  inboxScopeActive,
+  inboxSearchResults,
+  inboxSessionKey,
+  isPinned,
+  normalizeInboxScope,
+  pinSession,
+  planInboxDrop,
+  readInboxManual,
+  readInboxOrders,
+  readInboxScope,
+  readInboxShelves,
+  readPins,
+  setManualActive,
+  setManualSettled,
+  unpinSession,
+  writeInboxManual,
+  writeInboxOrders,
+  writeInboxScope,
+  writeInboxShelves,
+  writePins,
+} from './inbox.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
@@ -134,7 +163,7 @@ function markedGroups(ws = []) {
   const groups = [];
   let total = 0;
   for (const w of ws) {
-    const items = withUnread(w.sessions?.items || []).filter((s) => validColor(s.color));
+    const items = withUnread(w.sessions?.items || []).filter((s) => !s.archived && validColor(s.color));
     if (!items.length) continue;
     groups.push({ w, items });
     total += items.length;
@@ -151,8 +180,271 @@ function closeColorPicker() {
   document.getElementById('color-pop')?.remove();
 }
 
+function fullInboxView(now = Date.now()) {
+  return buildInboxView({
+    workspaces: S.state?.workspaces || [],
+    seen: S.seen,
+    pins: S.pins,
+    orders: S.inboxOrders,
+    manual: S.inboxManual,
+    now,
+  });
+}
+
+function inboxRowOf(wsId, file) {
+  const key = inboxSessionKey(wsId, file);
+  const view = fullInboxView();
+  for (const shelf of ['pinned', 'active', 'working', 'settled', 'archived']) {
+    const row = view[shelf].find((r) => r.key === key);
+    if (row) return row;
+  }
+  return null;
+}
+
+function inboxSessionState(wsId, file) {
+  const row = inboxRowOf(wsId, file) || null;
+  const here = Boolean(
+    S.view.kind === 'ws' && S.view.id === wsId && S.view.session && sameLoose(S.view.session, file),
+  );
+  const queued =
+    here &&
+    (Number(S.queue?.steering?.length) || 0) + (Number(S.queue?.followUp?.length) || 0) > 0;
+  const streaming = Boolean(row?.streaming || (here && S.streaming));
+  const subagents = Number(row?.subagentRunning) || 0;
+  const attached = Boolean(row?.attached || (here && S.agentKey));
+  return { row, here, queued, streaming, subagents, attached, busy: streaming || subagents > 0 || queued };
+}
+
+async function settleInboxSession(wsId, file) {
+  if (!wsId || !file) return false;
+  const state = inboxSessionState(wsId, file);
+  if (state.busy) {
+    showExtensionNotice('还在运行，先中止或等它跑完再沉淀', 'warning');
+    return false;
+  }
+  const key = inboxSessionKey(wsId, file);
+  const now = Date.now();
+  S.pins = unpinSession(S.pins, key);
+  writePins(S.pins);
+  S.inboxOrders = clearInboxOrder(S.inboxOrders, key);
+  writeInboxOrders(S.inboxOrders);
+  S.inboxManual = setManualSettled(S.inboxManual, key, now);
+  writeInboxManual(S.inboxManual);
+  if (S.inboxShelves.settled !== true) {
+    S.inboxShelves = { ...S.inboxShelves, settled: true };
+    writeInboxShelves(S.inboxShelves);
+  }
+  if (state.attached && state.here) {
+    const agentKey = S.agentKey || null;
+    if (agentKey) clearAgentUi(wsId, agentKey);
+    resetCommands();
+    S.stats = null;
+    S.streaming = false;
+    if (agentKey && S.detail?.agents) {
+      S.detail.agents = S.detail.agents.filter((a) => a.key !== agentKey);
+    }
+    if (agentKey && S.agentKey === agentKey) S.agentKey = null;
+  }
+  renderSidebar();
+  if (state.attached && state.here) renderWorkspaceShell(false);
+  if (state.attached) {
+    try {
+      await api(`/api/ws/${encodeURIComponent(wsId)}/stop`, {
+        method: 'POST',
+        body: JSON.stringify({ session: file }),
+      });
+    } catch (err) {
+      showExtensionNotice(`已沉淀，但断开连接失败：${err?.message || err}`, 'error');
+    }
+    void refreshSidebarOnly(wsId);
+  }
+  return true;
+}
+
+function applyInboxPlan(plan) {
+  if (!plan || plan.kind === 'none') return false;
+  if (plan.pins) {
+    S.pins = plan.pins;
+    writePins(S.pins);
+  }
+  if (plan.orders) {
+    S.inboxOrders = plan.orders;
+    writeInboxOrders(S.inboxOrders);
+  }
+  if (plan.manual) {
+    S.inboxManual = plan.manual;
+    writeInboxManual(S.inboxManual);
+  }
+  if (plan.kind === 'settle' && S.inboxShelves.settled !== true) {
+    S.inboxShelves = { ...S.inboxShelves, settled: true };
+    writeInboxShelves(S.inboxShelves);
+  }
+  renderSidebar();
+  return true;
+}
+
+let rowMenuCleanup = null;
+function closeRowMenu() {
+  if (rowMenuCleanup) {
+    rowMenuCleanup();
+    rowMenuCleanup = null;
+  }
+  document.getElementById('row-menu')?.remove();
+  for (const el of document.querySelectorAll('[data-row-menu-ws][aria-expanded="true"]')) {
+    el.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function openRowMenu(wsId, file, anchor, point = null) {
+  if (!wsId || !file || !anchor) return;
+  const anchorKey = `${wsId}\n${file}`;
+  const existing = document.getElementById('row-menu');
+  if (
+    !point &&
+    existing &&
+    existing.dataset.anchor === anchorKey &&
+    existing.dataset.source === (anchor.id || '')
+  ) {
+    closeRowMenu();
+    return;
+  }
+  closeRowMenu();
+  closeColorPicker();
+  closeInboxNewMenu();
+  const key = inboxSessionKey(wsId, file);
+  const pinned = isPinned(S.pins, key);
+  const archived = Boolean(sessionRecordOf(wsId, file)?.archived);
+  const state = archived ? null : inboxSessionState(wsId, file);
+  const settled = state?.row?.shelf === 'settled';
+  const settleBlocked = Boolean(state?.busy);
+  const settleItem =
+    settled || !settleBlocked
+      ? [settled ? 'wake' : 'settle', settled ? '唤醒' : '沉淀']
+      : [
+          'settle',
+          '沉淀',
+          { disabled: true, title: '还在运行，先中止或等它跑完再沉淀' },
+        ];
+  const items = archived
+    ? [
+        ['rename', '重命名…'],
+        ['unarchive', '取消归档'],
+      ]
+    : [
+        [pinned ? 'unpin' : 'pin', pinned ? '取消置顶' : '置顶'],
+        settleItem,
+        ['rename', '重命名…'],
+        ['archive', '归档…'],
+      ];
+  const menu = document.createElement('div');
+  menu.id = 'row-menu';
+  menu.className = 'row-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '会话操作');
+  menu.dataset.anchor = anchorKey;
+  menu.dataset.source = anchor.id || '';
+  menu.innerHTML = items
+    .map(([action, label, opt]) => {
+      const disabled = Boolean(opt?.disabled);
+      return `<button type="button" class="row-menu-item${action === 'archive' ? ' danger' : ''}${disabled ? ' disabled' : ''}" role="menuitem" data-row-action="${action}"${
+        disabled
+          ? ` disabled aria-disabled="true" title="${esc(opt?.title || '')}"`
+          : ''
+      }>${label}</button>`;
+    })
+    .join('');
+  document.body.appendChild(menu);
+  const mr = menu.getBoundingClientRect();
+  let left;
+  let top;
+  if (point) {
+    left = Math.max(8, Math.min(point.x, window.innerWidth - mr.width - 8));
+    top = point.y;
+    if (top + mr.height > window.innerHeight - 8) top = Math.max(8, point.y - mr.height);
+  } else {
+    const r = anchor.getBoundingClientRect();
+    left = Math.max(8, Math.min(r.right - mr.width, window.innerWidth - mr.width - 8));
+    top = r.bottom + 4;
+    if (top + mr.height > window.innerHeight - 8) top = Math.max(8, r.top - mr.height - 4);
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  if (anchor.dataset.rowMenuWs) anchor.setAttribute('aria-expanded', 'true');
+
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-row-action]');
+    if (!b || b.disabled) return;
+    e.stopPropagation();
+    const action = b.dataset.rowAction;
+    closeRowMenu();
+    if (action === 'pin' || action === 'unpin') {
+      const now = Date.now();
+      applyInboxPlan({
+        kind: action,
+        pins: action === 'pin' ? pinSession(S.pins, key) : unpinSession(S.pins, key),
+        orders: clearInboxOrder(S.inboxOrders, key),
+        manual:
+          action === 'pin'
+            ? clearManual(S.inboxManual, key)
+            : setManualActive(S.inboxManual, key, now),
+      });
+      return;
+    }
+    if (action === 'settle') {
+      void settleInboxSession(wsId, file);
+      return;
+    }
+    if (action === 'wake') {
+      applyInboxPlan({
+        kind: 'wake',
+        pins: S.pins,
+        orders: clearInboxOrder(S.inboxOrders, key),
+        manual: setManualActive(S.inboxManual, key, Date.now()),
+      });
+      return;
+    }
+    if (action === 'rename') {
+      void startRename(wsId, file);
+      return;
+    }
+    if (action === 'archive') {
+      void archiveSession(wsId, file);
+      return;
+    }
+    if (action === 'unarchive') {
+      void unarchiveSession(wsId, file);
+    }
+  });
+
+  const onDown = (e) => {
+    if (menu.contains(e.target)) return;
+    if (anchor === e.target || anchor.contains(e.target)) return;
+    closeRowMenu();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      closeRowMenu();
+      if (anchor.tagName === 'BUTTON') anchor.focus();
+    }
+  };
+  const onResize = () => closeRowMenu();
+  const onScroll = () => closeRowMenu();
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('resize', onResize);
+  document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+  rowMenuCleanup = () => {
+    document.removeEventListener('pointerdown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onResize);
+    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+  };
+}
+
 function openColorPicker(wsId, file, anchor) {
   if (!wsId || !file || !anchor) return;
+  closeRowMenu();
+  closeInboxNewMenu();
   const existing = document.getElementById('color-pop');
   if (existing && existing.dataset.anchor === `${wsId}\n${file}` && existing.dataset.source === anchor.id) {
     closeColorPicker();
@@ -284,6 +576,19 @@ const S = {
 
   sideMode: 'workspaces',
   prevSideMode: 'workspaces',
+  inboxReturn: 'workspaces',
+  inboxShelves: readInboxShelves(),
+  inboxSettledLimit: INBOX_SETTLED_INITIAL_COUNT,
+  inboxKbdKey: null,
+  inboxOrders: readInboxOrders(),
+  inboxManual: readInboxManual(),
+  inboxScope: readInboxScope(),
+  inboxQuery: '',
+  inboxPointerArea: null,
+  inboxFilterOpen: false,
+  inboxDragging: false,
+  inboxDragEndAt: 0,
+  pins: readPins(),
   sideWs: null,
   wsMenuOpen: false,
 
@@ -745,6 +1050,8 @@ function init() {
   wireLightbox();
   wireQuoteView();
   wireWsDrag();
+  wireInboxDrag();
+  wireInboxKeys();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
 
   for (const { key, paths } of pruneDrafts()) {
@@ -1115,7 +1422,10 @@ async function refresh() {
     const focusHint = S.sideMode === 'focus' ? S.sideWs || null : null;
     const params = new URLSearchParams();
     if (focusHint) params.set('full', focusHint);
-    else if (S.sideMode === 'marked') params.set('full', '*');
+    else if (S.sideMode === 'marked' || S.sideMode === 'inbox') {
+      params.set('full', '*');
+      if (S.sideMode === 'inbox') params.set('archived', '1');
+    }
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
     if (seq < fullStateSeq) return;
@@ -1166,15 +1476,18 @@ function mergeStateRows(next) {
 async function refreshSidebarOnly(onlyWs) {
   const seq = ++stateRequestSeq;
   try {
+    const inbox = S.sideMode === 'inbox';
     const focusId = S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : null;
     if (!onlyWs && focusId) onlyWs = focusId;
+    if (inbox) onlyWs = null;
     const full = Boolean(onlyWs && focusId && onlyWs === focusId);
     const params = new URLSearchParams();
     if (onlyWs) {
       params.set('ws', onlyWs);
       if (full || S.sideMode === 'marked') params.set('all', '1');
-    } else if (S.sideMode === 'marked') {
+    } else if (S.sideMode === 'marked' || inbox) {
       params.set('full', '*');
+      if (inbox) params.set('archived', '1');
     }
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
@@ -1344,6 +1657,24 @@ function syncMorphAttrs(oldEl, nextEl) {
   }
 }
 
+function syncMorphInput(oldEl, nextEl) {
+  for (const { name, value } of [...nextEl.attributes]) {
+    if (name === 'value' || name === 'checked') continue;
+    if (oldEl.getAttribute(name) !== value) oldEl.setAttribute(name, value);
+  }
+  for (const { name } of [...oldEl.attributes]) {
+    if (name === 'value' || name === 'checked') continue;
+    if (!nextEl.hasAttribute(name)) oldEl.removeAttribute(name);
+  }
+  if (oldEl.type === 'checkbox' || oldEl.type === 'radio') {
+    oldEl.checked = nextEl.hasAttribute('checked');
+  } else {
+    const value = nextEl.getAttribute('value') ?? '';
+    if (oldEl.value !== value) oldEl.value = value;
+  }
+  oldEl.indeterminate = nextEl.hasAttribute('data-indeterminate');
+}
+
 function morphSideChildren(parent, nextParent) {
   const oldNodes = [...parent.children];
   const nextNodes = [...nextParent.children];
@@ -1366,7 +1697,10 @@ function morphSideChildren(parent, nextParent) {
         next.dataset.morph &&
         old.dataset.morph === next.dataset.morph &&
         (old.dataset.wsPick || '') === (next.dataset.wsPick || '');
-      if (sameBlock || sameMorph) {
+      if (old.tagName === 'INPUT') {
+        syncMorphInput(old, next);
+        chosen = old;
+      } else if (sameBlock || sameMorph) {
         if (sameMorph) syncMorphAttrs(old, next);
         morphSideChildren(old, next);
         chosen = old;
@@ -1400,7 +1734,7 @@ const SIDE_WS_KEY = 'yam-side-ws';
 function readSideMode() {
   try {
     const mode = localStorage.getItem(SIDE_MODE_KEY);
-    return mode === 'marked' || mode === 'focus' ? mode : 'workspaces';
+    return mode === 'marked' || mode === 'focus' || mode === 'inbox' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
   }
@@ -1429,11 +1763,17 @@ function saveSideMode(mode) {
 }
 
 function setSideMode(mode) {
-  const next = mode === 'marked' ? 'marked' : mode === 'focus' ? 'focus' : 'workspaces';
+  const next = mode === 'marked' ? 'marked' : mode === 'focus' ? 'focus' : mode === 'inbox' ? 'inbox' : 'workspaces';
+  if (next === 'inbox' && S.sideMode !== 'inbox' && S.sideMode !== 'marked') S.inboxReturn = S.sideMode;
   if (next === 'marked' && S.sideMode !== 'marked') S.prevSideMode = S.sideMode;
-  else if (next !== 'marked') S.prevSideMode = next;
-  if (next === 'marked') S.wsMenuOpen = false;
+  else if (next !== 'marked' && next !== 'inbox') S.prevSideMode = next;
+  if (next === 'marked' || next === 'inbox') S.wsMenuOpen = false;
+  if (next === 'inbox') S.inboxSettledLimit = INBOX_SETTLED_INITIAL_COUNT;
   S.sideMode = next;
+  S.inboxKbdKey = null;
+  S.inboxQuery = '';
+  S.inboxFilterOpen = false;
+  closeInboxNewMenu();
   saveSideMode(next);
   renderSidebar();
   const onlyWs = next === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
@@ -1492,7 +1832,7 @@ function fitWsMenu() {
 }
 
 function statsOfWorkspace(w) {
-  const rows = [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])];
+  const rows = [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])].filter((s) => !s.archived);
   let unread = 0;
   let running = 0;
   let mainRunning = 0;
@@ -1586,37 +1926,296 @@ function sideHeadHtml(picker, actions) {
   </div>`;
 }
 
-function sessHtml(wsId, s, { current, busy, flat = false }) {
+const ICON_PIN =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M6 2.5h4l-.7 3.2 2.2 2.3H4.5l2.2-2.3z"/><path d="M8 8v5.5"/></svg>';
+const ICON_SEARCH =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
+  '<circle cx="7" cy="7" r="4"/><path d="M10.2 10.2 13.5 13.5"/></svg>';
+const ICON_FILTER =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
+  '<path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg>';
+
+function inboxWhenText(s, busy, dot) {
+  if (busy) return dot.cls === 'waiting' ? '等子代理' : '运行中';
+  return ago(s.at || s.mtime);
+}
+
+function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, role = null, pinned = false, tag = null }) {
   const dot = sessionDotOf(s, { busy });
   const here = current != null && current === s.file;
   const color = validColor(s.color);
   const colorTitle = color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色';
   const dotDelay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
   const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''} · ${colorTitle}（点击${color ? '改色' : '标色'}）`;
-  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
+  const dotHtml = `<button type="button" class="dot sess-dot ${dot.cls}${color ? ' colored' : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
+  if (!inbox) {
+    return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
     data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
     title="${esc(time(s.mtime))} · 双击改名">
-    <button type="button" class="dot sess-dot ${dot.cls}${color ? ' colored' : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>
+    ${dotHtml}
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
+  }
+  const key = inboxSessionKey(wsId, s.file);
+  // 只有 Settled / Archived 的行整体压暗；Active / Pinned / Working 的标题保持正常亮度（T3 的做法）。
+  const shelf = s.shelf || '';
+  const dimmedShelf = shelf === 'settled' || shelf === 'archived' || Boolean(s.archived);
+  const recede = dimmedShelf && !here ? ' recede' : '';
+  const kbd = S.inboxKbdKey === key ? ' kbd' : '';
+  const archived = s.archived ? ' archived' : '';
+  const tagText = s.archived ? '已归档' : tag;
+  const tagHtml = tagText ? `<span class="sess-archived">${esc(tagText)}</span>` : '';
+  const wsLabel = `${esc(wsId)}${role && role !== '?' ? ` · ${esc(role)}` : ''}`;
+  const pinMark =
+    pinned && !s.archived ? `<span class="pin-mark" title="已置顶" aria-label="已置顶">${ICON_PIN}</span>` : '';
+  const when = esc(inboxWhenText(s, busy, dot));
+  return `<div class="sess inbox-row${flat ? ' flat' : ''}${recede}${kbd}${archived}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
+    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}" data-shelf="${esc(s.shelf || '')}"${color ? ` data-color="${esc(color)}"` : ''}
+    title="${esc(time(s.mtime))} · 双击改名">
+    ${dotHtml}
+    <div class="sess-body">
+      <div class="sess-line1">
+        <span class="sess-ws" title="workspace">${wsLabel}</span>${tagHtml}${pinMark}
+        <span class="sess-right">
+          <span class="sess-when">${when}</span>
+          <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
+        </span>
+      </div>
+      <div class="sess-title">${esc(s.name || s.preview || '(空会话)')}</div>
+    </div>
+  </div>`;
+}
+
+function inboxToolbarHtml(scopeOn) {
+  const q = S.inboxQuery;
+  return `<div class="inbox-bar" data-morph="inbox-bar">
+    <div class="inbox-search" data-morph="inbox-search">
+      <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+      <input type="search" id="inbox-search-input" data-morph="inbox-search-input" class="inbox-search-input"
+        placeholder="搜索会话" aria-label="搜索会话" value="${esc(q)}" autocomplete="off" spellcheck="false" />
+      <button type="button" class="inbox-search-clear" id="btn-inbox-search-clear" title="清除搜索" aria-label="清除搜索"${q ? '' : ' hidden'}>×</button>
+    </div>
+    <button type="button" class="mini icon inbox-tool${scopeOn ? ' cur' : ''}" id="btn-inbox-filter" aria-expanded="${S.inboxFilterOpen}" aria-label="按 workspace / role 筛选" title="按 workspace / role 筛选">${ICON_FILTER}${scopeOn ? '<span class="inbox-tool-dot" aria-hidden="true"></span>' : ''}</button>
+    <button type="button" class="mini icon inbox-tool" id="btn-inbox-new" aria-haspopup="menu" aria-expanded="false" aria-label="新建会话" title="新建会话">+</button>
+  </div>`;
+}
+
+function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
+  const group = (kind, title, options) => {
+    const selected = scope[kind];
+    const isAll = selected === null;
+    const isNone = Array.isArray(selected) && selected.length === 0;
+    const partial = !isAll && !isNone;
+    const chosen = (id) => isAll || (Array.isArray(selected) && selected.includes(id));
+    return `<div class="inbox-filter-group" data-morph="inbox-filter-group-${kind}">
+      <div class="inbox-filter-title">${title}</div>
+      <label class="inbox-filter-opt inbox-filter-all" data-morph="inbox-filter-all-${kind}">
+        <input type="checkbox" data-filter-all="${kind}"${isAll ? ' checked' : ''}${partial ? ' data-indeterminate="1"' : ''} />
+        <span>全部${options.length ? `（${options.length}）` : ''}</span>
+      </label>
+      ${options
+        .map(
+          (o) => `<label class="inbox-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(o.id)}">
+        <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(o.id)}"${chosen(o.id) ? ' checked' : ''} />
+        <span class="inbox-filter-label">${esc(o.label)}</span>
+        ${o.sub ? `<span class="inbox-filter-sub">${esc(o.sub)}</span>` : ''}
+        <span class="inbox-filter-count">${o.count}</span>
+      </label>`,
+        )
+        .join('')}
+    </div>`;
+  };
+  const unarchivedCountOf = (w) => {
+    const count = Number(w.sessions?.count);
+    if (Number.isFinite(count)) return count;
+    return (w.sessions?.items || []).filter((s) => !s.archived).length;
+  };
+  const wsOptions = ws.map((w) => ({
+    id: w.id,
+    label: w.id,
+    sub: w.role || '',
+    count: unarchivedCountOf(w),
+  }));
+  const roleOptions = scopeAll.roles.map((r) => ({
+    id: r,
+    label: r,
+    sub: '',
+    count: ws
+      .filter((w) => (w.role || '?') === r)
+      .reduce((n, w) => n + unarchivedCountOf(w), 0),
+  }));
+  return `<div class="inbox-filter-panel" id="inbox-filter-panel" data-morph="inbox-filter-panel" role="region" aria-label="范围筛选">
+    <div class="inbox-filter-groups" data-morph="inbox-filter-groups">
+      ${group('workspaces', 'workspace', wsOptions)}
+      ${group('roles', 'role', roleOptions)}
+    </div>
+    <div class="inbox-filter-foot">
+      ${
+        scopeOn
+          ? '<button type="button" class="inbox-filter-clear" id="btn-inbox-filter-clear">清除筛选</button>'
+          : '<span class="inbox-filter-hint">默认全选；取消勾选即筛选</span>'
+      }
+    </div>
+  </div>`;
+}
+
+function inboxSideHtml(ws, wsStats, actions) {
+  const onWs = S.view.kind === 'ws' ? S.view.id : null;
+  const current = onWs ? S.view.session : null;
+  const currentKey = onWs && current ? inboxSessionKey(onWs, current) : null;
+  const scopeAll = {
+    workspaces: ws.map((w) => w.id),
+    roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
+  };
+  const scope = normalizeInboxScope(S.inboxScope, scopeAll);
+  const scopeOn = inboxScopeActive(scope);
+  const filteredWs = scopeOn
+    ? ws.filter(
+        (w) =>
+          (scope.workspaces === null || scope.workspaces.includes(w.id)) &&
+          (scope.roles === null || scope.roles.includes(w.role || '?')),
+      )
+    : ws;
+  const now = Date.now();
+  const view = buildInboxView({
+    workspaces: filteredWs,
+    seen: S.seen,
+    pins: S.pins,
+    orders: S.inboxOrders,
+    manual: S.inboxManual,
+    now,
+  });
+  const rowHtml = (r, { tag = null } = {}) => {
+    const here = onWs === r.wsId && current != null && sameLoose(current, r.file);
+    const busy = r.streaming || (here && S.streaming);
+    return sessHtml(r.wsId, r, {
+      current: here ? r.file : null,
+      busy,
+      flat: true,
+      inbox: true,
+      role: r.role,
+      pinned: r.pinned,
+      tag,
+    });
+  };
+  const head = sideHeadHtml(
+    wsSwitcherHtml(ws, wsStats, { label: '全部会话', showAll: true }),
+    actions,
+  );
+  const bar = inboxToolbarHtml(scopeOn);
+  const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) : '';
+  const query = S.inboxQuery.trim();
+  if (query) {
+    const results = inboxSearchResults(view, query);
+    const rows = results
+      .map((r) => rowHtml(r, { tag: r.shelf === 'settled' ? '已沉淀' : null }))
+      .join('');
+    return `
+    ${head}
+    ${bar}
+    ${panel}
+    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">
+      <div class="inbox-summary" data-morph="inbox-summary">搜索「${esc(query)}」找到 ${results.length} 条会话</div>
+      ${rows || '<div class="item"><span class="sub">没有匹配的会话</span></div>'}
+    </div>`;
+  }
+  const shelves = S.inboxShelves;
+  const shelfOpen = (name) => shelves[name] === true;
+  const shelfHead = (name, label, count) => `<button type="button" class="shelf-head" id="inbox-shelf-${name}"
+    data-shelf-toggle="${name}" aria-expanded="${shelfOpen(name)}" title="${shelfOpen(name) ? '收起' : '展开'}">
+    <span class="shelf-name">${label}</span><span class="shelf-count">${count}</span>
+    <span class="caret${shelfOpen(name) ? ' open' : ''}"></span></button>`;
+  const shelfRows = (name, rows) => (shelfOpen(name) ? rows : rows.filter((r) => r.key === currentKey));
+  const workingRows = shelfRows('working', view.working);
+  let settledShown;
+  if (shelfOpen('settled')) {
+    settledShown = view.settled.slice(0, S.inboxSettledLimit);
+    if (currentKey && !settledShown.some((r) => r.key === currentKey)) {
+      const currentSettled = view.settled.find((r) => r.key === currentKey);
+      if (currentSettled) settledShown = [...settledShown, currentSettled];
+    }
+  } else {
+    settledShown = view.settled.filter((r) => r.key === currentKey);
+  }
+  const settledHidden = shelfOpen('settled') ? Math.max(0, view.settled.length - settledShown.length) : 0;
+  const moreSettled =
+    settledHidden > 0
+      ? `<button type="button" class="sess more" id="btn-inbox-more-settled">还有 ${settledHidden} 条更早的会话…</button>`
+      : '';
+  const archivedRows = shelfRows('archived', view.archived);
+  const empty =
+    view.pinned.length +
+      view.active.length +
+      view.working.length +
+      view.settled.length +
+      view.archived.length ===
+    0;
+  return `
+    ${head}
+    ${bar}
+    ${panel}
+    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">
+      ${view.pinned.map((r) => rowHtml(r)).join('')}
+      ${view.active.map((r) => rowHtml(r)).join('')}
+      ${
+        view.working.length
+          ? shelfHead('working', 'Working', view.working.length) + workingRows.map((r) => rowHtml(r)).join('')
+          : ''
+      }
+      ${
+        view.settled.length
+          ? shelfHead('settled', 'Settled', view.settled.length) +
+            settledShown.map((r) => rowHtml(r)).join('') +
+            moreSettled
+          : ''
+      }
+      ${
+        view.archived.length
+          ? shelfHead('archived', 'Archived', view.archived.length) +
+            archivedRows.map((r) => rowHtml(r)).join('')
+          : ''
+      }
+      ${
+        empty
+          ? `<div class="item"><span class="sub">${scopeOn ? '没有符合筛选的会话' : '还没有会话'}</span>${
+              scopeOn ? ' <button type="button" class="inbox-clear-inline" id="btn-inbox-empty-clear">清除筛选</button>' : ''
+            }</div>`
+          : ''
+      }
+    </div>`;
 }
 
 function renderSidebar() {
   paintTab();
-  if (S.wsDragging) return;
+  if (S.wsDragging || S.inboxDragging) return;
   let wsChanged = false;
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
   const markedMode = S.sideMode === 'marked';
   const focusMode = S.sideMode === 'focus';
+  const inboxMode = S.sideMode === 'inbox';
   const marked = markedGroups(ws);
   const markedCount = marked.total;
   const prevMode = S.prevSideMode || 'workspaces';
+  const inboxReturnLabel =
+    S.inboxReturn === 'focus' ? 'workspace 会话' : S.inboxReturn === 'marked' ? '已标记会话' : '全部 workspace';
 
   const modeBtn = `<button class="mini chip-active${markedMode ? ' cur' : ''}" id="btn-side-mode"
-    title="${markedMode ? (prevMode === 'focus' ? '回到 workspace 会话' : '回到全部 workspace') : `只看标记了颜色的会话（${markedCount} 个）`}"
+    title="${
+      markedMode
+        ? prevMode === 'focus'
+          ? '回到 workspace 会话'
+          : prevMode === 'inbox'
+            ? '回到跨 workspace 会话'
+            : '回到全部 workspace'
+        : `只看标记了颜色的会话（${markedCount} 个）`
+    }"
     aria-pressed="${markedMode}"><span class="mark-ico${markedCount ? ' on' : ''}"></span>${markedCount}</button>`;
+  const inboxBtn = `<button class="mini chip-active${inboxMode ? ' cur' : ''}" id="btn-side-inbox"
+    title="${inboxMode ? `回到${inboxReturnLabel}` : '跨 workspace 会话（置顶 / 活跃 / 运行中 / 已沉淀）'}"
+    aria-pressed="${inboxMode}" aria-label="跨 workspace 会话"><span class="inbox-ico"></span></button>`;
 
   if (!S.expandedReady && ws.length > 0) {
     for (const w of ws) S.expanded.add(w.id);
@@ -1627,7 +2226,9 @@ function renderSidebar() {
   const focusId = focusMode ? focusWsOf(ws) : null;
   const wsStats = new Map(ws.map((w) => [w.id, statsOfWorkspace(w)]));
 
-  if (markedMode) {
+  if (inboxMode) {
+    wsChanged = setSideHtml('ws', 'ws-list', inboxSideHtml(ws, wsStats, `${inboxBtn}${modeBtn}`));
+  } else if (markedMode) {
     const hereWs = S.view.kind === 'ws' ? S.view.id : null;
     const groups = marked.groups
       .map(
@@ -1646,7 +2247,7 @@ function renderSidebar() {
     wsChanged = setSideHtml('ws', 'ws-list', `
       ${sideHeadHtml(
         wsSwitcherHtml(ws, wsStats, { label: '已标记会话', showAll: true }),
-        modeBtn,
+        `${inboxBtn}${modeBtn}`,
       )}
       ${
         groups ||
@@ -1660,7 +2261,7 @@ function renderSidebar() {
     const onWs = S.view.kind === 'ws' && S.view.id === focusId;
     const current = onWs ? S.view.session : null;
 
-    const source = w?.sessions?.items || [];
+    const source = (w?.sessions?.items || []).filter((s) => !s.archived);
     const all = withUnread(source);
     const rows = all
       .map((s) => {
@@ -1682,7 +2283,7 @@ function renderSidebar() {
           focusId
             ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
             : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
-        }${modeBtn}`,
+        }${inboxBtn}${modeBtn}`,
       )}
       ${
         rows
@@ -1700,7 +2301,7 @@ function renderSidebar() {
                 allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
               }">${allFolded ? '⇊' : '⇈'}</button>`
             : ''
-        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${modeBtn}`,
+        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${inboxBtn}${modeBtn}`,
       )}
       ${ws
         .map((w) => {
@@ -1710,7 +2311,7 @@ function renderSidebar() {
           const expanded = S.expanded.has(w.id);
           const onlyAttached = S.attachedOnly.has(w.id);
           const current = onWs ? S.view.session : null;
-          const all = withUnread(w.sessions?.items || []);
+          const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived));
           const items = sessionRows(all, { onlyAttached, current });
           const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
 
@@ -1771,6 +2372,12 @@ function renderSidebar() {
     modeBtnEl.onclick = (e) => {
       e.stopPropagation();
       setSideMode(markedMode ? prevMode : 'marked');
+    };
+  const inboxBtnEl = document.getElementById('btn-side-inbox');
+  if (inboxBtnEl && wsChanged)
+    inboxBtnEl.onclick = (e) => {
+      e.stopPropagation();
+      setSideMode(inboxMode ? S.inboxReturn || 'workspaces' : 'inbox');
     };
   const pickerBtnEl = document.getElementById('ws-picker-btn');
   if (pickerBtnEl && wsChanged)
@@ -1875,11 +2482,29 @@ function renderSidebar() {
       };
     }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
-      el.onclick = () => openSession(el.dataset.sessWs, el.dataset.sessFile);
+      el.onclick = () => {
+        if (Date.now() < S.inboxDragEndAt) return;
+        const wsId = el.dataset.sessWs;
+        const file = el.dataset.sessFile;
+        if (S.sideMode === 'inbox' && S.inboxQuery) {
+          S.inboxQuery = '';
+          S.inboxKbdKey = null;
+          renderSidebar();
+        }
+        openSession(wsId, file);
+      };
+      el.oncontextmenu = (e) => {
+        const btn = el.querySelector('[data-row-menu-ws]');
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openRowMenu(el.dataset.sessWs, el.dataset.sessFile, btn, { x: e.clientX, y: e.clientY });
+      };
     }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
       el.ondblclick = (e) => {
-        if (e.target.closest('[data-color-sess-ws], [data-archive-sess-ws]')) return;
+        if (Date.now() < S.inboxDragEndAt) return;
+        if (e.target.closest('[data-color-sess-ws], [data-archive-sess-ws], [data-row-menu-ws]')) return;
         e.stopPropagation();
         startRename(el.dataset.sessWs, el.dataset.sessFile);
       };
@@ -1896,14 +2521,590 @@ function renderSidebar() {
         archiveSession(el.dataset.archiveSessWs, el.dataset.archiveSessFile);
       };
     }
+    for (const el of document.querySelectorAll('[data-row-menu-ws]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        openRowMenu(el.dataset.rowMenuWs, el.dataset.rowMenuFile, el);
+      };
+    }
+    for (const el of document.querySelectorAll('[data-shelf-toggle]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        const name = el.dataset.shelfToggle;
+        S.inboxShelves = { ...S.inboxShelves, [name]: S.inboxShelves[name] !== true };
+        writeInboxShelves(S.inboxShelves);
+        renderSidebar();
+      };
+    }
+    const moreSettledEl = document.getElementById('btn-inbox-more-settled');
+    if (moreSettledEl) {
+      moreSettledEl.onclick = (e) => {
+        e.stopPropagation();
+        S.inboxSettledLimit += INBOX_SETTLED_PAGE_COUNT;
+        renderSidebar();
+      };
+    }
+    wireInboxToolbar();
   }
   if (rolesChanged)
     for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
 }
 
+function inboxAllScopes() {
+  const ws = S.state?.workspaces || [];
+  return {
+    workspaces: ws.map((w) => w.id),
+    roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
+  };
+}
+
+function inboxNewCandidates() {
+  const ws = S.state?.workspaces || [];
+  const scope = normalizeInboxScope(S.inboxScope, inboxAllScopes());
+  const scoped = ws.filter(
+    (w) =>
+      (scope.workspaces === null || scope.workspaces.includes(w.id)) &&
+      (scope.roles === null || scope.roles.includes(w.role || '?')),
+  );
+  return scoped.length ? scoped : ws;
+}
+
+function toggleInboxScopeAll(kind, checked) {
+  S.inboxScope = { ...S.inboxScope, [kind]: checked ? null : [] };
+  writeInboxScope(S.inboxScope);
+  S.inboxKbdKey = null;
+  renderSidebar();
+}
+
+function toggleInboxScopeId(kind, id, checked) {
+  const all = inboxAllScopes();
+  const scope = normalizeInboxScope(S.inboxScope, all);
+  const options = all[kind];
+  const current = scope[kind] === null ? [...options] : [...scope[kind]];
+  let next;
+  if (checked) {
+    if (!current.includes(id)) current.push(id);
+    next = current;
+  } else {
+    next = current.filter((value) => value !== id);
+  }
+  const normalized =
+    options.length > 0 && options.every((value) => next.includes(value)) ? null : next;
+  S.inboxScope = { ...scope, [kind]: normalized };
+  writeInboxScope(S.inboxScope);
+  S.inboxKbdKey = null;
+  renderSidebar();
+}
+
+function clearInboxScope() {
+  S.inboxScope = { workspaces: null, roles: null };
+  writeInboxScope(S.inboxScope);
+  S.inboxKbdKey = null;
+  renderSidebar();
+}
+
+let inboxNewMenuCleanup = null;
+function closeInboxNewMenu() {
+  if (inboxNewMenuCleanup) {
+    inboxNewMenuCleanup();
+    inboxNewMenuCleanup = null;
+  }
+  document.getElementById('inbox-new-menu')?.remove();
+  document.getElementById('btn-inbox-new')?.setAttribute('aria-expanded', 'false');
+}
+
+function openInboxNewMenu(anchor) {
+  if (!anchor) return;
+  if (document.getElementById('inbox-new-menu')) {
+    closeInboxNewMenu();
+    return;
+  }
+  closeRowMenu();
+  closeColorPicker();
+  const ws = inboxNewCandidates();
+  const menu = document.createElement('div');
+  menu.id = 'inbox-new-menu';
+  menu.className = 'row-menu inbox-new-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '选择 workspace 新建会话');
+  menu.innerHTML = `<div class="row-menu-title">在哪个 workspace 新建</div>${
+    ws
+      .map(
+        (w) => `<button type="button" class="row-menu-item inbox-new-item" role="menuitem" data-new-ws="${esc(w.id)}">
+          <span class="new-ws-id">${esc(w.id)}</span><span class="new-ws-role">${esc(w.role || '')}</span>
+        </button>`,
+      )
+      .join('') || '<div class="row-menu-empty">没有可用的 workspace</div>'
+  }`;
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.right - mr.width, window.innerWidth - mr.width - 8));
+  let top = r.bottom + 4;
+  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, r.top - mr.height - 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  anchor.setAttribute('aria-expanded', 'true');
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-new-ws]');
+    if (!b) return;
+    e.stopPropagation();
+    const id = b.dataset.newWs;
+    closeInboxNewMenu();
+    void startInboxNewSession(id);
+  });
+  const onDown = (e) => {
+    if (menu.contains(e.target) || anchor === e.target || anchor.contains(e.target)) return;
+    closeInboxNewMenu();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      closeInboxNewMenu();
+      anchor.focus?.();
+    }
+  };
+  const onResize = () => closeInboxNewMenu();
+  const onScroll = () => closeInboxNewMenu();
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('resize', onResize);
+  document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+  inboxNewMenuCleanup = () => {
+    document.removeEventListener('pointerdown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onResize);
+    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+  };
+}
+
+async function startInboxNewSession(wsId) {
+  if (!wsId) return;
+  closeInboxNewMenu();
+  closeRowMenu();
+  closeColorPicker();
+  S.inboxQuery = '';
+  S.inboxKbdKey = null;
+  if (S.view.kind === 'ws' && S.view.id === wsId) newSession();
+  else await selectWorkspace(wsId);
+}
+
+function wireInboxToolbar() {
+  const input = document.getElementById('inbox-search-input');
+  if (input) {
+    input.oninput = () => {
+      if (S.inboxQuery === input.value) return;
+      S.inboxQuery = input.value;
+      S.inboxKbdKey = null;
+      renderSidebar();
+    };
+    input.onkeydown = (e) => {
+      if (e.isComposing || S.sideMode !== 'inbox') return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (S.inboxQuery) {
+          S.inboxQuery = '';
+          S.inboxKbdKey = null;
+          renderSidebar();
+          const el = document.getElementById('inbox-search-input');
+          el?.focus();
+          el?.select?.();
+        } else {
+          input.blur();
+        }
+        return;
+      }
+      const rows = [...document.querySelectorAll('#ws-list [data-sess-file]')];
+      if (!rows.length) return;
+      const findRow = () =>
+        rows.find(
+          (el) => inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile) === S.inboxKbdKey,
+        ) || null;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const current = rows.indexOf(findRow());
+        const next =
+          e.key === 'ArrowDown'
+            ? current < 0
+              ? 0
+              : Math.min(rows.length - 1, current + 1)
+            : current < 0
+              ? rows.length - 1
+              : Math.max(0, current - 1);
+        setInboxKbd(rows[next]);
+        return;
+      }
+      if (e.key === 'Enter') {
+        const row = findRow() || rows[0];
+        if (!row) return;
+        e.preventDefault();
+        const wsId = row.dataset.sessWs;
+        const file = row.dataset.sessFile;
+        S.inboxQuery = '';
+        S.inboxKbdKey = null;
+        renderSidebar();
+        openSession(wsId, file);
+      }
+    };
+  }
+  const clearBtn = document.getElementById('btn-inbox-search-clear');
+  if (clearBtn) {
+    clearBtn.onclick = (e) => {
+      e.stopPropagation();
+      S.inboxQuery = '';
+      S.inboxKbdKey = null;
+      renderSidebar();
+      document.getElementById('inbox-search-input')?.focus();
+    };
+  }
+  const filterBtn = document.getElementById('btn-inbox-filter');
+  if (filterBtn) {
+    filterBtn.onclick = (e) => {
+      e.stopPropagation();
+      S.inboxFilterOpen = !S.inboxFilterOpen;
+      renderSidebar();
+    };
+  }
+  const newBtn = document.getElementById('btn-inbox-new');
+  if (newBtn) {
+    newBtn.onclick = (e) => {
+      e.stopPropagation();
+      const ws = inboxNewCandidates();
+      if (!ws.length) return openNewWorkspace();
+      if (ws.length === 1) return void startInboxNewSession(ws[0].id);
+      if (S.view.kind === 'ws' && ws.some((w) => w.id === S.view.id)) {
+        return void startInboxNewSession(S.view.id);
+      }
+      openInboxNewMenu(newBtn);
+    };
+  }
+  for (const el of document.querySelectorAll('[data-filter-all]')) {
+    el.indeterminate = el.dataset.indeterminate === '1';
+    el.onchange = () => toggleInboxScopeAll(el.dataset.filterAll, el.checked);
+  }
+  for (const el of document.querySelectorAll('[data-filter-kind]')) {
+    el.onchange = () => toggleInboxScopeId(el.dataset.filterKind, el.dataset.filterId, el.checked);
+  }
+  for (const btn of document.querySelectorAll('#btn-inbox-filter-clear, #btn-inbox-empty-clear')) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      clearInboxScope();
+    };
+  }
+}
+
+function setInboxKbd(row) {
+  for (const el of document.querySelectorAll('#ws-list [data-sess-file].kbd')) el.classList.remove('kbd');
+  S.inboxKbdKey = row ? inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile) : null;
+  if (!row) return;
+  row.classList.add('kbd');
+  row.scrollIntoView({ block: 'nearest' });
+}
+
+function wireInboxKeys() {
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (!(e.target instanceof Element)) return;
+      const side = Boolean(e.target.closest('#ws-list'));
+      S.inboxPointerArea = side ? 'side' : 'main';
+      if (!side && S.inboxKbdKey) setInboxKbd(null);
+    },
+    true,
+  );
+  document.addEventListener('keydown', (e) => {
+    if (S.sideMode !== 'inbox' || e.defaultPrevented || e.isComposing || S.wsMenuOpen) return;
+    if (S.inboxDragging || document.querySelector('.modal')) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (
+      target &&
+      target.closest(
+        'input, textarea, select, [contenteditable="true"], button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"]',
+      )
+    )
+      return;
+    if (document.getElementById('row-menu') || document.getElementById('inbox-new-menu')) return;
+    const active = document.activeElement;
+    const activeInSide =
+      active instanceof Element && active !== document.body && Boolean(active.closest('#ws-list'));
+    const targetInSide = Boolean(target?.closest('#ws-list'));
+    if (
+      !targetInSide &&
+      !activeInSide &&
+      S.inboxKbdKey == null &&
+      S.inboxPointerArea === 'main'
+    )
+      return;
+    const rows = [...document.querySelectorAll('#ws-list [data-sess-file]')];
+    if (!rows.length) return;
+    const indexOf = () =>
+      rows.findIndex((el) => inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile) === S.inboxKbdKey);
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      const index = indexOf();
+      const row = rows[index < 0 ? 0 : index];
+      if (!row) return;
+      e.preventDefault();
+      const rect = row.getBoundingClientRect();
+      openRowMenu(row.dataset.sessWs, row.dataset.sessFile, row.querySelector('[data-row-menu-ws]') || row, {
+        x: Math.min(rect.left + 24, window.innerWidth - 148),
+        y: rect.bottom - 2,
+      });
+      return;
+    }
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+    let index = indexOf();
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      if (e.key === 'Home') index = 0;
+      else if (e.key === 'End') index = rows.length - 1;
+      else if (index < 0) index = e.key === 'ArrowUp' ? rows.length - 1 : 0;
+      else index = Math.max(0, Math.min(rows.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1)));
+      setInboxKbd(rows[index]);
+      return;
+    }
+    if (e.key === 'Escape' && S.inboxKbdKey) {
+      e.preventDefault();
+      setInboxKbd(null);
+      return;
+    }
+    if (index < 0) return;
+    const row = rows[index];
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openSession(row.dataset.sessWs, row.dataset.sessFile);
+    } else if (e.key === 'F2') {
+      e.preventDefault();
+      startRename(row.dataset.sessWs, row.dataset.sessFile);
+    }
+  });
+}
+
 const DRAG_SLOP = 4;
 const DRAG_EDGE = 36;
 const DRAG_SCROLL_MAX = 14;
+
+const INBOX_VERB_LABEL = {
+  reorder: '重排',
+  pin: '置顶',
+  unpin: '取消置顶',
+  settle: '沉淀',
+  wake: '唤醒',
+};
+
+function wireInboxDrag() {
+  const list = document.getElementById('ws-list');
+  if (!list) return;
+  let drag = null;
+
+  const findTarget = (d) => {
+    const y = d.y;
+    const rowRect = d.row.getBoundingClientRect();
+    if (y >= rowRect.top && y <= rowRect.bottom) return null;
+    const items = [];
+    for (const el of list.querySelectorAll('[data-shelf-toggle]')) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      items.push({ el, rect, kind: 'head', shelf: el.dataset.shelfToggle, key: null });
+    }
+    for (const el of list.querySelectorAll('[data-sess-file]')) {
+      if (el === d.row) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      items.push({
+        el,
+        rect,
+        kind: 'row',
+        shelf: el.dataset.shelf || '',
+        key: inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile),
+      });
+    }
+    items.sort((a, b) => a.rect.top - b.rect.top);
+    for (const item of items) {
+      if (y < item.rect.top || y > item.rect.bottom) continue;
+      if (item.kind === 'row') {
+        const placement = y < item.rect.top + item.rect.height / 2 ? 'before' : 'after';
+        return { shelf: item.shelf, key: item.key, placement, el: item.el, kind: 'row' };
+      }
+      return { shelf: item.shelf, key: null, placement: 'end', el: item.el, kind: item.kind };
+    }
+    const below = items.find((item) => item.rect.top > y);
+    if (below) {
+      if (below.kind === 'row')
+        return { shelf: below.shelf, key: below.key, placement: 'before', el: below.el, kind: 'row' };
+      return { shelf: below.shelf, key: null, placement: 'end', el: below.el, kind: below.kind };
+    }
+    const above = [...items].reverse().find((item) => item.rect.bottom <= y);
+    if (above) {
+      if (above.kind === 'row')
+        return { shelf: above.shelf, key: above.key, placement: 'after', el: above.el, kind: 'row' };
+      return { shelf: above.shelf, key: null, placement: 'end', el: above.el, kind: above.kind };
+    }
+    return null;
+  };
+
+  const begin = (d) => {
+    d.started = true;
+    S.inboxDragging = true;
+    closeRowMenu();
+    closeColorPicker();
+    closeInboxNewMenu();
+    d.row.classList.add('dragging');
+    document.body.classList.add('inbox-dragging');
+    const tip = document.createElement('div');
+    tip.id = 'inbox-drag-tip';
+    tip.className = 'drag-tip';
+    tip.hidden = true;
+    document.body.append(tip);
+    d.tip = tip;
+    d.raf = requestAnimationFrame(autoScroll);
+  };
+
+  const autoScroll = () => {
+    if (!drag?.started) return;
+    drag.raf = requestAnimationFrame(autoScroll);
+    const box = list.getBoundingClientRect();
+    let v = 0;
+    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
+    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
+    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
+    if (!v) return;
+    const before = list.scrollTop;
+    list.scrollTop = before + v;
+    if (list.scrollTop !== before) paint();
+  };
+
+  const paint = () => {
+    const d = drag;
+    if (!d?.started) return;
+    for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
+      el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
+    }
+    const raw = findTarget(d);
+    let target = null;
+    if (raw) {
+      const verb = inboxDropVerb(d.shelf, raw.shelf, { allowSettle: !d.settleBlocked });
+      if (verb) target = { ...raw, verb };
+    }
+    d.target = target;
+    if (target) {
+      if (target.kind === 'row') {
+        if (target.verb === 'reorder') {
+          target.el.classList.add(target.placement === 'after' ? 'drop-after' : 'drop-before');
+        } else {
+          target.el.classList.add('drop-action');
+        }
+      } else {
+        target.el.classList.add('drop-hot');
+      }
+      d.tip.textContent = INBOX_VERB_LABEL[target.verb];
+      d.tip.hidden = false;
+      const left = Math.max(8, Math.min(d.x + 14, window.innerWidth - d.tip.offsetWidth - 8));
+      const top = Math.max(8, Math.min(d.y + 16, window.innerHeight - d.tip.offsetHeight - 8));
+      d.tip.style.left = `${left}px`;
+      d.tip.style.top = `${top}px`;
+    } else if (d.tip) {
+      d.tip.hidden = true;
+    }
+  };
+
+  const finish = (commit) => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (d.raf) cancelAnimationFrame(d.raf);
+    document.body.classList.remove('inbox-dragging');
+    d.row.classList.remove('dragging');
+    d.tip?.remove();
+    for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
+      el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
+    }
+    S.inboxDragging = false;
+    if (!d.started) return;
+    S.inboxDragEndAt = Date.now() + 250;
+    if (commit && d.target && d.target.verb) {
+      const plan = planInboxDrop({
+        view: fullInboxView(),
+        pins: S.pins,
+        orders: S.inboxOrders,
+        manual: S.inboxManual,
+        fromKey: d.key,
+        target: { shelf: d.target.shelf, key: d.target.key, placement: d.target.placement },
+        now: Date.now(),
+        allowSettle: !d.settleBlocked,
+      });
+      if (plan.kind === 'settle') {
+        void settleInboxSession(d.row.dataset.sessWs, d.row.dataset.sessFile);
+        return;
+      }
+      if (plan.kind !== 'none') {
+        applyInboxPlan(plan);
+        return;
+      }
+    }
+    S.sideHtml.ws = '';
+    renderSidebar();
+  };
+
+  list.addEventListener('pointerdown', (e) => {
+    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
+    if (S.sideMode !== 'inbox' || S.inboxQuery.trim()) return;
+    if (e.target.closest('button, input, .shelf-head')) return;
+    const row = e.target.closest('[data-sess-file]');
+    if (!row || !list.contains(row)) return;
+    const shelf = row.dataset.shelf || '';
+    if (shelf !== 'pinned' && shelf !== 'active' && shelf !== 'settled') return;
+    drag = {
+      row,
+      shelf,
+      key: inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile),
+      settleBlocked: inboxSessionState(row.dataset.sessWs, row.dataset.sessFile).busy,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      started: false,
+      raf: 0,
+      target: null,
+      tip: null,
+    };
+  });
+
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      if (!drag.started) {
+        if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < DRAG_SLOP) return;
+        begin(drag);
+      }
+      e.preventDefault();
+      paint();
+    },
+    { passive: false },
+  );
+
+  window.addEventListener('pointerup', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(true);
+  });
+  window.addEventListener('pointercancel', (e) => {
+    if (drag && e.pointerId === drag.pointerId) finish(false);
+  });
+  window.addEventListener('blur', () => finish(false));
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (drag?.started && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      }
+    },
+    true,
+  );
+}
 
 function wireWsDrag() {
   const list = document.getElementById('ws-list');
@@ -3264,6 +4465,19 @@ async function archiveSession(wsId, file) {
     return;
   }
   renderSidebar();
+}
+
+async function unarchiveSession(wsId, file) {
+  try {
+    await api(`/api/ws/${encodeURIComponent(wsId)}/unarchive`, {
+      method: 'POST',
+      body: JSON.stringify({ session: file }),
+    });
+  } catch (err) {
+    await alertModal(err.message, '取消归档失败');
+    return;
+  }
+  await refreshSidebarOnly(wsId);
 }
 
 async function deleteWorkspace() {
@@ -6381,7 +7595,7 @@ function paintOverview(box) {
 
 function overviewSessions() {
   const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
-  return withUnread(w?.sessions?.items || S.detail?.sessionsList || []);
+  return withUnread((w?.sessions?.items || S.detail?.sessionsList || []).filter((s) => !s.archived));
 }
 
 const LIVE_ELAPSED = /(<span class="sum-act" id="live-total"[^>]*>)[^<]*(<\/span>)/;
