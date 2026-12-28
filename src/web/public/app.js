@@ -1763,15 +1763,92 @@ function morphSideChildren(parent, nextParent) {
   for (const el of [...parent.children].slice(nextNodes.length)) el.remove();
 }
 
+// 列表里会话行的移动动画（FLIP）：只动 transform，走合成层，开销低。
+// 同一视图内的重排 / 跨架子移动（拖拽落子、置顶、沉淀、运行中↔空闲、折叠展开等）都会经过 setSideHtml。
+const SIDE_MOVE_MS = 170;
+const SIDE_MOVE_EASE = 'cubic-bezier(0.2, 0.7, 0.25, 1)';
+const sideMoveAnims = new WeakMap();
+let sideMoveContext = null;
+
+function sideMoveContextOf() {
+  if (S.sideMode === 'inbox') return `inbox:${S.inboxQuery.trim() ? 'query' : 'all'}`;
+  if (S.sideMode === 'focus') return 'focus';
+  if (S.sideMode === 'marked') return 'marked';
+  return 'ws';
+}
+
+function sideRowKeyOf(el) {
+  return `${el.dataset.sessWs || ''}\n${el.dataset.sessFile || ''}`;
+}
+
+function sideRowPositions(root) {
+  const map = new Map();
+  if (!root?.querySelectorAll) return map;
+  const scroller = sideScrollEl();
+  const base = scroller ? scroller.getBoundingClientRect().top - scroller.scrollTop : 0;
+  for (const el of root.querySelectorAll('[data-sess-file]')) {
+    if (!el.dataset.sessFile) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) continue;
+    map.set(sideRowKeyOf(el), { top: r.top - base, left: r.left });
+  }
+  return map;
+}
+
+function animateSideRows(prev) {
+  if (!prev?.size) return;
+  const root = document.getElementById('ws-list');
+  if (!root) return;
+  const scroller = sideScrollEl();
+  const base = scroller ? scroller.getBoundingClientRect().top - scroller.scrollTop : 0;
+  for (const el of root.querySelectorAll('[data-sess-file]')) {
+    const old = prev.get(sideRowKeyOf(el));
+    if (!old) continue;
+    // 上一段动画还没完就先停掉，再量最终布局位置，避免从半途的位移接着跑。
+    const running = sideMoveAnims.get(el);
+    if (running) running.cancel();
+    const r = el.getBoundingClientRect();
+    const dx = old.left - r.left;
+    const dy = old.top - (r.top - base);
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+    const anim = el.animate(
+      [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0, 0)' }],
+      { duration: SIDE_MOVE_MS, easing: SIDE_MOVE_EASE },
+    );
+    sideMoveAnims.set(el, anim);
+    anim.addEventListener('finish', () => {
+      if (sideMoveAnims.get(el) === anim) sideMoveAnims.delete(el);
+    });
+  }
+}
+
+function cancelSideRowMoves() {
+  const root = document.getElementById('ws-list');
+  if (!root) return;
+  for (const el of root.querySelectorAll('[data-sess-file]')) {
+    const anim = sideMoveAnims.get(el);
+    if (!anim) continue;
+    anim.cancel();
+    sideMoveAnims.delete(el);
+  }
+}
+
 function setSideHtml(key, id, html) {
   const sig = stripDelay(html);
   if (S.sideHtml[key] === sig) return false;
   S.sideHtml[key] = sig;
   const root = document.getElementById(id);
   if (!root) return false;
+  const ctx = sideMoveContextOf();
+  // 切视图 / 搜索时不做 FLIP；workspace 拖拽有自己的块级过渡，落子在途时也跳过。
+  const animatable =
+    key === 'ws' && ctx === sideMoveContext && !S.inboxDragging && !S.wsDragging && Date.now() >= S.wsDragEndAt;
+  const prev = animatable ? sideRowPositions(root) : null;
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   morphSideChildren(root, tpl.content);
+  if (key === 'ws') sideMoveContext = ctx;
+  if (prev) animateSideRows(prev);
   return true;
 }
 
@@ -2032,7 +2109,7 @@ function inboxWhenText(s, busy, dot) {
   return ago(s.at || s.mtime);
 }
 
-function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, role = null, pinned = false, tag = null }) {
+function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, pinned = false, tag = null }) {
   const dot = sessionDotOf(s, { busy });
   const here = current != null && current === s.file;
   const color = validColor(s.color);
@@ -2058,7 +2135,7 @@ function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, role = 
   const archived = s.archived ? ' archived' : '';
   const tagText = s.archived ? '已归档' : tag;
   const tagHtml = tagText ? `<span class="sess-archived">${esc(tagText)}</span>` : '';
-  const wsLabel = `${esc(wsId)}${role && role !== '?' ? ` · ${esc(role)}` : ''}`;
+  const wsLabel = esc(wsId);
   const pinMark =
     pinned && !s.archived ? `<span class="pin-mark" title="已置顶" aria-label="已置顶">${ICON_PIN}</span>` : '';
   const when = esc(inboxWhenText(s, busy, dot));
@@ -2186,7 +2263,6 @@ function inboxSideHtml(ws, wsStats, actions) {
       busy,
       flat: true,
       inbox: true,
-      role: r.role,
       pinned: r.pinned,
       tag,
     });
@@ -3784,6 +3860,7 @@ function wireInboxDrag() {
     if (!row || !list.contains(row)) return;
     const shelf = row.dataset.shelf || '';
     if (shelf !== 'pinned' && shelf !== 'active' && shelf !== 'settled') return;
+    cancelSideRowMoves();
     drag = {
       row,
       shelf,
@@ -3850,6 +3927,7 @@ function wireWsDrag() {
     if (!block) return;
 
     if (e.target.closest('button, [data-toggle]')) return;
+    cancelSideRowMoves();
     const blocks = [...list.querySelectorAll('.ws-block')];
     const from = blocks.indexOf(block);
     if (from < 0 || blocks.length < 2) return;

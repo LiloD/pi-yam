@@ -6874,7 +6874,7 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
     assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-working')`), false, '没有运行中的会话就不摆 Working 架');
     assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('15')`), true, 'Settled 架只算自动沉淀，显示 15');
     assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-archived')?.innerText.includes('1')`), true, '归档会话单独收进 Archived 架，显示 1');
-    assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-ws')?.innerText`)), 'w1 · dev', '第一行显示 workspace 与 role');
+    assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-ws')?.innerText`)), 'w1', '第一行只显示 workspace，不额外拼 role');
     assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-title')?.innerText`)), 'w1 活跃', '标题单独占第二行');
     assert.match(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-when')?.innerText`)), /刚刚|分钟前|小时前/, '第一行右侧显示相对时间');
     assert.equal(await page.evaluate(rowCall(w1Active, `row.classList.contains('recede')`)), false, '活跃/置顶的未选中行不再整行淡出');
@@ -7076,6 +7076,8 @@ test('web：跨 workspace 视图的拖拽重排/拖架动作 + 搜索/筛选/新
     const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile)`);
     const rectOf = (file) =>
       page.evaluate(`(() => {
+        // 量坐标前先把还在跑的行位移动画停掉，避免量到动画中途的位置。
+        for (const x of document.querySelectorAll('[data-sess-file]')) for (const a of x.getAnimations()) a.cancel();
         const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(file)});
         if (!el) return null;
         const r = el.getBoundingClientRect();
@@ -7181,6 +7183,22 @@ ${w1b}`)}]`),
     assert.equal(await page.evaluate(`Object.keys(JSON.parse(localStorage.getItem('yam-inbox-pins') || '{}')).length`), 1);
 
     // 3) 拖到已有 Pinned 行的下半部：按落点排在后面
+    await page.evaluate(
+      `(() => {
+        window.__sideMoves = [];
+        if (!window.__sideMoveHooked) {
+          window.__sideMoveHooked = true;
+          const orig = Element.prototype.animate;
+          Element.prototype.animate = function (...args) {
+            if (this.dataset?.sessFile) {
+              const nums = String(args[0]?.[0]?.transform || '').match(/-?[0-9.]+/g) || [];
+              window.__sideMoves.push(nums.length ? Math.hypot(Number(nums[0]), Number(nums[1])) : 0);
+            }
+            return orig.apply(this, args);
+          };
+        }
+      })()`,
+    );
     await startDrag(w2c);
     assert.equal(
       await page.evaluate(`document.querySelectorAll('.inbox-drop-zone').length`),
@@ -7197,6 +7215,10 @@ ${w1b}`)}]`),
         `JSON.stringify([...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile).slice(0, 2)) === ${JSON.stringify(JSON.stringify([w1a, w2c]))}`,
       ),
       'w2c 置顶到 w1a 后面',
+    );
+    assert.ok(
+      await page.waitFor(`window.__sideMoves.some((d) => d > 2)`),
+      '行换了位置（跨架子）要从原位置位移到新位置，不能瞬移',
     );
 
     // 4) Pinned 内重排：w2c 拖到 w1a 前面
@@ -7502,6 +7524,15 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     assert.ok(
       await page.waitFor(`(() => { const row = ${rowSel(runB)}; return row?.dataset.shelf === 'working' && !!document.getElementById('inbox-shelf-working'); })()`, { tries: 150 }),
       '运行中的会话进入 Working 架',
+    );
+    assert.equal(
+      await page.evaluate(`(() => {
+        const el = document.querySelector('#inbox-shelf-working .shelf-name');
+        const cs = getComputedStyle(el);
+        return parseFloat(cs.lineHeight) >= parseFloat(cs.fontSize) * 1.3 && el.clientHeight >= parseFloat(cs.fontSize) * 1.3;
+      })()`),
+      true,
+      '架头文字行高留够，Working 的 g 下缘不被 overflow 裁掉',
     );
     assert.equal(
       await page.evaluate(`(${rowCall(runB, `!!row.querySelector('.sess-dot.running')`)})`),
