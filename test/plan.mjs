@@ -22,6 +22,7 @@ import {
   planHasActionableWork,
   planStats,
   planBrief,
+  planArchivedText,
   planContextText,
   planFromMessage,
   planHeadline,
@@ -1035,8 +1036,40 @@ test('plan：planContextText 包含全部条目与 verification/note，并提示
   assert.match(relaxedText, /进度：1\/3 完成（验证通过 0 · 未验证 1） · 进行中 2（2 做 B、3 做 C）/);
   assert.match(relaxedText, /- 1 \[已完成·未验证\] 做 A/);
   assert.match(text, /步骤：\n- 1 \[已完成·验证通过\]/);
-  assert.match(text, /plan_upsert 是整表替换：更新时请提交完整列表（含所有已完成步骤及其 verification），不要只提交未完成步骤。\n<\/yam_plan>$/);
+  assert.match(
+    text,
+    /plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所有已完成步骤及其 verification），不要只提交未完成步骤。此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表。\n<\/yam_plan>$/,
+  );
   assert.ok([...text].length <= 4000);
+});
+
+test('plan：planArchivedText 只给极简归档标记与新计划提示', () => {
+  assert.equal(planArchivedText({ goal: '', steps: [] }), '');
+  const done = normalize({
+    plan_id: 'p6',
+    goal: '已经做完的旧计划',
+    steps: [
+      { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: 'B', status: 'done', verification: { state: 'skipped', summary: '跳过' } },
+    ],
+  });
+  const doneText = planArchivedText(done);
+  assert.equal(doneText.startsWith('<yam_plan kind="archived">\n'), true);
+  assert.match(doneText, /旧计划已完成并归档（已完成 2\/2 步），可忽略，无需维护或清空。/);
+  assert.match(doneText, /请先分析用户当前需求，再决定是否开始新计划；如需新计划，省略 plan_id 即可创建。/);
+  assert.doesNotMatch(doneText, /已经做完的旧计划|实现共享模块|\bA\b|steps\//);
+  assert.ok([...doneText].length <= 300);
+
+  const blocked = normalize({
+    goal: '等外部',
+    steps: [
+      { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '等 CI', status: 'blocked', note: '等流水线' },
+    ],
+  });
+  const blockedText = planArchivedText(blocked);
+  assert.match(blockedText, /旧计划已归档（已完成 1\/2 步，阻塞 1 步），可忽略，无需维护或清空。/);
+  assert.match(blockedText, /省略 plan_id 即可创建/);
 });
 
 test('plan：planContextText 超长时先省略较早的已完成步骤，仍有上限', () => {
@@ -1075,7 +1108,9 @@ test('plan：planContextText 超长时先省略较早的已完成步骤，仍有
   assert.ok(hugeText.includes('- q0 '));
   assert.ok(hugeText.includes('- q29 '));
   assert.ok(
-    hugeText.endsWith('plan_upsert 是整表替换：更新时请提交完整列表（含所有已完成步骤及其 verification），不要只提交未完成步骤。\n</yam_plan>'),
+    hugeText.endsWith(
+      'plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所有已完成步骤及其 verification），不要只提交未完成步骤。此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表。\n</yam_plan>',
+    ),
     '截短步骤行不能把尾部「整表替换」指引切掉',
   );
 });
@@ -1088,6 +1123,30 @@ const branchEntries = (messages, prefix = 'm') =>
     timestamp: new Date(1700000000000 + i * 1000).toISOString(),
     message,
   }));
+
+const compactionBranch = (messages, prefix = 'm') => {
+  const entries = branchEntries(messages, prefix);
+  return [
+    ...entries,
+    {
+      type: 'compaction',
+      id: `${prefix}-compact`,
+      parentId: entries.at(-1)?.id || null,
+      timestamp: new Date(1700000000000 + (entries.length + 1) * 1000).toISOString(),
+    },
+  ];
+};
+
+const appendAssistantEntry = (branch, id = 'a-after-compaction') => [
+  ...branch,
+  {
+    type: 'message',
+    id,
+    parentId: branch.at(-1)?.id || null,
+    timestamp: new Date(1700000000000 + (branch.length + 1) * 1000).toISOString(),
+    message: assistantTurn(),
+  },
+];
 
 const makeExtension = ({ active = [PLAN_TOOL_NAME], branch = [] } = {}) => {
   const handlers = new Map();
@@ -1326,9 +1385,9 @@ test('plan 扩展：plan_upsert 对需要提示的计划变更追加中性提示
   assert.deepEqual(freshRes.details, { plan: { ...normalize(freshInput), plan_id: 'p1' } });
 });
 
-test('plan 扩展：context 只在模型看不到当前快照时注入，且不改原数组', async () => {
+test('plan 扩展：compaction 后首个请求注入一次完整快照，后续请求不再重复，且不改原数组', async () => {
   const plan = samplePlan();
-  const ext = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+  const ext = makeExtension({ branch: compactionBranch([progressMessage(plan)]) });
   const original = [{ role: 'user', content: '继续', timestamp: 1 }];
   const out = await ext.emit('context', { type: 'context', messages: original }, ext.ctx);
   assert.equal(original.length, 1, '不能原地改 event.messages');
@@ -1347,13 +1406,106 @@ test('plan 扩展：context 只在模型看不到当前快照时注入，且不�
   );
   assert.equal(visible, undefined, '模型可见消息里有相同快照时不再注入');
 
-  const stale = await ext.emit(
+  // 第一个请求的 assistant 已经写入分支后，后续请求即使消息里没有旧 toolResult 也不再重复注入
+  ext.state.branch = appendAssistantEntry(ext.state.branch);
+  const second = await ext.emit(
     'context',
-    { type: 'context', messages: [progressMessage({ goal: '旧', steps: [] })] },
+    { type: 'context', messages: [original[0], assistantTurn()] },
     ext.ctx,
   );
-  assert.equal(stale.messages.length, 2);
-  assert.equal(stale.messages.filter((m) => m.customType === PLAN_CONTEXT_TYPE).length, 1);
+  assert.equal(second, undefined, '只注入 compaction 后第一个请求一次');
+
+  // 没有 compaction 的会话不做这种注入（正常对话里 plan_upsert toolResult 本来就可见）
+  const noCompaction = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+  assert.equal(
+    await noCompaction.emit('context', { type: 'context', messages: [{ role: 'user', content: 'x' }] }, noCompaction.ctx),
+    undefined,
+  );
+});
+
+test('plan 扩展：compaction 后失败/中断/被 context_edit 隐藏的 assistant 不算已消费首请求注入', async () => {
+  const plan = samplePlan();
+  const base = compactionBranch([progressMessage(plan)]);
+  const assistantEntry = (id, stopReason) => ({
+    type: 'message',
+    id,
+    parentId: base.at(-1)?.id || null,
+    timestamp: new Date(1700000009000).toISOString(),
+    message: { ...assistantTurn(), ...(stopReason ? { stopReason } : {}) },
+  });
+  for (const stopReason of ['error', 'aborted']) {
+    const ext = makeExtension({ branch: [...base, assistantEntry(`a-${stopReason}`, stopReason)] });
+    const out = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: '继续' }] }, ext.ctx);
+    assert.match(out?.messages.at(-1)?.content || '', /<yam_plan kind="snapshot">/, `${stopReason} 响应后下一次请求仍应注入`);
+  }
+  const hidden = assistantEntry('a-hidden');
+  const hiddenExt = makeExtension({
+    branch: [
+      ...base,
+      hidden,
+      {
+        type: 'context_edit',
+        id: 'edit-hidden',
+        parentId: hidden.id,
+        timestamp: new Date(1700000010000).toISOString(),
+        targetId: hidden.id,
+        replacement: null,
+      },
+    ],
+  });
+  const hiddenOut = await hiddenExt.emit(
+    'context',
+    { type: 'context', messages: [{ role: 'user', content: '重试' }] },
+    hiddenExt.ctx,
+  );
+  assert.match(hiddenOut?.messages.at(-1)?.content || '', /<yam_plan kind="snapshot">/);
+});
+
+test('plan 扩展：compaction 后旧计划已完成或仅阻塞时只注入一次极简归档标记', async () => {
+  const done = normalize({
+    goal: '旧的已完成计划',
+    steps: [
+      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  });
+  const doneExt = makeExtension({ branch: compactionBranch([progressMessage(done)]) });
+  const first = await doneExt.emit(
+    'context',
+    { type: 'context', messages: [{ role: 'user', content: '新需求' }] },
+    doneExt.ctx,
+  );
+  const marker = first.messages.at(-1);
+  assert.equal(marker.customType, PLAN_CONTEXT_TYPE);
+  assert.match(marker.content, /<yam_plan kind="archived">/);
+  assert.match(marker.content, /旧计划已完成并归档（已完成 2\/2 步）/);
+  assert.match(marker.content, /先分析用户当前需求/);
+  assert.match(marker.content, /省略 plan_id 即可创建/);
+  assert.doesNotMatch(marker.content, /<yam_plan kind="snapshot">|步骤：|旧的已完成计划/);
+
+  doneExt.state.branch = appendAssistantEntry(doneExt.state.branch);
+  assert.equal(
+    await doneExt.emit(
+      'context',
+      { type: 'context', messages: [{ role: 'user', content: '新需求' }, assistantTurn(), { role: 'user', content: '再问' }] },
+      doneExt.ctx,
+    ),
+    undefined,
+    '归档标记也只注入一次，不跨请求重复',
+  );
+
+  const blocked = normalize({
+    goal: '等外部',
+    steps: [{ id: '1', title: '等 CI', status: 'blocked', note: '等流水线' }],
+  });
+  const blockedExt = makeExtension({ branch: compactionBranch([progressMessage(blocked)]) });
+  const blockedOut = await blockedExt.emit(
+    'context',
+    { type: 'context', messages: [{ role: 'user', content: '下一个任务' }] },
+    blockedExt.ctx,
+  );
+  assert.match(blockedOut.messages.at(-1).content, /<yam_plan kind="archived">/);
+  assert.match(blockedOut.messages.at(-1).content, /阻塞 1 步/);
 });
 
 test('plan 扩展：context 识别 codemode 结果里的嵌套快照，不重复注入', async () => {
@@ -1371,7 +1523,7 @@ test('plan 扩展：context 识别 codemode 结果里的嵌套快照，不重复
       calls: [{ id: 'call-code/1', name: PLAN_TOOL_NAME, status: 'ok', arguments: plan }],
     },
   };
-  const ext = makeExtension({ branch: branchEntries([nestedMessage]) });
+  const ext = makeExtension({ branch: compactionBranch([nestedMessage]) });
   assert.equal(
     await ext.emit('context', { type: 'context', messages: [nestedMessage] }, ext.ctx),
     undefined,
@@ -1458,7 +1610,7 @@ test('plan 扩展：嵌套 plan_upsert 的成功快照挂到外层 toolResult �
 
 test('plan 扩展：旧注入被替换，不累积', async () => {
   const plan = samplePlan();
-  const ext = makeExtension({ branch: branchEntries([progressMessage(plan)]) });
+  const ext = makeExtension({ branch: compactionBranch([progressMessage(plan)]) });
   const old = {
     role: 'custom',
     customType: PLAN_CONTEXT_TYPE,
@@ -1510,11 +1662,11 @@ test('plan 扩展：无 plan、清空、工具未激活都不注入', async () =
 test('plan 扩展：分支切换后按新分支状态注入', async () => {
   const planA = normalize({ goal: 'A', steps: [{ id: '1', title: '甲', status: 'pending' }] });
   const planB = normalize({ goal: 'B', steps: [{ id: '2', title: '乙', status: 'in_progress' }] });
-  const ext = makeExtension({ branch: branchEntries([progressMessage(planA)], 'a') });
+  const ext = makeExtension({ branch: compactionBranch([progressMessage(planA)], 'a') });
   const outA = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: 'x' }] }, ext.ctx);
   assert.match(outA.messages.at(-1).content, /目标：A/);
 
-  ext.state.branch = branchEntries([progressMessage(planB)], 'b');
+  ext.state.branch = compactionBranch([progressMessage(planB)], 'b');
   const outB = await ext.emit('context', { type: 'context', messages: [{ role: 'user', content: 'x' }] }, ext.ctx);
   assert.match(outB.messages.at(-1).content, /目标：B/);
   assert.match(outB.messages.at(-1).content, /- 2 \[进行中\] 乙/);

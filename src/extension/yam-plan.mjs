@@ -9,6 +9,7 @@ import {
   diffPlans,
   nextPlanId,
   normalizePlanSnapshot,
+  planArchivedText,
   planContextText,
   planFromMessage,
   planHasActionableWork,
@@ -95,6 +96,42 @@ const isPlanSettleMessage = (message) => message?.role === 'custom' && SETTLE_TY
 const isRunBoundary = (entry) =>
   (entry?.type === 'message' && entry.message?.role === 'user') ||
   (entry?.type === 'custom_message' && !isPlanSettleEntry(entry));
+
+const lastCompactionEntryIndex = (entries) => {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i]?.type === 'compaction') return i;
+  }
+  return -1;
+};
+
+const hiddenAssistantEntryIds = (entries) => {
+  const hidden = new Set();
+  for (const entry of entries) {
+    if (entry?.type === 'context_edit' && entry.replacement === null && entry.targetId) hidden.add(entry.targetId);
+  }
+  return hidden;
+};
+
+const isVisibleAssistantEntry = (entry, hiddenIds) => {
+  if (entry?.type !== 'message' || entry.message?.role !== 'assistant') return false;
+  const stopReason = entry.message.stopReason;
+  if (stopReason === 'error' || stopReason === 'aborted') return false;
+  return !hiddenIds.has(entry.id);
+};
+
+// compaction 后的第一次模型请求：最近一次 compaction 之后还没有成功可见的 assistant 消息，
+// 且当前快照本身来自 compaction 之前（否则它在可见消息里，或属于 compaction 后新写的计划）。
+// 失败/中断尝试会被 Pi 持久化，重试时又可能被 context_edit(replacement: null) 从模型投影隐藏，
+// 两者都不算「已经拿到注入的响应」。
+const isFirstRequestAfterCompaction = (entries, planEntryIndex) => {
+  const compactionIndex = lastCompactionEntryIndex(entries);
+  if (compactionIndex < 0 || planEntryIndex < 0 || planEntryIndex >= compactionIndex) return false;
+  const hiddenIds = hiddenAssistantEntryIds(entries);
+  for (let i = compactionIndex + 1; i < entries.length; i += 1) {
+    if (isVisibleAssistantEntry(entries[i], hiddenIds)) return false;
+  }
+  return true;
+};
 
 const contentText = (content) => {
   if (typeof content === 'string') return content;
@@ -344,18 +381,21 @@ export default function yamPlanExtension(pi) {
         if (message?.role !== 'toolResult') return false;
         return planListFromMessage(message).some((snapshot) => samePlan(snapshot, plan));
       });
-      if (!visible) {
-        next = [
-          ...next,
-          {
-            role: 'custom',
-            customType: PLAN_CONTEXT_TYPE,
-            content: planContextText(plan),
-            display: false,
-            timestamp: Date.now(),
-          },
-        ];
-        changed = true;
+      if (!visible && isFirstRequestAfterCompaction(state.entries, state.planEntryIndex)) {
+        const content = planHasActionableWork(plan) ? planContextText(plan) : planArchivedText(plan);
+        if (content) {
+          next = [
+            ...next,
+            {
+              role: 'custom',
+              customType: PLAN_CONTEXT_TYPE,
+              content,
+              display: false,
+              timestamp: Date.now(),
+            },
+          ];
+          changed = true;
+        }
       }
       if (planHasActionableWork(plan)) {
         const sessionId = ctx?.sessionManager?.getSessionId?.() || '';

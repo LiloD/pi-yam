@@ -239,19 +239,22 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 1. 若 `plan_upsert` 不在 `pi.getActiveTools()` 中，返回 `undefined`（工具被显式排除时不注入）。
 2. 从当前分支重建最新快照（按最后 entry id + entry 数缓存，避免每次重复扫描）；无快照或 `steps` 为空时不注入。
 3. 检查 `event.messages` 中是否已有一条 `plan_upsert` 成功 toolResult（含经 `codemode` 嵌套调用成功的外层 toolResult），其快照与最新快照相同（规范化 JSON 比较）。**有则不再注入**——正常对话里模型已经看得到最近一次更新。
-4. 否则（典型场景：compaction 把旧 toolResult 压掉了、或恢复的会话上下文里没有该结果）：先移除 `event.messages` 里已有的 `customType === "yam-plan-context"` 消息，再在末尾追加一条临时消息：
+4. 只在**最近一次 compaction 之后的第一个模型请求**注入一次（判定：分支里存在 `type === "compaction"` 的 entry，最新快照来自该 compaction 之前，且该 compaction 之后还没有成功可见的 assistant message；`stopReason` 为 `error`/`aborted` 的尝试，以及被 `context_edit`（`replacement: null`）隐藏的 assistant 不算）。后续请求不再重复注入；快照 footer 明确提示「此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表」。没有 compaction entry 的会话不做这种注入。
+   - 明确不做 fork / 树导航 / 跨进程重启后的额外补偿注入：实现保持最小，不引入依赖时间戳或跨进程状态的启发式；fork 或切换分支后如果模型上下文里看不到最新快照，需要由模型自己 `plan_upsert` 重新落盘（Web Plan strip 仍按全量分支显示）。
+   - 最新快照仍有 `pending` / `in_progress`：先移除 `event.messages` 里已有的 `customType === "yam-plan-context"` 消息，再在末尾追加完整快照（`planContextText(plan)`，见下）。
+   - 最新快照已完成或仅剩 `blocked`（`!planHasActionableWork(plan)`）：只追加一条极简归档标记 `planArchivedText(plan)`，不注入步骤/目标，也不发提醒；提示模型旧计划可忽略、先分析当前用户需求再决定新计划、新计划省略 `plan_id`。
    ```js
    {
      role: "custom",
      customType: "yam-plan-context",
-     content: "<yam_plan kind=\"snapshot\">\n目标：...\n进度：...\n清单：\n- <id> [<状态标签>] <title>（验证：...）\nplan_upsert 是整表替换：更新时请提交完整列表（含所有已完成项及其 verification），不要只提交未完项。\n</yam_plan>",
+     content: "<yam_plan kind=\"snapshot\">...", // 或 <yam_plan kind="archived">...
      display: false,
      timestamp: Date.now(),
    }
    ```
    返回 `{ messages: next }`。它是请求级消息，不落盘（Pi 只持久化由 `sendMessage` 产生的 custom message），不会在 transcript/Web 里出现。
 
-注入文本（`planContextText(plan)`，总长 ≤ 4000 字符）：
+完整快照文本（`planContextText(plan)`，总长 ≤ 4000 字符）：
 
 ```text
 <yam_plan kind="snapshot">
@@ -264,7 +267,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 - <id> [已完成·验证失败] <title>（验证：failed · <command> · <summary>）
 - <id> [已完成·未验证] <title>
 - <id> [阻塞] <title>（验证：failed · <command> · <summary>）（备注：...）
-plan_upsert 是整表替换：更新时请提交完整列表（含所有已完成步骤及其 verification），不要只提交未完成步骤。
+plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所有已完成步骤及其 verification），不要只提交未完成步骤。此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表。
 </yam_plan>
 ```
 
@@ -273,6 +276,17 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 - **必须带完整步骤**：整表替换下一次调用要求模型重发完整列表；只列未完项会让模型在压缩后重写时把已完成项弄丢，或因为缺 `verification` 触发校验错误。因此「清单」按 steps 顺序列出全部步骤（含状态标签、标题、verification 的 command/summary、note），不全时宁可不注入。
 - 长度上限 4000 字符：所有步骤能放下就全部列出；放不下时优先保留未完成步骤和最近的已完成步骤，较早的已完成步骤不列，并在清单首行插入 `⚠ 已省略较早的 <n> 个已完成项；无法确认时请保留你知道的步骤，不要虚构`（与 dsh 的 bounded excerpt 思路一致）。若剩下的步骤仍然超长，则把每个步骤行统一截短到按预算均分的长度，并在清单首行插入 `⚠ 清单内容较长，步骤行已截短；无法确认时请保留你知道的步骤，不要虚构`。
 - 每个步骤行里的标题/命令/摘要/备注在正常列出时使用规范化后的原文，不做二次截断（schema 已限制长度）。
+
+归档标记文本（`planArchivedText(plan)`，极简，不含目标/步骤）：
+
+```text
+<yam_plan kind="archived">
+旧计划已完成并归档（已完成 3/3 步），可忽略，无需维护或清空。
+请先分析用户当前需求，再决定是否开始新计划；如需新计划，省略 plan_id 即可创建。
+</yam_plan>
+```
+
+- 全部 `done` 时使用「已完成并归档」；只有 `blocked`（没有待推进项）时摘要改为 `已完成 x/y 步，阻塞 b 步`，状态用「已归档」。
 
 监听器只做纯函数计算 + 返回新消息数组，不修改 `event.messages` 原对象。
 
@@ -355,7 +369,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 - 校验：成功规范化（trim、缺省字段省略）；`steps: []` 清空；每条错误消息（缺 goal、未知字段、超长、坏 id、重复 id（title 允许重复）、写入拒绝 not_run、summary 必填）；跨字段规则已取消（多 in_progress、done 无 verification、done+failed、blocked 无 note、空 goal、验证结论可用于任意状态均合法）；历史快照可读显式 `not_run`。
 - 派生：`planFromMessage` 对成功/失败/其他工具/畸形 details；`planPoints` 多次更新 last-wins、清空快照、失败结果不覆盖；`planStats`；`samePlan`；`shortText`（CJK/emoji 码点截断）。
 - 文本：结构化工具返回 `planResultText`（见 §15.10；历史为 `modelSummaryText`）、`planHeadline`（全通过/部分/跳过/失败/阻塞/运行中）、`planContextText`（小清单包含全部步骤与 verification/note、总长 ≤4000 字符、超长时保留未完成与最近已完成项并带 `已省略较早的 N 个已完成项` 提示、含“整表替换要提交完整列表”引导）。
-- 扩展（stub `pi`/`ctx`，仿 `test/extension.mjs`）：工具注册名/描述/guidelines/schema；`execute` 成功 content+details、错误 throw 且无 details；`context` hook：有 plan 且模型可见消息含同快照 → 不注入；压缩后（event.messages 无该 toolResult、branch 有）→ 追加一条 `yam-plan-context` 且不落盘；重复 old context 被替换而非累积；清空/无 plan 不注入；工具不在 `getActiveTools()` 时不注入；branch 切换（`ctx.sessionManager.getBranch()` 返回不同分支）后状态随之变化。
+- 扩展（stub `pi`/`ctx`，仿 `test/extension.mjs`）：工具注册名/描述/guidelines/schema；`execute` 成功 content+details、错误 throw 且无 details；`context` hook：有 plan 且模型可见消息含同快照 → 不注入；compaction 后首个请求（event.messages 无该 toolResult、branch 有 compaction entry 且其后没有 assistant）→ 可推进清单追加一条完整 `<yam_plan kind="snapshot">`，已完成/仅阻塞清单追加一条 `<yam_plan kind="archived">` 且都不落盘；第二个请求不再重复注入；无 compaction 时不注入；重复 old context 被替换而非累积；清空/无 plan 不注入；工具不在 `getActiveTools()` 时不注入；branch 切换（`ctx.sessionManager.getBranch()` 返回不同分支）后状态随之变化。
 - 白名单：`subagentToolArgs({ tools: ['read'] })` 输出包含 `plan_upsert`；未显式列出时不包含 `subagent_create/interrupt`（在 `test/subagents.mjs` 既有断言上更新）。
 
 **`test/render.mjs`（扩展）**
@@ -381,7 +395,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 
 1. 工具列表含 `plan_upsert`，schema 与 §5.3 一致；system/rules 里有 promptSnippet 和当前 promptGuidelines（6 条），且没有重复解释；
 2. 模型调用 `plan_upsert` 后 toolResult 带 `details.plan`，session 文件里有对应 message entry；
-3. 触发 compaction（或恢复一个已压缩会话）后，下一次请求的 messages 里出现 `<yam_plan kind="snapshot">`（含 goal 与足以整表重发的完整步骤/verification），且该 custom 消息不在 session 文件里；
+3. 触发 compaction（或恢复一个已压缩会话）后，第一次请求的 messages 里出现一次 `<yam_plan kind="snapshot">`（可推进清单，含 goal 与足以整表重发的完整步骤/verification）或 `<yam_plan kind="archived">`（已完成/仅阻塞清单的极简标记），且该 custom 消息不在 session 文件里；同一 compaction 后的后续请求不再出现该注入；
 4. preset 限制 `--tools` 的子 agent 仍能拿到 `plan_upsert`；
 5. 对比无 plan 会话：工具在工具列表里但没有任何注入。
 
@@ -856,3 +870,13 @@ plan_upsert 是整表替换：更新时请提交完整列表（含所有已完�
 - **`planStats` / `planBrief`**：新增 `unverifiedDone`（`done` 且无有效 verification 的步骤数）；`inProgress` 可 ≥2，`current` 仍为第一个 `in_progress`；`planBrief` 同步带 `unverifiedDone`。
 - **展示**：`planHeadline` / `planContextText` / reminder 的进度行区分 `验证通过 / 未验证 / 跳过 / 验证失败`；`statusLabel` 补 `已完成·未验证`；归档头部与子 agent 子任务行展示 `未验证 n`，子任务行多进行中显示 `进行中 n`。
 - **测试**：`test/plan.mjs` 覆盖取消跨字段校验后的接受路径、历史 not_run 兼容、极简回执各形态、`unverifiedDone`、多进行中列表与空 goal 占位；`test/render.mjs` 覆盖多进行中列表、未验证计数与空目标占位；`test/web.mjs` 同步子 agent brief 的 `unverifiedDone` 字段。
+
+### 15.16 compaction 后计划注入收敛为一次性
+
+- **问题**（真实会话观察）：compaction 把旧的 `plan_upsert` toolResult 压掉后，`context` hook 的 `visible` 检查会在每个模型请求（同一用户轮的每个 tool step）都判定不可见并重新追加同一份快照；已完成/仅 blocked 的旧计划也会被每请求注入，干扰模型思考（反复考虑是否清理旧计划）并增加尾部未命中 token。
+- **调整为**：
+  - 只在**最近一次 compaction 之后的第一个请求**注入一次（分支存在 compaction entry、最新快照来自 compaction 之前、compaction 后尚无 assistant message 时判定为首次）；后续请求不再重复注入，模型若继续维护计划应通过 `plan_upsert` 更新使快照重新可见。
+  - 仍有 `pending`/`in_progress` 时注入完整 `planContextText(plan)`（保持不变：完整 steps + verification + 整表替换提示）；已完成或仅 `blocked` 时只注入一次极简 `planArchivedText(plan)`（`<yam_plan kind="archived">`：旧计划已完成/已归档、可忽略、无需维护或清空；先分析用户当前需求再决定是否新计划；新计划省略 `plan_id`），不再发 reminder。
+  - 没有 compaction entry 的会话不做这种注入；不额外处理 fork / 树导航 / 跨进程重启的补偿；reminder / settle 逻辑不变。
+- **测试**：`test/plan.mjs` 覆盖 `planArchivedText` 文案与长度、compaction 后首个请求注入完整快照（含 footer 的一次性快照提示）、第二个请求不重复、失败/中断/被 `context_edit` 隐藏的 assistant 不算已消费、无 compaction 不注入、已完成/仅阻塞计划的单次归档标记、分支切换；真实 Pi context probe 核对首个请求请求体与 session 文件不含注入消息。
+- **相关观察（本次未改 Pi）**：Pi `extensions/runner.ts` 的 `restoreSystemMessages` 在任何 `context` hook 返回改动后的 messages 时，会把分支上多条 system message（跨版本 continue/fork 的旧会话可能同时保留旧快照和增量 patch）合并成开头一条。即使 handler 只改对话消息也会发生，可能改变 prompt 开头导致一次全量 prefix cache miss；yam 侧注入收敛为单次后触发面已大幅减少，但如需彻底解决应在 Pi 侧修复。
