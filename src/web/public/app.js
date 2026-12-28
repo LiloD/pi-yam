@@ -63,11 +63,13 @@ import {
 } from './marks.mjs';
 import { readSeen, writeSeen, isUnread, pruneSeen, trackSeen as advanceSeen } from './unread.mjs';
 import {
+  INBOX_ACTIVE_INITIAL_COUNT,
   INBOX_SETTLED_INITIAL_COUNT,
   INBOX_SETTLED_PAGE_COUNT,
   buildInboxView,
   clearInboxOrder,
   clearManual,
+  inboxActiveSlice,
   inboxDropVerb,
   inboxScopeActive,
   inboxSearchResults,
@@ -429,15 +431,16 @@ function openRowMenu(wsId, file, anchor, point = null) {
   };
   const onResize = () => closeRowMenu();
   const onScroll = () => closeRowMenu();
+  const scrollEl = sideScrollEl();
   document.addEventListener('pointerdown', onDown, true);
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('resize', onResize);
-  document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+  scrollEl?.addEventListener('scroll', onScroll, { passive: true });
   rowMenuCleanup = () => {
     document.removeEventListener('pointerdown', onDown, true);
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
-    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+    scrollEl?.removeEventListener('scroll', onScroll);
   };
 }
 
@@ -506,17 +509,18 @@ function openColorPicker(wsId, file, anchor) {
   };
   const onResize = () => closeColorPicker();
   const onScroll = () => closeColorPicker();
+  const scrollEl = sideScrollEl();
   setTimeout(() => {
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
-    document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+    scrollEl?.addEventListener('scroll', onScroll, { passive: true });
   }, 0);
   colorPopCleanup = () => {
     document.removeEventListener('pointerdown', onDown, true);
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
-    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+    scrollEl?.removeEventListener('scroll', onScroll);
   };
 }
 
@@ -578,6 +582,7 @@ const S = {
   prevSideMode: 'workspaces',
   inboxReturn: 'workspaces',
   inboxShelves: readInboxShelves(),
+  inboxActiveExpanded: false,
   inboxSettledLimit: INBOX_SETTLED_INITIAL_COUNT,
   inboxKbdKey: null,
   inboxOrders: readInboxOrders(),
@@ -1052,6 +1057,7 @@ function init() {
   wireWsDrag();
   wireInboxDrag();
   wireInboxKeys();
+  wireInboxScrollFade();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
 
   for (const { key, paths } of pruneDrafts()) {
@@ -1728,6 +1734,40 @@ function setSideHtml(key, id, html) {
   return true;
 }
 
+/** Inbox 模式把头部固定在滚动区外，这里拿到当前正在滚的那个元素。 */
+function sideScrollEl() {
+  return document.getElementById('inbox-scroll') || document.getElementById('ws-list');
+}
+
+let inboxScrollFadeRaf = 0;
+
+function updateInboxScrollFade(el = document.getElementById('inbox-scroll')) {
+  if (!el) return;
+  const max = el.scrollHeight - el.clientHeight;
+  const overflow = max > 1;
+  el.classList.toggle('fade-top', overflow && el.scrollTop > 1);
+  el.classList.toggle('fade-bottom', overflow && el.scrollTop < max - 1);
+}
+
+function queueInboxScrollFade() {
+  if (inboxScrollFadeRaf) return;
+  inboxScrollFadeRaf = requestAnimationFrame(() => {
+    inboxScrollFadeRaf = 0;
+    updateInboxScrollFade();
+  });
+}
+
+function wireInboxScrollFade() {
+  document.addEventListener(
+    'scroll',
+    (e) => {
+      if (e.target instanceof Element && e.target.id === 'inbox-scroll') updateInboxScrollFade(e.target);
+    },
+    true,
+  );
+  window.addEventListener('resize', queueInboxScrollFade);
+}
+
 const SIDE_MODE_KEY = 'yam-side-mode';
 const SIDE_WS_KEY = 'yam-side-ws';
 
@@ -1768,7 +1808,10 @@ function setSideMode(mode) {
   if (next === 'marked' && S.sideMode !== 'marked') S.prevSideMode = S.sideMode;
   else if (next !== 'marked' && next !== 'inbox') S.prevSideMode = next;
   if (next === 'marked' || next === 'inbox') S.wsMenuOpen = false;
-  if (next === 'inbox') S.inboxSettledLimit = INBOX_SETTLED_INITIAL_COUNT;
+  if (next === 'inbox') {
+    S.inboxSettledLimit = INBOX_SETTLED_INITIAL_COUNT;
+    S.inboxActiveExpanded = false;
+  }
   S.sideMode = next;
   S.inboxKbdKey = null;
   S.inboxQuery = '';
@@ -2106,6 +2149,14 @@ function inboxSideHtml(ws, wsStats, actions) {
   );
   const bar = inboxToolbarHtml(scopeOn);
   const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) : '';
+  const fixed = `<div class="inbox-fixed" data-morph="inbox-fixed">
+    ${head}
+    ${bar}
+    ${panel}
+  </div>`;
+  const scroller = (inner) => `<div class="inbox-scroll" id="inbox-scroll" data-morph="inbox-scroll">
+    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">${inner}</div>
+  </div>`;
   const query = S.inboxQuery.trim();
   if (query) {
     const results = inboxSearchResults(view, query);
@@ -2113,17 +2164,16 @@ function inboxSideHtml(ws, wsStats, actions) {
       .map((r) => rowHtml(r, { tag: r.shelf === 'settled' ? '已沉淀' : null }))
       .join('');
     return `
-    ${head}
-    ${bar}
-    ${panel}
-    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">
+    ${fixed}
+    ${scroller(`
       <div class="inbox-summary" data-morph="inbox-summary">搜索「${esc(query)}」找到 ${results.length} 条会话</div>
       ${rows || '<div class="item"><span class="sub">没有匹配的会话</span></div>'}
-    </div>`;
+    `)}`;
   }
   const shelves = S.inboxShelves;
   const shelfOpen = (name) => shelves[name] === true;
-  const shelfHead = (name, label, count) => `<button type="button" class="shelf-head" id="inbox-shelf-${name}"
+  const firstShelf = ['working', 'settled', 'archived'].find((name) => view[name].length > 0) || null;
+  const shelfHead = (name, label, count) => `<button type="button" class="shelf-head${name === firstShelf ? ' shelf-dock' : ''}" id="inbox-shelf-${name}"
     data-shelf-toggle="${name}" aria-expanded="${shelfOpen(name)}" title="${shelfOpen(name) ? '收起' : '展开'}">
     <span class="shelf-name">${label}</span><span class="shelf-count">${count}</span>
     <span class="caret${shelfOpen(name) ? ' open' : ''}"></span></button>`;
@@ -2145,6 +2195,18 @@ function inboxSideHtml(ws, wsStats, actions) {
       ? `<button type="button" class="sess more" id="btn-inbox-more-settled">还有 ${settledHidden} 条更早的会话…</button>`
       : '';
   const archivedRows = shelfRows('archived', view.archived);
+  const activeSlice = inboxActiveSlice(view.active, {
+    currentKey,
+    expanded: S.inboxActiveExpanded,
+  });
+  const activeMore =
+    activeSlice.hidden > 0
+      ? `<button type="button" class="sess more" id="btn-inbox-more-active">还有 ${activeSlice.hidden} 条活跃会话…</button>`
+      : '';
+  const activeLess =
+    S.inboxActiveExpanded && view.active.length > INBOX_ACTIVE_INITIAL_COUNT
+      ? `<button type="button" class="sess more" id="btn-inbox-less-active">收起活跃会话</button>`
+      : '';
   const empty =
     view.pinned.length +
       view.active.length +
@@ -2153,12 +2215,11 @@ function inboxSideHtml(ws, wsStats, actions) {
       view.archived.length ===
     0;
   return `
-    ${head}
-    ${bar}
-    ${panel}
-    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">
+    ${fixed}
+    ${scroller(`
       ${view.pinned.map((r) => rowHtml(r)).join('')}
-      ${view.active.map((r) => rowHtml(r)).join('')}
+      ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
+      ${activeMore}${activeLess}
       ${
         view.working.length
           ? shelfHead('working', 'Working', view.working.length) + workingRows.map((r) => rowHtml(r)).join('')
@@ -2184,7 +2245,7 @@ function inboxSideHtml(ws, wsStats, actions) {
             }</div>`
           : ''
       }
-    </div>`;
+    `)}`;
 }
 
 function renderSidebar() {
@@ -2196,6 +2257,7 @@ function renderSidebar() {
   const markedMode = S.sideMode === 'marked';
   const focusMode = S.sideMode === 'focus';
   const inboxMode = S.sideMode === 'inbox';
+  document.getElementById('ws-list')?.classList.toggle('inbox-mode', inboxMode);
   const marked = markedGroups(ws);
   const markedCount = marked.total;
   const prevMode = S.prevSideMode || 'workspaces';
@@ -2544,10 +2606,27 @@ function renderSidebar() {
         renderSidebar();
       };
     }
+    const moreActiveEl = document.getElementById('btn-inbox-more-active');
+    if (moreActiveEl) {
+      moreActiveEl.onclick = (e) => {
+        e.stopPropagation();
+        S.inboxActiveExpanded = true;
+        renderSidebar();
+      };
+    }
+    const lessActiveEl = document.getElementById('btn-inbox-less-active');
+    if (lessActiveEl) {
+      lessActiveEl.onclick = (e) => {
+        e.stopPropagation();
+        S.inboxActiveExpanded = false;
+        renderSidebar();
+      };
+    }
     wireInboxToolbar();
   }
   if (rolesChanged)
     for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+  queueInboxScrollFade();
 }
 
 function inboxAllScopes() {
@@ -2665,15 +2744,16 @@ function openInboxNewMenu(anchor) {
   };
   const onResize = () => closeInboxNewMenu();
   const onScroll = () => closeInboxNewMenu();
+  const scrollEl = sideScrollEl();
   document.addEventListener('pointerdown', onDown, true);
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('resize', onResize);
-  document.getElementById('ws-list')?.addEventListener('scroll', onScroll, { passive: true });
+  scrollEl?.addEventListener('scroll', onScroll, { passive: true });
   inboxNewMenuCleanup = () => {
     document.removeEventListener('pointerdown', onDown, true);
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
-    document.getElementById('ws-list')?.removeEventListener('scroll', onScroll);
+    scrollEl?.removeEventListener('scroll', onScroll);
   };
 }
 
@@ -2962,15 +3042,16 @@ function wireInboxDrag() {
   const autoScroll = () => {
     if (!drag?.started) return;
     drag.raf = requestAnimationFrame(autoScroll);
-    const box = list.getBoundingClientRect();
+    const scroller = sideScrollEl();
+    const box = scroller.getBoundingClientRect();
     let v = 0;
     if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
     else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
     v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
     if (!v) return;
-    const before = list.scrollTop;
-    list.scrollTop = before + v;
-    if (list.scrollTop !== before) paint();
+    const before = scroller.scrollTop;
+    scroller.scrollTop = before + v;
+    if (scroller.scrollTop !== before) paint();
   };
 
   const paint = () => {

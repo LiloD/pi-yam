@@ -4,6 +4,7 @@ import { isValidOrderKey, orderKeyBetween, topOrderKey } from './order-key.mjs';
 export const INBOX_SETTLED_AFTER_DAYS = 7;
 export const INBOX_SETTLED_INITIAL_COUNT = 10;
 export const INBOX_SETTLED_PAGE_COUNT = 25;
+export const INBOX_ACTIVE_INITIAL_COUNT = 8;
 
 const DAY_MS = 24 * 3600 * 1000;
 const PINS_KEY = 'yam-inbox-pins';
@@ -206,6 +207,21 @@ export function matchesInboxQuery(row, query) {
     .join('\n')
     .toLowerCase();
   return tokens.every((token) => hay.includes(token));
+}
+
+/** Active 预览截断：默认只露前 limit 条，当前选中的会话始终保留；展开后显示全部。 */
+export function inboxActiveSlice(
+  rows,
+  { currentKey = null, expanded = false, limit = INBOX_ACTIVE_INITIAL_COUNT } = {},
+) {
+  const all = rows || [];
+  if (expanded || all.length <= limit) return { rows: all, hidden: 0 };
+  const shown = all.slice(0, Math.max(0, limit));
+  if (currentKey && !shown.some((r) => r.key === currentKey)) {
+    const currentRow = all.find((r) => r.key === currentKey);
+    if (currentRow) shown.push(currentRow);
+  }
+  return { rows: shown, hidden: Math.max(0, all.length - shown.length) };
 }
 
 /** 跨所有架子搜，结果拍平按活动时间倒序（只搜前端已经拿到的数据）。 */

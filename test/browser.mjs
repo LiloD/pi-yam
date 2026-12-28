@@ -7321,3 +7321,157 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     removeDirSync(base);
   }
 });
+
+test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与分区标题（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) => writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const activeFiles = [];
+    for (let i = 0; i < 20; i += 1) {
+      activeFiles.push(write(`active-${String(i).padStart(2, '0')}`, `s-active-${i}`, `活跃会话 ${i}`));
+    }
+    const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+    const oldA = write('old-a', 's-old-a', '旧会话 A');
+    const oldB = write('old-b', 's-old-b', '旧会话 B');
+    fs.utimesSync(oldA, old, old);
+    fs.utimesSync(oldB, old, old);
+    const archived = write('archived', 's-archived', '归档会话');
+    assert.equal((await post('/api/ws/w1/archive', { session: archived })).status, 200);
+
+    page = await openBrowser({ tag: 'inbox-sidebar-polish', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`));
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && !!document.getElementById('inbox-scroll') && !!document.getElementById('inbox-shelf-settled')`,
+      ),
+      '进入跨 workspace 视图，头部与列表分区存在',
+    );
+
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('btn-inbox-more-active')?.innerText.includes('12') && document.getElementById('inbox-shelf-archived')?.innerText.includes('1')`,
+      ),
+      '等跨 workspace 全量状态拉回来',
+    );
+    const rowCount = () => page.evaluate(`document.querySelectorAll('#inbox-rows [data-sess-file]').length`);
+    const visibleFiles = () => page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].map((el) => el.dataset.sessFile)`);
+
+    // 1) Active 默认只露 8 条，可展开/收起
+    assert.equal(await rowCount(), 8, 'Active 默认只展示前 8 条');
+    assert.match(
+      await page.evaluate(`document.getElementById('btn-inbox-more-active')?.innerText || ''`),
+      /还有 12 条活跃会话/,
+      '超出部分有「还有 N 条」入口',
+    );
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-less-active')`), false);
+    await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`), '点击后展开全部活跃会话');
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-less-active')`), '展开后提供收起入口');
+
+    // 行菜单监听的是新的内部滚动容器：滚列表时会收起
+    await page.evaluate(`document.querySelector('#inbox-rows [data-row-menu-ws]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`), '打开行菜单');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 40; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), '滚动内部列表时行菜单收起');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 0; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    await page.evaluate(`document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
+
+    // 2) 固定搜索/筛选栏 + 隐藏原生滚动条 + 上下渐隐
+    assert.equal(await page.evaluate(`document.getElementById('ws-list').classList.contains('inbox-mode')`), true);
+    assert.equal(await page.evaluate(`!!document.querySelector('.inbox-fixed #inbox-search-input') && !!document.querySelector('.inbox-fixed #btn-inbox-filter') && !!document.querySelector('.inbox-fixed #btn-inbox-new')`), true, '搜索/筛选/新建在固定头部里');
+    const metrics = await page.evaluate(`(() => {
+      const s = document.getElementById('inbox-scroll');
+      const bar = document.querySelector('.inbox-bar').getBoundingClientRect();
+      return { scrollHeight: s.scrollHeight, clientHeight: s.clientHeight, scrollbarWidth: getComputedStyle(s).scrollbarWidth, barTop: bar.top, wsScrollTop: document.getElementById('ws-list').scrollTop };
+    })()`);
+    assert.ok(metrics.scrollHeight > metrics.clientHeight, '20 条活跃会话超出滚动区');
+    assert.equal(metrics.scrollbarWidth, 'none', '侧栏滚动条隐藏');
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-bottom') && !document.getElementById('inbox-scroll').classList.contains('fade-top')`),
+      '顶部时只有底部渐隐',
+    );
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 160; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-top') && document.getElementById('inbox-scroll').classList.contains('fade-bottom')`),
+      '滚到中间上下都渐隐',
+    );
+    const afterScroll = await page.evaluate(`(() => {
+      const s = document.getElementById('inbox-scroll');
+      return {
+        barTop: document.querySelector('.inbox-bar').getBoundingClientRect().top,
+        wsScrollTop: document.getElementById('ws-list').scrollTop,
+        mask: getComputedStyle(s).maskImage,
+      };
+    })()`);
+    assert.equal(afterScroll.barTop, metrics.barTop, '滚动时搜索/筛选栏位置不动');
+    assert.equal(afterScroll.wsScrollTop, 0, '外层 #ws-list 不再滚动');
+    assert.match(afterScroll.mask, /linear-gradient/, '滚动区带渐隐 mask');
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = s.scrollHeight; s.dispatchEvent(new Event('scroll')); return true; })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-scroll').classList.contains('fade-top') && !document.getElementById('inbox-scroll').classList.contains('fade-bottom')`),
+      '滚到底部只剩顶部渐隐',
+    );
+    await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 0; s.dispatchEvent(new Event('scroll')); return true; })()`);
+
+    // 3) 架头样式与贴底标记
+    const headStyle = await page.evaluate(`(() => {
+      const el = document.getElementById('inbox-shelf-settled');
+      const cs = getComputedStyle(el);
+      return {
+        height: el.getBoundingClientRect().height,
+        fontSize: cs.fontSize,
+        fontWeight: cs.fontWeight,
+        textTransform: cs.textTransform,
+        color: cs.color,
+        dock: el.classList.contains('shelf-dock'),
+        archivedDock: document.getElementById('inbox-shelf-archived')?.classList.contains('shelf-dock'),
+      };
+    })()`);
+    assert.ok(headStyle.height >= 28, '架头热区高度至少 28px');
+    assert.equal(headStyle.fontSize, '12px');
+    assert.equal(headStyle.fontWeight, '500');
+    assert.equal(headStyle.textTransform, 'none');
+    assert.notEqual(headStyle.color, 'rgb(124, 133, 148)', '架头颜色比行内 meta 更亮');
+    assert.equal(headStyle.dock, true, '第一个可见架子带贴底类');
+    assert.equal(headStyle.archivedDock, false, '后续架子不重复贴底');
+
+    // 4) 收起后仍保留当前选中的活跃会话
+    await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 8`), '收起回前 8 条');
+    const shown = await visibleFiles();
+    const hiddenFile = activeFiles.find((f) => !shown.includes(f));
+    assert.ok(hiddenFile, '存在被预览截断的活跃会话');
+    await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`));
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)}); row.click(); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`), '打开被截断的活跃会话');
+    await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 9`), '收起后保留前 8 条 + 当前会话');
+    assert.equal(await rowCount(), 9, '收起后保留前 8 条 + 当前会话');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)})`), true, '当前选中的会话在收起时仍保留');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
