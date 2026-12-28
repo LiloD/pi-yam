@@ -14,6 +14,25 @@ const uiPending = new Map();
 const argv = process.argv.slice(2);
 
 if (process.env.FAKE_PI_ARGV_FILE) fs.appendFileSync(process.env.FAKE_PI_ARGV_FILE, `${JSON.stringify(argv)}\n`);
+if (argv.includes('--list-models')) {
+  process.stdout.write(
+    [
+      'provider       model                     context  max-out  thinking  images',
+      'fake           fake-1                    128K     32K      no        no',
+      'fake           fake-2                    200K     64K      yes       yes',
+      'other          other-1                   64K      16K      no        yes',
+    ].join('\n') + '\n',
+  );
+  process.exit(0);
+}
+const modelArgIdx = argv.indexOf('--model');
+const selectedModel =
+  modelArgIdx >= 0 && argv[modelArgIdx + 1] && argv[modelArgIdx + 1].includes('/')
+    ? argv[modelArgIdx + 1]
+    : 'fake/fake-1';
+const selectedModelParts = selectedModel.split('/');
+let currentModelProvider = selectedModelParts[0] || 'fake';
+let currentModelId = selectedModelParts.slice(1).join('/') || 'fake-1';
 const promptLogFile = process.env.FAKE_PI_PROMPT_FILE || null;
 const promptReadyFile = process.env.FAKE_PI_PROMPT_READY_FILE || null;
 if (process.env.FAKE_PI_PID_FILE) {
@@ -199,7 +218,7 @@ function handle(cmd) {
           command: 'get_state',
           success: true,
           data: {
-            model: { provider: 'fake', id: 'fake-1' },
+            model: { provider: currentModelProvider, id: currentModelId },
             thinkingLevel: 'off',
             isStreaming: false,
             isCompacting: false,
@@ -304,6 +323,21 @@ function handle(cmd) {
         return;
       }
       return finishCompact();
+    }
+
+    case 'set_model': {
+      if (!cmd.provider || !cmd.modelId) {
+        return out({ id: cmd.id, type: 'response', command: 'set_model', success: false, error: 'Missing provider/modelId' });
+      }
+      currentModelProvider = cmd.provider;
+      currentModelId = cmd.modelId;
+      return out({
+        id: cmd.id,
+        type: 'response',
+        command: 'set_model',
+        success: true,
+        data: { provider: currentModelProvider, id: currentModelId, name: currentModelId },
+      });
     }
 
     case 'set_session_name': {

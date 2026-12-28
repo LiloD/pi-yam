@@ -4117,7 +4117,7 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
       '+ 在当前 workspace 下开一条新会话',
     );
     assert.equal(await page.evaluate(`!!document.getElementById('session-name')`), false, '+ 清掉当前会话');
-    assert.equal(await page.evaluate(`document.querySelector('.head .ws')?.innerText`), 'w1', '+ 不切走 workspace');
+    assert.equal(await page.evaluate(`document.getElementById('new-session-ws-picker')?.innerText`), 'w1', '+ 进入独立新会话页且目标仍是 w1');
     assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '+ 后仍在单个 workspace 视图');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '+ 后侧栏会话列表不变');
     assert.equal(await page.evaluate(`!!document.querySelector('h1')?.innerText.includes('新建 workspace')`), false, '+ 不会进新建 workspace 页面');
@@ -4323,6 +4323,182 @@ test('web：单 workspace 视图下没有 workspace 时 + 回落到新建 worksp
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：全局新建会话入口与 workspace 选择器（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const argvLog = path.join(base, 'argv.jsonl');
+  const prevArgvLog = process.env.FAKE_PI_ARGV_FILE;
+  process.env.FAKE_PI_ARGV_FILE = argvLog;
+  const srv = await serve({ home, port: 0, pi: FAKE, idleMs: 0, handleSignals: false, quiet: true });
+  const url = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  let page;
+  try {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w2' }) });
+    page = await openBrowser({ tag: 'new-session-picker', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('.ws-block').length === 2 && !!document.getElementById('btn-new-session')`),
+      '多 workspace 视图有全局新建会话按钮',
+    );
+
+    await page.evaluate(`document.getElementById('btn-new-session').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('new-session-menu') && document.activeElement?.id === 'new-sess-search-input'`),
+      '全局新建按钮打开可搜索的 workspace 选择器',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('#new-session-menu .new-sess-item').length`), 2);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-sess-search-input');
+      el.value = 'w2';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const items = [...document.querySelectorAll('#new-session-menu .new-sess-item')].filter((x) => !x.hidden);
+        return items.length === 1 && items[0].dataset.newWs === 'w2';
+      })()`),
+      '输入可过滤 workspace',
+    );
+    await page.evaluate(`document.getElementById('new-sess-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('input') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`),
+      '回车在目标 workspace 开启新会话',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 2, '从列表新建后仍留在 workspace 列表视图');
+
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w1' && !!document.querySelector('[data-new-page]')`),
+      'workspace 行快捷 + 直接进入独立新会话页',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('.ov')`), false, '独立新会话页不再显示 workspace 会话清单');
+    assert.equal(await page.evaluate(`!!document.querySelector('.new-session-head')`), false, '新会话页不再显示顶部 workspace / 新建会话面包屑');
+    assert.match(
+      await page.evaluate(`document.getElementById('new-session-sub')?.innerText || ''`),
+      /role: dev/,
+      '副标题里的 role 明确标注为 role',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('.new-session-hint')`), false, '底部说明提示已移除');
+    await page.evaluate(`document.getElementById('new-session-model-btn').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('new-session-model-menu') && document.querySelectorAll('#new-session-model-menu .model-menu-item').length === 3`),
+      '模型选择器列出 pi 配置的全部模型',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#new-session-model-menu .model-menu-group-title')].map((x) => x.innerText)`),
+      ['fake', 'other'],
+      '模型按 provider 分组',
+    );
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-sess-model-search');
+      el.value = 'other-1';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const items = [...document.querySelectorAll('#new-session-model-menu .model-menu-item')].filter((x) => !x.hidden);
+        return items.length === 1 && items[0].dataset.modelKey === 'other/other-1';
+      })()`),
+      '模型选择器可按 provider / 模型搜索',
+    );
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-sess-model-search');
+      el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await page.evaluate(`document.querySelector('#new-session-model-menu [data-model-key="fake/fake-2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('new-session-model-menu') && document.querySelector('#new-session-model-btn .new-session-model-provider')?.innerText === 'fake' && document.querySelector('#new-session-model-btn .new-session-model-name')?.innerText === 'fake-2'`),
+      '选中后按钮显示 provider / 模型',
+    );
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('new-session-ws-picker')?.innerText === 'w1'`),
+      '刷新后仍回到独立新会话页',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('#new-session-model-btn .new-session-model-provider')?.innerText === 'fake' && document.querySelector('#new-session-model-btn .new-session-model-name')?.innerText === 'fake-2'`),
+      '刷新后记住所选模型',
+    );
+
+    await page.evaluate(`(() => {
+      const ta = document.getElementById('input');
+      ta.value = '跨 workspace 草稿';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await page.evaluate(`document.getElementById('new-session-ws-picker').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-session-menu')`), '新会话页标题里的 workspace 名可以点开切换');
+    await page.evaluate(`document.querySelector('#new-session-menu [data-new-ws="w2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w2' && document.querySelector('.new-session-hero')?.innerText.includes('w2') && document.getElementById('input')?.value === '跨 workspace 草稿'`),
+      '切换目标 workspace 时留在新会话页并保留已输入的草稿',
+    );
+
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('[data-new-page]') && document.querySelector('.head .ws')?.innerText === 'w2' && document.getElementById('timeline')?.innerText.includes('跨 workspace 草稿')`),
+      '从独立新会话页发送后进入该 workspace 的会话页',
+    );
+    const argvLines = fs.existsSync(argvLog)
+      ? fs.readFileSync(argvLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      : [];
+    const modelArgv = argvLines.find((args) => !args.includes('--list-models') && args.includes('--model'));
+    assert.ok(modelArgv, '启动新会话时要把所选模型传给 pi');
+    assert.equal(modelArgv[modelArgv.indexOf('--model') + 1], 'fake/fake-2', '新会话使用选择的 provider / model');
+
+    assert.ok(
+      await page.waitFor(`document.querySelector('#session-model-btn .new-session-model-provider')?.innerText === 'fake' && document.querySelector('#session-model-btn .new-session-model-name')?.innerText === 'fake-2'`),
+      '会话页左下也显示当前模型选择器',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('status')?.innerText.includes('fake-2') || false`),
+      false,
+      '状态行不再重复显示模型名',
+    );
+    await page.evaluate(`document.getElementById('session-model-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-session-model-menu')`), '会话页可以打开模型选择器');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#new-session-model-menu .model-menu-item.selected')?.dataset.modelKey`),
+      'fake/fake-2',
+      '会话页模型选择器高亮当前模型',
+    );
+    await page.evaluate(`document.querySelector('#new-session-model-menu [data-model-key="other/other-1"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('new-session-model-menu') && document.querySelector('#session-model-btn .new-session-model-provider')?.innerText === 'other' && document.querySelector('#session-model-btn .new-session-model-name')?.innerText === 'other-1'`),
+      '会话中切换模型后按钮更新',
+    );
+
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-new-session')`), '已标记视图也能新建会话');
+    await page.evaluate(`document.getElementById('btn-new-session').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`),
+      '已标记视图点击新建直接进入独立新会话页',
+    );
+    await page.evaluate(`document.getElementById('new-session-ws-picker').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-session-menu')`), '新会话页打开统一选择器');
+    assert.match(
+      await page.evaluate(`document.querySelector('#new-session-menu .new-sess-item')?.innerText || ''`),
+      /当前/,
+      '当前 workspace 置顶并标记当前',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    if (prevArgvLog === undefined) delete process.env.FAKE_PI_ARGV_FILE;
+    else process.env.FAKE_PI_ARGV_FILE = prevArgvLog;
     removeDirSync(base);
   }
 });
@@ -7187,15 +7363,15 @@ ${w1b}`)}]`),
 
     // 11) 新建按钮：没有当前 workspace 时弹出 workspace 菜单
     await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('inbox-new-menu')`), '新建按钮在跨 workspace 视图给出 workspace 选择');
+    assert.ok(await page.waitFor(`!!document.getElementById('new-session-menu')`), '新建按钮在跨 workspace 视图给出 workspace 选择');
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#inbox-new-menu [data-new-ws]')].map((el) => el.dataset.newWs).sort()`),
+      await page.evaluate(`[...document.querySelectorAll('#new-session-menu [data-new-ws]')].map((el) => el.dataset.newWs).sort()`),
       ['w1', 'w2'],
     );
-    await page.evaluate(`document.querySelector('#inbox-new-menu [data-new-ws="w1"]').click(), true`);
+    await page.evaluate(`document.querySelector('#new-session-menu [data-new-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '选 workspace 后进入新建会话输入框');
     assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部会话', '新建后仍留在跨 workspace 视图');
-    assert.ok(await page.waitFor(`!document.getElementById('inbox-new-menu')`));
+    assert.ok(await page.waitFor(`!document.getElementById('new-session-menu')`));
 
     // 12) 搜索框里回车打开结果
     await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.focus(); el.value = 'Gamma'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);

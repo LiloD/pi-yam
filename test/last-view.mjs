@@ -24,6 +24,16 @@ test('视图：存进去再读出来是同一份', () => {
   assert.deepEqual(readLastView(st), { ws: 'a', session: '/s/1.jsonl', subagent: null });
 });
 
+test('视图：独立新会话页会记住 newPage，旧格式仍按清单还原', () => {
+  const st = fakeStorage();
+  writeLastView({ ws: 'a', session: null, newPage: true }, st);
+  assert.deepEqual(readLastView(st), { ws: 'a', session: null, newPage: true, subagent: null });
+  assert.deepEqual(
+    resolveLastView(readLastView(st), [wsOf('a', ['/s/1.jsonl'])]),
+    { ws: 'a', session: null, newPage: true, subagent: null },
+  );
+});
+
 test('视图：停在会话清单上时 session 记成 null', () => {
   const st = fakeStorage();
   writeLastView({ ws: 'a', session: null }, st);

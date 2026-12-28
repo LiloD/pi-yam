@@ -30,6 +30,7 @@ import { parseColor, normalizeColorsStore, colorOf as colorOfStore, setSessionCo
 import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 import { resolveAgentIdleMs, saveSettings, settingsView } from '../settings.mjs';
 import { resolveApiKeyInfo } from '../web-search.mjs';
+import { spawnSpec } from '../spawn.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -171,6 +172,7 @@ export async function serve({
   home,
   port = 7777,
   pi,
+  modelPi = null,
   idleMs = null,
   sessionRoot,
   handleSignals = true,
@@ -200,6 +202,7 @@ export async function serve({
   setAttachmentRoot(paths(root).attachments);
   const exe = pi || findExe('pi');
   if (!exe) throw new Error('找不到 pi 可执行文件。先安装 Pi，或用 --pi <path> 指定。');
+  const modelExe = modelPi || exe;
   const sessionsRoot = sessionRoot || path.join(os.homedir(), '.pi', 'agent', 'sessions');
 
   const tokenFile = path.join(root, '.token');
@@ -304,6 +307,9 @@ export async function serve({
     },
     async setSessionName(key, name) {
       return call('set_session_name', { key, name });
+    },
+    async setModel(key, provider, modelId) {
+      return call('set_model', { key, provider, modelId });
     },
     async stop(key) {
       return call('stop', { key });
@@ -892,6 +898,92 @@ export async function serve({
     return view;
   }
 
+  function piDefaultModel() {
+    try {
+      const raw = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
+      const agentDir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
+      const settings = readJsonFile(path.join(agentDir, 'settings.json'));
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+      const id = typeof settings.defaultModel === 'string' && settings.defaultModel.trim() ? settings.defaultModel.trim() : null;
+      if (!id) return null;
+      const provider =
+        typeof settings.defaultProvider === 'string' && settings.defaultProvider.trim()
+          ? settings.defaultProvider.trim()
+          : null;
+      return { id, provider };
+    } catch {
+      return null;
+    }
+  }
+
+  function parsePiModels(stdout) {
+    const lines = String(stdout || '').split(/\r?\n/).filter((line) => line.trim());
+    if (!lines.length) return [];
+    const start = /^provider\s+model\b/i.test(lines[0]) ? 1 : 0;
+    const out = [];
+    const seen = new Set();
+    for (const line of lines.slice(start)) {
+      const cols = line.trim().split(/\s{2,}/);
+      if (cols.length < 2) continue;
+      const provider = cols[0].trim();
+      const id = cols[1].trim();
+      if (!provider || !id) continue;
+      const key = `${provider}/${id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        provider,
+        id,
+        context: cols[2]?.trim() || '',
+        maxOut: cols[3]?.trim() || '',
+        thinking: cols[4]?.trim() === 'yes',
+        images: cols[5]?.trim() === 'yes',
+      });
+    }
+    return out;
+  }
+
+  let piModelsCache = null;
+  async function listPiModels() {
+    const now = Date.now();
+    if (piModelsCache && now - piModelsCache.at < 60_000) return piModelsCache.models;
+    const models = await new Promise((resolve) => {
+      let child;
+      try {
+        const spec = spawnSpec(modelExe, ['--list-models']);
+        child = spawn(spec.cmd, spec.args, {
+          env: process.env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        });
+      } catch {
+        resolve([]);
+        return;
+      }
+      let out = '';
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {}
+        finish([]);
+      }, 8000);
+      child.stdout?.on('data', (buf) => {
+        out += String(buf);
+      });
+      child.on('error', () => finish([]));
+      child.on('close', () => finish(parsePiModels(out)));
+    });
+    if (models.length) piModelsCache = { at: now, models };
+    return models;
+  }
+
   async function state(onlyWs = null, allSessions = false, fullWs = null, includeArchived = false) {
     let rows = [];
     try {
@@ -905,6 +997,7 @@ export async function serve({
       pi: exe,
 
       maxAttachmentBytes: MAX_BYTES,
+      defaultModel: piDefaultModel(),
       roles: roleList(),
 
       workspaces: await Promise.all(
@@ -1151,7 +1244,7 @@ export async function serve({
     }
   }
 
-  async function startAgent(id, { session, fresh = false, snapshot = true } = {}) {
+  async function startAgent(id, { session, fresh = false, snapshot = true, model = null } = {}) {
     if (session) {
       try {
         sessionPathOf(wsDir(id), session);
@@ -1176,7 +1269,7 @@ export async function serve({
 
     const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
     const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot, env: process.env });
+    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot, env: process.env, model });
   }
 
   async function agentKey(id, session) {
@@ -1719,6 +1812,15 @@ export async function serve({
         );
       }
 
+      if (req.method === 'GET' && parts[1] === 'models') {
+        const defaultModel = piDefaultModel();
+        let models = await listPiModels();
+        if (!models.length && defaultModel) {
+          models = [{ provider: defaultModel.provider || '', id: defaultModel.id, context: '', maxOut: '', thinking: false, images: false }];
+        }
+        return json(200, { models, defaultModel });
+      }
+
       if (parts[1] === 'settings') {
         if (req.method === 'GET') return json(200, settingsPayload());
         if (req.method === 'PATCH') {
@@ -1999,7 +2101,7 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh) });
+          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), model: body.model || null });
 
           if (body.v && snap?.version && snap.version === body.v) {
             const { messages: _messages, ...rest } = snap;
@@ -2104,7 +2206,14 @@ export async function serve({
           if (existing0 && existing0.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
           const existing = existing0 && !existing0.stopping ? existing0 : null;
 
-          const agent = existing || (await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), snapshot: false }));
+          const agent =
+            existing ||
+            (await startAgent(id, {
+              session: body.session,
+              fresh: Boolean(body.fresh),
+              snapshot: false,
+              model: typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 200) : null,
+            }));
 
           let key = agent.key;
           if (body.forkAt) {
@@ -2180,6 +2289,21 @@ export async function serve({
           }
           return json(200, { ok: true, color });
         }
+        if (req.method === 'POST' && action === 'model') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const key = typeof body.key === 'string' ? body.key : '';
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+          const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+          if (!key || !provider || !modelId) return json(400, { error: '缺少模型参数' });
+          const byKey = await hub.status(key).catch(() => null);
+          if (!byKey || byKey.ws !== id || byKey.stopping) return json(409, { error: '这个会话还没连上 agent' });
+          try {
+            return json(200, { ok: true, ...(await call('set_model', { key, provider, modelId })) });
+          } catch (err) {
+            return json(500, { error: err.message });
+          }
+        }
+
         if (req.method === 'POST' && action === 'rename') {
           const body = await readRequestBody(req);
           if (!body.session) return json(400, { error: '缺少 session 参数' });

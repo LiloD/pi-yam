@@ -19,7 +19,8 @@ export function readLastView(storage = defaultStorage()) {
     const session = typeof raw.session === 'string' && raw.session ? raw.session : null;
     const subagent =
       session && typeof raw.subagent === 'string' && raw.subagent.trim() ? raw.subagent.trim() : null;
-    return { ws, session, subagent };
+    const newPage = !session && raw.newPage === true;
+    return { ws, session, ...(newPage ? { newPage: true } : {}), subagent };
   } catch {
     return null;
   }
@@ -32,8 +33,12 @@ export function writeLastView(view, storage = defaultStorage()) {
   const session = typeof view?.session === 'string' && view.session ? view.session : null;
   const subagent =
     session && typeof view?.subagent === 'string' && view.subagent.trim() ? view.subagent.trim() : null;
+  const newPage = !session && view?.newPage === true;
   try {
-    storage.setItem(KEY, JSON.stringify({ ws, session, ...(subagent ? { subagent } : {}) }));
+    storage.setItem(
+      KEY,
+      JSON.stringify({ ws, session, ...(newPage ? { newPage: true } : {}), ...(subagent ? { subagent } : {}) }),
+    );
   } catch {}
 }
 
@@ -58,7 +63,9 @@ export function resolveLastView(view, workspaces) {
   if (!view || typeof view.ws !== 'string') return null;
   const ws = (workspaces || []).find((w) => w?.id === view.ws);
   if (!ws) return null;
-  if (!view.session) return { ws: ws.id, session: null, subagent: null };
+  if (!view.session) {
+    return { ws: ws.id, session: null, ...(view.newPage === true ? { newPage: true } : {}), subagent: null };
+  }
   const alive = (ws.sessions?.items || []).some((s) => sameSessionPath(s?.file, view.session));
   const session = alive ? view.session : null;
   const subagent = session && typeof view.subagent === 'string' && view.subagent ? view.subagent : null;

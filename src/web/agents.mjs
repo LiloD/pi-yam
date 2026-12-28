@@ -256,7 +256,7 @@ export class AgentHub {
       .map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true, env = null }) {
+  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true, env = null, model = null }) {
     if (!fresh) {
       const existing = this.findFor(ws, session);
       if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
@@ -276,14 +276,14 @@ export class AgentHub {
       }
     }
     if (this.starting.has(slot)) return this.starting.get(slot);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot, env }).finally(() => {
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot, env, model }).finally(() => {
       if (this.starting.get(slot) === job) this.starting.delete(slot);
     });
     this.starting.set(slot, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true, env = null }) {
+  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true, env = null, model = null }) {
     if (this.agents.has(key)) await this.stop(key);
     const wsTarget = workspaceLockTarget(dir);
     const wsLock = isSessionLockedByOther(this.home, { sessionId: wsTarget });
@@ -336,6 +336,7 @@ export class AgentHub {
     if (runtime.length) args.unshift(...runtime);
     const ext = yamExtensionArgs();
     if (ext.length) args.unshift(...ext);
+    if (model) args.push('--model', model);
     if (session) args.push('--session', session);
     else if (!fresh) args.push('-c');
 
@@ -584,6 +585,18 @@ export class AgentHub {
     const res = await a.rpc.request('set_session_name', { name }).catch((err) => ({ success: false, error: err.message }));
     if (!res?.success) throw new Error(res?.error || '改名失败');
     return { ok: true, name, sessionFile: a.sessionFile };
+  }
+
+  async setModel(key, provider, modelId) {
+    const a = this.agents.get(key);
+    if (!a) throw new Error('这个会话还没连上 agent');
+    return this._active(a, async () => {
+      const res = await a.rpc.request('set_model', { provider, modelId }).catch((err) => ({ success: false, error: err.message }));
+      if (!res?.success) throw new Error(res?.error || '切换模型失败');
+      const model = res.data || { provider, id: modelId };
+      a.model = `${model.provider || provider}/${model.id || modelId}`;
+      return { provider: model.provider || provider, id: model.id || modelId, model: a.model };
+    });
   }
 
   async prompt(key, message) {

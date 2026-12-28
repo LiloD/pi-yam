@@ -178,6 +178,7 @@ export async function runAgentd({
           role: msg.role || null,
           snapshot: msg.snapshot !== false,
           env: msg.env || null,
+          model: msg.model || null,
         });
       case 'snapshot':
         return hub.snapshotOf(msg.key);
@@ -199,6 +200,8 @@ export async function runAgentd({
         return { ok: hub.uiRespond(msg.key, msg.uiId, msg.response) };
       case 'set_session_name':
         return hub.setSessionName(msg.key, msg.name);
+      case 'set_model':
+        return hub.setModel(msg.key, msg.provider, msg.modelId);
       case 'stop': {
         const res = await hub.stop(msg.key);
         return res;

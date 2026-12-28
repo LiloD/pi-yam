@@ -598,6 +598,9 @@ const S = {
   wsMenuOpen: false,
   moreOpen: false,
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
+  models: null,
+  modelsDefault: null,
+  selectedModel: null,
 
   rolesOpen: false,
 
@@ -1106,6 +1109,7 @@ function init() {
   });
   connect();
   refresh();
+  void loadModels();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
     const onlyWs = S.view.kind === 'ws' ? S.view.id : S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
@@ -1486,12 +1490,21 @@ async function restoreLastView() {
     renderEmpty();
     return;
   }
+  if (target.newPage) {
+    await openNewSessionPage(target.ws);
+    return;
+  }
   await selectWorkspace(target.ws, target.session, target.subagent);
 }
 
 function rememberView(subagent = S.view.subagent || null) {
   if (S.view.kind !== 'ws') return;
-  writeLastView({ ws: S.view.id, session: S.view.session || null, subagent: subagent || null });
+  writeLastView({
+    ws: S.view.id,
+    session: S.view.session || null,
+    ...(S.view.newPage && !S.view.session ? { newPage: true } : {}),
+    subagent: subagent || null,
+  });
 }
 
 function mergeStateRows(next) {
@@ -1600,7 +1613,7 @@ function sameLoose(a, b) {
 }
 
 function currentViewSig() {
-  return `${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}`;
+  return `${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
 }
 
 function resetViewFlags({ preserveMain = false } = {}) {
@@ -1858,6 +1871,7 @@ function focusWsOf(ws = []) {
 
 async function switchSideWorkspace(id) {
   if (!id) return setSideMode('workspaces');
+  closeNewSessionMenu();
   S.wsMenuOpen = false;
   saveSideWs(id);
   S.sideMode = 'focus';
@@ -2004,6 +2018,12 @@ const ICON_SEARCH =
 const ICON_FILTER =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
   '<path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg>';
+const ICON_NEW_SESSION =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M11.7 2.3a1.5 1.5 0 0 1 2.1 2.1L6.1 12.1l-3.2.9.9-3.2z"/><path d="M10.5 3.5 12.6 5.6"/></svg>';
+const ICON_MODEL =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M8 1.8 9.4 5l3.2 1.4-3.2 1.4L8 11 6.6 7.8 3.4 6.4 6.6 5z"/><path d="M12.6 10.4 13.2 12l1.4.6-1.4.5-.6 1.6-.5-1.6-1.5-.5 1.5-.6z"/></svg>';
 
 function inboxWhenText(s, busy, dot) {
   if (busy) return dot.cls === 'waiting' ? '等子代理' : '运行中';
@@ -2067,7 +2087,7 @@ function inboxToolbarHtml(scopeOn) {
       <button type="button" class="inbox-search-clear" id="btn-inbox-search-clear" title="清除搜索" aria-label="清除搜索"${q ? '' : ' hidden'}>×</button>
     </div>
     <button type="button" class="mini icon inbox-tool${scopeOn ? ' cur' : ''}" id="btn-inbox-filter" aria-expanded="${S.inboxFilterOpen}" aria-label="按 workspace / role 筛选" title="按 workspace / role 筛选">${ICON_FILTER}${scopeOn ? '<span class="inbox-tool-dot" aria-hidden="true"></span>' : ''}</button>
-    <button type="button" class="mini icon inbox-tool" id="btn-inbox-new" aria-haspopup="menu" aria-expanded="false" aria-label="新建会话" title="新建会话">+</button>
+    <button type="button" class="mini icon inbox-tool" id="btn-inbox-new" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" aria-label="新建会话" title="新建会话">${ICON_NEW_SESSION}</button>
   </div>`;
 }
 
@@ -2335,7 +2355,7 @@ function renderSidebar() {
     wsChanged = setSideHtml('ws', 'ws-list', `
       ${sideHeadHtml(
         wsSwitcherHtml(ws, wsStats, { label: '已标记会话', showAll: true }),
-        `${inboxBtn}${modeBtn}`,
+        `<button type="button" class="mini icon" id="btn-new-session" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" title="新建会话" aria-label="新建会话">${ICON_NEW_SESSION}</button>${inboxBtn}${modeBtn}`,
       )}
       ${
         groups ||
@@ -2369,7 +2389,7 @@ function renderSidebar() {
         }),
         `${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}${
           focusId
-            ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">+</button>`
+            ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">${ICON_NEW_SESSION}</button>`
             : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
         }${inboxBtn}${modeBtn}`,
       )}
@@ -2389,7 +2409,7 @@ function renderSidebar() {
                 allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
               }">${allFolded ? '⇊' : '⇈'}</button>`
             : ''
-        }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${inboxBtn}${modeBtn}`,
+        }<button type="button" class="mini icon" id="btn-new-session" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" title="新建会话" aria-label="新建会话">${ICON_NEW_SESSION}</button><button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${inboxBtn}${modeBtn}`,
       )}
       ${ws
         .map((w) => {
@@ -2406,6 +2426,8 @@ function renderSidebar() {
           return `<div class="ws-block" data-block="${esc(w.id)}">
             <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
               <span class="id">${esc(w.id)}</span>
+              <button type="button" class="ws-row-new" data-new-sess-ws="${esc(w.id)}"
+                title="在 ${esc(w.id)} 新建会话" aria-label="在 ${esc(w.id)} 新建会话">+</button>
               <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
                 title="${expanded ? '收起' : '展开'}"></span>
             </div>
@@ -2511,8 +2533,13 @@ function renderSidebar() {
       e.stopPropagation();
       const id = focusWsOf(ws);
       if (!id) return openNewWorkspace();
-      if (S.view.kind === 'ws' && S.view.id === id) newSession();
-      else selectWorkspace(id);
+      void openNewSessionPage(id);
+    };
+  const globalNewBtn = document.getElementById('btn-new-session');
+  if (globalNewBtn && wsChanged)
+    globalNewBtn.onclick = (e) => {
+      e.stopPropagation();
+      openNewSessionMenuFor(globalNewBtn, e);
     };
   if (wsChanged)
     for (const el of document.querySelectorAll('[data-side-mode]')) {
@@ -2558,6 +2585,13 @@ function renderSidebar() {
         S.attachedOnly.delete(el.dataset.ws);
         selectWorkspace(el.dataset.ws);
       };
+    }
+    for (const el of document.querySelectorAll('[data-new-sess-ws]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        void startNewSessionInWorkspace(el.dataset.newSessWs);
+      };
+      el.onpointerdown = (e) => e.stopPropagation();
     }
     for (const el of document.querySelectorAll('[data-toggle]')) {
       el.onclick = (e) => {
@@ -2708,90 +2742,645 @@ function clearInboxScope() {
   renderSidebar();
 }
 
-let inboxNewMenuCleanup = null;
-function closeInboxNewMenu() {
-  if (inboxNewMenuCleanup) {
-    inboxNewMenuCleanup();
-    inboxNewMenuCleanup = null;
-  }
-  document.getElementById('inbox-new-menu')?.remove();
-  document.getElementById('btn-inbox-new')?.setAttribute('aria-expanded', 'false');
+let newSessMenuCleanup = null;
+let newSessModelCleanup = null;
+const NEW_SESSION_MODEL_KEY = 'yam-new-session-model';
+let modelsLoading = null;
+function modelList() {
+  return Array.isArray(S.models) ? S.models : [];
 }
-
-function openInboxNewMenu(anchor) {
-  if (!anchor) return;
-  if (document.getElementById('inbox-new-menu')) {
-    closeInboxNewMenu();
+function modelKeyOf(m) {
+  return `${m?.provider || ''}/${m?.id || ''}`;
+}
+function ensureSelectedModel() {
+  const list = modelList();
+  if (!list.length) return;
+  if (S.selectedModel && list.some((m) => modelKeyOf(m) === S.selectedModel)) return;
+  let saved = '';
+  try {
+    saved = localStorage.getItem(NEW_SESSION_MODEL_KEY) || '';
+  } catch {}
+  if (saved && list.some((m) => modelKeyOf(m) === saved)) {
+    S.selectedModel = saved;
     return;
   }
-  closeRowMenu();
-  closeColorPicker();
-  const ws = inboxNewCandidates();
+  const def = S.modelsDefault || S.state?.defaultModel;
+  const match = def && list.find((m) => m.provider === def.provider && m.id === def.id);
+  S.selectedModel = modelKeyOf(match || list[0]);
+}
+function selectedModelInfo() {
+  ensureSelectedModel();
+  const list = modelList();
+  const hit = S.selectedModel ? list.find((m) => modelKeyOf(m) === S.selectedModel) : null;
+  if (hit) return hit;
+  if (S.selectedModel && S.selectedModel.includes('/')) {
+    const i = S.selectedModel.indexOf('/');
+    return { provider: S.selectedModel.slice(0, i), id: S.selectedModel.slice(i + 1) };
+  }
+  const def = S.modelsDefault || S.state?.defaultModel;
+  if (def && def.id) return { provider: def.provider || '', id: def.id };
+  return { provider: '', id: '默认模型' };
+}
+function modelInfoFromKey(key) {
+  const raw = String(key || '');
+  const i = raw.indexOf('/');
+  if (i <= 0 || i === raw.length - 1) return null;
+  const provider = raw.slice(0, i);
+  const id = raw.slice(i + 1);
+  return modelList().find((m) => modelKeyOf(m) === raw) || { provider, id };
+}
+function modelButtonInner(model) {
+  const provider = model.provider
+    ? `<span class="new-session-model-provider">${esc(model.provider)}</span><span class="new-session-model-slash" aria-hidden="true">/</span>`
+    : '';
+  return `<span class="new-session-model-ico" aria-hidden="true">${ICON_MODEL}</span>${provider}<span class="new-session-model-name">${esc(model.id)}</span><span class="caret"></span>`;
+}
+function newSessionModelButtonInner() {
+  return modelButtonInner(selectedModelInfo());
+}
+const SESSION_MODELS_KEY = 'yam-session-models';
+function sessionModelStoreKey(ws, session) {
+  return `${ws}\n${session || ''}`;
+}
+function readSessionModelMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSION_MODELS_KEY) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+function sessionModelOverride(ws, session) {
+  const value = readSessionModelMap()[sessionModelStoreKey(ws, session)];
+  return typeof value === 'string' && value ? value : null;
+}
+function setSessionModelOverride(ws, session, key) {
+  try {
+    const map = readSessionModelMap();
+    const k = sessionModelStoreKey(ws, session);
+    if (key) map[k] = key;
+    else delete map[k];
+    localStorage.setItem(SESSION_MODELS_KEY, JSON.stringify(map));
+  } catch {}
+}
+function sessionModelInfo() {
+  if (!S.view.session) return selectedModelInfo();
+  const ws = S.view.id;
+  const session = S.view.session;
+  const agent = (S.detail?.agents || []).find((x) => x.key === S.agentKey);
+  if (agent?.model) {
+    return modelInfoFromKey(agent.model) || { provider: '', id: agent.model };
+  }
+  const override = sessionModelOverride(ws, session);
+  if (override) return modelInfoFromKey(override) || { provider: '', id: override };
+  for (let i = (S.messages || []).length - 1; i >= 0; i--) {
+    const m = S.messages[i];
+    if (m?.role === 'assistant' && typeof m.model === 'string' && m.model) {
+      const key = `${m.provider || ''}/${m.model}`.replace(/^\//, '');
+      return modelInfoFromKey(key) || { provider: m.provider || '', id: m.model };
+    }
+  }
+  return selectedModelInfo();
+}
+function pendingSessionModel() {
+  if (S.view.kind !== 'ws' || !S.view.session) return null;
+  const override = sessionModelOverride(S.view.id, S.view.session);
+  return override && override.includes('/') ? override : null;
+}
+function paintNewSessionModelButton() {
+  const btn = document.getElementById('new-session-model-btn');
+  if (!btn) return;
+  const info = selectedModelInfo();
+  btn.title = `${info.provider ? `${info.provider} / ` : ''}${info.id} · 选择模型`;
+  btn.innerHTML = modelButtonInner(info);
+}
+function paintSessionModelButton() {
+  const btn = document.getElementById('session-model-btn');
+  if (!btn) return;
+  const hide = S.view.kind !== 'ws' || Boolean(S.view.subagent);
+  btn.hidden = hide;
+  if (hide) return;
+  const info = sessionModelInfo();
+  btn.title = `${info.provider ? `${info.provider} / ` : ''}${info.id} · 切换模型`;
+  btn.innerHTML = modelButtonInner(info);
+}
+async function changeSessionModel(key) {
+  const info = modelInfoFromKey(key);
+  if (!info || S.view.kind !== 'ws' || !S.view.id) return;
+  if (!S.view.session) {
+    S.selectedModel = key;
+    try {
+      localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
+    } catch {}
+    paintNewSessionModelButton();
+    paintSessionModelButton();
+    return;
+  }
+  const ws = S.view.id;
+  const session = S.view.session;
+  if (!S.agentKey) {
+    setSessionModelOverride(ws, session, key);
+    paintSessionModelButton();
+    return;
+  }
+  try {
+    const res = await api(`/api/ws/${encodeURIComponent(ws)}/model`, {
+      method: 'POST',
+      body: JSON.stringify({ key: S.agentKey, provider: info.provider, modelId: info.id }),
+    });
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+    const nextKey = res?.model || key;
+    const agent = (S.detail?.agents || []).find((x) => x.key === S.agentKey);
+    if (agent) agent.model = nextKey;
+    setSessionModelOverride(ws, session, nextKey);
+    S.banner = null;
+    paintHead();
+    paintStatus();
+  } catch (err) {
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+    S.banner = `切换模型失败：${err?.message || err}`;
+    paintHead();
+  }
+}
+function wireSessionModelButton() {
+  const btn = document.getElementById('session-model-btn');
+  if (!btn) return;
+  btn.onclick = async (e) => {
+    e.stopPropagation();
+    if (!Array.isArray(S.models)) await loadModels();
+    const info = sessionModelInfo();
+    toggleNewSessionModelMenu(btn, {
+      currentKey: modelKeyOf(info),
+      onPick: (key) => void changeSessionModel(key),
+    });
+  };
+}
+async function loadModels(force = false) {
+  if (!force && Array.isArray(S.models)) return S.models;
+  if (modelsLoading) return modelsLoading;
+  modelsLoading = api('/api/models')
+    .then((r) => {
+      S.models = Array.isArray(r?.models) ? r.models : [];
+      S.modelsDefault = r?.defaultModel || S.state?.defaultModel || null;
+      ensureSelectedModel();
+      paintNewSessionModelButton();
+      paintSessionModelButton();
+      return S.models;
+    })
+    .catch(() => {
+      S.models = [];
+      paintNewSessionModelButton();
+      paintSessionModelButton();
+      return S.models;
+    })
+    .finally(() => {
+      modelsLoading = null;
+    });
+  return modelsLoading;
+}
+function closeNewSessionModelMenu() {
+  if (newSessModelCleanup) {
+    newSessModelCleanup();
+    newSessModelCleanup = null;
+  }
+  document.getElementById('new-session-model-menu')?.remove();
+  document.getElementById('new-session-model-btn')?.setAttribute('aria-expanded', 'false');
+  document.getElementById('session-model-btn')?.setAttribute('aria-expanded', 'false');
+}
+function toggleNewSessionModelMenu(anchor, opts = {}) {
+  if (!anchor) return;
+  if (document.getElementById('new-session-model-menu')) {
+    closeNewSessionModelMenu();
+    return;
+  }
+  closeNewSessionMenu();
+  ensureSelectedModel();
+  const list = modelList();
+  const selected = opts.currentKey ? modelInfoFromKey(opts.currentKey) : selectedModelInfo();
+  const selectedKey = opts.currentKey || modelKeyOf(selected || { provider: '', id: '' });
+  const groups = new Map();
+  for (const m of list) {
+    const provider = m.provider || '默认';
+    if (!groups.has(provider)) groups.set(provider, []);
+    groups.get(provider).push(m);
+  }
+  const groupsHtml = [...groups]
+    .map(
+      ([provider, items]) => `<div class="model-menu-group" data-provider="${esc(provider)}">
+        <div class="model-menu-group-title">${esc(provider)}</div>
+        ${items
+          .map((m) => {
+            const key = modelKeyOf(m);
+            const isSelected = key === selectedKey;
+            return `<button type="button" class="model-menu-item${isSelected ? ' selected' : ''}" role="option"
+              aria-selected="${isSelected}" data-model-key="${esc(key)}"
+              data-search="${esc(`${provider} ${m.id}`.toLowerCase())}">
+              <span class="model-menu-check" aria-hidden="true">${isSelected ? '✓' : ''}</span>
+              <span class="model-menu-body"><span class="model-menu-name">${esc(m.id)}</span></span>
+              ${m.context ? `<span class="model-menu-meta">${esc(m.context)}</span>` : ''}
+            </button>`;
+          })
+          .join('')}
+      </div>`,
+    )
+    .join('');
   const menu = document.createElement('div');
-  menu.id = 'inbox-new-menu';
-  menu.className = 'row-menu inbox-new-menu';
-  menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-label', '选择 workspace 新建会话');
-  menu.innerHTML = `<div class="row-menu-title">在哪个 workspace 新建</div>${
-    ws
-      .map(
-        (w) => `<button type="button" class="row-menu-item inbox-new-item" role="menuitem" data-new-ws="${esc(w.id)}">
-          <span class="new-ws-id">${esc(w.id)}</span><span class="new-ws-role">${esc(w.role || '')}</span>
-        </button>`,
-      )
-      .join('') || '<div class="row-menu-empty">没有可用的 workspace</div>'
-  }`;
+  menu.id = 'new-session-model-menu';
+  menu.className = 'model-menu';
+  menu.setAttribute('role', 'listbox');
+  menu.setAttribute('aria-label', '选择模型');
+  menu.innerHTML = `<div class="model-menu-title"><span>模型</span><span class="model-menu-count">${list.length}</span></div>
+    <div class="model-menu-search">
+      <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+      <input type="search" id="new-sess-model-search" class="new-sess-search-input"
+        placeholder="搜索 provider 或模型…" aria-label="搜索模型" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="model-menu-list" id="model-menu-list" role="listbox" aria-label="模型">
+      ${groupsHtml || '<div class="row-menu-empty">没有可用模型</div>'}
+    </div>`;
   document.body.appendChild(menu);
   const r = anchor.getBoundingClientRect();
   const mr = menu.getBoundingClientRect();
-  const left = Math.max(8, Math.min(r.right - mr.width, window.innerWidth - mr.width - 8));
-  let top = r.bottom + 4;
-  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, r.top - mr.height - 4);
+  menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - mr.width - 8))}px`;
+  let top = r.top - mr.height - 6;
+  if (top < 8) top = Math.min(window.innerHeight - mr.height - 8, r.bottom + 6);
+  menu.style.top = `${Math.max(8, top)}px`;
+  anchor.setAttribute('aria-expanded', 'true');
+  const visibleItems = () => [...menu.querySelectorAll('.model-menu-item')].filter((el) => !el.hidden);
+  let activeIndex = 0;
+  const paintActive = (index) => {
+    const items = visibleItems();
+    for (const item of menu.querySelectorAll('.model-menu-item')) item.classList.remove('active');
+    if (!items.length) {
+      activeIndex = 0;
+      return;
+    }
+    activeIndex = ((index % items.length) + items.length) % items.length;
+    const active = items[activeIndex];
+    active.classList.add('active');
+    active.scrollIntoView({ block: 'nearest' });
+  };
+  const pick = (key) => {
+    if (!key) return;
+    closeNewSessionModelMenu();
+    anchor.focus?.();
+    if (opts.onPick) {
+      opts.onPick(key);
+      return;
+    }
+    S.selectedModel = key;
+    try {
+      localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
+    } catch {}
+    paintNewSessionModelButton();
+    paintSessionModelButton();
+  };
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-model-key]');
+    if (!b) return;
+    e.stopPropagation();
+    pick(b.dataset.modelKey);
+  });
+  const input = menu.querySelector('#new-sess-model-search');
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase();
+    for (const group of menu.querySelectorAll('.model-menu-group')) {
+      let any = false;
+      for (const item of group.querySelectorAll('.model-menu-item')) {
+        const match = !q || (item.dataset.search || '').includes(q);
+        item.hidden = !match;
+        if (match) any = true;
+      }
+      group.hidden = !any;
+    }
+    paintActive(0);
+  });
+  menu.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeNewSessionModelMenu();
+      anchor.focus?.();
+      return;
+    }
+    const items = visibleItems();
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      paintActive(activeIndex + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      paintActive(activeIndex - 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      pick((items[activeIndex] || items[0]).dataset.modelKey);
+    }
+  });
+  const selectedItem = menu.querySelector('.model-menu-item.selected');
+  paintActive(selectedItem ? visibleItems().indexOf(selectedItem) : 0);
+  const onDown = (e) => {
+    if (menu.contains(e.target) || anchor === e.target || anchor.contains(e.target)) return;
+    closeNewSessionModelMenu();
+  };
+  const onResize = () => closeNewSessionModelMenu();
+  document.addEventListener('pointerdown', onDown, true);
+  window.addEventListener('resize', onResize);
+  newSessModelCleanup = () => {
+    document.removeEventListener('pointerdown', onDown, true);
+    window.removeEventListener('resize', onResize);
+  };
+  input.focus({ preventScroll: true });
+}
+
+function closeNewSessionMenu() {
+  closeNewSessionModelMenu();
+  if (newSessMenuCleanup) {
+    newSessMenuCleanup();
+    newSessMenuCleanup = null;
+  }
+  const menu = document.getElementById('new-session-menu');
+  if (menu?.dataset.anchor) {
+    document.getElementById(menu.dataset.anchor)?.setAttribute('aria-expanded', 'false');
+  }
+  menu?.remove();
+  for (const el of document.querySelectorAll('[data-new-session-btn][aria-expanded="true"]')) {
+    el.setAttribute('aria-expanded', 'false');
+  }
+}
+function closeInboxNewMenu() {
+  closeNewSessionMenu();
+}
+
+function newSessionInitials(id) {
+  const raw = String(id || '?');
+  const parts = raw.split(/[-_\s]+/).filter(Boolean);
+  return (parts.length > 1 ? parts.slice(0, 2).map((p) => p[0]).join('') : raw.slice(0, 2)).toUpperCase();
+}
+
+function workspaceShortPath(dir) {
+  const home = S.state?.home || '';
+  const raw = String(dir || '');
+  if (!raw) return '';
+  if (home && raw === home) return '~';
+  if (home && raw.startsWith(home + '/')) return `~${raw.slice(home.length)}`;
+  return raw;
+}
+
+function currentSideWorkspaceId() {
+  return S.view.kind === 'ws' ? S.view.id : null;
+}
+
+function openNewSessionMenu(anchor, candidates, opts = {}) {
+  if (!anchor) return;
+  const existing = document.getElementById('new-session-menu');
+  if (existing && existing.dataset.anchor === (anchor.id || '')) {
+    closeNewSessionMenu();
+    return;
+  }
+  closeNewSessionMenu();
+  closeRowMenu();
+  closeColorPicker();
+  if (S.wsMenuOpen) closeWsMenuDom();
+  const ws = candidates || S.state?.workspaces || [];
+  const currentId = currentSideWorkspaceId();
+  const ordered = currentId
+    ? [...ws.filter((w) => w.id === currentId), ...ws.filter((w) => w.id !== currentId)]
+    : [...ws];
+  const scopeNote = opts.scopeNote ?? '';
+  const menu = document.createElement('div');
+  menu.id = 'new-session-menu';
+  menu.className = 'new-sess-menu';
+  menu.dataset.anchor = anchor.id || '';
+  menu.setAttribute('role', 'dialog');
+  menu.setAttribute('aria-label', '选择 workspace 新建会话');
+  menu.innerHTML = `<div class="new-sess-title"><span>新建会话</span>${
+    scopeNote ? `<span class="new-sess-scope">${esc(scopeNote)}</span>` : ''
+  }</div>
+  <div class="new-sess-search">
+    <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+    <input type="search" id="new-sess-search-input" class="new-sess-search-input"
+      placeholder="搜索 workspace 或 role…" aria-label="搜索 workspace 或 role" autocomplete="off" spellcheck="false" />
+  </div>
+  <div class="new-sess-list" id="new-sess-list" role="listbox" aria-label="workspace">
+    ${
+      ordered
+        .map((w) => {
+          const current = w.id === currentId;
+          const dir = workspaceShortPath(w.dir);
+          return `<button type="button" class="new-sess-item${current ? ' current' : ''}" role="option"
+            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.role || ''} ${w.dir || ''}`.toLowerCase())}"
+            title="${esc(w.dir || w.id)}">
+            <span class="new-sess-ico" aria-hidden="true">${esc(newSessionInitials(w.id))}</span>
+            <span class="new-sess-body">
+              <span class="new-sess-line1">
+                <span class="new-sess-name">${esc(w.id)}</span>
+                ${current ? '<span class="new-sess-current">当前</span>' : ''}
+                ${w.role ? `<span class="new-sess-role">${esc(w.role)}</span>` : ''}
+              </span>
+              ${dir ? `<span class="new-sess-path">${esc(dir)}</span>` : ''}
+            </span>
+          </button>`;
+        })
+        .join('') || '<div class="row-menu-empty">没有可用的 workspace</div>'
+    }
+  </div>
+  <button type="button" class="new-sess-new-ws" id="new-sess-new-ws">
+    <span class="new-sess-new-plus" aria-hidden="true">＋</span><span>新建 workspace…</span>
+  </button>
+  <div class="new-sess-foot" aria-hidden="true">
+    <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 新建</span><span><kbd>Esc</kbd> 关闭</span>
+  </div>`;
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - mr.width - 8));
+  let top = r.bottom + 6;
+  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, r.top - mr.height - 6);
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
   anchor.setAttribute('aria-expanded', 'true');
+
+  const visibleItems = () => [...menu.querySelectorAll('.new-sess-item')].filter((el) => !el.hidden);
+  let activeIndex = 0;
+  const paintActive = (index) => {
+    const items = visibleItems();
+    for (const item of menu.querySelectorAll('.new-sess-item')) item.classList.remove('active');
+    if (!items.length) {
+      activeIndex = 0;
+      return;
+    }
+    activeIndex = ((index % items.length) + items.length) % items.length;
+    const active = items[activeIndex];
+    active.classList.add('active');
+    active.scrollIntoView({ block: 'nearest' });
+  };
+  const pick = (id) => {
+    if (!id) return;
+    closeNewSessionMenu();
+    closeRowMenu();
+    closeColorPicker();
+    if (opts.onPick) {
+      void opts.onPick(id);
+      return;
+    }
+    void startNewSessionInWorkspace(id);
+  };
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('[data-new-ws]');
     if (!b) return;
     e.stopPropagation();
-    const id = b.dataset.newWs;
-    closeInboxNewMenu();
-    void startInboxNewSession(id);
+    pick(b.dataset.newWs);
   });
+  menu.querySelector('#new-sess-new-ws').onclick = (e) => {
+    e.stopPropagation();
+    closeNewSessionMenu();
+    openNewWorkspace();
+  };
+  const input = menu.querySelector('#new-sess-search-input');
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase();
+    for (const item of menu.querySelectorAll('.new-sess-item')) {
+      item.hidden = Boolean(q) && !(item.dataset.search || '').includes(q);
+    }
+    paintActive(0);
+  });
+  menu.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeNewSessionMenu();
+      anchor.focus?.();
+      return;
+    }
+    const items = visibleItems();
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      paintActive(activeIndex + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      paintActive(activeIndex - 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      pick((items[activeIndex] || items[0]).dataset.newWs);
+    }
+  });
+  paintActive(0);
   const onDown = (e) => {
     if (menu.contains(e.target) || anchor === e.target || anchor.contains(e.target)) return;
-    closeInboxNewMenu();
+    closeNewSessionMenu();
   };
-  const onKey = (e) => {
-    if (e.key === 'Escape') {
-      closeInboxNewMenu();
-      anchor.focus?.();
-    }
+  const onResize = () => closeNewSessionMenu();
+  const onScroll = (e) => {
+    if (menu.contains(e.target)) return;
+    closeNewSessionMenu();
   };
-  const onResize = () => closeInboxNewMenu();
-  const onScroll = () => closeInboxNewMenu();
   const scrollEl = sideScrollEl();
   document.addEventListener('pointerdown', onDown, true);
-  document.addEventListener('keydown', onKey, true);
   window.addEventListener('resize', onResize);
   scrollEl?.addEventListener('scroll', onScroll, { passive: true });
-  inboxNewMenuCleanup = () => {
+  newSessMenuCleanup = () => {
     document.removeEventListener('pointerdown', onDown, true);
-    document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
     scrollEl?.removeEventListener('scroll', onScroll);
   };
+  input.focus({ preventScroll: true });
 }
 
-async function startInboxNewSession(wsId) {
+function defaultNewSessionWorkspaceId() {
+  const ws = S.state?.workspaces || [];
+  if (!ws.length) return null;
+  const current = currentSideWorkspaceId();
+  if (current && ws.some((w) => w.id === current)) return current;
+  if (S.sideWs && ws.some((w) => w.id === S.sideWs)) return S.sideWs;
+  return ws[0].id;
+}
+
+function openNewSessionMenuFor(anchor, event) {
+  const ws = S.state?.workspaces || [];
+  if (!ws.length) return openNewWorkspace();
+  const current = currentSideWorkspaceId();
+  if (event?.shiftKey && current && ws.some((w) => w.id === current)) {
+    void openNewSessionPage(current);
+    return;
+  }
+  const scoped = S.sideMode === 'inbox' ? inboxNewCandidates() : ws;
+  const candidates = scoped.length ? scoped : ws;
+  if (candidates.length === 1) {
+    void openNewSessionPage(candidates[0].id);
+    return;
+  }
+  const inCandidates = Boolean(current && candidates.some((w) => w.id === current));
+  const preferred = inCandidates
+    ? current
+    : S.sideWs && candidates.some((w) => w.id === S.sideWs)
+      ? S.sideWs
+      : candidates[0].id;
+  void openNewSessionPage(preferred, { openPicker: !inCandidates });
+}
+
+async function openNewSessionPage(wsId, opts = {}) {
+  const ws = S.state?.workspaces || [];
+  if (!ws.length) return openNewWorkspace();
+  const id = wsId && ws.some((w) => w.id === wsId) ? wsId : defaultNewSessionWorkspaceId();
+  if (!id) return openNewWorkspace();
+  await selectWorkspace(id, null, null, { ...opts, newPage: true });
+}
+
+function carryFreshDraftTo(targetWsId) {
+  if (S.view.kind !== 'ws' || !S.view.id || S.view.session || S.view.id === targetWsId) return false;
+  const draft = readEditor();
+  const hasText = draft.some((s) => s.kind !== 'text' || s.text.trim());
+  if (!hasText && !S.atts.length) return false;
+  const targetKey = draftKeyOf(targetWsId, null);
+  if (readDraft(targetKey)) return false;
+  const qIds = new Set(draft.filter((s) => s.kind === 'quote').map((s) => String(s.id)));
+  writeDraft(targetKey, {
+    draft,
+    quotes: S.quotes.filter((q) => qIds.has(String(q.id))),
+    atts: S.atts,
+    draftKey: S.draftKey,
+  });
+  removeDraft(draftKeyOf(S.view.id, S.view.session));
+  return true;
+}
+
+async function switchNewSessionWorkspace(wsId) {
+  if (!wsId || wsId === S.view.id) return;
+  const moved =
+    S.view.kind === 'ws' && S.view.newPage && !S.view.session ? carryFreshDraftTo(wsId) : false;
+  await openNewSessionPage(wsId, { skipSaveDraft: moved });
+}
+
+function openNewSessionWorkspacePicker() {
+  const anchor = document.getElementById('new-session-ws-picker');
+  if (!anchor) return;
+  openNewSessionMenu(anchor, S.state?.workspaces || [], {
+    onPick: (id) => {
+      if (id && id !== S.view.id) void switchNewSessionWorkspace(id);
+    },
+  });
+}
+
+async function startNewSessionInWorkspace(wsId, opts = {}) {
   if (!wsId) return;
-  closeInboxNewMenu();
+  closeNewSessionMenu();
   closeRowMenu();
   closeColorPicker();
-  S.inboxQuery = '';
-  S.inboxKbdKey = null;
-  if (S.view.kind === 'ws' && S.view.id === wsId) newSession();
-  else await selectWorkspace(wsId);
+  if (S.sideMode === 'inbox') {
+    S.inboxQuery = '';
+    S.inboxKbdKey = null;
+  }
+  if (opts.carryDraft) return switchNewSessionWorkspace(wsId);
+  if (S.view.kind === 'ws' && S.view.id === wsId && S.view.newPage && !S.view.session) {
+    document.getElementById('input')?.focus();
+    return;
+  }
+  await openNewSessionPage(wsId);
+}
+
+function startInboxNewSession(wsId) {
+  return startNewSessionInWorkspace(wsId);
 }
 
 function wireInboxToolbar() {
@@ -2881,7 +3470,10 @@ function wireInboxToolbar() {
       if (S.view.kind === 'ws' && ws.some((w) => w.id === S.view.id)) {
         return void startInboxNewSession(S.view.id);
       }
-      openInboxNewMenu(newBtn);
+      const scope = normalizeInboxScope(S.inboxScope, inboxAllScopes());
+      openNewSessionMenu(newBtn, ws, {
+        scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '',
+      });
     };
   }
   for (const el of document.querySelectorAll('[data-filter-all]')) {
@@ -2929,7 +3521,7 @@ function wireInboxKeys() {
       )
     )
       return;
-    if (document.getElementById('row-menu') || document.getElementById('inbox-new-menu')) return;
+    if (document.getElementById('row-menu') || document.getElementById('new-session-menu')) return;
     const active = document.activeElement;
     const activeInSide =
       active instanceof Element && active !== document.body && Boolean(active.closest('#ws-list'));
@@ -3354,10 +3946,24 @@ function renderEmpty() {
     </div>`;
 }
 
-async function selectWorkspace(id, session, subagent = null) {
+async function selectWorkspace(id, session, subagent = null, opts = {}) {
   endEditQuietly();
-  saveDraftNow();
-  S.view = { kind: 'ws', id, session: session || null, fresh: !session, subagent: null };
+  if (opts.skipSaveDraft) clearTimeout(draftTimer);
+  else saveDraftNow();
+  closeNewSessionMenu();
+  const isNewPage = !session && opts.newPage === true;
+  S.view = {
+    kind: 'ws',
+    id,
+    session: session || null,
+    fresh: !session,
+    subagent: null,
+    ...(isNewPage ? { newPage: true } : {}),
+  };
+  if (isNewPage) {
+    S.pane.tab = 'chat';
+    savePaneMemo();
+  }
   const sig = currentViewSig();
   rememberView(subagent);
   S.detail = null;
@@ -3426,6 +4032,11 @@ async function selectWorkspace(id, session, subagent = null) {
   if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
+  if (isNewPage) {
+    if (opts.openPicker) openNewSessionWorkspacePicker();
+    else document.getElementById('input')?.focus();
+    return;
+  }
   ensurePaneLoaded();
 }
 
@@ -4002,9 +4613,14 @@ async function connectAgent() {
     S.view.kind === 'ws' && S.view.id === ws && (session ? sameLoose(S.view.session, session) : !S.view.session);
   try {
     S.banner = null;
+    const pendingModel = pendingSessionModel();
     const a = await api(`/api/ws/${encodeURIComponent(ws)}/start`, {
       method: 'POST',
-      body: JSON.stringify({ session: session || undefined, fresh: S.view.fresh && !session ? true : undefined }),
+      body: JSON.stringify({
+        session: session || undefined,
+        fresh: S.view.fresh && !session ? true : undefined,
+        ...(pendingModel ? { model: pendingModel } : {}),
+      }),
     });
     if (!sameTarget()) return;
     rememberAgentStart(a.key, a.startedAt);
@@ -4081,39 +4697,9 @@ async function disconnectAgent() {
   renderWorkspaceShell(false);
 }
 
-function newSession() {
-  endEditQuietly();
-  saveDraftNow();
-  S.view.session = null;
-  S.view.fresh = true;
-  S.view.subagent = null;
-  S.subTranscriptVersion = null;
-  S.subTranscriptSeq++;
-  S.subagents = { ws: S.view.id, rows: [], seq: S.subagents.seq + 1, loading: false, error: null };
-  S.subagentRunningOnly = false;
-  resetViewFlags();
-  rememberView();
-  restoreDraft();
-  S.openDetails.clear();
-  clearToolBodies();
-  S.messages = [];
-  S.transcriptVersion = null;
-  S.windowFrom = null;
-  S.pendingPrepend = null;
-  S.live = null;
-  S.streaming = false;
-  S.agentKey = null;
-  S.banner = null;
-  S.marks = [];
-  clearQueued();
-  S.cost = 0;
-  cancelStatsSoon();
-
-  S.pane.tab = 'chat';
-  savePaneMemo();
-  renderSidebar();
-  renderWorkspaceShell(false);
-  document.getElementById('input')?.focus();
+async function newSession() {
+  closeNewSessionMenu();
+  if (S.view.kind === 'ws' && S.view.id) await openNewSessionPage(S.view.id);
 }
 
 function openModal({ title, body = '', html = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null }) {
@@ -6393,6 +6979,13 @@ function wireTabsNav() {
 }
 
 function wireWorkspaceChrome() {
+  const newSessWsPick = document.getElementById('new-session-ws-picker');
+  if (newSessWsPick) {
+    newSessWsPick.onclick = (e) => {
+      e.stopPropagation();
+      openNewSessionWorkspacePicker();
+    };
+  }
   const btnConnect = document.getElementById('btn-connect');
   if (btnConnect) btnConnect.onclick = () => (mainAgentKey() ? disconnectAgent() : connectAgent());
   const btnRestart = document.getElementById('btn-restart');
@@ -6474,9 +7067,107 @@ function updateWorkspaceShellInPlace() {
   return true;
 }
 
+function newSessionPageHtml(d) {
+  const id = S.view.id;
+  const role = d?.role || '';
+  const dir = d?.dir || '';
+  const meta = [role ? `role: ${role}` : '', workspaceShortPath(dir)].filter(Boolean).join(' · ');
+  return `<div class="new-session-page" data-new-page>
+    <div class="new-session-body">
+      <div class="new-session-center">
+        <h1 class="new-session-hero">在 <button type="button" class="new-session-ws-picker" id="new-session-ws-picker"
+          title="切换 workspace" aria-haspopup="dialog" aria-expanded="false">${esc(id)}</button> 里做点什么？</h1>
+        <div class="new-session-sub" id="new-session-sub">${esc(meta)}</div>
+        <div class="new-session-composer">
+          <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
+          <div class="composer">
+            <div class="atts qcards" id="qcards" hidden></div>
+            <div class="atts" id="atts" hidden></div>
+            <div class="ext-widgets" id="ext-widgets-above" hidden></div>
+            <div class="field">
+              <div class="slash-menu" id="slash-menu" role="listbox" aria-label="skills 和 prompts" hidden></div>
+              <div class="editor-mirror" id="input-mirror" aria-hidden="true"></div>
+              <textarea id="input" class="editor" spellcheck="false" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu" placeholder="${esc(placeholder())}"></textarea>
+            </div>
+            <div class="ext-widgets" id="ext-widgets-below" hidden></div>
+            <div class="row">
+              <button type="button" class="new-session-model" id="new-session-model-btn" aria-haspopup="listbox" aria-expanded="false" title="选择模型">${newSessionModelButtonInner()}</button>
+              <span class="spacer"></span>
+              <button id="btn-abort" class="danger" disabled>中止</button>
+              <button id="btn-send" class="primary">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderNewSessionPage(loading) {
+  const main = document.getElementById('main');
+  if (!main) return;
+  const id = S.view.id;
+  const fromState = (S.state?.workspaces || []).find((w) => w.id === id) || null;
+  const d = S.detail || fromState;
+  if (!d) {
+    if (loading) {
+      main.dataset.wsId = '';
+      main.innerHTML = `<div class="head"><h1>${esc(id)}</h1></div><div class="empty">读取 workspace…</div>`;
+    }
+    return;
+  }
+  const existing = main.querySelector('[data-new-page]');
+  if (existing && main.dataset.wsId === id && document.getElementById('input')) {
+    const sub = document.getElementById('new-session-sub');
+    if (sub) {
+      sub.textContent = [d.role ? `role: ${d.role}` : '', workspaceShortPath(d.dir)]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    paintHead();
+    return;
+  }
+  closeNewSessionModelMenu();
+  main.dataset.wsId = id;
+  main.innerHTML = newSessionPageHtml(d);
+  wireWorkspaceChrome();
+  const sendBtn = document.getElementById('btn-send');
+  if (sendBtn) sendBtn.onclick = send;
+  updatePlaceholder();
+  const abortBtn = document.getElementById('btn-abort');
+  if (abortBtn) abortBtn.onclick = abort;
+  const modelBtn = document.getElementById('new-session-model-btn');
+  if (modelBtn) {
+    modelBtn.onclick = async (e) => {
+      e.stopPropagation();
+      if (!Array.isArray(S.models)) await loadModels();
+      toggleNewSessionModelMenu(modelBtn);
+    };
+  }
+  const ta = document.getElementById('input');
+  if (ta) {
+    wireGrip(ta);
+    wireEditor(ta);
+    renderEditor();
+    renderAtts();
+    renderQuotes();
+    applyInputH(ta.closest('.composer'));
+  }
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  S.overview = false;
+  paintStatus();
+  paintExtWidgets();
+  paintHead();
+  if (!Array.isArray(S.models)) void loadModels();
+}
+
 function renderWorkspaceShell(loading) {
   const d = S.detail;
   const main = document.getElementById('main');
+  if (S.view.kind === 'ws' && S.view.newPage && !S.view.session) {
+    renderNewSessionPage(loading);
+    return;
+  }
   if (!d && loading) {
     if (main) main.dataset.wsId = '';
     main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">读取 workspace…</div>`;
@@ -6526,6 +7217,7 @@ function renderWorkspaceShell(loading) {
       </div>
       <div class="ext-widgets" id="ext-widgets-below" hidden></div>
       <div class="row">
+        <button type="button" class="new-session-model session-model" id="session-model-btn" aria-haspopup="listbox" aria-expanded="false" title="切换模型">${modelButtonInner(sessionModelInfo())}</button>
         <span id="status"></span>
         <span class="spacer"></span>
         <span class="cost" id="cost"></span>
@@ -6539,6 +7231,7 @@ function renderWorkspaceShell(loading) {
   updatePlaceholder();
   document.getElementById('btn-abort').onclick = abort;
   wireWorkspaceChrome();
+  wireSessionModelButton();
 
   const ta = document.getElementById('input');
   wireGrip(ta);
@@ -8229,16 +8922,13 @@ function cacheHit() {
 }
 
 function paintStatus() {
+  paintSessionModelButton();
   const st = document.getElementById('status');
   if (st) {
-    const a = (S.detail?.agents || []).find((x) => x.key === S.agentKey);
     const bits = [];
     let title = '';
     const m = lastUsage();
     if (S.agentKey) {
-
-      const modelName = a?.model || (m?.model ? `${m.provider || ''}/${m.model}`.replace(/^\//, '') : null);
-      bits.push(modelName || '已连接');
       if (S.streaming) bits.push('正在回复…');
       else if (currentSubagentRunning()) bits.push('等子代理…');
       const tps = replyTps();
@@ -8266,16 +8956,14 @@ function paintStatus() {
       if (row?.status) bits.push(`subagent ${row.status}`);
       if (row?.role) bits.push(`role ${row.role}`);
     } else {
-
-      bits.push('只读预览');
       const tps = replyTps();
       if (tps) bits.push(`${tps} tok/s`);
       const hit = cacheHit();
       if (hit !== null) bits.push(`缓存 ${hit}%`);
-      if (bits.length === 1) bits.push(S.view.session ? '发消息或点「连接 agent」才会启动 pi' : '发消息就会开一条新会话');
     }
     st.textContent = bits.join(' · ');
     st.title = title.trim();
+    st.hidden = !bits.length;
   }
   const cost = document.getElementById('cost');
   if (cost) cost.textContent = `${S.messages.length} 条 · ${money(S.cost)}`;
@@ -8650,6 +9338,15 @@ async function send() {
 
     await ensureLiveOpen();
 
+    const selectedModel = !S.view.session
+      ? !S.agentKey &&
+        S.selectedModel &&
+        modelList().some((m) => modelKeyOf(m) === S.selectedModel)
+        ? S.selectedModel
+        : null
+      : !S.agentKey
+        ? pendingSessionModel()
+        : null;
     const r = await api(`/api/ws/${encodeURIComponent(ws)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
@@ -8657,6 +9354,7 @@ async function send() {
         session: S.view.session || undefined,
         fresh: S.view.fresh && !S.agentKey ? true : undefined,
         key: S.agentKey || undefined,
+        ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
     if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
@@ -8669,6 +9367,8 @@ async function send() {
     if (r.sessionFile) {
       S.view.session = r.sessionFile;
       S.view.fresh = false;
+      S.view.newPage = false;
+      rememberView();
     }
     S.banner = null;
     if (fromOverview && r.sessionFile) {
@@ -9148,6 +9848,7 @@ async function compactContext() {
 let newWs = { role: null, id: '', auto: true, busy: false };
 
 function openNewWorkspace() {
+  closeNewSessionMenu();
   const roles = (S.state?.roles || []).filter((r) => !r.error);
   S.view = { kind: 'new' };
   newWs = {
