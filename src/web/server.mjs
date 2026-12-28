@@ -22,6 +22,7 @@ import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
+import { planMetrics } from '../plan-metrics.mjs';
 import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
 import { listSubagents, getSubagent, subagentListRow, subagentsFile } from '../subagents.mjs';
 import { stopWorkspaceSubagents, stopSubagentManager } from '../subagent-manager.mjs';
@@ -574,6 +575,7 @@ export async function serve({
     for (const key of [...sessionCache.keys()]) if (pred(key)) sessionCache.delete(key);
     for (const key of [...messageIndexCache.keys()]) if (pred(key)) messageIndexCache.delete(key);
     for (const key of [...transcriptCache.keys()]) if (pred(key)) dropTranscript(key);
+    for (const key of [...planMetricsCache.keys()]) if (pred(key)) planMetricsCache.delete(key);
   }
 
   function forgetSession(file) {
@@ -1314,6 +1316,41 @@ export async function serve({
 
   const subagentRunningCache = new Map();
   const subagentPlanCache = new Map();
+  const planMetricsCache = new Map();
+
+  // 整个会话文件 + planMetrics 的缓存（按 ino/size/mtime 失效）；命中时只 stat 一次。
+  function planMetricsOfReal(real) {
+    const started = onMetric ? performance.now() : 0;
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      planMetricsCache.delete(real);
+      return null;
+    }
+    const hit = planMetricsCache.get(real);
+    if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
+      planMetricsCache.delete(real);
+      planMetricsCache.set(real, hit);
+      metric?.('plan-metrics', { mode: 'cache', bytes: 0, ms: metricElapsed?.(started) });
+      return { version: hit.version, metrics: hit.metrics };
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(real);
+    } catch {
+      return null;
+    }
+    const entries = [];
+    forEachJsonLine(buf, 0, (entry) => entries.push(entry));
+    const metrics = planMetrics(entries);
+    const version = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    planMetricsCache.delete(real);
+    if (planMetricsCache.size >= 256) planMetricsCache.delete(planMetricsCache.keys().next().value);
+    planMetricsCache.set(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, version, metrics });
+    metric?.('plan-metrics', { mode: 'full', bytes: buf.length, ms: metricElapsed?.(started) });
+    return { version, metrics };
+  }
 
   function subagentRunningByRoot(id) {
     let st;
@@ -2042,6 +2079,7 @@ export async function serve({
           for (const key of subagentPlanCache.keys()) {
             if (fold(realish(key)).startsWith(fold(subPrefix))) subagentPlanCache.delete(key);
           }
+          planMetricsCache.clear();
           forgetArchivedWorkspace(id);
           forgetColorsWorkspace(id);
           remove({ home: root, instance: id });
@@ -2064,6 +2102,20 @@ export async function serve({
         if (req.method === 'GET' && action === 'file') return json(200, fileOf(wsDir(id), url.searchParams.get('path')));
 
         if (req.method === 'GET' && action === 'watches') return json(200, watchesOf(id));
+        if (req.method === 'GET' && action === 'plan-metrics') {
+          const subagentId = url.searchParams.get('subagent');
+          if (subagentId) {
+            const src = subagentSessionPathOf(id, subagentId);
+            if (src.pending) return json(200, { ws: id, file: null, pending: true, version: '', metrics: null });
+            const out = planMetricsOfReal(src.file);
+            return json(200, { ws: id, file: src.file, pending: false, ...(out || { version: '', metrics: null }) });
+          }
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          const real = sessionPathOf(wsDir(id), file);
+          const out = planMetricsOfReal(real);
+          return json(200, { ws: id, file: real, pending: false, ...(out || { version: '', metrics: null }) });
+        }
         if (req.method === 'GET' && action === 'transcript') {
           const subagentId = url.searchParams.get('subagent');
           if (subagentId) {

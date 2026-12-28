@@ -880,3 +880,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
   - 没有 compaction entry 的会话不做这种注入；不额外处理 fork / 树导航 / 跨进程重启的补偿；reminder / settle 逻辑不变。
 - **测试**：`test/plan.mjs` 覆盖 `planArchivedText` 文案与长度、compaction 后首个请求注入完整快照（含 footer 的一次性快照提示）、第二个请求不重复、失败/中断/被 `context_edit` 隐藏的 assistant 不算已消费、无 compaction 不注入、已完成/仅阻塞计划的单次归档标记、分支切换；真实 Pi context probe 核对首个请求请求体与 session 文件不含注入消息。
 - **相关观察（本次未改 Pi）**：Pi `extensions/runner.ts` 的 `restoreSystemMessages` 在任何 `context` hook 返回改动后的 messages 时，会把分支上多条 system message（跨版本 continue/fork 的旧会话可能同时保留旧快照和增量 patch）合并成开头一条。即使 handler 只改对话消息也会发生，可能改变 prompt 开头导致一次全量 prefix cache miss；yam 侧注入收敛为单次后触发面已大幅减少，但如需彻底解决应在 Pi 侧修复。
+
+## 16. 过程指标（「计划」tab 仪表盘与基线）
+
+不改 `plan_upsert` 契约和会话文件格式：`src/plan-metrics.mjs` 提供纯函数 `planMetrics(entries)`，从 Pi 会话 JSONL（当前分支）算会话级过程指标（口径表见 `docs/plan-metrics.md` 文件头与其中文文档）。`GET /api/ws/:id/plan-metrics?session=|subagent=` 暴露给 Web（按 `ino/size/mtime` 缓存整文件重算结果），Web 主区域固定新增「计划」tab（`#tab-plan` / `#pane-plan`，`planMetricsHtml` 渲染），打开时加载并随 SSE 事件与 2 秒轮询刷新；`scripts/plan-metrics.mjs` 可对真实会话目录出基线表（`--json` / `--all`）。指标覆盖：请求/用户轮/工具调用/tokens/时长/settle 条数，计划与快照数、失败调用、首次建计划请求序号，最新计划进度与 done 验证分布（含未验证、阻塞无 note），提示级变更/静默改计划/重开已完成步骤/删步骤/改目标/改标题/验证降级，最近 8 次变更，以及全部计划时间线（每个计划的创建/最后更新请求序号、状态 complete/cleared/superseded/active、每次快照的完成度轨迹、该计划自己的变更）。测试：`test/plan-metrics.mjs`（口径用例）、`test/web.mjs`（接口 + 追加文件后版本刷新）、`test/render.mjs`（HTML 渲染与转义）、`test/browser.mjs`（真浏览器打开 tab、文件追加后自动刷新）。

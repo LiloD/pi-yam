@@ -894,6 +894,175 @@ test('web：/api/ws/:id/watches 只列本 workspace 的 watch，实时反映 sta
   assert.equal(none.daemon.running, false);
 });
 
+test('web：/api/ws/:id/plan-metrics 返回会话 plan 过程指标，随会话文件追加实时更新', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const metricEvents = [];
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    onMetric: (ev) => metricEvents.push(ev),
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const plan1 = { plan_id: 'p1', goal: '做 A', steps: [{ id: '1', title: '第一步', status: 'in_progress' }] };
+  const plan2 = {
+    plan_id: 'p1',
+    goal: '做 A',
+    steps: [{ id: '1', title: '第一步', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+  };
+  const lines = [
+    { type: 'session', version: 3, id: 's-plan-metrics', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '开始' }], timestamp: 1 } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: plan1 }],
+        usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.0001 } },
+        timestamp: 2,
+      },
+    },
+    {
+      type: 'message',
+      id: 'm3',
+      parentId: 'm2',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: { role: 'toolResult', toolCallId: 'c1', toolName: 'plan_upsert', content: [{ type: 'text', text: '<yam_plan_notice action="new" plan_id="p1"/>' }], details: { plan: plan1 }, isError: false, timestamp: 3 },
+    },
+  ];
+  const file = writeSession(sessionsRoot, w1, lines, 'plan-metrics');
+
+  let r = await (await get(`/api/ws/w1/plan-metrics?session=${encodeURIComponent(file)}`)).json();
+  assert.equal(r.ws, 'w1');
+  assert.equal(r.pending, false);
+  assert.ok(r.version);
+  assert.equal(r.metrics.plans.hasPlan, true);
+  assert.equal(r.metrics.plans.planCount, 1);
+  assert.equal(r.metrics.plans.snapshots, 1);
+  assert.equal(r.metrics.plans.firstPlanAfterRequests, 1);
+  assert.equal(r.metrics.plans.latestPlan.done, 0);
+  assert.equal(r.metrics.session.requests, 1);
+  assert.equal(r.metrics.session.userTurns, 1);
+  assert.equal(r.metrics.session.tokens.total, 15);
+  const firstVersion = r.version;
+  const pmModes = () => metricEvents.filter((e) => e.name === 'plan-metrics').map((e) => e.mode);
+  assert.deepEqual(pmModes(), ['full'], '首次请求整文件重算');
+
+  const again = await (await get(`/api/ws/w1/plan-metrics?session=${encodeURIComponent(file)}`)).json();
+  assert.equal(again.version, firstVersion, '文件没变时版本不变');
+  assert.deepEqual(pmModes(), ['full', 'cache'], '文件没变时命中缓存，不再整文件重算');
+  assert.deepEqual(again.metrics, r.metrics, '缓存命中返回同一份指标');
+
+  fs.appendFileSync(
+    file,
+    [
+      {
+        type: 'message',
+        id: 'm4',
+        parentId: 'm3',
+        timestamp: '2026-01-01T00:00:04.000Z',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: plan2 }],
+          usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.0001 } },
+          timestamp: 4,
+        },
+      },
+      {
+        type: 'message',
+        id: 'm5',
+        parentId: 'm4',
+        timestamp: '2026-01-01T00:00:05.000Z',
+        message: { role: 'toolResult', toolCallId: 'c2', toolName: 'plan_upsert', content: [{ type: 'text', text: '<yam_plan_notice action="update" plan_id="p1"/>' }], details: { plan: plan2 }, isError: false, timestamp: 5 },
+      },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  r = await (await get(`/api/ws/w1/plan-metrics?session=${encodeURIComponent(file)}`)).json();
+  assert.notEqual(r.version, firstVersion, '会话文件追加后版本变化并重算');
+  assert.equal(r.metrics.plans.snapshots, 2);
+  assert.equal(r.metrics.plans.latestPlan.done, 1);
+  assert.equal(r.metrics.plans.latestPlan.donePassed, 1);
+  assert.equal(r.metrics.plans.latestPlan.doneUnverified, 0);
+  assert.equal(r.metrics.changes.notices, 0, '普通推进不算 notice 变更');
+  assert.equal(r.metrics.session.requests, 2);
+  assert.equal(r.metrics.session.tokens.total, 30);
+  assert.deepEqual(pmModes(), ['full', 'cache', 'full'], '文件追加后缓存失效并重算');
+
+  assert.equal((await get('/api/ws/w1/plan-metrics')).status, 400, '缺 session 参数报 400');
+
+  // 别的目录里的会话文件不能读
+  const outside = path.join(dir, 'outside-plan-metrics.jsonl');
+  fs.writeFileSync(
+    outside,
+    JSON.stringify({ type: 'session', version: 3, id: 'outside', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 }) + '\n',
+    'utf8',
+  );
+  const outsideRes = await get(`/api/ws/w1/plan-metrics?session=${encodeURIComponent(outside)}`);
+  assert.equal(outsideRes.status, 500, '越界会话文件被拒绝');
+  assert.match((await outsideRes.json()).error, /不是这个 workspace 的会话文件/);
+
+  // subagent：会话还没落盘时 pending=true；落盘后可查
+  const worker = createSubagent({
+    home,
+    workspace: 'w1',
+    parent: { agent: 'main', sessionId: 's-plan-metrics', sessionFile: file },
+    tree: 'session:s-plan-metrics',
+    prompt: '做点事',
+    name: 'worker',
+    role: 'dev',
+    pi: FAKE,
+    limits: { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 },
+  });
+  const pendingRes = await (
+    await get(`/api/ws/w1/plan-metrics?subagent=${encodeURIComponent(worker.entry.id)}`)
+  ).json();
+  assert.equal(pendingRes.pending, true, 'subagent 会话没落盘时 pending');
+  assert.equal(pendingRes.metrics, null);
+
+  fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+  const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub.jsonl');
+  const subPlan = { plan_id: 'p1', goal: '子任务目标', steps: [{ id: '1', title: '做子项', status: 'in_progress' }] };
+  fs.writeFileSync(
+    subFile,
+    [
+      { type: 'session', version: 3, id: 'sub-1', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      { type: 'message', id: 'sm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '开始' }] } },
+      { type: 'message', id: 'sm2', parentId: 'sm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', timestamp: 2, content: [{ type: 'toolCall', id: 'sc1', name: 'plan_upsert', arguments: subPlan }], usage: { input: 5, output: 5, totalTokens: 10, cost: { total: 0 } } } },
+      { type: 'message', id: 'sm3', parentId: 'sm2', timestamp: '2026-01-01T00:00:03.000Z', message: { role: 'toolResult', toolCallId: 'sc1', toolName: 'plan_upsert', content: [{ type: 'text', text: '<yam_plan_notice action="new" plan_id="p1"/>' }], details: { plan: subPlan }, isError: false, timestamp: 3 } },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  updateSubagent(home, 'w1', worker.entry.id, (e) => ({ ...e, sessionFile: subFile }));
+  const subRes = await (await get(`/api/ws/w1/plan-metrics?subagent=${encodeURIComponent(worker.entry.id)}`)).json();
+  assert.equal(subRes.pending, false);
+  assert.equal(subRes.metrics.plans.hasPlan, true);
+  assert.equal(subRes.metrics.plans.latestPlan.goal, '子任务目标');
+  assert.equal(subRes.metrics.session.requests, 1);
+});
+
 test('web server：认证、创建、会话、transcript、越界与跨站', async (t) => {
   const { base: dir, home, repo } = makeHome();
   const sessionsRoot = path.join(dir, 'pi-sessions');

@@ -563,7 +563,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
 
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
-      ['对话', 'Role', '文件'],
+      ['对话', '计划', 'Role', '文件'],
     );
     assert.equal(await page.evaluate(tab), 'chat');
     assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
@@ -3511,7 +3511,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), true, '断开主会话也不能动子代理 timeline');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.dataset.pane)`),
-      ['chat', 'subagents', 'role', 'files'],
+      ['chat', 'subagents', 'plan', 'role', 'files'],
       '子代理 tab 里其它 tab 仍然都在',
     );
     assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');
@@ -7970,6 +7970,240 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
 
     await page.evaluate(`document.querySelector('#settings-overlay .settings-panel').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('settings-overlay')`), 'Esc 关闭设置');
+  } finally {
+    if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指标（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const plan1 = { plan_id: 'p1', goal: '仪表盘目标', steps: [{ id: '1', title: '做 A', status: 'in_progress' }] };
+    const plan2 = {
+      plan_id: 'p1',
+      goal: '仪表盘目标 v2',
+      steps: [{ id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+    };
+    const file = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: '开始干活' }] },
+        {
+          role: 'assistant',
+          timestamp: 2,
+          content: [{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: plan1 }],
+          usage: { input: 100, output: 20, totalTokens: 120, cost: { total: 0.001 } },
+        },
+        {
+          role: 'toolResult',
+          toolCallId: 'c1',
+          toolName: 'plan_upsert',
+          timestamp: 3,
+          isError: false,
+          details: { plan: plan1 },
+          content: [{ type: 'text', text: '<yam_plan_notice action="new" plan_id="p1"/>' }],
+        },
+      ],
+      'metrics',
+    );
+
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: '随便问一句' }] },
+        { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '好的' }] },
+      ],
+      'no-plan',
+      's-no-plan',
+    );
+
+    page = await openBrowser({ tag: 'metrics', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_metrics')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '「计划」tab 要一直存在');
+    await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('仪表盘目标')`),
+      '计划 tab 要显示这个会话的 plan 指标',
+    );
+    const before = await page.evaluate(`document.getElementById('pane-plan').innerText`);
+    assert.match(before, /模型请求/);
+    assert.match(before, /工具调用/);
+    assert.match(before, /其中 plan_upsert 1/);
+    assert.match(before, /0\/1 完成/);
+    assert.match(before, /首次建计划\s*第 1 个请求/);
+    assert.match(before, /全部计划时间线（1）/);
+    assert.match(before, /第 1 个请求创建/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-plan #plan-metrics-refresh')`), true, '有刷新按钮');
+    assert.equal(
+      await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && el.offsetParent !== null; })()`),
+      true,
+      '计划 tab 里也要有输入框',
+    );
+
+    // 会话文件更新（模拟 agent 继续推进计划）：仪表盘不切 tab 也要跟着刷新
+    const lines = fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    const next = [
+      ...lines,
+      {
+        type: 'message',
+        id: 'm4',
+        parentId: 'm3',
+        timestamp: '2026-01-01T00:00:04.000Z',
+        message: {
+          role: 'assistant',
+          timestamp: 4,
+          content: [{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: plan2 }],
+          usage: { input: 100, output: 20, totalTokens: 130, cost: { total: 0.002 } },
+        },
+      },
+      {
+        type: 'message',
+        id: 'm5',
+        parentId: 'm4',
+        timestamp: '2026-01-01T00:00:05.000Z',
+        message: {
+          role: 'toolResult',
+          toolCallId: 'c2',
+          toolName: 'plan_upsert',
+          timestamp: 5,
+          isError: false,
+          details: { plan: plan2 },
+          content: [{ type: 'text', text: '<yam_plan_notice action="update" plan_id="p1"/>' }],
+        },
+      },
+    ];
+    fs.writeFileSync(file, next.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('1/1 完成')`, { tries: 200 }),
+      '会话更新后计划 tab 自动刷新',
+    );
+    const after = await page.evaluate(`document.getElementById('pane-plan').innerText`);
+    assert.match(after, /验证通过 1 \(100%\)/);
+    assert.match(after, /其中 plan_upsert 2/);
+    assert.match(after, /仪表盘目标 v2/);
+    assert.match(after, /计划变更 1/);
+
+    // 「计划变更」details 展开态跟着 data-k 跨 tab 切换 / 重绘保留
+    assert.ok(
+      await page.evaluate(`(() => { const d = document.querySelector('#pane-plan details.pm-tl-changes'); if (!d) return false; d.querySelector('summary').click(); return true; })()`),
+      '计划时间线要有可展开的「计划变更」details',
+    );
+    assert.ok(await page.waitFor(`document.querySelector('#pane-plan details.pm-tl-changes')?.open === true`), 'details 展开');
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="plan"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-plan details.pm-tl-changes')?.open === true`),
+      '切走再切回「计划」tab，展开态要保留',
+    );
+
+    // 离开计划 tab 后不再轮询 /plan-metrics
+    await page.evaluate(`(() => { window.__pmFetches = 0; const f = window.fetch; window.fetch = (...a) => { if (String(a[0]).includes('/plan-metrics')) window.__pmFetches++; return f(...a); }; return true; })()`);
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    await new Promise((r) => setTimeout(r, 600));
+    const polled = await page.evaluate(`window.__pmFetches`);
+    await new Promise((r) => setTimeout(r, 2300));
+    assert.equal(await page.evaluate(`window.__pmFetches`), polled, '离开计划 tab 后不再轮询 /plan-metrics');
+
+    // 无计划会话：空态提示
+    await page.evaluate(
+      `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_no-plan')).click(), true`,
+    );
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '切会话后「计划」tab 仍在');
+    await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('还没有 plan_upsert 快照')`),
+      '无计划会话的空态',
+    );
+  } finally {
+    if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：「计划」tab 在没选中会话的 workspace 里给出空态而不是一直读取中（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) =>
+      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: '你好' }] },
+        { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '在的' }] },
+      ],
+      'no-sess',
+    );
+
+    page = await openBrowser({ tag: 'plan-empty', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace 分组');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '没选中会话时也有「计划」tab');
+    await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('还没选中会话')`),
+      '没选中会话时给出空态提示，不能一直停在读取中',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('pane-plan')?.innerText.includes('读取中')`),
+      false,
+      '不能显示读取中',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#plan-metrics-refresh')?.disabled === true`),
+      true,
+      '没有会话时刷新按钮禁用',
+    );
   } finally {
     if (page) await page.close();
     await new Promise((r) => srv.server.close(r));

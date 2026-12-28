@@ -1156,6 +1156,202 @@ function watchUntil(ms, now) {
   return `${h} 小时${m ? ` ${m} 分` : ''}后`;
 }
 
+const compactNum = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}k`;
+  return String(v);
+};
+
+function pmRow(label, value, opts = {}) {
+  const cls = opts.warn ? ' pm-row-warn' : '';
+  return `<div class="pm-row${cls}"><span class="pm-row-k">${esc(label)}</span><span class="pm-row-v">${esc(value)}</span></div>`;
+}
+
+// 「计划」仪表盘 tab 的 HTML：单个会话的 plan 过程指标（口径见 src/plan-metrics.mjs）。
+export function planMetricsHtml(metrics) {
+  if (!metrics || typeof metrics !== 'object') return '';
+  const s = metrics.session || {};
+  const p = metrics.plans || {};
+  const c = metrics.changes || {};
+  const lp = p.latestPlan || null;
+  const tokens = s.tokens || {};
+  const rate = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '-');
+  const card = (value, label, sub = '') =>
+    `<div class="pm-card"><div class="pm-card-v">${esc(value)}</div><div class="pm-card-k">${esc(label)}</div>${
+      sub ? `<div class="pm-card-s">${esc(sub)}</div>` : ''
+    }</div>`;
+  const overview = `<div class="pm-cards">
+    ${card(s.requests ?? 0, '模型请求')}
+    ${card(s.userTurns ?? 0, '用户轮')}
+    ${card(s.toolCalls ?? 0, '工具调用', Number(s.planToolCalls) > 0 ? `其中 plan_upsert ${s.planToolCalls}` : '')}
+    ${card(compactNum(tokens.total), 'tokens', Number(tokens.cost) > 0 ? `$${Number(tokens.cost).toFixed(4)}` : '')}
+    ${card(formatDuration(Math.max(0, Math.round((Number(s.durationMs) || 0) / 1000))), '时长')}
+    ${card(s.settleEntries ?? 0, 'settle 续轮', '落盘的隐藏提醒')}
+  </div>`;
+
+  if (!p.hasPlan) {
+    return `<div class="pm">${overview}${p.failedCalls ? `<div class="pm-note">失败的 plan_upsert 调用 ${p.failedCalls} 次</div>` : ''}
+      <div class="pm-empty">这个会话还没有 plan_upsert 快照，所以没有计划相关指标。上面的数字只是会话开销概览。</div></div>`;
+  }
+
+  const first =
+    p.firstPlanAfterRequests == null
+      ? '未建过计划'
+      : `第 ${Math.max(1, Number(p.firstPlanAfterRequests))} 个请求`;
+  const planFacts = [
+    pmRow('计划数', `${p.planCount ?? 0}（${(p.planIds || []).join('、') || '-'}）`),
+    pmRow('快照数', `${p.snapshots ?? 0}${p.deletes ? `（其中清空 ${p.deletes}）` : ''}${p.failedCalls ? ` · 失败调用 ${p.failedCalls}` : ''}`),
+    pmRow('首次建计划', first),
+    ...(p.cleared ? [pmRow('当前状态', '计划已清空（下列为最后一份非空计划）', { warn: true })] : []),
+  ].join('');
+
+  let latest = '';
+  if (lp) {
+    const total = Number(lp.totalSteps) || 0;
+    const done = Number(lp.done) || 0;
+    const ratio = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const counts = [
+      `${done}/${total} 完成`,
+      Number(lp.inProgress) ? `进行中 ${lp.inProgress}` : '',
+      Number(lp.blocked) ? `阻塞 ${lp.blocked}` : '',
+      Number(lp.pending) ? `待办 ${lp.pending}` : '',
+    ].filter(Boolean);
+    const doneBits = [
+      `验证通过 ${lp.donePassed ?? 0} (${rate(lp.donePassed ?? 0, done)})`,
+      `验证失败 ${lp.doneFailed ?? 0} (${rate(lp.doneFailed ?? 0, done)})`,
+      `跳过 ${lp.doneSkipped ?? 0} (${rate(lp.doneSkipped ?? 0, done)})`,
+      `未验证 ${lp.doneUnverified ?? 0} (${rate(lp.doneUnverified ?? 0, done)})`,
+    ];
+    latest = `<div class="pm-section">
+      <div class="pm-title">最新计划${lp.planId ? ` <span class="plan-tag">${esc(lp.planId)}</span>` : ''}</div>
+      <div class="pm-plan-goal">目标：${esc(String(lp.goal ?? '').trim() || '（未填写）')}</div>
+      <div class="pm-progress"><div class="pm-progress-bar" style="width:${ratio}%"></div></div>
+      <div class="pm-line">${esc(counts.join(' · '))}${lp.updatedAt ? ` · 更新于 ${esc(planUpdateTime(lp.updatedAt))}` : ''}</div>
+      <div class="pm-chips">${doneBits
+        .map((t) => `<span class="pm-chip${/未验证 [1-9]/.test(t) ? ' warn' : ''}">${esc(t)}</span>`)
+        .join('')}</div>
+      ${Number(lp.blockedWithoutNote) > 0 ? `<div class="pm-line pm-row-warn">阻塞步骤中 ${lp.blockedWithoutNote} 个没写 note</div>` : ''}
+    </div>`;
+  }
+
+  const changeFacts = [
+    pmRow('提示级变更', `${c.notices ?? 0}（${c.events ?? 0} 次快照更新）`),
+    pmRow('静默改计划', `${c.silentNotices ?? 0}（${rate(c.silentNotices ?? 0, c.notices ?? 0)}，无新用户消息）`, {
+      warn: Number(c.silentNotices) > 0,
+    }),
+    pmRow('用户消息后的调整', `${c.userNotices ?? 0}`),
+    pmRow('重开已完成步骤', `${c.reopened ?? 0}`, { warn: Number(c.reopened) > 0 }),
+    pmRow('删除步骤', `${c.removed ?? 0}`),
+    pmRow('改目标 / 改标题', `${c.goalChanged ?? 0} / ${c.titleChanged ?? 0}`),
+    pmRow('验证结论降级', `${c.verificationDowngraded ?? 0}`, { warn: Number(c.verificationDowngraded) > 0 }),
+  ].join('');
+
+  const TL_STATUS = { complete: '已完成', active: '进行中', superseded: '被新计划替换', cleared: '已清空' };
+  const timeline = Array.isArray(p.timeline) ? p.timeline : [];
+  const timelineHtml = timeline
+    .map((pl) => {
+      const total = Number(pl.totalSteps) || 0;
+      const done = Number(pl.done) || 0;
+      const ratio = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const statusLabel = TL_STATUS[pl.status] || pl.status || '';
+      const when = planUpdateTime(pl.lastUpdatedAt);
+      const meta = [
+        `第 ${pl.createdRequest} 个请求创建`,
+        `${pl.snapshots} 次快照`,
+        pl.lastUpdatedRequest && pl.lastUpdatedRequest !== pl.createdRequest ? `最后更新第 ${pl.lastUpdatedRequest} 个请求` : '',
+        pl.cleared && pl.status !== 'cleared' ? '之后被清空' : '',
+      ].filter(Boolean);
+      const counts = [
+        `${done}/${total} 完成`,
+        Number(pl.inProgress) ? `进行中 ${pl.inProgress}` : '',
+        Number(pl.blocked) ? `阻塞 ${pl.blocked}` : '',
+        Number(pl.pending) ? `待办 ${pl.pending}` : '',
+      ].filter(Boolean);
+      const doneBits = done
+        ? [
+            `通过 ${pl.donePassed ?? 0}`,
+            Number(pl.doneFailed) ? `失败 ${pl.doneFailed}` : '',
+            Number(pl.doneSkipped) ? `跳过 ${pl.doneSkipped}` : '',
+            Number(pl.doneUnverified) ? `未验证 ${pl.doneUnverified}` : '',
+          ].filter(Boolean)
+        : [];
+      const snaps = (Array.isArray(pl.progress) ? pl.progress : [])
+        .map((pt) => {
+          const t = planUpdateTime(pt.timestamp);
+          const tip = `第 ${pt.request} 个请求${t ? ` · ${t}` : ''} · ${pt.done}/${pt.total} 完成`;
+          return `<span class="pm-snap${pt.total && pt.done === pt.total ? ' done' : ''}" title="${esc(tip)}"><span class="pm-snap-dot"></span>${esc(`${pt.done}/${pt.total}`)}</span>`;
+        })
+        .join('<span class="pm-snap-arrow">→</span>');
+      const chg = Array.isArray(pl.changes) ? pl.changes : [];
+      const chgLines = chg
+        .slice(-5)
+        .reverse()
+        .map(
+          (c) => `<li class="pm-change${c.hasNewUserMessage ? '' : ' warn'}">
+            <div class="pm-change-meta"><span>${esc(planUpdateTime(c.timestamp))}</span><span>第 ${c.request} 个请求</span><span>${
+              c.hasNewUserMessage ? '有新用户消息' : '无新用户消息'
+            }</span></div>
+            <ul class="pm-change-lines">${(Array.isArray(c.texts) ? c.texts : []).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
+          </li>`,
+        )
+        .join('');
+      const chgBlock = chg.length
+        ? `<details class="pm-tl-changes" data-k="${esc(`pm-tl-changes:${pl.planId || 'legacy'}:${pl.createdRequest}`)}"><summary>计划变更 ${pl.notices}${pl.silentNotices ? `（无新用户消息 ${pl.silentNotices}）` : ''}</summary><ul class="pm-change-list">${chgLines}</ul></details>`
+        : '';
+      return `<li class="pm-tl-item status-${esc(pl.status || '')}">
+        <span class="pm-tl-dot" aria-hidden="true"></span>
+        <div class="pm-tl-body">
+          <div class="pm-tl-head">
+            <span class="plan-tag">${esc(pl.planId || '旧格式')}</span>
+            <span class="pm-tl-status">${esc(statusLabel)}</span>
+            <span class="pm-tl-meta">${esc(meta.join(' · '))}</span>
+          </div>
+          <div class="pm-plan-goal">目标：${esc(String(pl.goal ?? '').trim() || '（未填写）')}</div>
+          <div class="pm-progress"><div class="pm-progress-bar" style="width:${ratio}%"></div></div>
+          <div class="pm-line">${esc(counts.join(' · '))}${when ? ` · 更新于 ${esc(when)}` : ''}</div>
+          ${doneBits.length ? `<div class="pm-chips">${doneBits
+            .map((t) => `<span class="pm-chip${/未验证 [1-9]/.test(t) ? ' warn' : ''}">${esc(t)}</span>`)
+            .join('')}</div>` : ''}
+          ${snaps ? `<div class="pm-tl-progress" title="每次快照的完成度">${snaps}</div>` : ''}
+          ${chgBlock}
+        </div>
+      </li>`;
+    })
+    .join('');
+
+  const recent = Array.isArray(metrics.recentChanges) ? metrics.recentChanges : [];
+  const recentHtml = recent.length
+    ? [...recent]
+        .reverse()
+        .map((entry) => {
+          const when = planUpdateTime(entry?.timestamp);
+          const ctx = entry?.hasNewUserMessage ? '有新用户消息' : '无新用户消息';
+          const lines = (Array.isArray(entry?.texts) ? entry.texts : []).map((t) => `<li>${esc(t)}</li>`).join('');
+          return `<li class="pm-change${entry?.hasNewUserMessage ? '' : ' warn'}">
+            <div class="pm-change-meta">${when ? `<span>${esc(when)}</span>` : ''}<span>${esc(ctx)}</span>${
+              entry?.planId ? `<span class="plan-tag">${esc(entry.planId)}</span>` : ''
+            }</div>
+            <ul class="pm-change-lines">${lines}</ul>
+          </li>`;
+        })
+        .join('')
+    : '<li class="pm-empty-line">没有提示级变更（推进状态、新增步骤、重排不算）</li>';
+
+  return `<div class="pm">
+    ${overview}
+    <div class="pm-section"><div class="pm-title">计划概况</div>${planFacts}</div>
+    ${latest}
+    ${
+      timeline.length
+        ? `<div class="pm-section"><div class="pm-title">全部计划时间线（${timeline.length}）</div><ol class="pm-timeline">${timelineHtml}</ol></div>`
+        : ''
+    }
+    <div class="pm-section"><div class="pm-title">计划变更与漂移</div>${changeFacts}</div>
+    <div class="pm-section"><div class="pm-title">最近变更</div><ul class="pm-change-list">${recentHtml}</ul></div>
+  </div>`;
+}
+
 export function watchesHtml(data, now = Date.now()) {
   const list = Array.isArray(data?.watches) ? [...data.watches] : [];
   const daemon = data?.daemon || {};

@@ -5312,3 +5312,278 @@ body,
     flex: 1;
   }
 }
+
+/* 「计划」仪表盘 tab（plan 过程指标，口径见 src/plan-metrics.mjs） */
+.pm {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 920px;
+}
+.pm-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+.pm-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-2);
+  padding: 10px 12px;
+  min-width: 0;
+}
+.pm-card-v {
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.pm-card-k {
+  font-size: 12px;
+  color: var(--dim);
+  margin-top: 2px;
+}
+.pm-card-s {
+  font-size: 11px;
+  color: var(--dim);
+  opacity: 0.85;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-section {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-2);
+  padding: 12px 14px;
+}
+.pm-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+.pm-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 3px 0;
+  font-size: 13px;
+  border-top: 1px dashed rgba(150, 150, 150, 0.12);
+}
+.pm-row:first-of-type {
+  border-top: none;
+}
+.pm-row-k {
+  color: var(--dim);
+  flex: none;
+}
+.pm-row-v {
+  color: var(--text);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.pm-row-warn .pm-row-v,
+.pm-row-warn {
+  color: var(--warn);
+}
+.pm-plan-goal {
+  font-size: 13px;
+  color: var(--text);
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.pm-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-3);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+.pm-progress-bar {
+  height: 100%;
+  background: var(--ok);
+}
+.pm-line {
+  font-size: 12px;
+  color: var(--dim);
+  margin-top: 4px;
+}
+.pm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pm-chip {
+  font-size: 12px;
+  font-family: var(--mono);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--text);
+}
+.pm-chip.warn {
+  border-color: rgba(224, 175, 104, 0.55);
+  color: var(--warn);
+}
+.pm-change-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pm-change {
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+}
+.pm-change.warn {
+  border-left-color: var(--warn);
+}
+.pm-change-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+.pm-change-lines {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text);
+}
+.pm-empty,
+.pm-empty-line {
+  font-size: 13px;
+  color: var(--dim);
+  padding: 8px 0;
+}
+.pm-note {
+  font-size: 12px;
+  color: var(--warn);
+}
+
+/* 「计划」仪表盘：全部计划时间线 */
+.pm-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pm-tl-item {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.pm-tl-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 5px;
+  background: var(--dim);
+}
+.pm-tl-item.status-active .pm-tl-dot {
+  background: var(--wait);
+}
+.pm-tl-item.status-complete .pm-tl-dot {
+  background: var(--ok);
+}
+.pm-tl-item.status-superseded .pm-tl-dot {
+  background: var(--warn);
+}
+.pm-tl-item.status-cleared .pm-tl-dot {
+  background: var(--err);
+}
+.pm-tl-body {
+  flex: 1;
+  min-width: 0;
+}
+.pm-tl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.pm-tl-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pm-tl-item.status-active .pm-tl-status {
+  color: var(--wait);
+}
+.pm-tl-item.status-complete .pm-tl-status {
+  color: var(--ok);
+}
+.pm-tl-item.status-superseded .pm-tl-status {
+  color: var(--warn);
+}
+.pm-tl-item.status-cleared .pm-tl-status {
+  color: var(--err);
+}
+.pm-tl-meta {
+  font-size: 11px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+.pm-tl-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--dim);
+}
+.pm-snap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 6px;
+  background: var(--bg-2);
+  color: var(--text);
+}
+.pm-snap.done {
+  border-color: rgba(108, 195, 138, 0.55);
+}
+.pm-snap-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--wait);
+}
+.pm-snap.done .pm-snap-dot {
+  background: var(--ok);
+}
+.pm-snap-arrow {
+  color: var(--dim);
+  font-size: 10px;
+}
+.pm-tl-changes {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.pm-tl-changes summary {
+  cursor: pointer;
+}
+.pm-tl-changes .pm-change-list {
+  margin-top: 6px;
+}
