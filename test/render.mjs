@@ -6,6 +6,7 @@ import {
   buildTurns,
   tailWindow,
   formatDuration,
+  elapsedSeconds,
   esc,
   textOf,
   toolBody,
@@ -794,11 +795,105 @@ test('render：跑着的轮次显示“正在运行中”，结束的显示“�
     assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 500, durationMs: 200 }),
   ];
   const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
-  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.match(running, /正在运行中，已用时 [^<]+/);
   assert.ok(!running.includes('已完成'));
 
   const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
   assert.match(done, /已完成，用时 [^<]+/);
+
+  const instant = [
+    userMsg('秒回', 1000),
+    assistantMsg(
+      [
+        { type: 'thinking', thinking: '想一下' },
+        { type: 'text', text: '好了' },
+      ],
+      { timestamp: 1000, durationMs: 0 },
+    ),
+  ];
+  const instantDone = buildTurns(instant, null, false, md)
+    .find((t) => t.children)
+    .children.find((c) => c.includes('class="fold actions"'));
+  assert.match(instantDone, /已完成，用时 1 秒/, '不足一秒的完成轮次向上取整为 1 秒，不显示 0 秒');
+  assert.ok(!instantDone.includes('0 秒'));
+});
+
+test('render：运行中还没收到任何内容块时先显示等待首 Token 占位', () => {
+  const t0 = Date.now() - 2000;
+  const user = userMsg('等一下', t0);
+
+  const justStarted = buildTurns([userMsg('刚发', Date.now())], null, true, md);
+  assert.match(justStarted[1].html, /等待首 Token，已用时 1 秒/, '刚开始等待也至少显示 1 秒');
+
+  const beforeMessage = buildTurns([user], null, true, md);
+  assert.equal(beforeMessage.length, 2, '用户消息后要接一个占位段');
+  const placeholder = beforeMessage[1];
+  assert.ok(placeholder.children, '占位要作为独立的 assistant 段出现');
+  assert.ok(placeholder.html.includes(`data-start="${t0}"`), '计时从这一轮的用户消息时间算起');
+  assert.match(placeholder.html, /class="turn-wait" id="live-summary"/);
+  assert.match(placeholder.html, /<span class="dot running"/);
+  assert.match(placeholder.html, /等待首 Token，已用时 \d+ 秒/);
+  assert.match(placeholder.html, /data-head="等待首 Token，已用时 "/);
+  assert.doesNotMatch(placeholder.html, /正在运行中/);
+
+  const emptyLive = { role: 'assistant', content: [], timestamp: t0 + 10 };
+  const liveTurns = buildTurns([user], emptyLive, true, md);
+  assert.match(liveTurns[1].html, /等待首 Token，已用时 /, '收到空 live 消息仍算等待首 token');
+  assert.ok(liveTurns[1].html.includes(`data-start="${t0}"`));
+
+  const blankLive = {
+    role: 'assistant',
+    content: [
+      { type: 'thinking', thinking: '  ' },
+      { type: 'text', text: '' },
+    ],
+    timestamp: t0 + 20,
+  };
+  assert.match(buildTurns([user], blankLive, true, md)[1].html, /等待首 Token，已用时 /, '空内容块不算首 token');
+
+  const thinkingLive = { role: 'assistant', content: [{ type: 'thinking', thinking: '先想一下' }], timestamp: t0 + 30 };
+  const started = buildTurns([user], thinkingLive, true, md)[1];
+  assert.ok(!started.html.includes('等待首 Token'), '首个非空内容块到达后撤掉占位');
+  assert.match(started.html, /正在运行中，已用时 /);
+  assert.ok(started.children.some((c) => c.includes('class="fold actions"')), '转为正常的运行中动作组');
+
+  const done = buildTurns(
+    [user, assistantMsg([{ type: 'text', text: '好了' }], { timestamp: t0 + 40 })],
+    null,
+    false,
+    md,
+  );
+  assert.ok(!done.map((t) => t.html).join('').includes('等待首 Token'), '结束的轮次不显示占位');
+
+  const resumed = buildTurns(
+    [
+      userMsg('上一轮', t0),
+      assistantMsg([{ type: 'text', text: '上一轮的回复' }], { timestamp: t0 + 1 }),
+      userMsg('新的一轮', t0 + 2),
+    ],
+    null,
+    true,
+    md,
+  );
+  assert.ok(!resumed.find((t) => t.html.includes('上一轮的回复')).html.includes('正在运行中'), '旧轮次不能标成运行中');
+  assert.match(resumed[resumed.length - 1].html, /等待首 Token，已用时 /, '新一轮等待首 token');
+
+  const tail = buildTurns(
+    [
+      userMsg('第一轮', t0),
+      assistantMsg([{ type: 'text', text: '第一轮答' }], { timestamp: t0 + 1 }),
+      userMsg('第二轮', t0 + 2),
+      assistantMsg([{ type: 'text', text: '第二轮答' }], { timestamp: t0 + 3 }),
+      userMsg('新一轮', t0 + 4),
+    ],
+    null,
+    true,
+    md,
+    { tail: 2 },
+  );
+  assert.equal(tail.length, 3, '尾部窗口里也要带上占位段');
+  assert.match(tail[tail.length - 1].html, /等待首 Token，已用时 /);
+  assert.ok(tail.hidden > 0);
 });
 
 test('render：跑着的组才有转圈点，相位从时钟来（整块重建也不跳回 0 度）', () => {
@@ -974,6 +1069,10 @@ test('render：esc / textOf / formatDuration 的边角', () => {
   assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'thinking', thinking: 'x' }, { type: 'text', text: 'b' }]), 'ab');
   assert.equal(textOf('raw'), 'raw');
   assert.equal(formatDuration(0), '0 秒');
+  assert.equal(elapsedSeconds(0), 0);
+  assert.equal(elapsedSeconds(1000, 1000), 1);
+  assert.equal(elapsedSeconds(1000 - 500, 1000), 1);
+  assert.equal(elapsedSeconds(1000, 2001), 2);
   assert.equal(formatDuration(59), '59 秒');
   assert.equal(formatDuration(60), '1 分');
   assert.equal(formatDuration(61), '1 分 1 秒');
@@ -998,7 +1097,7 @@ test('render：一轮里有多组动作时，key 不撞、且只有最后一组�
 
   assert.match(groups[0], /已完成，用时 [^<]+/);
   assert.ok(!groups[0].includes('正在运行中'));
-  assert.match(groups[1], /正在运行中，用时 [^<]+/);
+  assert.match(groups[1], /正在运行中，已用时 [^<]+/);
 
   const done = buildTurns(msgs, null, false, md).find((t) => t.children);
   const doneGroups = done.children.filter((c) => c.includes('class="fold actions"'));
@@ -1982,7 +2081,7 @@ test('render：旧清单全部完成后，新一轮运行中摘要不显示「�
   ];
   const turns = buildTurns(msgs, null, true, md).filter((t) => t.children);
   const running = turns[turns.length - 1].children.find((c) => c.includes('class="fold actions"'));
-  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.match(running, /正在运行中，已用时 [^<]+/);
   assert.doesNotMatch(running, /进行中 2\/2/);
 
   const waitingTurns = buildTurns(msgs, null, true, md, { waiting: { subagents: ['worker'] } }).filter((t) => t.children);
@@ -2066,7 +2165,7 @@ test('render：上一轮的计划快照不进入新一轮无关动作组的折�
   const running = buildTurns(runningMsgs, null, true, md)
     .filter((t) => t.children)[1]
     .children.find((c) => c.includes('class="fold actions"'));
-  assert.match(running, /正在运行中，用时 [^<]+/);
+  assert.match(running, /正在运行中，已用时 [^<]+/);
   assert.doesNotMatch(running, /进行中 1\/2/, '上一轮的清单不能拿来给这一轮标进行中');
   const waitingRunning = buildTurns(runningMsgs, null, true, md, { waiting: { subagents: ['worker'] } })
     .filter((t) => t.children)[1]
@@ -2158,7 +2257,7 @@ test('render：没有进度清单时等待态也能显示（最小等待条 + �
   const plainRunning = buildTurns(msgs, null, true, md)
     .find((t) => t.children)
     .children.find((c) => c.includes('class="fold actions"'));
-  assert.match(plainRunning, /正在运行中，用时 /);
+  assert.match(plainRunning, /正在运行中，已用时 /);
 });
 
 test('render：planStripHtml 展示派生等待态与子任务进度并转义 HTML', () => {

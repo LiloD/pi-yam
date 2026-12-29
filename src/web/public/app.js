@@ -5,6 +5,7 @@ import {
   textOf,
   ago,
   formatDuration,
+  elapsedSeconds,
   buildTurns,
   tailWindow,
   userBubbleHtml,
@@ -1108,8 +1109,8 @@ function tickLive() {
   const total = document.getElementById('live-total');
 
   if (total) {
-    const head = total.dataset.head || '正在运行中，用时 ';
-    total.textContent = `${head}${formatDuration(Math.max(0, Math.ceil((Date.now() - start) / 1000)))}`;
+    const head = total.dataset.head || '正在运行中，已用时 ';
+    total.textContent = `${head}${formatDuration(elapsedSeconds(start))}`;
   }
 }
 

@@ -600,7 +600,7 @@ function splitTurnSegments(messages, live, running) {
     segs = segs.slice();
     segs[segs.length - 1] = { ...lastSeg, running };
   }
-  return { all, ctx, msgIndex, segs };
+  return { all, ctx, msgIndex, segs, userAt: base.userAt };
 }
 
 const segStart = (s, msgIndex) => msgIndex.get(s.kind === 'turn' ? s.msgs[0] : s.msg) ?? -1;
@@ -618,7 +618,7 @@ export function tailWindow(messages, live, tail) {
 }
 
 export function buildTurns(messages, live, running, md, opts = {}) {
-  const { all, ctx, msgIndex, segs } = splitTurnSegments(messages, live, running);
+  const { all, ctx, msgIndex, segs, userAt } = splitTurnSegments(messages, live, running);
   let startBlock = 0;
   if (Number.isFinite(opts.from) && opts.from > 0) {
     const at = segs.findIndex((s) => segEnd(s, msgIndex) >= opts.from);
@@ -641,11 +641,19 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
     return turnHtml(s, ctx, live, md, msgIndex, planPointsData, opts.waiting || null);
   });
+  const lastSeg = segs[segs.length - 1];
+  const waitingFirstToken = Boolean(running && visible.length && lastSeg && lastSeg.kind !== 'turn');
+  if (waitingFirstToken) {
+    const waiting = firstTokenWaitHtml(userAt || lastSeg.msg?.timestamp || Date.now());
+    out.push({ html: `<div class="msg assistant turn">${waiting}</div>`, children: [waiting], startMi: -1 });
+  }
   Object.defineProperty(out, 'hidden', { value: startBlock });
   Object.defineProperty(out, 'firstIndex', { value: visible.length ? segStart(visible[0], msgIndex) : 0 });
   Object.defineProperty(out, 'total', { value: segs.length });
 
-  Object.defineProperty(out, 'startIndexes', { value: visible.map((s) => segStart(s, msgIndex)) });
+  Object.defineProperty(out, 'startIndexes', {
+    value: [...visible.map((s) => segStart(s, msgIndex)), ...(waitingFirstToken ? [-1] : [])],
+  });
   return out;
 }
 
@@ -677,6 +685,7 @@ function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting 
     planPointsData,
     waiting,
   );
+  if (turn.running && children.length === 0) children.push(firstTokenWaitHtml(turn.start));
 
   if (turn.msgs.some((m) => m.role === 'assistant' && m.stopReason === 'aborted')) children.push(ABORT_NOTICE);
 
@@ -826,6 +835,20 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
   return out;
 }
 
+export function elapsedSeconds(start, end = Date.now()) {
+  if (!start) return 0;
+  return Math.max(1, Math.ceil((end - start) / 1000));
+}
+
+function firstTokenWaitHtml(start) {
+  const since = start || Date.now();
+  const elapsed = elapsedSeconds(start);
+  const head = '等待首 Token，已用时 ';
+  return `<div class="turn-wait" id="live-summary" data-start="${since}">
+      <span class="sum-row">${runningDot()}<span class="sum-act" id="live-total" data-head="${esc(head)}">${esc(head)}${formatDuration(elapsed)}</span></span>
+    </div>`;
+}
+
 function summaryHtml(turn, plan = null, waiting = null) {
   const start = turn.start || 0;
   const waitingTextValue = turn.running ? waitingText(waiting) : '';
@@ -834,15 +857,15 @@ function summaryHtml(turn, plan = null, waiting = null) {
   const headline = headlineText || (turn.running ? waitingTextValue : '');
 
   if (turn.running) {
-    const elapsed = start ? Math.max(0, Math.ceil((Date.now() - start) / 1000)) : 0;
-    const head = headline ? `${headline} · 已用时 ` : '正在运行中，用时 ';
+    const elapsed = elapsedSeconds(start);
+    const head = headline ? `${headline} · 已用时 ` : '正在运行中，已用时 ';
     return `<summary id="live-summary" data-start="${start}">
       <span class="sum-row">${runningDot()}<span class="sum-act" id="live-total" data-head="${esc(head)}">${esc(head)}${formatDuration(elapsed)}</span></span>
     </summary>`;
   }
 
   const end = turn.end || start;
-  const total = start ? Math.max(0, Math.ceil((end - start) / 1000)) : 0;
+  const total = elapsedSeconds(start, end);
   const text = headline ? `${headline} · 用时 ${formatDuration(total)}` : `已完成，用时 ${formatDuration(total)}`;
   return `<summary><span class="sum-row"><span class="sum-act">${esc(text)}</span></span></summary>`;
 }

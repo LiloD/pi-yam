@@ -846,14 +846,16 @@ body.ws-dragging {
   margin: 0;
 }
 
-details.actions {
+details.actions,
+.turn-wait {
   border-left: 2px solid var(--bg-3);
   background: transparent;
   border-radius: 0 6px 6px 0;
   padding: 5px 10px;
   margin: 2px 0;
 }
-details.actions > summary {
+details.actions > summary,
+.turn-wait {
   color: var(--dim);
   font-family: var(--mono);
 }
