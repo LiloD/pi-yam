@@ -563,7 +563,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
 
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.textContent)`),
-      ['对话', '计划', 'Role', '文件'],
+      ['对话', '计划', 'Tree', 'Role', '文件'],
     );
     assert.equal(await page.evaluate(tab), 'chat');
     assert.equal(await page.evaluate(shown('.composer')), true, '对话里要有输入框');
@@ -3536,7 +3536,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), true, '断开主会话也不能动子代理 timeline');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].map((b) => b.dataset.pane)`),
-      ['chat', 'subagents', 'plan', 'role', 'files'],
+      ['chat', 'subagents', 'plan', 'tree', 'role', 'files'],
       '子代理 tab 里其它 tab 仍然都在',
     );
     assert.equal(await page.evaluate(`!!document.querySelector('#timeline [data-act="fork"]')`), false, '只读会话不给分叉按钮');
@@ -8535,6 +8535,361 @@ test('web：workspace 名称创建可设、双击改名，侧栏/头部/选择�
       ),
       '筛选面板显示 workspace 名称',
     );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const file = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '帮我看看这个 bug' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} }] },
+        { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', timestamp: 3000, content: [{ type: 'text', text: 'TOOL_OUTPUT_MARKER' }] },
+        { role: 'assistant', timestamp: 4000, content: [{ type: 'text', text: '已经定位到原因了' }] },
+        { role: 'user', timestamp: 5000, content: [{ type: 'text', text: '再确认一下' }] },
+        { role: 'assistant', timestamp: 6000, content: [{ type: 'text', text: '确认没问题' }] },
+      ],
+      'tree',
+    );
+    const lastLine = () => JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
+
+    page = await openBrowser({ tag: 'tree', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('已经定位到原因了')`),
+      'Tree tab 展示可见节点',
+    );
+    const paneText = () => page.evaluate(`document.getElementById('pane-tree').innerText`);
+    const width = await page.evaluate(`(() => {
+      const pane = document.getElementById('pane-tree');
+      const st = pane.querySelector('.st');
+      const body = pane.querySelector('.pane-body') || pane;
+      const cs = getComputedStyle(body);
+      const content = body.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
+      return { st: st.clientWidth, content, maxWidth: getComputedStyle(st).maxWidth };
+    })()`);
+    assert.ok(width.content - width.st <= 2, '树横向铺满 pane，不再被固定 max-width 截断');
+    assert.equal(width.maxWidth, 'none');
+    const shown = await paneText();
+    assert.match(shown, /帮我看看这个 bug/);
+    assert.match(shown, /点击节点切换当前分支/);
+    assert.equal(shown.includes('TOOL_OUTPUT_MARKER'), false, '中间的工具结果不展示');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#pane-tree .st-current').length`), 1, '只标一个当前节点');
+    assert.equal(
+      await page.evaluate(
+        `document.querySelector('#pane-tree .st-assistant .st-current')?.closest('.st-node')?.textContent.includes('确认没问题')`,
+      ),
+      true,
+      '当前 leaf 是最后一条助手回复',
+    );
+
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m4"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`,
+      ),
+      '点节点要切回对话 tab',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('已经定位到原因了') && !document.getElementById('timeline')?.innerText.includes('再确认一下')`),
+      '对话时间线切到 m4 这条分支（后面的 m5/m6 不在当前分支）',
+    );
+    const marker1 = lastLine();
+    assert.equal(marker1.type, 'custom');
+    assert.equal(marker1.parentId, 'm4', '落盘 leaf 标记挂在目标节点下');
+
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#pane-tree .st-current')?.closest('.st-node')?.textContent.includes('已经定位到原因了')`,
+      ),
+      'Tree 的当前 leaf 跟着切到 m4',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"]')?.classList.contains('st-active')`),
+      false,
+      '旧分支节点变成非 active 但仍可点',
+    );
+
+    await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = '我先打的草稿'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`,
+      ),
+      '有草稿时点旧分支用户消息也切到对话',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('input')?.value`), '我先打的草稿', '已有草稿不能被树切分支覆盖');
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline')?.innerText.includes('再确认一下')`),
+      false,
+      '时间线退到这条用户消息之前',
+    );
+    const draftMarker = lastLine();
+    assert.equal(draftMarker.parentId, 'm4');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#pane-tree .st-current')?.closest('.st-node')?.textContent.includes('已经定位到原因了')`,
+      ),
+      '带草稿切换后 Tree 的当前 leaf 也在 m4',
+    );
+    await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`,
+      ),
+      '点旧分支的用户消息也切到对话',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('input')?.value === '再确认一下'`), '用户消息节点会把原文预填回输入框');
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline')?.innerText.includes('再确认一下')`),
+      false,
+      '时间线退到这条用户消息之前',
+    );
+    const marker2 = lastLine();
+    assert.equal(marker2.parentId, 'm4', '用户消息按 Pi 语义切到父节点 m4');
+
+    const newUser = JSON.stringify({
+      type: 'message',
+      id: 'n1',
+      parentId: marker2.id,
+      timestamp: '2026-01-01T00:00:20.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: '换个思路再试试' }], timestamp: 20_000 },
+    });
+    fs.appendFileSync(file, `${newUser}\n`, 'utf8');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('换个思路再试试')`, { tries: 120 }),
+      '新分支的消息出现在树里',
+    );
+    const branch = await page.evaluate(`(() => {
+      const cols = [...document.querySelectorAll('#pane-tree .st-col')].map((c) => c.className);
+      const bg = (sel, pseudo) => {
+        const el = document.querySelector('#pane-tree ' + sel);
+        return el ? getComputedStyle(el, pseudo).backgroundColor : '';
+      };
+      const left = (id) => document.querySelector('#pane-tree [data-node="' + id + '"] .st-badge')?.getBoundingClientRect().left;
+      return {
+        cols,
+        gutterLine: bg('.st-col-gutter', '::before'),
+        connLine: bg('.st-col-tee', '::after'),
+        m4: left('m4'),
+        m5: left('m5'),
+        m6: left('m6'),
+        n1: left('n1'),
+      };
+    })()`);
+    assert.ok(branch.cols.some((c) => c.includes('st-col-tee')), 'm4 下面出现分叉连接线 ├');
+    assert.ok(branch.cols.some((c) => c.includes('st-col-end')), '最后一个分支用 └ 收尾');
+    assert.ok(branch.cols.some((c) => c.includes('st-col-gutter')), '分支续链保留父级竖线');
+    assert.notEqual(branch.gutterLine, 'rgba(0, 0, 0, 0)', '竖线有可见颜色');
+    assert.notEqual(branch.connLine, 'rgba(0, 0, 0, 0)', '横线有可见颜色');
+    assert.equal(branch.m5, branch.n1, '同级分支头左对齐');
+    assert.ok(branch.m5 - branch.m4 >= 24, '分支头比父节点缩进足够明显（至少 24px）');
+    assert.ok(branch.m6 - branch.m5 >= 18, '分支续链比分支头再缩进一层（Pi TUI 布局）');
+
+    const activePane = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]')?.textContent`),
+      '−',
+      '可折叠分支头显示 − 按钮',
+    );
+    await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('#pane-tree [data-node="m6"]')`), '折叠分支头会隐藏其子节点');
+    assert.equal(await page.evaluate(activePane), 'tree', '点折叠按钮不能触发切分支跳转');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]')?.textContent`),
+      '+',
+      '折叠后按钮变成 +',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]')?.getAttribute('aria-expanded')`),
+      'false',
+    );
+    assert.ok(await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m5"]')`), '被折叠节点本身还在');
+    await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m6"]')`), '再点展开恢复子节点');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m5"]')?.textContent`),
+      '−',
+    );
+
+    await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m4"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#pane-tree [data-node="m5"]') && !document.querySelector('#pane-tree [data-node="m6"]') && !document.querySelector('#pane-tree [data-node="n1"]')`),
+      '折叠分叉点隐藏整片分支',
+    );
+    await page.evaluate(`document.querySelector('#pane-tree [data-tree-fold="m4"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m5"]') && !!document.querySelector('#pane-tree [data-node="n1"]')`), '展开分叉点恢复所有分支');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree .st-current')?.closest('.st-node')?.textContent.includes('换个思路再试试')`),
+      true,
+      '新消息成为当前 leaf',
+    );
+
+    const partial = JSON.stringify({
+      type: 'message',
+      id: 'n2',
+      parentId: 'n1',
+      timestamp: '2026-01-01T00:00:30.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: '写到一半的消息' }], timestamp: 30_000 },
+    });
+    fs.appendFileSync(file, partial.slice(0, 30), 'utf8');
+    await sleep(2600);
+    assert.equal((await paneText()).includes('写到一半'), false, '写到一半的行不显示');
+    fs.appendFileSync(file, `${partial.slice(30)}\n`, 'utf8');
+    assert.ok(
+      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('写到一半的消息')`, { tries: 120 }),
+      '整行落盘后 Tree 自动刷新',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：Tree tab 首次点用户节点（未附加 agent）也能回填输入框（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const realRoot = path.join(base, 'pi-sessions-real');
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  fs.mkdirSync(realRoot, { recursive: true });
+  try {
+    fs.symlinkSync(realRoot, sessionsRoot, 'dir');
+  } catch {
+    return t.skip('当前平台不支持目录 symlink');
+  }
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '第一问' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'text', text: '第一答' }] },
+        { role: 'user', timestamp: 3000, content: [{ type: 'text', text: '首次点我回填' }] },
+      ],
+      'tree-first',
+    );
+    page = await openBrowser({ tag: 'tree-first', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-first')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m3"]')`), '树里看到用户节点');
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m3"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('input')?.value === '首次点我回填'`), '未附加 agent 首次点用户节点也要回填输入框');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：Tree tab 长会话点很早的节点切分支后时间线整体重绘（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const messages = [];
+    let ts = 1000;
+    for (let i = 0; i < 40; i++) {
+      messages.push({ role: 'user', timestamp: (ts += 1), content: [{ type: 'text', text: `第 ${i} 句` }] });
+      messages.push({ role: 'assistant', timestamp: (ts += 1), content: [{ type: 'text', text: `回答 ${i}` }] });
+    }
+    const file = writeSession(sessionsRoot, created.workspace, messages, 'long-tree');
+
+    page = await openBrowser({ tag: 'tree-jump', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_long-tree')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m2"]')`), '树里能看到很早的节点');
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline')?.innerText.includes('第 0 句') || false`),
+      false,
+      '首屏只画尾部，第 0 句还不在时间线里',
+    );
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`,
+      ),
+      '切到对话 tab',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline')?.innerText.includes('第 0 句') && document.getElementById('timeline')?.innerText.includes('回答 0') && !document.getElementById('timeline')?.innerText.includes('第 39 句')`,
+      ),
+      '时间线按新分支重绘：只到 m2，旧尾部消息不残留',
+    );
+    const marker = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
+    assert.equal(marker.parentId, 'm2');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

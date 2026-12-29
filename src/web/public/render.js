@@ -2057,6 +2057,112 @@ function sameSessionPath(a, b) {
   return x === y;
 }
 
+const TREE_BADGES = { user: '用户', assistant: '助手', compaction: '压缩', branch_summary: '分支摘要' };
+
+const TREE_INDENT_MAX = 8;
+
+function flattenSessionTree(roots, collapsed) {
+  const multipleRoots = roots.length > 1;
+  const rows = [];
+  const stack = [];
+  const isCollapsed = (id) => id != null && collapsed && collapsed.has(id);
+  for (let i = roots.length - 1; i >= 0; i--) {
+    stack.push([roots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, i === roots.length - 1, [], multipleRoots, true, roots.length]);
+  }
+  while (stack.length > 0) {
+    const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild, isRoot, siblings] = stack.pop();
+    const children = Array.isArray(node.children) ? node.children : [];
+    const multipleChildren = children.length > 1;
+    const foldable = Boolean(node.id != null && children.length > 0 && (isRoot || siblings > 1 || multipleChildren));
+    const folded = foldable && isCollapsed(node.id);
+    rows.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild, foldable, folded });
+    if (folded) continue;
+    let childIndent;
+    if (multipleChildren) childIndent = indent + 1;
+    else if (justBranched && indent > 0) childIndent = indent + 1;
+    else childIndent = indent;
+    const connectorDisplayed = showConnector && !isVirtualRootChild;
+    const displayIndent = multipleRoots ? Math.max(0, indent - 1) : indent;
+    const connectorPosition = Math.max(0, displayIndent - 1);
+    const childGutters = connectorDisplayed ? [...gutters, { position: connectorPosition, show: !isLast }] : gutters;
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push([
+        children[i],
+        childIndent,
+        multipleChildren,
+        multipleChildren,
+        i === children.length - 1,
+        childGutters,
+        false,
+        false,
+        children.length,
+      ]);
+    }
+  }
+  return { rows, multipleRoots };
+}
+
+function treePrefixHtml(row, multipleRoots) {
+  const displayIndent = multipleRoots ? Math.max(0, row.indent - 1) : row.indent;
+  if (displayIndent <= 0) return '';
+  const connector = row.showConnector && !row.isVirtualRootChild;
+  const from = Math.max(0, displayIndent - TREE_INDENT_MAX);
+  const cells = [];
+  for (let level = from; level < displayIndent; level++) {
+    const gutter = row.gutters.find((g) => g.position === level);
+    if (gutter) {
+      cells.push(`<span class="st-col ${gutter.show ? 'st-col-gutter' : 'st-col-empty'}"></span>`);
+    } else if (connector && level === displayIndent - 1) {
+      cells.push(`<span class="st-col ${row.isLast ? 'st-col-end' : 'st-col-tee'}"></span>`);
+    } else {
+      cells.push('<span class="st-col st-col-empty"></span>');
+    }
+  }
+  return `<span class="st-prefix" aria-hidden="true">${cells.join('')}</span>`;
+}
+
+function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots) {
+  const { node } = row;
+  const badge = TREE_BADGES[node.type] || '节点';
+  const prefix = treePrefixHtml(row, multipleRoots);
+  const fold = row.foldable
+    ? `<button type="button" class="st-fold" data-tree-fold="${esc(node.id)}" aria-expanded="${row.folded ? 'false' : 'true'}" title="${row.folded ? '展开子节点' : '折叠子节点'}">${row.folded ? '+' : '−'}</button>`
+    : '<span class="st-fold-slot" aria-hidden="true"></span>';
+  const gotoable = Boolean(canSwitch && node.id != null);
+  const cls = [
+    'st-node',
+    `st-${node.type}`,
+    node.active ? 'st-active' : '',
+    node.id === leafId ? 'st-leaf' : '',
+    gotoable ? 'st-gotoable' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const label = node.label ? `<span class="st-label">${esc(node.label)}</span>` : '';
+  const current = node.id === leafId ? '<span class="st-current">当前</span>' : '';
+  const time = node.ts ? `<span class="st-time">${esc(ago(node.ts))}</span>` : '';
+  const text = node.preview
+    ? `<span class="st-text" title="${esc(node.preview)}">${esc(node.preview)}</span>`
+    : '<span class="st-text"><span class="st-empty">（无文本）</span></span>';
+  const tip = gotoable
+    ? node.type === 'user'
+      ? '点击切到这条消息之前（改完发送会开新分支）'
+      : '点击切到这条分支'
+    : '不能切换分支';
+  const go = gotoable ? ` data-goto="${esc(node.id)}" role="button" tabindex="0"` : '';
+  return `<div class="${cls}" data-node="${esc(node.id ?? '')}" data-depth="${row.indent}" title="${esc(tip)}"${go}><div class="st-row">${prefix}${fold}<span class="st-dot" aria-hidden="true"></span><span class="st-badge">${esc(badge)}</span>${label}${text}${current}${time}</div></div>`;
+}
+
+// 「Tree」会话树 tab 的 HTML：服务端按 entry 树折叠掉中间消息后的视图（口径见 src/web/session-tree.mjs）。
+// 布局对齐 Pi TUI 的 /tree：分叉子节点带 ├/└ 连接线并缩进，分支后代再缩进一层；线性链保持平铺。
+export function sessionTreeHtml(tree, { canSwitch = true, collapsed = null } = {}) {
+  const roots = Array.isArray(tree?.roots) ? tree.roots : [];
+  if (!roots.length) return '<div class="st"><div class="st-empty">这个会话还没有可展示的节点</div></div>';
+  const { rows, multipleRoots } = flattenSessionTree(roots, collapsed);
+  const leafId = tree.leafId ?? null;
+  return `<div class="st">${rows.map((row) => sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots)).join('')}</div>`;
+}
+
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
   const keep = (s) =>
     !onlyAttached || s.attached || s.streaming || s.subagentRunning > 0 || (current != null && sameSessionPath(s.file, current));
