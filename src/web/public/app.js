@@ -215,6 +215,76 @@ function inboxSessionState(wsId, file) {
   return { row, here, queued, streaming, subagents, attached, busy: streaming || subagents > 0 || queued };
 }
 
+const SETTLED_HOLD_MS = 500;
+const SHELF_FOLD_MS = 220;
+let settledHoldTimer = 0;
+let settledFoldAnim = null;
+
+function settledBodyEl() {
+  return document.querySelector('[data-morph="shelf-body:settled"]');
+}
+
+function cancelSettledAutoCollapse() {
+  if (settledHoldTimer) {
+    clearTimeout(settledHoldTimer);
+    settledHoldTimer = 0;
+  }
+  if (settledFoldAnim) {
+    settledFoldAnim.cancel();
+    settledFoldAnim = null;
+  }
+}
+
+function setSettledShelfOpen(open) {
+  if ((S.inboxShelves.settled === true) === open) return;
+  S.inboxShelves = { ...S.inboxShelves, settled: open };
+  writeInboxShelves(S.inboxShelves);
+  renderSidebar();
+}
+
+function collapseSettledShelf() {
+  if (S.inboxShelves.settled !== true) return;
+  const body = settledBodyEl();
+  const height = body?.getBoundingClientRect().height || 0;
+  if (!body?.animate || height <= 0) {
+    setSettledShelfOpen(false);
+    return;
+  }
+  const anim = body.animate(
+    [{ height: `${height}px`, opacity: 1 }, { height: '0px', opacity: 0 }],
+    { duration: SHELF_FOLD_MS, easing: 'cubic-bezier(0.4, 0, 0.3, 1)' },
+  );
+  settledFoldAnim = anim;
+  anim.addEventListener('finish', () => {
+    if (settledFoldAnim === anim) settledFoldAnim = null;
+    setSettledShelfOpen(false);
+  });
+  anim.addEventListener('cancel', () => {
+    if (settledFoldAnim === anim) settledFoldAnim = null;
+    if (!body.isConnected && S.inboxShelves.settled === true) setSettledShelfOpen(false);
+  });
+}
+
+function startSettledHold() {
+  cancelSettledAutoCollapse();
+  settledHoldTimer = setTimeout(() => {
+    settledHoldTimer = 0;
+    collapseSettledShelf();
+  }, SETTLED_HOLD_MS);
+}
+
+function revealSettledShelf() {
+  const body = settledBodyEl();
+  const height = body?.getBoundingClientRect().height || 0;
+  if (body?.animate && height > 0) {
+    body.animate(
+      [{ height: '0px', opacity: 0.4 }, { height: `${height}px`, opacity: 1 }],
+      { duration: SHELF_FOLD_MS, easing: 'cubic-bezier(0.2, 0.7, 0.25, 1)' },
+    );
+  }
+  startSettledHold();
+}
+
 async function settleInboxSession(wsId, file) {
   if (!wsId || !file) return false;
   const state = inboxSessionState(wsId, file);
@@ -230,7 +300,8 @@ async function settleInboxSession(wsId, file) {
   writeInboxOrders(S.inboxOrders);
   S.inboxManual = setManualSettled(S.inboxManual, key, now);
   writeInboxManual(S.inboxManual);
-  if (S.inboxShelves.settled !== true) {
+  const revealsSettled = S.inboxShelves.settled !== true;
+  if (revealsSettled) {
     S.inboxShelves = { ...S.inboxShelves, settled: true };
     writeInboxShelves(S.inboxShelves);
   }
@@ -246,7 +317,9 @@ async function settleInboxSession(wsId, file) {
     if (agentKey && S.agentKey === agentKey) S.agentKey = null;
   }
   renderSidebar();
-  if (state.attached && state.here) renderWorkspaceShell(false);
+  if (revealsSettled) revealSettledShelf();
+  else if (settledHoldTimer || settledFoldAnim) startSettledHold();
+  if (state.here) void openNewSessionPage(wsId);
   if (state.attached) {
     try {
       await api(`/api/ws/${encodeURIComponent(wsId)}/stop`, {
@@ -275,11 +348,14 @@ function applyInboxPlan(plan) {
     S.inboxManual = plan.manual;
     writeInboxManual(S.inboxManual);
   }
-  if (plan.kind === 'settle' && S.inboxShelves.settled !== true) {
+  const revealsSettled = plan.kind === 'settle' && S.inboxShelves.settled !== true;
+  if (revealsSettled) {
     S.inboxShelves = { ...S.inboxShelves, settled: true };
     writeInboxShelves(S.inboxShelves);
   }
   renderSidebar();
+  if (revealsSettled) revealSettledShelf();
+  else if (plan.kind === 'settle' && (settledHoldTimer || settledFoldAnim)) startSettledHold();
   return true;
 }
 
@@ -2230,8 +2306,11 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
       ${
         view.settled.length
           ? shelfHead('settled', 'Settled', view.settled.length) +
-            settledShown.map((r) => rowHtml(r)).join('') +
-            moreSettled
+            (shelfOpen('settled')
+              ? `<div class="shelf-body" data-morph="shelf-body:settled">${settledShown
+                  .map((r) => rowHtml(r))
+                  .join('')}${moreSettled}</div>`
+              : settledShown.map((r) => rowHtml(r)).join(''))
           : ''
       }
       ${
@@ -2517,6 +2596,7 @@ function renderSidebar() {
       el.onclick = (e) => {
         e.stopPropagation();
         const name = el.dataset.shelfToggle;
+        if (name === 'settled') cancelSettledAutoCollapse();
         S.inboxShelves = { ...S.inboxShelves, [name]: S.inboxShelves[name] !== true };
         writeInboxShelves(S.inboxShelves);
         renderSidebar();
