@@ -4335,8 +4335,35 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       '1',
       'w1 窗口外会话的未读也算进去',
     );
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenW1File)});
+        return !!row && row.classList.contains('unread') && !!row.querySelector('.sess-unread-dot');
+      })()`),
+      '窗口外的未读会话要出现在分组里并带未读标记',
+    );
 
-    // 运行中 / 连接徽章也在 workspace 行上
+    await page.evaluate(`document.getElementById('btn-new-ws').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-id')`), '打开新建 workspace 页');
+    assert.ok(await page.waitFor(`document.getElementById('new-id').value.length > 0`), '自动生成 id');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-id');
+      el.value = 'w3';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`!document.getElementById('btn-create').disabled`), '新 id 可用');
+    await page.evaluate(`document.getElementById('btn-create').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w3'`), '新建 workspace 后切换过去');
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenW1File)});
+        return !!row && row.classList.contains('unread');
+      })()`),
+      '新建 workspace 不会把其他 workspace 的会话截断回 12 条窗口',
+    );
+
+    // 运行中徽章在 workspace 行上；连着 agent 但空闲时不显示连接徽章
     await post('/api/ws/w2/prompt', { message: 'hold:15000', session: w2Files[1], fresh: false });
     assert.ok(
       await page.waitFor(`!!document.querySelector('[data-ws="w2"] .ws-badge.run')`, { tries: 100 }),
@@ -4348,14 +4375,9 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       '运行中徽章计数正确',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('[data-ws="w2"] .ws-badge.connected')?.innerText`),
-      '1',
-      '连接了 agent 的 workspace 行显示连接徽章',
-    );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('[data-ws="w1"] .ws-badge.connected')`),
+      await page.evaluate(`!!document.querySelector('.ws-badge.connected')`),
       false,
-      '没有连接 agent 的 workspace 不显示连接徽章',
+      'workspace 行不再显示连接徽章',
     );
   } finally {
     if (page) await page.close();
