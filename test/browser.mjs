@@ -2776,7 +2776,7 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
 
     await type('/');
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
-    assert.equal(await page.evaluate(`typeof window.__releasePrompt === 'function'`), true, 'prompt 响应确实还扣在测试手里');
+    assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应确实还扣在测试手里');
     await page.evaluate(`window.__releasePrompt()`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 3`), '连上后要列出三条命令');
     assert.deepEqual(
