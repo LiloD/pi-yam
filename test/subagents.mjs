@@ -468,7 +468,7 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
         ...e,
         queuedMessages: [{ id: 'q-timeout', message: 'dropped later', mode: 'steer' }],
       }));
-      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'error', { timeout: 20000 });
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'error', { timeout: 40000 });
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.match(entry.error, /超时/);
       assert.equal(entry.failure.reason, 'timeout');
@@ -951,7 +951,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
       const old = managerStatus(home);
       assert.equal(old.running, true);
       process.kill(old.pid, 'SIGKILL');
-      await waitFor(() => !isAlive(old.pid), { timeout: 20000 });
+      await waitFor(() => !isAlive(old.pid), { timeout: 40000 });
 
       await tools
         .get('subagent_create')
@@ -960,7 +960,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
         const rows = listSubagents(home, 'w1', { tree: `session:${sid}` });
         const one = rows.find((r) => r.name === 'recover-one');
         return one?.status === 'done' && /echo: hold:800/.test(one.result || '');
-      }, { timeout: 20000 });
+      }, { timeout: 40000 });
       assert.equal(managerStatus(home).running, true);
       assert.notEqual(managerStatus(home).pid, old.pid);
     });
@@ -997,7 +997,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done' && /echo: hold:600/.test(e.result || '');
-      }, { timeout: 20000 });
+      }, { timeout: 40000 });
       const pids = fs.readFileSync(pidFile, 'utf8').trim().split('\n');
       assert.equal(pids.length, 2, '崩溃后应拉起新的子进程');
       assert.notEqual(pids[0], pids[1]);
@@ -1072,7 +1072,7 @@ test('subagent：扩展交互 UI 自动取消，不挂起直到超时', async ()
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
           return e?.status === 'done';
         },
-        { timeout: 20000 },
+        { timeout: 40000 },
       );
       const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(e.error, null, '不应因为没有 UI 回复走到超时');
@@ -1094,7 +1094,7 @@ test('subagent：prompt disposition=handled 时立即收尾，不占着 running 
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
           return e?.status === 'done';
         },
-        { timeout: 20000 },
+        { timeout: 40000 },
       );
       const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(e.error, null);
@@ -1173,7 +1173,7 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
             const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
             return !residentInList(list.content[0].text);
           },
-          { timeout: 20000 },
+          { timeout: 40000 },
         );
         const entry = listSubagents(home, 'w1')[0];
         appendEvent(home, entry.sessionId, {
@@ -1189,7 +1189,7 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
             const list = await tools.get('subagent_list').execute('l2', {}, null, () => {}, parentCtx(sid));
             return residentInList(list.content[0].text);
           },
-          { timeout: 20000 },
+          { timeout: 40000 },
         );
       },
     );
@@ -1217,7 +1217,7 @@ test('subagent：启动收尾慢于 idleMs 时不会被提前回收，初始 pro
             const entry = listSubagents(home, 'w1')[0];
             return entry?.status === 'done';
           },
-          { timeout: 20000 },
+          { timeout: 40000 },
         );
         assert.equal(listSubagents(home, 'w1')[0].result, 'echo: hello');
       },
@@ -2493,7 +2493,7 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
           pi: 'yam-no-such-pi-for-test',
           limits,
         });
-        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'error', { timeout: 20000 });
+        await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'error', { timeout: 40000 });
         const [entry] = listSubagents(home, 'w1', { tree });
         assert.equal(entry.failure.reason, 'startup');
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);

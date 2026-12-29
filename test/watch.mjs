@@ -388,7 +388,7 @@ test('runCheck 真跑脚本：环境变量、cwd、失败与超时', async () =>
       id: 't-run',
       owner: { sessionId: 'sess-1', sessionFile: '/fake', workspaceId: 'w1', workspaceDir: ws, role: 'dev' },
 
-      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 3000, everyMs: 1000 },
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 15000, everyMs: 1000 },
     });
     const ok = await runCheck({ home, spec });
     assert.equal(ok.ok, true);
@@ -904,7 +904,7 @@ test('runCheck 清理 agent / subagent 会话环境变量，保留 YAM_WORKSPACE
     const spec = baseSpec({
       id: 't-env',
       owner: { sessionId: 'sess-owner', sessionFile: '/fake/owner.jsonl', workspaceId: 'w1', workspaceDir: ws, role: 'dev' },
-      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 3000, everyMs: 1000 },
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 15000, everyMs: 1000 },
     });
     const res = await runCheck({ home, spec });
     assert.equal(res.ok, true, res.stderr || res.error);

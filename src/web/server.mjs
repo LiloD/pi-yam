@@ -2471,23 +2471,48 @@ export async function serve({
       res.end(JSON.stringify({ error: err.message }));
     });
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
   server.on('close', () => {
     shuttingDown = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     client.close();
   });
-  if (stopAgentdOnClose) {
-    const rawClose = server.close.bind(server);
-    server.close = (cb) => {
-      rawClose(async (err) => {
+  const rawClose = server.close.bind(server);
+  server.close = (cb) => {
+    shuttingDown = true;
+    if (beat) clearInterval(beat);
+    beat = null;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    for (const res of clients) {
+      try {
+        res.end();
+      } catch {}
+    }
+    clients.clear();
+    let forceTimer = null;
+    rawClose(async (err) => {
+      if (forceTimer) clearTimeout(forceTimer);
+      if (stopAgentdOnClose) {
         try {
           await stopAgentd(root);
         } catch {}
-        if (typeof cb === 'function') cb(err);
-      });
-      return server;
-    };
-  }
+      }
+      if (typeof cb === 'function') cb(err);
+    });
+    setImmediate(() => {
+      try {
+        server.closeIdleConnections?.();
+      } catch {}
+    });
+    forceTimer = setTimeout(() => {
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+    }, 1500);
+    forceTimer.unref?.();
+    return server;
+  };
 
   let beat = null;
   function startBeat() {
@@ -2505,17 +2530,25 @@ export async function serve({
 
   const bind = (p) =>
     new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(p, '127.0.0.1', resolve);
+      const onError = (err) => {
+        server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(p, '127.0.0.1');
     });
   if (port === 0) {
     for (let attempt = 0; ; attempt++) {
       try {
-        await bind(20000 + Math.floor(Math.random() * 30000));
+        await bind(attempt >= 50 ? 0 : 20000 + Math.floor(Math.random() * 30000));
         break;
       } catch (err) {
-
-        if ((err.code !== 'EADDRINUSE' && err.code !== 'EACCES') || attempt >= 20) throw err;
+        if ((err.code !== 'EADDRINUSE' && err.code !== 'EACCES') || attempt >= 50) throw err;
       }
     }
   } else {
