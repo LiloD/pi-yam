@@ -10172,7 +10172,7 @@ async function createWorkspace() {
       method: 'POST',
       body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined, name: newWs.name || undefined }),
     });
-    applyState(await api('/api/state'));
+    applyState(await api('/api/state?full=*'));
     S.expanded.add(r.instance);
     await selectWorkspace(r.instance);
   } catch (err) {
