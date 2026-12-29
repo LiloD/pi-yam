@@ -1291,6 +1291,23 @@ test('sessionRows：收起后只列连着的会话，当前这条要留下', () 
   assert.equal(sessionRows(items, { limit: 2 }).length, 2);
   assert.equal(sessionRows(undefined, { onlyAttached: true }).length, 0);
   assert.equal(items.length, 4, '不该改原数组');
+
+  const withUnread = [
+    { file: 'a' },
+    { file: 'b' },
+    { file: 'c', unread: true },
+    { file: 'd', attached: true },
+  ];
+  assert.deepEqual(
+    sessionRows(withUnread, { limit: 2, keepUnread: true }).map((s) => s.file),
+    ['a', 'b', 'c'],
+    '窗口外的未读行也要列出来',
+  );
+  assert.deepEqual(
+    sessionRows(withUnread, { limit: 2, onlyAttached: true, keepUnread: true }).map((s) => s.file),
+    ['c', 'd'],
+    '只列连着的会话时未读也不漏',
+  );
 });
 
 test('sessionDotOf：连接、空闲、主 agent 在跑、等 subagent 分得清', () => {

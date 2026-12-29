@@ -2186,8 +2186,22 @@ export function sessionTreeHtml(tree, { canSwitch = true, collapsed = null } = {
   return `<div class="st">${rows.map((row) => sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots)).join('')}</div>`;
 }
 
-export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8 } = {}) {
+export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8, keepUnread = false } = {}) {
   const keep = (s) =>
-    !onlyAttached || s.attached || s.streaming || s.subagentRunning > 0 || (current != null && sameSessionPath(s.file, current));
-  return items.filter(keep).slice(0, limit);
+    (keepUnread && s?.unread) ||
+    !onlyAttached ||
+    s.attached ||
+    s.streaming ||
+    s.subagentRunning > 0 ||
+    (current != null && sameSessionPath(s.file, current));
+  const kept = items.filter(keep);
+  const shown = kept.slice(0, limit);
+  if (!keepUnread) return shown;
+  const shownFiles = new Set(shown.map((s) => s.file));
+  for (const s of kept.slice(limit)) {
+    if (!s.unread || shownFiles.has(s.file)) continue;
+    shown.push(s);
+    shownFiles.add(s.file);
+  }
+  return shown;
 }

@@ -4335,8 +4335,15 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       '1',
       'w1 窗口外会话的未读也算进去',
     );
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenW1File)});
+        return !!row && row.classList.contains('unread') && !!row.querySelector('.sess-unread-dot');
+      })()`),
+      '窗口外的未读会话要出现在分组里并带未读标记',
+    );
 
-    // 运行中 / 连接徽章也在 workspace 行上
+    // 运行中徽章在 workspace 行上；连着 agent 但空闲时不显示连接徽章
     await post('/api/ws/w2/prompt', { message: 'hold:15000', session: w2Files[1], fresh: false });
     assert.ok(
       await page.waitFor(`!!document.querySelector('[data-ws="w2"] .ws-badge.run')`, { tries: 100 }),
@@ -4348,14 +4355,9 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       '运行中徽章计数正确',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('[data-ws="w2"] .ws-badge.connected')?.innerText`),
-      '1',
-      '连接了 agent 的 workspace 行显示连接徽章',
-    );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('[data-ws="w1"] .ws-badge.connected')`),
+      await page.evaluate(`!!document.querySelector('.ws-badge.connected')`),
       false,
-      '没有连接 agent 的 workspace 不显示连接徽章',
+      'workspace 行不再显示连接徽章',
     );
   } finally {
     if (page) await page.close();

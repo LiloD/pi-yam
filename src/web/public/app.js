@@ -1419,10 +1419,6 @@ let stateRequestSeq = 0;
 let fullStateSeq = 0;
 const rowStateSeq = new Map();
 
-function sidebarFullStateNeeded() {
-  return inboxSideMode() || Boolean(S.sideQuery.trim());
-}
-
 function sidebarStateParams(onlyWsParam) {
   const fullSearch = !inboxSideMode() && Boolean(S.sideQuery.trim());
   let onlyWs = onlyWsParam;
@@ -1430,7 +1426,8 @@ function sidebarStateParams(onlyWsParam) {
   const params = new URLSearchParams();
   if (onlyWs) {
     params.set('ws', onlyWs);
-  } else if (inboxSideMode() || fullSearch) {
+    params.set('all', '1');
+  } else {
     params.set('full', '*');
     if (inboxSideMode()) params.set('archived', '1');
   }
@@ -1441,10 +1438,8 @@ async function refresh() {
   const seq = ++stateRequestSeq;
   try {
     const params = new URLSearchParams();
-    if (sidebarFullStateNeeded()) {
-      params.set('full', '*');
-      if (inboxSideMode()) params.set('archived', '1');
-    }
+    params.set('full', '*');
+    if (inboxSideMode()) params.set('archived', '1');
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
     if (seq < fullStateSeq) return;
@@ -1897,16 +1892,14 @@ function statsOfWorkspace(w) {
   let running = 0;
   let mainRunning = 0;
   let subagentWaiting = 0;
-  let connected = 0;
   for (const s of rows) {
     if (isUnread(S.seen, s)) unread++;
-    if (s.attached) connected++;
     const sub = Number(s.subagentRunning) || 0;
     if (s.streaming) mainRunning++;
     if (s.streaming || sub) running++;
     if (!s.streaming && sub) subagentWaiting++;
   }
-  return { unread, running, mainRunning, subagentWaiting, connected };
+  return { unread, running, mainRunning, subagentWaiting };
 }
 
 function runningTitle(running, subagentWaiting) {
@@ -1920,16 +1913,12 @@ function runDotClass(stats) {
 }
 
 function wsBadgesHtml(stats) {
-  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0, connected = 0 } = stats || {};
-  if (!unread && !running && !connected) return '';
+  const { unread = 0, running = 0, mainRunning = 0, subagentWaiting = 0 } = stats || {};
+  if (!unread && !running) return '';
   const runCls = runDotClass(stats);
   return `<span class="ws-badges">${
     running
       ? `<span class="ws-badge run ${runCls}" title="${runningTitle(running, subagentWaiting)}"><span class="dot ${runCls}"></span>${running}</span>`
-      : ''
-  }${
-    connected
-      ? `<span class="ws-badge connected" title="${connected} 个会话连着 agent"><span class="dot on"></span>${connected}</span>`
       : ''
   }${
     unread
@@ -2041,6 +2030,7 @@ function classicSessHtml(wsId, s, { current, busy, flat = false }) {
     title="${esc(time(s.mtime))} · 双击改名">
     ${dotHtml}
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
+    ${s.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
 }
@@ -2067,7 +2057,7 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
     ${dotHtml}
     <div class="sess-body">
       <div class="sess-line1">
-        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}
+        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}${s.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}
         <span class="sess-right">
           <span class="sess-when">${when}</span>
           <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
@@ -2321,8 +2311,8 @@ function renderSidebar() {
         const onlyAttached = S.attachedOnly.has(w.id);
         const current = onWs ? S.view.session : null;
         const all = itemsByWs.get(w.id);
-        const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8 });
-        const more = q || onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
+        const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8, keepUnread: !q });
+        const more = q || onlyAttached ? 0 : Math.max(0, (w.sessions?.count || 0) - items.length);
 
         const label = workspaceLabelOf(w);
         return `<div class="ws-block" data-block="${esc(w.id)}">
