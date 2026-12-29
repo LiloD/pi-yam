@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import yamWatchExtension from '../src/extension/yam-watch.mjs';
+import yamTreeExtension from '../src/extension/yam-tree.mjs';
 import { appendEvent, readCursor, inboxFile } from '../src/inbox.mjs';
 import { agentMailboxId, createMessageEvent } from '../src/message.mjs';
 import { removeDirSync, sleep, waitFor } from './helpers.mjs';
@@ -264,4 +265,187 @@ test('扩展：同一个事件 id 重复写两行只投递一次；ephemeral 会
   } finally {
     removeDirSync(root);
   }
+});
+function makeTreeCommand({ idle = true, leaf = 'old', navigate = null, appendError = null, entries = null, editor = '' } = {}) {
+  let command = null;
+  const calls = { append: [], notify: [], editor: [] };
+  const state = { leaf, editor };
+  const pi = {
+    registerCommand(name, opts) {
+      command = { name, ...opts };
+    },
+    appendEntry(customType, data) {
+      if (appendError) throw appendError;
+      calls.append.push({ customType, data });
+      state.leaf = 'marker';
+    },
+  };
+  yamTreeExtension(pi);
+  const ctx = {
+    isIdle: () => idle,
+    sessionManager: { getLeafId: () => state.leaf, getEntry: (id) => entries?.[id] },
+    navigateTree: async (targetId, options) => {
+      calls.navigate = { targetId, options };
+      if (navigate) return navigate({ state, targetId, options });
+      state.leaf = targetId;
+      return { cancelled: false };
+    },
+    ui: {
+      notify: (message, type) => calls.notify.push({ message, type }),
+      getEditorText: () => state.editor,
+      setEditorText: (text) => {
+        state.editor = text;
+        calls.editor.push(text);
+      },
+    },
+  };
+  return {
+    name: command.name,
+    calls,
+    state,
+    ctx,
+    run: (args) => command.handler(args, ctx),
+  };
+}
+
+test('yam-tree 扩展：缺 id / 非空闲时不切换分支，并提示原因', async () => {
+  const a = makeTreeCommand();
+  assert.equal(a.name, 'yam-goto');
+  await a.run('');
+  assert.equal(a.calls.navigate, undefined);
+  assert.deepEqual(a.calls.notify, [{ message: '缺少节点 id', type: 'error' }]);
+
+  const b = makeTreeCommand({ idle: false });
+  await b.run('e1');
+  assert.equal(b.calls.navigate, undefined);
+  assert.equal(b.calls.notify[0].type, 'warning');
+  assert.match(b.calls.notify[0].message, /正在运行或压缩/);
+});
+
+test('yam-tree 扩展：切到助手/压缩节点时 navigateTree + 落盘 leaf 标记', async () => {
+  const c = makeTreeCommand({ leaf: 'old' });
+  await c.run('e1');
+  assert.deepEqual(c.calls.navigate, { targetId: 'e1', options: { summarize: false } });
+  assert.equal(c.calls.append.length, 1);
+  assert.equal(c.calls.append[0].customType, 'yam-session-tree-goto');
+  assert.equal(c.calls.append[0].data.targetId, 'e1');
+  assert.equal(c.calls.append[0].data.leafId, 'e1');
+  assert.equal(c.calls.editor.length, 0);
+  assert.equal(c.calls.notify.length, 0);
+});
+
+test('yam-tree 扩展：用户消息节点按 Pi 语义切到父节点并把原文预填回输入框', async () => {
+  const d = makeTreeCommand({
+    leaf: 'leaf2',
+    navigate: ({ state }) => {
+      state.leaf = 'parent1';
+      return { cancelled: false, editorText: '原来的提问' };
+    },
+  });
+  await d.run('u1');
+  assert.equal(d.calls.append.length, 1);
+  assert.equal(d.calls.append[0].data.leafId, 'parent1');
+  assert.deepEqual(d.calls.editor, ['原来的提问']);
+  assert.equal(d.calls.notify.length, 1);
+  assert.match(d.calls.notify[0].message, /新分支/);
+
+  const same = makeTreeCommand({
+    leaf: 'parent1',
+    navigate: ({ state }) => {
+      state.leaf = 'parent1';
+      return { cancelled: false, editorText: '还在原位也预填' };
+    },
+  });
+  await same.run('u1');
+  assert.equal(same.calls.append.length, 1, '叶子没变但预填了编辑框也要落盘标记');
+  assert.deepEqual(same.calls.editor, ['还在原位也预填']);
+});
+
+test('yam-tree 扩展：输入框已有草稿时不覆盖，只提示', async () => {
+  const d = makeTreeCommand({
+    leaf: 'leaf2',
+    editor: '我还没发的草稿',
+    entries: { u1: { id: 'u1', type: 'message', message: { role: 'user', content: '原来的提问' } } },
+    navigate: ({ state }) => {
+      state.leaf = 'parent1';
+      return { cancelled: false };
+    },
+  });
+  await d.run('u1');
+  assert.equal(d.calls.append.length, 1);
+  assert.deepEqual(d.calls.editor, [], '已有草稿不能被静默覆盖');
+  assert.equal(d.state.editor, '我还没发的草稿');
+  assert.match(d.calls.notify[0].message, /草稿/);
+});
+
+test('yam-tree 扩展：TUI wrapper 已自动回填且原本无草稿时提示回填成功', async () => {
+  const tui = makeTreeCommand({
+    leaf: 'leaf2',
+    editor: '',
+    entries: { u1: { id: 'u1', type: 'message', message: { role: 'user', content: '原来的提问' } } },
+    navigate: ({ state }) => {
+      state.editor = '原来的提问';
+      state.leaf = 'parent1';
+      return { cancelled: false };
+    },
+  });
+  await tui.run('u1');
+  assert.match(tui.calls.notify[0].message, /新分支/);
+  assert.doesNotMatch(tui.calls.notify[0].message, /草稿/);
+});
+
+test('yam-tree 扩展：RPC 模式 navigateTree 不返回 editorText 时，从用户消息 entry 取原文回填', async () => {
+  const rpc = makeTreeCommand({
+    leaf: 'leaf2',
+    entries: {
+      u1: {
+        id: 'u1',
+        type: 'message',
+        message: { role: 'user', content: [{ type: 'text', text: '第一行' }, { type: 'text', text: '第二行' }] },
+      },
+    },
+    navigate: ({ state }) => {
+      state.leaf = 'parent1';
+      return { cancelled: false };
+    },
+  });
+  await rpc.run('u1');
+  assert.equal(rpc.calls.append.length, 1, '落盘条件不能依赖 RPC 丢弃的 editorText');
+  assert.equal(rpc.calls.append[0].data.leafId, 'parent1');
+  assert.deepEqual(rpc.calls.editor, ['第一行\n第二行']);
+  assert.equal(rpc.calls.notify[0].type, 'info');
+
+  const imageOnly = makeTreeCommand({
+    leaf: 'parent1',
+    entries: { u2: { id: 'u2', type: 'message', message: { role: 'user', content: [{ type: 'image', data: 'xx' }] } } },
+    navigate: ({ state }) => {
+      state.leaf = 'parent1';
+      return { cancelled: false };
+    },
+  });
+  await imageOnly.run('u2');
+  assert.equal(imageOnly.calls.append.length, 1, '纯图片用户消息叶子没变也要落盘标记');
+  assert.deepEqual(imageOnly.calls.editor, []);
+});
+
+test('yam-tree 扩展：被取消 / 抛错 / 落盘失败都提示且不静默', async () => {
+  const cancelled = makeTreeCommand({ navigate: () => ({ cancelled: true }) });
+  await cancelled.run('e1');
+  assert.equal(cancelled.calls.append.length, 0);
+  assert.equal(cancelled.calls.notify[0].type, 'warning');
+
+  const failed = makeTreeCommand({
+    navigate: () => {
+      throw new Error('Entry e9 not found');
+    },
+  });
+  await failed.run('e9');
+  assert.equal(failed.calls.append.length, 0);
+  assert.equal(failed.calls.notify[0].type, 'error');
+  assert.match(failed.calls.notify[0].message, /Entry e9 not found/);
+
+  const appendFailed = makeTreeCommand({ appendError: new Error('disk full') });
+  await appendFailed.run('e1');
+  assert.equal(appendFailed.calls.notify[0].type, 'error');
+  assert.match(appendFailed.calls.notify[0].message, /disk full/);
 });

@@ -58,6 +58,29 @@ if (process.env.FAKE_PI_ENV_FILE) {
   );
 }
 
+let gotoSeq = 0;
+
+function sessionFileEntries() {
+  try {
+    return fs
+      .readFileSync(sessionFile, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+function contentText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join(' ');
+}
+
 function readSessionId(file) {
   try {
     const first = fs.readFileSync(file, 'utf8').split('\n')[0];
@@ -394,6 +417,67 @@ function handle(cmd) {
         try {
           fs.appendFileSync(promptLogFile, `${JSON.stringify(cmd.message)}\n`);
         } catch {}
+      }
+
+      if (/^\/yam-goto(\s|$)/.test(String(cmd.message))) {
+        const targetId = String(cmd.message).replace(/^\/yam-goto\s*/, '').trim().split(/\s+/)[0] || '';
+        const respond = () => out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } });
+        if (streaming) {
+          out({
+            type: 'extension_ui_request',
+            id: `goto-busy-${++gotoSeq}`,
+            method: 'notify',
+            message: '当前正在运行或压缩，等这一轮结束再切换分支',
+            notifyType: 'warning',
+          });
+          respond();
+          return;
+        }
+        if (!sessionFile || !targetId) {
+          respond();
+          return;
+        }
+        const entries = sessionFileEntries();
+        const entry = entries.find((e) => e.id === targetId && e.type !== 'session');
+        if (!entry) {
+          out({
+            type: 'extension_ui_request',
+            id: `goto-err-${++gotoSeq}`,
+            method: 'notify',
+            message: `切换分支失败：Entry ${targetId} not found`,
+            notifyType: 'error',
+          });
+          respond();
+          return;
+        }
+        const oldLeaf = entries.filter((e) => e.type !== 'session' && e.id).at(-1)?.id ?? null;
+        let leafId = entry.id;
+        let editorText = '';
+        if (entry.type === 'message' && entry.message?.role === 'user') {
+          leafId = entry.parentId ?? null;
+          editorText = contentText(entry.message.content);
+        }
+        const marker = {
+          type: 'custom',
+          customType: 'yam-session-tree-goto',
+          data: { targetId, leafId, fromLeafId: oldLeaf },
+          id: `goto${++gotoSeq}`,
+          parentId: leafId,
+          timestamp: new Date().toISOString(),
+        };
+        fs.appendFileSync(sessionFile, `${JSON.stringify(marker)}\n`, 'utf8');
+        if (editorText) {
+          out({ type: 'extension_ui_request', id: `goto-text-${++gotoSeq}`, method: 'set_editor_text', text: editorText });
+          out({
+            type: 'extension_ui_request',
+            id: `goto-msg-${++gotoSeq}`,
+            method: 'notify',
+            message: '已切到这条消息之前，修改后发送会开新分支',
+            notifyType: 'info',
+          });
+        }
+        respond();
+        return;
       }
 
       if (streaming && !cmd.streamingBehavior) {

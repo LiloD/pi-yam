@@ -1685,6 +1685,267 @@ test('web：只发附件的会话预览用附件名，不显示为空会话', as
   assert.equal(items.find((x) => x.file === mixed).preview, '[图片] shot.png [文件] report.pdf');
 });
 
+test('web：/api/ws/:id/session-tree 只读会话树，增量读、半行不吞、替换/原地改写重扫', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const metricEvents = [];
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    onMetric: (ev) => metricEvents.push(ev),
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(baseUrl + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  const get = (p, headers = H) => fetch(baseUrl + p, { headers });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const userLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'user', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const lines = [
+    { type: 'session', version: 3, id: 's-tree', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+    userLine('m1', null, '第一句', 1000),
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} }], timestamp: 2000 },
+    },
+    {
+      type: 'message',
+      id: 'm3',
+      parentId: 'm2',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: 'ok' }], timestamp: 3000 },
+    },
+    {
+      type: 'message',
+      id: 'm4',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '答案' }], timestamp: 4000 },
+    },
+  ];
+  const file = writeSession(sessionsRoot, w1, lines, 'tree');
+  const url = `/api/ws/w1/session-tree?session=${encodeURIComponent(file)}`;
+  const treeModes = () => metricEvents.filter((e) => e.name === 'session-tree').map((e) => e.mode);
+
+  assert.equal((await get(url, {})).status, 401, '没 token 不能读');
+  assert.equal((await get('/api/ws/w1/session-tree')).status, 400, '缺 session 参数要拒绝');
+  const pendingNew = await (await get(`/api/ws/w1/session-tree?session=${encodeURIComponent(path.join(path.dirname(file), 'not-flushed-yet.jsonl'))}`)).json();
+  assert.equal(pendingNew.pending, true, '还没落盘的新会话按空树处理');
+  assert.deepEqual(pendingNew.roots, []);
+  assert.equal(pendingNew.version, '');
+
+  let r = await (await get(url)).json();
+  assert.equal(r.total, 2);
+  assert.equal(r.roots.length, 1);
+  assert.equal(r.roots[0].type, 'user');
+  assert.equal(r.roots[0].preview, '第一句');
+  assert.equal(r.roots[0].children.length, 1);
+  assert.equal(r.roots[0].children[0].preview, '答案', '中间的工具调用和结果不生成节点');
+  assert.equal(r.leafId, 'm4');
+  assert.equal(r.roots[0].active, true);
+  assert.ok(r.version);
+  const v1 = r.version;
+  assert.deepEqual(treeModes(), ['full'], '首次请求整文件建树');
+
+  const cached = await (await get(url)).json();
+  assert.equal(cached.version, v1);
+  assert.deepEqual(cached.roots, r.roots);
+  assert.deepEqual(treeModes(), ['full', 'cache'], '文件没变时命中缓存');
+
+  const unchanged = await (await get(`${url}&v=${encodeURIComponent(v1)}`)).json();
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.version, v1);
+  assert.deepEqual(treeModes(), ['full', 'cache', 'cache']);
+
+  fs.appendFileSync(file, JSON.stringify(userLine('m5', 'm4', '第二句', 5000)) + '\n', 'utf8');
+  r = await (await get(url)).json();
+  assert.equal(r.total, 3);
+  assert.equal(r.leafId, 'm5');
+  assert.notEqual(r.version, v1);
+  assert.deepEqual(treeModes(), ['full', 'cache', 'cache', 'incremental'], '追加只读新字节');
+  const appendedBytes = metricEvents.filter((e) => e.name === 'session-tree').at(-1).bytes;
+  assert.ok(appendedBytes < fs.statSync(file).size, '不重读整个文件');
+
+  const pending = JSON.stringify({
+    type: 'message',
+    id: 'm6',
+    parentId: 'm5',
+    timestamp: '2026-01-01T00:00:06.000Z',
+    message: { role: 'user', content: [{ type: 'text', text: '第三句' }], timestamp: 6000 },
+  });
+  fs.appendFileSync(file, pending.slice(0, 30), 'utf8');
+  r = await (await get(`${url}&v=${encodeURIComponent(r.version)}`)).json();
+  assert.equal(r.unchanged, true, '写到一半的行先不算，版本不变');
+  fs.appendFileSync(file, `${pending.slice(30)}\n`, 'utf8');
+  r = await (await get(`${url}&v=${encodeURIComponent(v1)}`)).json();
+  assert.equal(r.total, 4);
+  assert.equal(r.leafId, 'm6');
+  assert.equal(r.roots[0].children[0].children[0].children[0].preview, '第三句');
+
+  const replacement = path.join(path.dirname(file), 'replacement.tmp');
+  fs.writeFileSync(
+    replacement,
+    [
+      { type: 'session', version: 3, id: 's2', timestamp: '2026-01-02T00:00:00.000Z', cwd: w1 },
+      userLine('x1', null, '全新会话', 2000),
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  fs.renameSync(replacement, file);
+  r = await (await get(url)).json();
+  assert.equal(r.total, 1);
+  assert.equal(r.roots[0].preview, '全新会话');
+  assert.equal(r.leafId, 'x1');
+  assert.equal(treeModes().at(-1), 'full', '文件被整体替换后全量重扫');
+
+  fs.writeFileSync(
+    file,
+    [
+      { type: 'session', version: 3, id: 's3', timestamp: '2026-01-03T00:00:00.000Z', cwd: w1 },
+      userLine('y1', null, '原地改写第一句', 3000),
+      userLine('y2', 'y1', '原地改写第二句', 4000),
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  r = await (await get(url)).json();
+  assert.equal(r.total, 2);
+  assert.equal(r.roots[0].preview, '原地改写第一句');
+  assert.equal(r.leafId, 'y2');
+  assert.equal(treeModes().at(-1), 'full', '同 inode 原地改写尾部对不上也要全量重扫');
+});
+
+test('web：POST /api/ws/:id/session-tree-goto 切换当前分支并落盘 leaf 标记', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body, headers = H) => fetch(baseUrl + p, { method: 'POST', headers, body: JSON.stringify(body) });
+  const get = (p) => fetch(baseUrl + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const userLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'user', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const assistantLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const file = writeSession(
+    sessionsRoot,
+    w1,
+    [
+      { type: 'session', version: 3, id: 's-goto', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      userLine('m1', null, '开始', 1000),
+      assistantLine('m2', 'm1', '回答一', 2000),
+      userLine('m3', 'm2', '分支 A', 3000),
+      assistantLine('m4', 'm3', 'A 回答', 4000),
+      userLine('m5', 'm2', '分支 B', 5000),
+      assistantLine('m6', 'm5', 'B 回答', 6000),
+    ],
+    'goto',
+  );
+  const treeUrl = `/api/ws/w1/session-tree?session=${encodeURIComponent(file)}`;
+  const transcriptUrl = `/api/ws/w1/transcript?session=${encodeURIComponent(file)}`;
+  const texts = async () => (await (await get(transcriptUrl)).json()).messages.map((m) => (m.content || []).map((b) => b.text || '').join(''));
+  const lastLine = () => JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
+
+  let tree = await (await get(treeUrl)).json();
+  assert.equal(tree.leafId, 'm6', '初始 leaf 是文件最后一条');
+  assert.deepEqual(await texts(), ['开始', '回答一', '分支 B', 'B 回答']);
+
+  assert.equal((await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'm4' }, {})).status, 401, '没 token 不能切');
+  assert.equal((await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'bad id' })).status, 400, '非法 entry id 要拒绝');
+  assert.equal((await post('/api/ws/w1/session-tree-goto', { entryId: 'm4' })).status, 400, '缺 session 要拒绝');
+
+  const toA = await (await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'm4' })).json();
+  assert.equal(toA.changed, true);
+  assert.ok(toA.key);
+  assert.equal(toA.disposition, 'handled');
+  let marker = lastLine();
+  assert.equal(marker.type, 'custom');
+  assert.equal(marker.customType, 'yam-session-tree-goto');
+  assert.equal(marker.parentId, 'm4', '标记挂在目标节点下，文件最后一行就是新 leaf');
+  assert.equal(marker.data.targetId, 'm4');
+  assert.deepEqual(await texts(), ['开始', '回答一', '分支 A', 'A 回答'], '对话时间线切到分支 A');
+  tree = await (await get(treeUrl)).json();
+  assert.equal(tree.leafId, 'm4');
+  const activeIds = [];
+  const walk = (n) => {
+    if (n.active) activeIds.push(n.id);
+    for (const c of n.children || []) walk(c);
+  };
+  for (const r of tree.roots) walk(r);
+  assert.deepEqual(activeIds.sort(), ['m1', 'm2', 'm3', 'm4'], '树里活跃分支跟着切到分支 A');
+  assert.equal(tree.roots[0].children[0].children.length, 2, '分叉结构保留，两条分支都还在');
+
+  const toUser = await (await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'm5' })).json();
+  assert.equal(toUser.changed, true);
+  marker = lastLine();
+  assert.equal(marker.parentId, 'm2', '用户消息按 Pi 语义切到它的父节点');
+  assert.equal(marker.data.leafId, 'm2');
+  assert.deepEqual(await texts(), ['开始', '回答一'], '时间线退到用户消息之前');
+  tree = await (await get(treeUrl)).json();
+  assert.equal(tree.leafId, 'm2');
+
+  const before = fs.statSync(file).size;
+  const missing = await (await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'zzz' })).json();
+  assert.equal(missing.changed, false, '目标不存在时不改文件');
+  assert.equal(fs.statSync(file).size, before);
+
+  const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
+  writeSession(sessionsRoot, w2, [
+    { type: 'session', version: 3, id: 's-w2', timestamp: '2026-01-01T00:00:00.000Z', cwd: w2 },
+    userLine('w2m1', null, 'w2 会话', 1000),
+  ], 'w2');
+  const cross = await post('/api/ws/w2/session-tree-goto', { session: file, entryId: 'm4' });
+  assert.equal(cross.status, 400, '别的 workspace 的会话文件不能切');
+  assert.match((await cross.json()).error, /不是这个 workspace 的会话文件/);
+});
+
 test('web：会话按「最后一次用户提问的时间」排序，改名和 agent 输出都不动顺序', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');

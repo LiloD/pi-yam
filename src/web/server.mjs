@@ -21,6 +21,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 import { sessionPreviewOf, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
+import { applySessionTreeBuffer, consumedLineBytes, createSessionTree, sessionTreeSnapshot } from './session-tree.mjs';
 import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
 import { planMetrics } from '../plan-metrics.mjs';
 import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
@@ -585,6 +586,7 @@ export async function serve({
     for (const key of [...messageIndexCache.keys()]) if (pred(key)) messageIndexCache.delete(key);
     for (const key of [...transcriptCache.keys()]) if (pred(key)) dropTranscript(key);
     for (const key of [...planMetricsCache.keys()]) if (pred(key)) planMetricsCache.delete(key);
+    for (const key of [...sessionTreeCache.keys()]) if (pred(key)) deleteSessionTree(key);
   }
 
   function forgetSession(file) {
@@ -1327,6 +1329,132 @@ export async function serve({
   const subagentRunningCache = new Map();
   const subagentPlanCache = new Map();
   const planMetricsCache = new Map();
+  const sessionTreeCache = new Map();
+  const SESSION_TREE_CACHE_MAX = 64;
+  const SESSION_TREE_ENTRIES_MAX = 200_000;
+  const SESSION_TREE_ANCHOR = 64;
+  let sessionTreeEntries = 0;
+
+  function deleteSessionTree(real) {
+    const rec = sessionTreeCache.get(real);
+    if (!rec) return;
+    sessionTreeEntries -= rec.entries ?? 0;
+    sessionTreeCache.delete(real);
+  }
+
+  function putSessionTree(real, rec) {
+    rec.entries = rec.state.nearest.size;
+    deleteSessionTree(real);
+    if (rec.entries > SESSION_TREE_ENTRIES_MAX) return;
+    while (
+      sessionTreeCache.size >= SESSION_TREE_CACHE_MAX ||
+      (sessionTreeCache.size > 0 && sessionTreeEntries + rec.entries > SESSION_TREE_ENTRIES_MAX)
+    ) {
+      deleteSessionTree(sessionTreeCache.keys().next().value);
+    }
+    sessionTreeCache.set(real, rec);
+    sessionTreeEntries += rec.entries;
+  }
+
+  function treeRecFromBuffer(real, st, buf) {
+    const state = createSessionTree();
+    const used = applySessionTreeBuffer(state, buf);
+    const anchor = Buffer.from(buf.subarray(Math.max(0, used - SESSION_TREE_ANCHOR), used));
+    const rec = {
+      ino: st.ino,
+      offset: used,
+      mtime: st.mtimeMs,
+      anchor,
+      state,
+      snapshot: sessionTreeSnapshot(state),
+      version: `${st.ino}:${used}:${st.mtimeMs}`,
+    };
+    putSessionTree(real, rec);
+    return rec;
+  }
+
+  function sessionTreeOfReal(real) {
+    const started = onMetric ? performance.now() : 0;
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      deleteSessionTree(real);
+      return null;
+    }
+    const hit = sessionTreeCache.get(real);
+    let rec = null;
+    let mode = 'full';
+    let bytes = 0;
+
+    if (hit && hit.ino === st.ino) {
+      if (hit.offset === st.size && hit.mtime === st.mtimeMs) {
+        rec = hit;
+        mode = 'cache';
+      } else if (st.size > hit.offset) {
+        const start = hit.offset - hit.anchor.length;
+        let buf = null;
+        try {
+          if (start >= 0) buf = readFileRange(real, start, st.size - start);
+        } catch {
+          buf = null;
+        }
+        const anchorOk = buf && buf.length >= hit.anchor.length && buf.subarray(0, hit.anchor.length).equals(hit.anchor);
+        if (anchorOk) {
+          bytes = buf.length;
+          mode = 'incremental';
+          const delta = buf.subarray(hit.anchor.length);
+          const used = applySessionTreeBuffer(hit.state, delta);
+          if (used === 0) {
+            rec = hit;
+          } else {
+            const endInBuf = hit.anchor.length + used;
+            const offset = hit.offset + used;
+            rec = {
+              ino: st.ino,
+              offset,
+              mtime: st.mtimeMs,
+              anchor: Buffer.from(buf.subarray(Math.max(0, endInBuf - SESSION_TREE_ANCHOR), endInBuf)),
+              state: hit.state,
+              snapshot: sessionTreeSnapshot(hit.state),
+              version: `${st.ino}:${offset}:${st.mtimeMs}`,
+            };
+            putSessionTree(real, rec);
+          }
+        }
+      } else if (st.size === hit.offset && hit.offset > 0) {
+        const tailLen = Math.min(hit.anchor.length, hit.offset);
+        let tail = null;
+        try {
+          tail = readFileRange(real, hit.offset - tailLen, tailLen);
+        } catch {
+          tail = null;
+        }
+        const sameTail = tail && tail.length === tailLen && tail.equals(hit.anchor.subarray(hit.anchor.length - tailLen));
+        if (sameTail) {
+          rec = { ...hit, mtime: st.mtimeMs };
+          putSessionTree(real, rec);
+          mode = 'cache';
+          bytes = tailLen;
+        }
+      }
+    }
+
+    if (!rec) {
+      let buf;
+      try {
+        buf = fs.readFileSync(real);
+      } catch {
+        deleteSessionTree(real);
+        return null;
+      }
+      bytes = buf.length;
+      rec = treeRecFromBuffer(real, st, buf);
+    }
+
+    metric?.('session-tree', { mode, bytes, ms: metricElapsed?.(started), nodes: rec.snapshot.total });
+    return { version: rec.version, snapshot: rec.snapshot };
+  }
 
   // 整个会话文件 + planMetrics 的缓存（按 ino/size/mtime 失效）；命中时只 stat 一次。
   function planMetricsOfReal(real) {
@@ -1617,11 +1745,6 @@ export async function serve({
 
   function indexBufferLines(buf, baseOffset, map) {
     forEachJsonLine(buf, baseOffset, (entry, start, end) => indexEntryInto(map, entry, start, end));
-  }
-
-  function consumedLineBytes(buf) {
-    const nl = buf.lastIndexOf(10);
-    return nl >= 0 ? nl + 1 : 0;
   }
 
   function putMessageIndex(file, rec) {
@@ -2107,6 +2230,8 @@ export async function serve({
             if (fold(realish(key)).startsWith(fold(subPrefix))) subagentPlanCache.delete(key);
           }
           planMetricsCache.clear();
+          sessionTreeCache.clear();
+          sessionTreeEntries = 0;
           forgetArchivedWorkspace(id);
           forgetColorsWorkspace(id);
           remove({ home: root, instance: id });
@@ -2143,6 +2268,73 @@ export async function serve({
           const out = planMetricsOfReal(real);
           return json(200, { ws: id, file: real, pending: false, ...(out || { version: '', metrics: null }) });
         }
+        if (req.method === 'GET' && action === 'session-tree') {
+          const v = url.searchParams.get('v') || '';
+          const subagentId = url.searchParams.get('subagent');
+          let real;
+          if (subagentId) {
+            const src = subagentSessionPathOf(id, subagentId);
+            if (!src.file) return json(200, { file: null, pending: true, version: '', roots: [], leafId: null, total: 0 });
+            real = src.file;
+          } else {
+            const file = url.searchParams.get('session');
+            if (!file) return json(400, { error: '缺少 session 参数' });
+            try {
+              real = sessionPathOf(wsDir(id), file);
+            } catch (err) {
+              if (err?.message === '会话文件不存在') {
+                return json(200, { file: null, pending: true, version: '', roots: [], leafId: null, total: 0 });
+              }
+              return json(400, { error: err.message });
+            }
+          }
+          const out = sessionTreeOfReal(real);
+          if (!out) return json(404, { error: '读不了会话文件' });
+          if (v && v === out.version) return json(200, { file: real, version: out.version, unchanged: true });
+          return json(200, { file: real, version: out.version, pending: false, ...out.snapshot });
+        }
+
+        if (req.method === 'POST' && action === 'session-tree-goto') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+          if (!/^[A-Za-z0-9._-]{1,128}$/.test(entryId)) return json(400, { error: '非法节点 id' });
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          let real;
+          try {
+            real = sessionPathOf(wsDir(id), body.session);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          const sig = (file) => {
+            try {
+              const st = fs.statSync(file);
+              return `${st.ino}:${st.size}:${st.mtimeMs}`;
+            } catch {
+              return '';
+            }
+          };
+          const before = sig(real);
+          let agent;
+          try {
+            agent = await startAgent(id, { session: real, snapshot: false });
+          } catch (err) {
+            return json(err.status || 500, { error: err.message });
+          }
+          let d;
+          try {
+            d = await hub.prompt(agent.key, `/yam-goto ${entryId}`);
+          } catch (err) {
+            return json(500, { error: err.message, key: agent.key, sessionFile: agent.sessionFile || real });
+          }
+          const a = (await hub.status(agent.key).catch(() => null)) || agent;
+          return json(200, {
+            key: agent.key,
+            sessionFile: a?.sessionFile || agent.sessionFile || real,
+            disposition: d?.disposition || 'handled',
+            changed: sig(real) !== before,
+          });
+        }
+
         if (req.method === 'GET' && action === 'transcript') {
           const subagentId = url.searchParams.get('subagent');
           if (subagentId) {

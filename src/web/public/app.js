@@ -44,6 +44,7 @@ import {
   sessionPreviewOf,
   planStripHtml,
   planMetricsHtml,
+  sessionTreeHtml,
   waitingStripHtml,
 } from './render.js';
 import { planStats, extendPlanHistory, extendPlanScan, planHistoryFromState, planPointsFromScan } from './plan.mjs';
@@ -646,6 +647,7 @@ const S = {
   subTranscriptSeq: 0,
   subTranscriptPending: false,
   pendingEditorText: null,
+  treeGoto: null,
   sendSeq: 0,
   connectSeq: 0,
   compactSeq: 0,
@@ -674,6 +676,10 @@ const S = {
     planMetrics: null,
     planMetricsLoading: false,
     planMetricsError: null,
+    treeData: null,
+    treeLoading: false,
+    treeError: null,
+    treeCollapsed: new Set(),
   },
 };
 
@@ -1063,6 +1069,7 @@ function init() {
     paintTab();
     if (S.view.kind === 'ws' && S.pane.tab === 'watch') loadWatches();
     if (S.view.kind === 'ws' && S.pane.tab === 'plan') loadPlanMetrics();
+    if (S.view.kind === 'ws' && S.pane.tab === 'tree') loadSessionTree();
     if (Date.now() - updateCheckedAt > 60_000) void refreshUpdateBadge();
   });
   connect();
@@ -1082,6 +1089,7 @@ function init() {
   setInterval(tickWatches, 2_000);
   setInterval(tickSubagents, 2_000);
   setInterval(tickPlanMetrics, 2_000);
+  setInterval(tickSessionTree, 2_000);
 }
 
 function checkLive() {
@@ -1554,6 +1562,14 @@ async function catchUpAttach() {
 
 function sameLoose(a, b) {
   return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+}
+
+function sameSessionBase(a, b) {
+  if (sameLoose(a, b)) return true;
+  const base = (p) => String(p || '').split(/[\\/]/).pop().toLowerCase();
+  const x = base(a);
+  const y = base(b);
+  return Boolean(x && y && x === y);
 }
 
 function currentViewSig() {
@@ -4326,6 +4342,9 @@ async function selectSubagent(id) {
   S.pane.subagent = id;
   S.pane.planMetrics = null;
   S.pane.planMetricsError = null;
+  S.pane.treeData = null;
+  S.pane.treeError = null;
+  S.pane.treeCollapsed = new Set();
   savePaneMemo();
   S.messages = [];
   S.live = null;
@@ -4992,17 +5011,29 @@ function isStaleAgentEvent(ev) {
 
 function applyExtensionEditorText(ev) {
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) return false;
-  if (ev.sessionFile && S.view.session && !sameLoose(ev.sessionFile, S.view.session)) return false;
   const keyMatch = Boolean(ev.key && S.agentKey && ev.key === S.agentKey);
   const sessionMatch = Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
   const pendingNew = !S.agentKey && !S.view.session && S.pendingConnect;
-  if (!keyMatch && !sessionMatch && !pendingNew) return false;
+  const goto = S.treeGoto;
+  const gotoSessionMatch = Boolean(
+    goto &&
+      (goto.key
+        ? ev.key === goto.key
+        : ev.sessionFile && sameSessionBase(ev.sessionFile, goto.sessionFile || goto.session)),
+  );
+  const gotoMatch = Boolean(goto && goto.ws === ev.ws && goto.session === S.view.session && gotoSessionMatch);
+  if (!keyMatch && !sessionMatch && !pendingNew && !gotoMatch) return false;
   if (S.view.subagent) {
     S.pendingEditorText = { ws: ev.ws, sessionFile: ev.sessionFile || null, key: ev.key || '', text: String(ev.text ?? '') };
     return true;
   }
+  if (gotoMatch && !S.agentKey) {
+    S.pendingEditorText = { ws: ev.ws, sessionFile: null, key: ev.key || '', text: String(ev.text ?? '') };
+    return true;
+  }
   const el = editorEl();
   if (!el) return false;
+  if (gotoMatch && el.value.trim()) return true;
   el.value = String(ev.text ?? '');
   const caret = el.value.length;
   el.setSelectionRange(caret, caret);
@@ -7062,6 +7093,7 @@ function renderWorkspaceShell(loading) {
     </section>
     <section class="pane" data-pane="marks" id="pane-marks" role="tabpanel" aria-labelledby="tab-marks" hidden></section>
     <section class="pane" data-pane="plan" id="pane-plan" role="tabpanel" aria-labelledby="tab-plan" hidden></section>
+    <section class="pane" data-pane="tree" id="pane-tree" role="tabpanel" aria-labelledby="tab-tree" hidden></section>
     <section class="pane" data-pane="role" id="pane-role" role="tabpanel" aria-labelledby="tab-role" hidden></section>
     <section class="pane" data-pane="files" id="pane-files" role="tabpanel" aria-labelledby="tab-files" hidden></section>
     <section class="pane" data-pane="watch" id="pane-watch" role="tabpanel" aria-labelledby="tab-watch" hidden></section>
@@ -7518,8 +7550,8 @@ function sessionTime() {
   return time(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
 }
 
-const PANE_TABS = ['chat', 'subagents', 'marks', 'plan', 'role', 'files', 'watch'];
-const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', plan: '计划', role: 'Role', files: '文件', watch: 'Watch' };
+const PANE_TABS = ['chat', 'subagents', 'marks', 'plan', 'tree', 'role', 'files', 'watch'];
+const TAB_LABELS = { chat: '对话', subagents: '子代理', marks: '高亮', plan: '计划', tree: 'Tree', role: 'Role', files: '文件', watch: 'Watch' };
 const BROWSE_TABS = new Set(['role', 'files']);
 const PANE_MEMO_KEY = 'yam-pane';
 
@@ -7594,6 +7626,7 @@ let paneGen = 0;
 
 let lastWatchPollAt = 0;
 let lastPlanMetricsPollAt = 0;
+let lastTreePollAt = 0;
 
 function resetPane(id, session = S.view.session, { keepWatches = false, tab: forcedTab = null } = {}) {
   paneGen++;
@@ -7616,9 +7649,14 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
     planMetrics: null,
     planMetricsLoading: false,
     planMetricsError: null,
+    treeData: null,
+    treeLoading: false,
+    treeError: null,
+    treeCollapsed: new Set(),
   };
   if (!sameWsWatch) lastWatchPollAt = 0;
   lastPlanMetricsPollAt = 0;
+  lastTreePollAt = 0;
 
   S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
@@ -7647,7 +7685,7 @@ function visibleTabs() {
   const tabs = ['chat'];
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
-  tabs.push('plan', 'role', 'files');
+  tabs.push('plan', 'tree', 'role', 'files');
   if (sessionWatches().length > 0 || (S.pane.tab === 'watch' && S.pane.watchData == null)) {
     tabs.push('watch');
   }
@@ -7753,6 +7791,7 @@ function ensurePaneLoaded() {
 
   if (S.pane.tab === 'watch' && !S.pane.watchLoading) return loadWatches();
   if (S.pane.tab === 'plan' && !S.pane.planMetricsLoading) return loadPlanMetrics();
+  if (S.pane.tab === 'tree' && !S.pane.treeLoading) return loadSessionTree();
 
   if (BROWSE_TABS.has(S.pane.tab)) {
     const b = browserOf(S.pane.tab);
@@ -7774,6 +7813,7 @@ function paneKey() {
   }
   if (S.pane.tab === 'watch') return 'watch';
   if (S.pane.tab === 'plan') return 'plan';
+  if (S.pane.tab === 'tree') return 'tree';
   return 'chat';
 }
 
@@ -7791,6 +7831,7 @@ function renderPane() {
     files: document.getElementById('pane-files'),
     marks: document.getElementById('pane-marks'),
     plan: document.getElementById('pane-plan'),
+    tree: document.getElementById('pane-tree'),
     watch: document.getElementById('pane-watch'),
   };
   for (const b of document.querySelectorAll('#tabs-nav [data-pane]')) {
@@ -7813,13 +7854,16 @@ function renderPane() {
       ? renderBrowser(S.pane.tab)
       : S.pane.tab === 'plan'
         ? renderPlanMetricsView()
-        : S.pane.tab === 'watch'
-          ? renderWatchView()
-          : renderMarksView();
+        : S.pane.tab === 'tree'
+          ? renderSessionTreeView()
+          : S.pane.tab === 'watch'
+            ? renderWatchView()
+            : renderMarksView();
     restoreOpen(el);
 
     if (S.pane.tab === 'marks') wireMarks(el);
     else if (S.pane.tab === 'plan') wirePlanMetrics(el);
+    else if (S.pane.tab === 'tree') wireSessionTree(el);
     else if (BROWSE_TABS.has(S.pane.tab)) wireBrowser(el, S.pane.tab);
     else wireWatch(el);
     paintedPaneKey = paneKey();
@@ -8171,6 +8215,171 @@ function tickPlanMetrics() {
   if (document.visibilityState === 'hidden') return;
   if (Date.now() - lastPlanMetricsPollAt < 1500) return;
   loadPlanMetrics();
+}
+
+function renderSessionTreeView() {
+  const noSession = !S.view.session;
+  const data = S.pane.treeData;
+  const base = S.view.subagent ? '这个会话的分支树 · 只读（子代理视图里不能切分支）' : '这个会话的分支树 · 点击节点切换当前分支';
+  const tip = data?.total ? `${base} · ${data.total} 个节点` : base;
+  const bar = paneBar(
+    `<span class="watch-tip">${esc(tip)}</span>`,
+    `<button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading || noSession ? ' disabled' : ''}>↻</button>`,
+  );
+  const notice = S.pane.treeError ? `<div class="banner">${esc(S.pane.treeError)}</div>` : '';
+  if (noSession) return `${bar}${notice}<div class="empty">这个 workspace 还没选中会话，点开一条会话后再看它的树</div>`;
+  if (!data) return `${bar}${notice}${S.pane.treeError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
+  return `${bar}${notice}<div class="pane-body">${sessionTreeHtml(data, { canSwitch: !S.view.subagent, collapsed: S.pane.treeCollapsed })}</div>`;
+}
+
+function wireSessionTree(el) {
+  const btn = el.querySelector('#session-tree-refresh');
+  if (btn) btn.onclick = () => loadSessionTree();
+  for (const row of el.querySelectorAll('[data-goto]')) {
+    const go = () => gotoTreeNode(row.dataset.goto);
+    row.onclick = go;
+    row.onkeydown = (e) => {
+      if (e.target !== row) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      go();
+    };
+  }
+  for (const btn of el.querySelectorAll('[data-tree-fold]')) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      toggleTreeFold(btn.dataset.treeFold);
+    };
+  }
+}
+
+function toggleTreeFold(id) {
+  if (!(S.pane.treeCollapsed instanceof Set)) S.pane.treeCollapsed = new Set();
+  if (S.pane.treeCollapsed.has(id)) S.pane.treeCollapsed.delete(id);
+  else S.pane.treeCollapsed.add(id);
+  if (S.pane.tab === 'tree') renderPane();
+}
+
+async function gotoTreeNode(entryId) {
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent || S.pane.tab !== 'tree') return;
+  const ws = S.view.id;
+  const session = S.view.session;
+  const goto = { ws, session, sessionFile: session, key: null };
+  S.treeGoto = goto;
+  let keepGoto = false;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/session-tree-goto`, {
+      method: 'POST',
+      body: JSON.stringify({ session, entryId }),
+    });
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+    if (r?.key) S.agentKey = r.key;
+    goto.key = r?.key || goto.key;
+    goto.sessionFile = r?.sessionFile || goto.sessionFile;
+    if (S.pendingEditorText) {
+      const pending = S.pendingEditorText;
+      if (pending.ws === ws && (!pending.sessionFile || sameLoose(pending.sessionFile, session))) {
+        pending.key = r?.key || pending.key;
+        pending.sessionFile = r?.sessionFile || pending.sessionFile;
+        if (applyExtensionEditorText(pending)) S.pendingEditorText = null;
+      }
+    }
+    keepGoto = true;
+    setTimeout(() => {
+      if (S.treeGoto === goto) S.treeGoto = null;
+    }, 1500);
+    if (r?.changed) {
+      await loadTranscript(session);
+      if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+      S.windowFrom = null;
+      S.pendingPrepend = null;
+      S.follow = true;
+      S.live = null;
+      S.echoed = null;
+      S.rendered = { count: 0, last: '', lastChildren: null };
+      setPaneTab('chat');
+      const tl = document.getElementById('timeline');
+      if (tl) tl.innerHTML = '';
+      paintTimeline();
+      paintStatus();
+      refreshSidebarOnly(ws);
+      await loadSessionTree();
+      return;
+    }
+    if (!S.streaming && !S.compacting) {
+      S.follow = true;
+      setPaneTab('chat');
+      paintTimeline();
+    }
+    await loadSessionTree();
+  } catch (err) {
+    if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || '切换分支失败', 'error');
+  } finally {
+    if (!keepGoto && S.treeGoto === goto) S.treeGoto = null;
+  }
+}
+
+function paintSessionTreeRefresh() {
+  const btn = document.getElementById('session-tree-refresh');
+  if (btn) btn.disabled = Boolean(S.pane.treeLoading) || !S.view.session;
+}
+
+async function loadSessionTree() {
+  if (S.view.kind !== 'ws' || S.pane.treeLoading) return;
+  const gen = paneGen;
+  const ws = S.view.id;
+  const sess = S.view.session || null;
+  if (!sess) {
+    if (S.pane.tab === 'tree') renderPane();
+    return;
+  }
+  const stale = () => gen !== paneGen || S.view.id !== ws || (S.view.session || null) !== sess;
+  const prevVersion = S.pane.treeData?.version;
+  const hadError = Boolean(S.pane.treeError);
+  const v = prevVersion ? `&v=${encodeURIComponent(prevVersion)}` : '';
+  S.pane.treeLoading = true;
+  paintSessionTreeRefresh();
+  lastTreePollAt = Date.now();
+  let changed = false;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/session-tree?session=${encodeURIComponent(sess)}${v}`);
+    if (stale()) return;
+    if (r.unchanged) {
+      changed = hadError;
+      S.pane.treeError = null;
+    } else {
+      changed = prevVersion !== r.version || hadError || !S.pane.treeData;
+      S.pane.treeData = r;
+      S.pane.treeError = null;
+    }
+  } catch (err) {
+    if (stale()) return;
+    changed = true;
+    S.pane.treeError = err.message;
+  } finally {
+    if (gen === paneGen && S.view.id === ws) {
+      S.pane.treeLoading = false;
+      paintSessionTreeRefresh();
+    }
+  }
+  if (stale()) return;
+  if (changed && S.pane.tab === 'tree') renderPane();
+}
+
+let sessionTreeTimer = null;
+function scheduleSessionTree() {
+  if (sessionTreeTimer) return;
+  sessionTreeTimer = setTimeout(() => {
+    sessionTreeTimer = null;
+    if (S.view.kind === 'ws' && S.pane.tab === 'tree') loadSessionTree();
+  }, 150);
+}
+
+function tickSessionTree() {
+  if (S.view.kind !== 'ws' || S.pane.tab !== 'tree' || S.pane.treeLoading) return;
+  if (document.visibilityState === 'hidden') return;
+  if (Date.now() - lastTreePollAt < 1500) return;
+  loadSessionTree();
 }
 
 let paintQueued = false;
@@ -9004,6 +9213,14 @@ function onEvent(ev) {
     (ev.type === 'message_end' || ev.type === 'agent_settled' || ev.type === 'compaction_end')
   ) {
     schedulePlanMetrics();
+  }
+  if (
+    S.view.kind === 'ws' &&
+    ev.ws === S.view.id &&
+    S.pane.tab === 'tree' &&
+    (ev.type === 'message_end' || ev.type === 'agent_settled' || ev.type === 'compaction_end')
+  ) {
+    scheduleSessionTree();
   }
   const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   const stale = isStaleAgentEvent(ev);

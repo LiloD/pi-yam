@@ -16,6 +16,7 @@ export function yamExtensionArgs() {
     ...webSearchExtensionArgs(),
     ...localExtensionArgs('yam-plan.mjs'),
     ...localExtensionArgs('yam-subagent.mjs'),
+    ...localExtensionArgs('yam-tree.mjs'),
   ];
 }
 

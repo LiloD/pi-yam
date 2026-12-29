@@ -52,6 +52,7 @@ import {
   msgTime,
   planStripHtml,
   planMetricsHtml,
+  sessionTreeHtml,
   waitingStripHtml,
 } from '../src/web/public/render.js';
 import { briefOfToolCall } from '../src/web/public/messages.mjs';
@@ -2683,4 +2684,180 @@ test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨�
   assert.match(html, /计划变更 2（无新用户消息 1）/);
   assert.match(html, /无新用户消息/);
   assert.match(html, /目标从「旧目标」改为「新目标」/);
+});
+
+test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标出分支', () => {
+  const html = sessionTreeHtml({
+    leafId: 'd',
+    total: 5,
+    roots: [
+      {
+        id: 'u1',
+        type: 'user',
+        preview: '<b>用户</b>',
+        ts: 0,
+        active: true,
+        label: '起点',
+        children: [
+          {
+            id: 'a1',
+            type: 'assistant',
+            preview: '回答',
+            ts: 0,
+            active: true,
+            children: [
+              { id: 'b1', type: 'compaction', preview: '压缩摘要', ts: 0, active: false, children: [] },
+              {
+                id: 'b2',
+                type: 'user',
+                preview: '分支二',
+                ts: 0,
+                active: true,
+                children: [{ id: 'd', type: 'assistant', preview: '答<案>', ts: 0, active: true, children: [] }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.match(html, /data-node="u1"[^>]*data-depth="0"/);
+  assert.match(html, /data-node="a1"[^>]*data-depth="0"/, '单链一路保持在同一层，不越缩越深');
+  assert.match(html, /data-node="b1"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-tee"><\/span><\/span>/);
+  assert.match(html, /data-node="b2"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-end"><\/span><\/span>/);
+  assert.match(html, /data-node="d"[^>]*data-depth="2"/, '分支的第一代续链再缩进一层（对齐 Pi TUI）');
+  const rowSeg = (id) => html.match(new RegExp(`data-node="${id}"[^>]*><div class="st-row">(.*?)<span class="st-dot"`))?.[1] || '';
+  assert.equal(rowSeg('u1').includes('st-prefix'), false, '根链不缩进');
+  assert.ok(html.indexOf('st-prefix') > html.indexOf('data-node="a1"'), '线性链 u1→a1 平铺');
+  assert.equal(html.includes('st-children'), false, '不用嵌套容器撑缩进');
+  assert.equal(html.includes('st-forks'), false, '连线不靠外层容器，逐行前缀拼出');
+  assert.match(rowSeg('u1'), /data-tree-fold="u1"[^>]*aria-expanded="true"[^>]*>−</, '根节点有子节点可折叠');
+  assert.match(rowSeg('a1'), /data-tree-fold="a1"/, '分叉点本身可折叠');
+  assert.equal(/data-tree-fold="b1"/.test(rowSeg('b1')), false, '叶子节点不显示折叠按钮');
+  assert.match(rowSeg('b1'), /st-fold-slot/, '不可折叠行也保留折叠槽位，保证同层对齐');
+  assert.match(rowSeg('b2'), /data-tree-fold="b2"/, '分支头有子节点可折叠');
+  assert.equal(/data-tree-fold="d"/.test(rowSeg('d')), false);
+
+  assert.match(html, /&lt;b&gt;用户&lt;\/b&gt;/);
+  assert.equal(html.includes('<b>用户</b>'), false, '预览里的 HTML 要转义');
+  assert.match(html, /<span class="st-badge">用户<\/span>/);
+  assert.match(html, /<span class="st-badge">助手<\/span>/);
+  assert.match(html, /<span class="st-badge">压缩<\/span>/);
+  assert.match(html, /<span class="st-label">起点<\/span>/);
+  assert.match(html, /答&lt;案&gt;/);
+  assert.equal((html.match(/st-active/g) || []).length, 4, '只有当前分支路径上的节点是 active');
+  assert.equal((html.match(/st-current/g) || []).length, 1, '当前 leaf 只标一个');
+  assert.match(html, /data-node="u1"[^>]*data-goto="u1"/, '用户消息节点可点击切分支');
+  assert.match(html, /title="点击切到这条消息之前/, '用户节点的说明写明会切到消息之前');
+  assert.match(html, /data-node="a1"[^>]*title="点击切到这条分支"[^>]*data-goto="a1"/);
+  assert.equal((html.match(/data-goto=/g) || []).length, 5, '所有有 id 的节点都可点击切换分支（含旧分支）');
+  assert.match(html, /data-node="b1"[^>]*data-goto="b1"/, '旧分支节点也可点，点了会切到那条分支');
+  assert.match(sessionTreeHtml({ roots: [] }), /还没有可展示的节点/);
+
+  const special = sessionTreeHtml({
+    leafId: 'bs',
+    roots: [
+      {
+        id: 'bs',
+        type: 'branch_summary',
+        preview: '分支摘要',
+        ts: 0,
+        active: true,
+        children: [{ id: 'u9', type: 'user', preview: '没有时间戳', ts: 0, active: true, children: [] }],
+      },
+    ],
+  });
+  assert.match(special, /data-node="bs"[^>]*data-goto="bs"/, 'branch_summary 也是 entry，可切过去');
+  assert.match(special, /data-node="u9"[^>]*data-goto="u9"/);
+
+  const readonly = sessionTreeHtml({ leafId: 'u1', roots: [{ id: 'u1', type: 'user', preview: '只读', ts: 0, active: true, children: [] }] }, { canSwitch: false });
+  assert.equal(/data-goto=/.test(readonly), false, '只读视图（子代理）不绑定切换');
+  assert.match(readonly, /title="不能切换分支"/);
+
+  let deep = { id: 'leaf', type: 'assistant', preview: '很深的分支', ts: 0, active: true, children: [] };
+  for (let i = 0; i < 10; i++) {
+    deep = {
+      id: `d${i}`,
+      type: 'user',
+      preview: `层 ${i}`,
+      ts: 0,
+      active: true,
+      children: [deep, { id: `x${i}`, type: 'user', preview: '旁支', ts: 0, active: false, children: [] }],
+    };
+  }
+  const deepHtml = sessionTreeHtml({ leafId: 'leaf', roots: [deep] });
+  assert.match(deepHtml, /data-node="leaf"[^>]*data-depth="10"/);
+  const leafRow = deepHtml.match(/data-node="leaf"[^>]*data-depth="10"[^>]*><div class="st-row"><span class="st-prefix"[^>]*>(.*?)<\/span><span class="st-dot"/);
+  assert.equal((leafRow?.[1]?.match(/st-col /g) || []).length, 8, 'prefix 最多 8 列，不把内容挤出屏幕');
+});
+
+test('render：sessionTreeHtml 三个兄弟分支的竖线沿各自分支延续（Pi TUI 布局）', () => {
+  const html = sessionTreeHtml({
+    leafId: 'c3',
+    roots: [
+      {
+        id: 'a',
+        type: 'assistant',
+        preview: '分叉点',
+        ts: 0,
+        active: true,
+        children: [
+          { id: 'b1', type: 'user', preview: '分支 1', ts: 0, active: false, children: [{ id: 'c1', type: 'assistant', preview: '答 1', ts: 0, active: false, children: [] }] },
+          { id: 'b2', type: 'user', preview: '分支 2', ts: 0, active: false, children: [{ id: 'c2', type: 'assistant', preview: '答 2', ts: 0, active: false, children: [] }] },
+          { id: 'b3', type: 'user', preview: '分支 3', ts: 0, active: true, children: [{ id: 'c3', type: 'assistant', preview: '答 3', ts: 0, active: true, children: [] }] },
+        ],
+      },
+    ],
+  });
+  const prefixOf = (id) =>
+    html.match(new RegExp(`data-node="${id}"[^>]*><div class="st-row"><span class="st-prefix"[^>]*>(.*?)</span><span class="st-dot"`))?.[1] || '';
+  assert.match(prefixOf('b1'), /st-col-tee/);
+  assert.match(prefixOf('b2'), /st-col-tee/);
+  assert.match(prefixOf('b3'), /st-col-end/);
+  assert.match(prefixOf('c1'), /st-col-gutter.*st-col-empty/, '非最后分支的后代保留竖线');
+  assert.match(prefixOf('c2'), /st-col-gutter.*st-col-empty/, '非最后分支的后代保留竖线');
+  assert.equal(/st-col-gutter/.test(prefixOf('c3')), false, '最后分支的后代不再画竖线');
+  assert.equal((prefixOf('c3').match(/st-col /g) || []).length, 2, '分支后代比分支头多缩进一层');
+});
+test('render：折叠节点会隐藏整棵后代，按钮在 + / − 间切换', () => {
+  const tree = {
+    leafId: 'd',
+    roots: [
+      {
+        id: 'u1',
+        type: 'user',
+        preview: '根',
+        ts: 0,
+        active: true,
+        children: [
+          {
+            id: 'a1',
+            type: 'assistant',
+            preview: '分叉点',
+            ts: 0,
+            active: true,
+            children: [
+              { id: 'b1', type: 'user', preview: '分支 1', ts: 0, active: false, children: [] },
+              {
+                id: 'b2',
+                type: 'user',
+                preview: '分支 2',
+                ts: 0,
+                active: true,
+                children: [{ id: 'd', type: 'assistant', preview: '答', ts: 0, active: true, children: [] }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const html = sessionTreeHtml(tree, { collapsed: new Set(['b2']) });
+  assert.match(html, /data-tree-fold="b2"[^>]*aria-expanded="false"[^>]*>\+</, '被折叠的分支按钮变成 +');
+  assert.equal(html.includes('data-node="d"'), false, '被折叠节点的后代隐藏');
+  assert.match(html, /data-node="b1"/, '兄弟分支不受影响');
+  const allFolded = sessionTreeHtml(tree, { collapsed: new Set(['u1']) });
+  assert.match(allFolded, /data-tree-fold="u1"[^>]*aria-expanded="false"[^>]*>\+</);
+  assert.equal(allFolded.includes('data-node="a1"'), false, '折叠根节点隐藏整棵树后续');
+  assert.equal(allFolded.includes('data-node="b1"'), false);
 });
