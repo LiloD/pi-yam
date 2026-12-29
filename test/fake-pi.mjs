@@ -964,6 +964,45 @@ function handle(cmd) {
         return;
       }
 
+      const thinkFirstMatch = /^thinkfirst:(\d+)$/.exec(task);
+      if (thinkFirstMatch) {
+        streaming = true;
+        const holdMs = Math.max(1, Number(thinkFirstMatch[1]) || 1);
+        const startedAt = Date.now();
+        const firstDelay = Number(process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS || 0);
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        setTimeout(() => {
+          out({
+            type: 'message_update',
+            usage: {},
+            assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: '先想一下' },
+          });
+        }, firstDelay);
+        setTimeout(() => {
+          out({
+            type: 'message_update',
+            usage: {},
+            assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: '想好了' },
+          });
+          streaming = false;
+          const assistant = {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: '先想一下' },
+              { type: 'text', text: '想好了' },
+            ],
+            stopReason: 'stop',
+            usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } },
+            timestamp: startedAt,
+          };
+          out({ type: 'message_end', message: assistant });
+          out({ type: 'agent_end', messages, willRetry: false });
+          out({ type: 'agent_settled', aborted: false });
+          messages = messages.concat(assistant);
+        }, firstDelay + holdMs);
+        return;
+      }
+
       const streamMatch = /^stream:(\d+)$/.exec(task);
       if (streamMatch) {
         streaming = true;
@@ -1005,7 +1044,7 @@ function handle(cmd) {
           out({ type: 'agent_settled', aborted: false });
           messages = messages.concat(assistant);
         };
-        setTimeout(emit, 0);
+        setTimeout(emit, Number(process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS || 0));
         return;
       }
 

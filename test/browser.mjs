@@ -1887,6 +1887,93 @@ test('web：正在运行的动作组流式更新时不重建，点一下就能�
   }
 });
 
+test('web：等待首 Token 时显示占位并转到运行中摘要（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const savedDelay = process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS;
+  process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS = '3500';
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'first-token-wait', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+    await page.evaluate(
+      `(() => { const el = document.getElementById('input'); el.focus(); el.value = 'thinkfirst:900';
+                el.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    );
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+
+    assert.ok(
+      await page.waitFor(`document.querySelector('#timeline .turn-wait#live-summary')?.innerText.includes('等待首 Token，已用时 ') || false`),
+      '首 token 到达前显示等待占位',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#timeline details.actions summary#live-summary')`),
+      false,
+      '等待首 token 时还没有运行中的动作组',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline').innerText.includes('正在运行中')`),
+      false,
+      '等待首 token 时不要显示正在运行中',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('live-total')?.textContent.startsWith('等待首 Token，已用时 2 秒') || false`,
+        { tries: 120 },
+      ),
+      '等待占位的用时每秒往前走',
+    );
+    assert.ok(
+      await page.evaluate(`!!document.querySelector('#timeline .turn-wait#live-summary')`),
+      '计时后仍保持等待占位',
+    );
+
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#timeline details.actions summary#live-summary')?.innerText.includes('正在运行中，已用时 ') || false`,
+      ),
+      '首个内容块到达后转为正在运行中摘要',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .turn-wait')`), false, '占位节点让位给动作组');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions')`), '运行中动作组出现');
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('想好了') || false`, { tries: 300 }),
+      '流式回复正常完成',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline').innerText.includes('等待首 Token')`),
+      false,
+      '结束后不再保留等待占位',
+    );
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS;
+    else process.env.FAKE_PI_FIRST_TOKEN_DELAY_MS = savedDelay;
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：展开着的运行中动作组，thinking / toolcall / toolResult 跟着同步，懒壳不被提前撑开（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -3860,7 +3947,7 @@ test('web：运行中的 subagent 最后一段显示正在运行中而不是已�
       '还在运行的 subagent 不能把最后一段说成已完成',
     );
     assert.ok(
-      await page.waitFor(`document.getElementById('live-total')?.textContent.startsWith('正在运行中，用时') || false`),
+      await page.waitFor(`document.getElementById('live-total')?.textContent.startsWith('正在运行中，已用时') || false`),
       '运行中的摘要要显示正在跑的用时',
     );
     const beforeElapsed = await page.evaluate(`document.getElementById('live-total').textContent`);
