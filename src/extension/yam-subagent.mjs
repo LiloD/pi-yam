@@ -127,6 +127,7 @@ export default function yamSubagentExtension(pi) {
       reg.canDelegate
         ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
         : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
+      '用 preset 续发/复审时，结构化参数传 args，额外补充说明可传 message（preset 模板可用 {{message}} 引用；没有占位符时自动附在渲染结果末尾）。',
     ];
 
     // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
@@ -229,7 +230,7 @@ export default function yamSubagentExtension(pi) {
       type: 'object',
       properties: {
         agent: { type: 'string', description: '目标：子 agent 名字/完整路径/id，或根 agent main' },
-        message: { type: 'string', description: '要发送的消息或续做/复审任务；与 preset 二选一' },
+        message: { type: 'string', description: '要发送的消息或续做/复审任务；配合 preset 时作为额外补充信息（可用 {{message}} 在 preset 模板里引用）' },
         mode: {
           type: 'string',
           enum: ['steer', 'followUp'],
@@ -242,7 +243,7 @@ export default function yamSubagentExtension(pi) {
         },
         preset: {
           type: 'string',
-          description: '可选：目标创建时的同名 preset，重新渲染续发/复审消息；不能与 message 同用',
+          description: '可选：目标创建时的同名 preset，重新渲染续发/复审消息；可同时传 message 作为额外补充信息',
         },
         args: {
           type: 'object',
@@ -252,7 +253,6 @@ export default function yamSubagentExtension(pi) {
       },
       required: ['agent'],
       anyOf: [{ required: ['message'] }, { required: ['preset'] }],
-      not: { required: ['message', 'preset'] },
       dependentRequired: { args: ['preset'] },
       additionalProperties: false,
     },

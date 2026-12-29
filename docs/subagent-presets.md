@@ -127,10 +127,12 @@ args:
 prompt: |
   审查范围：{{scope}}
   审查重点：{{focus}}
+  额外补充：{{message}}
 ```
 
-- `args` 是键值映射，参数名必须匹配 `/^[A-Za-z][A-Za-z0-9_-]*$/`，每个参数只允许 `required`（布尔）、`default`（字符串）、`description`（字符串）三个字段；不能同时写 `required: true` 和 `default`。
-- 模板里用 `{{name}}` 引用参数（`{{ name }}` 的空格会被忽略）；不能引用未声明的参数；不能出现未闭合的 `{{`；模板里不能写字面量 `{{`。
+- `args` 是键值映射，参数名必须匹配 `/^[A-Za-z][A-Za-z0-9_-]*$/`，每个参数只允许 `required`（布尔）、`default`（字符串）、`description`（字符串）三个字段；不能同时写 `required: true` 和 `default`。`message` 是保留名，不能在 `args` 里声明。
+- 模板里用 `{{name}}` 引用 `args` 参数（`{{ name }}` 的空格会被忽略）；不能引用未声明的参数；不能出现未闭合的 `{{`；模板里不能写字面量 `{{`。
+- `{{message}}` 是内置占位符，指代 `subagent_send` 同时传入的 `message`（`subagent_create` 没有该参数，渲染为空串）；模板里没写 `{{message}}` 且 `message` 非空时，会自动追加在渲染结果末尾（空行分隔）；`message` 内容不会被再当作模板解析。
 - 调用时传的 `args` 必须是键值对象，值必须是字符串（工具 schema 里也约束为字符串）；未知参数、缺必填参数（或只有空白）、非字符串值都会报错。
 - 单个参数值上限 8000 字符；渲染后的 prompt 不能为空，且 UTF-8 字节数不能超过 64KB（`MESSAGE_TEXT_MAX`）。
 - `default` 等字符串值里的 `true` / `false` / `null` / 数字在 YAML 子集里会被解析成非字符串，需要加引号（例如 `default: "无"`、`default: "true"`）。
@@ -170,7 +172,7 @@ prompt: |
 | `mcp` | `entry.mcp`；`false` 往 Pi 参数加 `--no-mcp`，`true` 强制不加，省略跟随 role 的 `mcp` 设置 |
 | `exclude_tools` | `entry.excludeTools`；`--exclude-tools <...>` |
 | `args` | 不落盘；只参与本次渲染，结果成为首条 user 消息的任务正文 |
-| `prompt` | 渲染后的文本 → 首条 user 消息（runtime 信封之后） |
+| `prompt`（含内置 `{{message}}`） | 渲染后的文本（`subagent_send` 附带的非空 `message` 可原位替换或自动追加）→ 首条 user 消息（runtime 信封之后） |
 
 子进程完整启动参数（`src/subagent-manager.mjs`）：
 
@@ -191,9 +193,9 @@ pi --mode rpc
 ## 运行时语义
 
 - **创建时固定**：`subagent_create({ preset, args })` 解析 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`preset`、`presetRole`、`presetSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。
-- **续发**：`subagent_send({ agent, preset, args })` 要求目标条目的 `preset` 与传入值相同（否则报错），按创建来源重新读取 preset 并用新 `args` 重新渲染本轮 message；`role` / `cwd` / 工具限制沿用创建时记录。`subagent_send` 不传 preset 仍可给 preset 子代理发自由消息。
+- **续发**：`subagent_send({ agent, preset, args, message? })` 要求目标条目的 `preset` 与传入值相同（否则报错），按创建来源重新读取 preset 并用新 `args`（和可选的 `message` 补充信息）重新渲染本轮 message；`role` / `cwd` / 工具限制沿用创建时记录。`subagent_send` 不传 preset 仍可给 preset 子代理发自由消息（此时 `message` 必填）。
 - **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
-- **互斥参数**：`subagent_create` 的 `prompt` 与 `preset` 二选一（schema 与运行时都校验）；用 preset 时不能同时传 `role`，`args` 只能配合 `preset` 使用；`subagent_send` 的 `message` 与 `preset` 二选一；`cwd` 可以显式覆盖 preset 的 cwd。
+- **互斥参数**：`subagent_create` 的 `prompt` 与 `preset` 二选一（schema 与运行时都校验）；用 preset 时不能同时传 `role`，`args` 只能配合 `preset` 使用；`cwd` 可以显式覆盖 preset 的 cwd。`subagent_send` 没有 `message` 与 `preset` 的互斥：没有 `preset` 时 `message` 必填，传 `preset` 时 `message` 可选并作为额外补充信息渲染。
 - **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 preset 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
 
 ## 列表与展示
@@ -226,10 +228,11 @@ pi --mode rpc
 | `web_search 必须是 true / false` | `web_search` 不是 YAML 布尔值（注意给字符串加引号的问题） |
 | `mcp 必须是 true / false` | `mcp` 不是 YAML 布尔值（注意给字符串加引号的问题） |
 | `args.xxx 必须是键值映射` / `不能同时设置 required 和 default` | `args` 声明不合法 |
-| `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配 |
+| `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配（`{{message}}` 是内置占位符，不需要声明） |
+| `args.message 是保留名` | preset 在 `args` 里声明了内置占位符 `message` |
 | `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对 |
 | `preset "x" 渲染后的 prompt 为空` / `太长` | 模板渲染结果为空或超过 64KB |
-| `使用 preset 时不能同时传 prompt/role/message` / `使用 args 需要同时传 preset` | 混用了互斥参数（schema 会先拦截，直接调用 manager 时也会校验） |
+| `使用 preset 时不能同时传 prompt/role` / `使用 args 需要同时传 preset` | 混用了互斥参数（schema 会先拦截，直接调用 manager 时也会校验） |
 | `subagent "x" 不是用 preset "y" 创建的` | `subagent_send` 传的 preset 与目标条目创建时的不一致 |
 | `找不到 subagent preset "x"...可用 preset: ...` | preset 不存在（会列出可用项） |
 
