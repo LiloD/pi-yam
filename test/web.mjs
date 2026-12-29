@@ -470,6 +470,26 @@ test('agents：stop 进行中同一会话再 start 要等旧进程停完', async
   }
 });
 
+test('web：port=0 在同一进程内不复用已分配端口', async () => {
+  const a = makeHome();
+  const b = makeHome();
+  const originalRandom = Math.random;
+  Math.random = () => 0;
+  let s1;
+  let s2;
+  try {
+    s1 = await serve({ home: a.home, port: 0, pi: FAKE, sessionRoot: path.join(a.base, 's'), handleSignals: false, quiet: true });
+    s2 = await serve({ home: b.home, port: 0, pi: FAKE, sessionRoot: path.join(b.base, 's'), handleSignals: false, quiet: true });
+    assert.notEqual(s2.port, s1.port);
+  } finally {
+    Math.random = originalRandom;
+    if (s2) await new Promise((r) => s2.server.close(r));
+    if (s1) await new Promise((r) => s1.server.close(r));
+    removeDirSync(a.base);
+    removeDirSync(b.base);
+  }
+});
+
 test('web：/start 快照没变时带版本只回状态，不重传 messages', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({

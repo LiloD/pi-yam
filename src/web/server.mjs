@@ -61,6 +61,15 @@ const MIME = {
 };
 
 const TOKEN_RE = /^[0-9a-f]{24}$/;
+const issuedRandomPorts = new Set();
+
+function randomUnusedPort() {
+  for (let i = 0; i < 100; i++) {
+    const p = 20000 + Math.floor(Math.random() * 30000);
+    if (!issuedRandomPorts.has(p)) return p;
+  }
+  return 0;
+}
 
 function loadOrCreateToken(file, { quiet = false } = {}) {
 
@@ -2545,7 +2554,7 @@ export async function serve({
   if (port === 0) {
     for (let attempt = 0; ; attempt++) {
       try {
-        await bind(attempt >= 50 ? 0 : 20000 + Math.floor(Math.random() * 30000));
+        await bind(attempt >= 50 ? 0 : randomUnusedPort());
         break;
       } catch (err) {
         if ((err.code !== 'EADDRINUSE' && err.code !== 'EACCES') || attempt >= 50) throw err;
@@ -2555,6 +2564,7 @@ export async function serve({
     await bind(port);
   }
   actualPort = server.address().port;
+  issuedRandomPorts.add(actualPort);
   startBeat();
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
