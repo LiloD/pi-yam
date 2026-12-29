@@ -919,11 +919,11 @@ test('web：/api/ws/:id/plan-metrics 返回会话 plan 过程指标，随会话�
   });
 
   const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
-  const plan1 = { plan_id: 'p1', goal: '做 A', steps: [{ id: '1', title: '第一步', status: 'in_progress' }] };
+  const plan1 = { plan_id: 'p1', goal: '做 A', steps: [{ id: '1', content: '第一步', status: 'in_progress' }] };
   const plan2 = {
     plan_id: 'p1',
     goal: '做 A',
-    steps: [{ id: '1', title: '第一步', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+    steps: [{ id: '1', content: '第一步', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
   };
   const lines = [
     { type: 'session', version: 3, id: 's-plan-metrics', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
@@ -1042,7 +1042,7 @@ test('web：/api/ws/:id/plan-metrics 返回会话 plan 过程指标，随会话�
 
   fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
   const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub.jsonl');
-  const subPlan = { plan_id: 'p1', goal: '子任务目标', steps: [{ id: '1', title: '做子项', status: 'in_progress' }] };
+  const subPlan = { plan_id: 'p1', goal: '子任务目标', steps: [{ id: '1', content: '做子项', status: 'in_progress' }] };
   fs.writeFileSync(
     subFile,
     [
@@ -2207,8 +2207,8 @@ test('web：transcript 保留 plan_upsert 的 details.plan（压缩前和 subage
     plan_id: 'p1',
     goal: '目标',
     steps: [
-      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', command: 'node t.mjs', summary: 'ok' } },
-      { id: '2', title: '做 B', status: 'blocked', note: '等接口' },
+      { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', command: 'node t.mjs', summary: 'ok' } },
+      { id: '2', content: '做 B', status: 'blocked', note: '等接口' },
     ],
   };
   const longText = '进度结果'.repeat(100);
@@ -3135,9 +3135,9 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
     plan_id: 'p1',
     goal: '子任务目标',
     steps: [
-      { id: '1', title: '已完成', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-      { id: '2', title: '正在做', status: 'in_progress' },
-      { id: '3', title: '等外部', status: 'blocked', note: '等接口' },
+      { id: '1', content: '已完成', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '正在做', status: 'in_progress' },
+      { id: '3', content: '等外部', status: 'blocked', note: '等接口' },
     ],
   };
   fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
@@ -3222,7 +3222,7 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
     inProgress: 1,
     blocked: 1,
     pending: 0,
-    current: { id: '2', title: '正在做' },
+    current: { id: '2', content: '正在做' },
     next: null,
   });
   assert.equal(all.agents.find((a) => a.id === pending.entry.id).plan, null, '没有会话文件时 plan 为 null');
@@ -3250,7 +3250,7 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   const linearPlan = {
     plan_id: 'p2',
     goal: '线性追加进度',
-    steps: [{ id: '1', title: '线性项', status: 'in_progress' }],
+    steps: [{ id: '1', content: '线性项', status: 'in_progress' }],
   };
   fs.appendFileSync(
     subFile,
@@ -3275,12 +3275,12 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   assert.equal(linearRow.plan.planId, 'p2');
   assert.equal(linearRow.plan.goal, '线性追加进度');
   assert.equal(linearRow.plan.inProgress, 1);
-  assert.deepEqual(linearRow.plan.current, { id: '1', title: '线性项' });
+  assert.deepEqual(linearRow.plan.current, { id: '1', content: '线性项' });
 
   const forkedPlan = {
     plan_id: 'p3',
     goal: '分叉后的进度',
-    steps: [{ id: '1', title: '分叉项', status: 'pending' }],
+    steps: [{ id: '1', content: '分叉项', status: 'pending' }],
   };
   const forkLine = JSON.stringify({
     type: 'message',
@@ -3312,7 +3312,7 @@ test('web：subagent 列表和只读 transcript（越界/跨 workspace 拒绝）
   assert.equal(forkedRow.plan.goal, '分叉后的进度');
   assert.equal(forkedRow.plan.total, 1);
   assert.equal(forkedRow.plan.pending, 1);
-  assert.deepEqual(forkedRow.plan.next, { id: '1', title: '分叉项' });
+  assert.deepEqual(forkedRow.plan.next, { id: '1', content: '分叉项' });
 
   // 还没会话文件的条目返回 pending，不报错
   const noSession = await (await get(`/api/ws/w1/transcript?subagent=${encodeURIComponent(pending.entry.id)}`)).json();

@@ -13,7 +13,7 @@
 //   空 steps 的清空快照归到上一份非空计划上标 cleared（同 id 之后再有非空快照则取消 cleared 继续同一条目）；
 //   status：complete / cleared / superseded（没做完就出现新计划）/ active。
 // - 「计划变更」= 同一 plan_id 相邻非空快照之间（跨清空也按上一份非空快照比较）diffPlans 的 notice 级变更：
-//   notice = 改目标 / 改步骤标题 / 删步骤 / 重开已完成步骤（done→非 done）/ 验证结论降级；
+//   notice = 改目标 / 改步骤内容 / 删步骤 / 重开已完成步骤（done→非 done）/ 验证结论降级；
 //   hasNewUserMessage = 两次快照之间当前分支是否有 role=user 消息；没有的算「静默改计划」（silent）。
 // - compaction 条目跳过但不清分支：压缩前后的消息与快照都在同一条分支上被统计。
 // - 「噪声」= settle 落盘的隐藏 custom_message 条数（yam-plan-settle / yam-progress-settle）；
@@ -290,7 +290,7 @@ export function planMetrics(entries) {
     reopened: 0,
     removed: 0,
     goalChanged: 0,
-    titleChanged: 0,
+    contentChanged: 0,
     verificationDowngraded: 0,
   };
   const recentChanges = [];
@@ -339,7 +339,7 @@ export function planMetrics(entries) {
         if (c.before === 'done' && c.after !== 'done') changes.reopened++;
       } else if (c.kind === 'step_removed') changes.removed++;
       else if (c.kind === 'goal_changed') changes.goalChanged++;
-      else if (c.kind === 'title_changed') changes.titleChanged++;
+      else if (c.kind === 'content_changed') changes.contentChanged++;
       else if (c.kind === 'verification_changed') changes.verificationDowngraded++;
     }
     recentChanges.push({

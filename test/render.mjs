@@ -1814,12 +1814,12 @@ const planOf = (steps, goal = '给 yam 加进度清单') => ({ goal, steps });
 
 test('render：有进度时折叠摘要按当时快照显示，运行中用最新', () => {
   const plan1 = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'in_progress' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
   ]);
   const plan2 = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
   const msgs = [
     userMsg('开始', 1000),
@@ -1867,8 +1867,8 @@ test('render：有进度时折叠摘要按当时快照显示，运行中用最�
 
 test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与 Plan strip', () => {
   const plan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'in_progress' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
   ]);
   const codemodeResult = {
     role: 'toolResult',
@@ -1911,8 +1911,8 @@ test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与 Plan s
 
 test('render：运行中摘要显示派生等待态，历史轮次不受等待态影响', () => {
   const plan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'in_progress' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
   ]);
   const msgs = [
     userMsg('开始', 1000),
@@ -1947,8 +1947,8 @@ test('render：运行中摘要显示派生等待态，历史轮次不受等待�
 
 test('render：旧清单全部完成后，新一轮运行中摘要不显示「进行中 x/y」', () => {
   const donePlan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
   const msgs = [
     userMsg('上一件事', 1000),
@@ -1980,12 +1980,12 @@ test('render：旧清单全部完成后，新一轮运行中摘要不显示「�
 
 test('render：上一轮的计划快照不进入新一轮无关动作组的折叠摘要', () => {
   const donePlan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
   const openPlan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'in_progress' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
   ]);
   const base = [
     userMsg('上一件事', 1000),
@@ -2061,16 +2061,16 @@ test('render：上一轮的计划快照不进入新一轮无关动作组的折�
 
 test('render：同一轮里中途的计划快照只挂在最后一组动作折叠摘要上', () => {
   const plan0 = planOf([
-    { id: '1', title: '做 A', status: 'in_progress' },
-    { id: '2', title: '做 B', status: 'pending' },
-    { id: '3', title: '做 C', status: 'pending' },
-    { id: '4', title: '做 D', status: 'pending' },
+    { id: '1', content: '做 A', status: 'in_progress' },
+    { id: '2', content: '做 B', status: 'pending' },
+    { id: '3', content: '做 C', status: 'pending' },
+    { id: '4', content: '做 D', status: 'pending' },
   ]);
   const plan4 = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '3', title: '做 C', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '4', title: '做 D', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '3', content: '做 C', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '4', content: '做 D', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
   const t0 = 1733234401000;
   const msgs = [
@@ -2148,8 +2148,8 @@ test('render：没有进度清单时等待态也能显示（最小等待条 + �
 test('render：planStripHtml 展示派生等待态与子任务进度并转义 HTML', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const plan = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'in_progress' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
   ]);
   const html = planStripHtml(plan, ts, {
     waiting: { subagents: ['review-core', '<b>worker</b>', 'third'], watches: ['pr-81', 'ci-2'] },
@@ -2166,7 +2166,7 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
           passed: 1,
           blocked: 0,
           pending: 2,
-          current: { id: '2', title: '<i>接入</i>' },
+          current: { id: '2', content: '<i>接入</i>' },
         },
       },
       { id: 'sub-2', name: 'writer', status: 'error', plan: null },
@@ -2194,8 +2194,8 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
   assert.match(html, /等待外部（pr-81、ci-2）/);
 
   const completed = planOf([
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
   const completedHtml = planStripHtml(completed, ts, {
     waiting: { subagents: ['review-core'], watches: ['pr-85'] },
@@ -2203,7 +2203,7 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
   assert.doesNotMatch(completedHtml, /plan-waiting/, '清单全部完成时不显示派生等待态');
   assert.match(completedHtml, /2\/2 完成/);
   const blockedHtml = planStripHtml(
-    planOf([{ id: '1', title: '等外部', status: 'blocked', note: '等 pr-85' }]),
+    planOf([{ id: '1', content: '等外部', status: 'blocked', note: '等 pr-85' }]),
     ts,
     { waiting: { watches: ['pr-85'] } },
   );
@@ -2226,15 +2226,15 @@ test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转�
     [
       {
         id: '1',
-        title: '做 <script>alert(1)</script> & 事',
+        content: '做 <script>alert(1)</script> & 事',
         status: 'done',
         verification: { state: 'passed', command: 'node "a&b".mjs', summary: '通过 <b>ok</b>' },
         note: '备注 <i>x</i>',
       },
-      { id: '2', title: '正在做', status: 'in_progress', verification: { state: 'failed', summary: '失败' } },
-      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
-      { id: '4', title: '等外部', status: 'blocked', note: '等 CI <tags>' },
-      { id: '5', title: '待办', status: 'pending' },
+      { id: '2', content: '正在做', status: 'in_progress', verification: { state: 'failed', summary: '失败' } },
+      { id: '3', content: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+      { id: '4', content: '等外部', status: 'blocked', note: '等 CI <tags>' },
+      { id: '5', content: '待办', status: 'pending' },
     ],
     '目标 <script>x</script>',
   );
@@ -2258,7 +2258,7 @@ test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转�
 
 test('render：planStripHtml 展示计划变更标记与最近变更并转义 HTML', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
-  const plan = planOf([{ id: '1', title: '做 B', status: 'in_progress' }], '新目标');
+  const plan = planOf([{ id: '1', content: '做 B', status: 'in_progress' }], '新目标');
   const history = [
     {
       index: 4,
@@ -2271,7 +2271,7 @@ test('render：planStripHtml 展示计划变更标记与最近变更并转义 HT
       index: 6,
       timestamp: ts,
       changes: [
-        { kind: 'title_changed', severity: 'notice', id: '1', before: '做 <i>A</i>', after: '做 B' },
+        { kind: 'content_changed', severity: 'notice', id: '1', before: '做 <i>A</i>', after: '做 B' },
         { kind: 'step_removed', severity: 'notice', id: '2', before: '删<b>步', status: 'in_progress' },
       ],
       hasNewUserMessage: false,
@@ -2291,7 +2291,7 @@ test('render：planStripHtml 展示计划变更标记与最近变更并转义 HT
   assert.match(html, /有新用户消息/);
   assert.match(html, /无新用户消息/);
   assert.match(html, /目标从「旧&lt;script&gt;」改为「新&amp;目标」/);
-  assert.match(html, /步骤 1 标题从「做 &lt;i&gt;A&lt;\/i&gt;」改为「做 B」/);
+  assert.match(html, /步骤 1 内容从「做 &lt;i&gt;A&lt;\/i&gt;」改为「做 B」/);
   assert.match(html, /移除了步骤 2「删&lt;b&gt;步」（原状态：进行中）/);
   assert.ok(!html.includes('<script>'));
   assert.ok(!html.includes('<i>'));
@@ -2315,8 +2315,8 @@ test('render：planStripHtml 展示计划变更标记与最近变更并转义 HT
 test('render：planStripHtml 展示计划短 id，并在归档时折叠为上次计划摘要', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const donePlan = { plan_id: 'p2', goal: '已完成的目标', steps: [
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ] };
   const active = planStripHtml(donePlan, ts);
   assert.match(active, /<span class="plan-tag">p2<\/span>/);
@@ -2335,9 +2335,9 @@ test('render：planStripHtml 展示计划短 id，并在归档时折叠为上次
     plan_id: 'p3',
     goal: '混合验证',
     steps: [
-      { id: '1', title: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-      { id: '2', title: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
-      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+      { id: '1', content: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
+      { id: '3', content: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
     ],
   };
   const archivedMixed = planStripHtml(mixedPlan, ts, { archived: true });
@@ -2349,11 +2349,11 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const multi = planOf(
     [
-      { id: '1', title: '做 A', status: 'in_progress' },
-      { id: '2', title: '做 B', status: 'in_progress' },
-      { id: '3', title: '做了但没验证', status: 'done' },
-      { id: '4', title: '做 D', status: 'in_progress' },
-      { id: '5', title: '做 E', status: 'pending' },
+      { id: '1', content: '做 A', status: 'in_progress' },
+      { id: '2', content: '做 B', status: 'in_progress' },
+      { id: '3', content: '做了但没验证', status: 'done' },
+      { id: '4', content: '做 D', status: 'in_progress' },
+      { id: '5', content: '做 E', status: 'pending' },
     ],
     '',
   );
@@ -2366,17 +2366,17 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
     plan_id: 'p4',
     goal: '',
     steps: [
-      { id: '1', title: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-      { id: '2', title: '没验证', status: 'done' },
-      { id: '3', title: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
-      { id: '4', title: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
+      { id: '1', content: '通过', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '没验证', status: 'done' },
+      { id: '3', content: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
+      { id: '4', content: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
     ],
   };
   const archived = planStripHtml(archivedMixed, ts, { archived: true });
   assert.match(archived, /目标：（未填写）/);
   assert.match(archived, /4\/4 完成 · 验证 1\/4 通过 · 未验证 1 · 跳过 1 · 验证失败 1/);
 
-  const subagentHtml = planStripHtml(planOf([{ id: '1', title: '占位', status: 'in_progress' }]), ts, {
+  const subagentHtml = planStripHtml(planOf([{ id: '1', content: '占位', status: 'in_progress' }]), ts, {
     waiting: { subagents: ['并行 worker'] },
     subagents: [
       {
@@ -2395,7 +2395,7 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
           inProgress: 2,
           blocked: 0,
           pending: 0,
-          current: { id: '2', title: '并行二' },
+          current: { id: '2', content: '并行二' },
         },
       },
     ],
@@ -2410,8 +2410,8 @@ test('render：旧会话格式（progress_write + items + details.progress）仍
   const legacyPlan = {
     goal: '旧会话计划',
     items: [
-      { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-      { id: '2', title: '做 B', status: 'in_progress' },
+      { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '做 B', status: 'in_progress' },
     ],
   };
   const msgs = [
@@ -2508,7 +2508,7 @@ test('render：planMetricsHtml 展示概览、计划进度、验证分布与最�
       reopened: 1,
       removed: 0,
       goalChanged: 0,
-      titleChanged: 0,
+      contentChanged: 0,
       verificationDowngraded: 1,
     },
     recentChanges: [
@@ -2541,7 +2541,7 @@ test('render：planMetricsHtml 展示概览、计划进度、验证分布与最�
   const noPlan = planMetricsHtml({
     session: { requests: 2, userTurns: 1, toolCalls: 1, settleEntries: 0, durationMs: 0, tokens: { total: 10, cost: 0 } },
     plans: { hasPlan: false, planCount: 0, planIds: [], snapshots: 0, deletes: 0, failedCalls: 0, firstPlanAfterRequests: null, cleared: false, latestPlan: null },
-    changes: { events: 0, notices: 0, silentEvents: 0, silentNotices: 0, userEvents: 0, userNotices: 0, reopened: 0, removed: 0, goalChanged: 0, titleChanged: 0, verificationDowngraded: 0 },
+    changes: { events: 0, notices: 0, silentEvents: 0, silentNotices: 0, userEvents: 0, userNotices: 0, reopened: 0, removed: 0, goalChanged: 0, contentChanged: 0, verificationDowngraded: 0 },
     recentChanges: [],
   });
   assert.match(noPlan, /还没有 plan_upsert 快照/);
@@ -2649,7 +2649,7 @@ test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨�
       reopened: 0,
       removed: 0,
       goalChanged: 1,
-      titleChanged: 0,
+      contentChanged: 0,
       verificationDowngraded: 0,
     },
     recentChanges: [],

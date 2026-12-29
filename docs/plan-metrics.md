@@ -35,11 +35,11 @@
 | 变更与漂移 | 提示级变更 `changes.notices` / `events` | 同一 `plan_id` 相邻非空快照间 `diffPlans` 的 `notice` 级变更数与发生次数；换 `plan_id`、清空、普通推进/新增/重排不算 |
 | | 静默改计划 `silentNotices` / `silentEvents` | 上述变更里两次快照之间**没有** `role = user` 消息的部分（`hasNewUserMessage = false`） |
 | | 用户消息后的调整 `userNotices` / `userEvents` | 两次快照之间有用户消息的 notice 变更 |
-| | 细项 | `reopened`（done → 非 done）、`removed`（删步骤）、`goalChanged`、`titleChanged`、`verificationDowngraded` |
+| | 细项 | `reopened`（done → 非 done）、`removed`（删步骤）、`goalChanged`、`contentChanged`、`verificationDowngraded` |
 | | `recentChanges` | 最近 8 次 notice 变更（时间、planId、有无新用户消息、`planChangeText` 文本） |
 | 全部计划时间线 | `plans.timeline` | 按出现顺序把当前分支上的每个计划归组：`planId / goal / createdRequest / lastUpdatedRequest / snapshots`，最终步骤与验证统计（同 `latestPlan.*` 字段），`progress`（每次快照的 `{ request, timestamp, done, total, inProgress, blocked }` 轨迹），`changes`（该计划自己的 notice 变更），`cleared`（被清空，空 steps 快照归到它之前最后一份非空计划上）与 `status` |
 
-`plans.timeline[].status` 取值：`complete`（最后快照全部 done）、`cleared`（没做完就被清空）、`superseded`（没做完就出现新计划）、`active`（最后一份非空计划且还没全 done）。清空后同一 `plan_id` 又出现非空快照时按同一计划继续（同一条时间线，取消 `cleared` 标记），notice 变更跨清空按「上一份非空快照 → 这次非空快照」比较。旧会话没有 `plan_id` 时 `planId` 为空串，靠 `isNewPlanBoundary` 用「旧计划全部完成 + 出现新/改标题步骤」切分。
+`plans.timeline[].status` 取值：`complete`（最后快照全部 done）、`cleared`（没做完就被清空）、`superseded`（没做完就出现新计划）、`active`（最后一份非空计划且还没全 done）。清空后同一 `plan_id` 又出现非空快照时按同一计划继续（同一条时间线，取消 `cleared` 标记），notice 变更跨清空按「上一份非空快照 → 这次非空快照」比较。旧会话没有 `plan_id` 时 `planId` 为空串，靠 `isNewPlanBoundary` 用「旧计划全部完成 + 出现新/改内容步骤」切分。
 
 ## 真实会话基线（2026-12-28，本机 `~/.pi/agent/sessions`）
 

@@ -10,11 +10,13 @@ export const LEGACY_PLAN_SETTLE_TYPE = 'yam-progress-settle';
 export const PLAN_REMINDER_INTERVAL = 40;
 export const PLAN_SETTLE_MAX_PER_RUN = 2;
 
-const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
+const PLAN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/;
+const STEP_ID_RE = /^[1-9][0-9]{0,15}$/;
+const LEGACY_STEP_ID_RE = PLAN_ID_RE;
 const STATUSES = new Set(['pending', 'in_progress', 'done', 'blocked']);
 const VERIFY_STATES = new Set(['passed', 'failed', 'skipped']);
 const LEGACY_VERIFY_STATES = new Set(['not_run', ...VERIFY_STATES]);
-export const PLAN_LIMITS = { planId: 16, goal: 200, steps: 30, id: 16, title: 120, note: 300, command: 200, summary: 200 };
+export const PLAN_LIMITS = { planId: 16, goal: 200, steps: 30, id: 16, content: 120, note: 300, command: 200, summary: 200 };
 const CONTEXT_MAX_CHARS = 4000;
 
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -58,7 +60,7 @@ function planIdField(value) {
   if (typeof value !== 'string') fail('plan_id 必须是不超过 16 字符的字符串');
   const planId = value.trim();
   if (!planId) return '';
-  if (!ID_RE.test(planId)) fail('plan_id 必须匹配 [A-Za-z0-9][A-Za-z0-9._-]{0,15}');
+  if (!PLAN_ID_RE.test(planId)) fail('plan_id 必须匹配 [A-Za-z0-9][A-Za-z0-9._-]{0,15}');
   return planId;
 }
 
@@ -76,6 +78,7 @@ function parsePlan(params, { legacy = false } = {}) {
     fail(`steps 必须是最多 ${PLAN_LIMITS.steps} 项的数组`);
   }
   if (rawSteps.length === 0) return { plan_id: '', goal: '', steps: [] };
+  if (!legacy && !goal) fail('goal 不能为空（steps 非空时必须填写一句话目标）');
 
   const steps = [];
   const seenIds = new Set();
@@ -83,22 +86,31 @@ function parsePlan(params, { legacy = false } = {}) {
   rawSteps.forEach((raw, i) => {
     const path = `steps[${i}]`;
     if (!isObject(raw)) fail(`${path} 必须是对象`);
-    const extra = Object.keys(raw).filter((key) => !['id', 'title', 'status', 'verification', 'note'].includes(key));
+    const allowed = legacy
+      ? ['id', 'title', 'content', 'status', 'verification', 'note']
+      : ['id', 'content', 'status', 'verification', 'note'];
+    const extra = Object.keys(raw).filter((key) => !allowed.includes(key));
     if (extra.length) fail(`${path} 未知字段：${extra.join('、')}`);
 
-    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id.trim())) {
-      fail(`${path}.id 必须匹配 [A-Za-z0-9][A-Za-z0-9._-]{0,15}`);
+    const idRe = legacy ? LEGACY_STEP_ID_RE : STEP_ID_RE;
+    if (typeof raw.id !== 'string' || !idRe.test(raw.id.trim())) {
+      fail(
+        legacy
+          ? `${path}.id 必须匹配 ${LEGACY_STEP_ID_RE}`
+          : `${path}.id 必须是不超过 ${PLAN_LIMITS.id} 位的正整数（如 1、2、3）`,
+      );
     }
     const id = raw.id.trim();
     if (seenIds.has(id)) fail(`${path}.id 重复："${id}"`);
     seenIds.add(id);
 
-    if (typeof raw.title !== 'string') {
-      fail(`${path}.title 必须是不超过 ${PLAN_LIMITS.title} 字符的非空字符串`);
+    const rawContent = raw.content !== undefined ? raw.content : raw.title;
+    if (typeof rawContent !== 'string') {
+      fail(`${path}.content 必须是不超过 ${PLAN_LIMITS.content} 字符的非空字符串`);
     }
-    const title = raw.title.trim();
-    if (!title || charLen(title) > PLAN_LIMITS.title) {
-      fail(`${path}.title 必须是不超过 ${PLAN_LIMITS.title} 字符的非空字符串`);
+    const content = rawContent.trim();
+    if (!content || charLen(content) > PLAN_LIMITS.content) {
+      fail(`${path}.content 必须是不超过 ${PLAN_LIMITS.content} 字符的非空字符串`);
     }
 
     if (typeof raw.status !== 'string' || !STATUSES.has(raw.status)) {
@@ -106,12 +118,15 @@ function parsePlan(params, { legacy = false } = {}) {
     }
     const status = raw.status;
     const note = optionalTextField(raw.note, `${path}.note`, PLAN_LIMITS.note);
+    if (!legacy && status === 'blocked' && !note) {
+      fail(`${path}.note 不能为空（status=blocked 时必填，请写明原因和下一步）`);
+    }
     const verification =
       raw.verification === undefined ? undefined : verificationField(raw.verification, i, { legacy });
 
     steps.push({
       id,
-      title,
+      content,
       status,
       ...(verification ? { verification } : {}),
       ...(note ? { note } : {}),
@@ -210,11 +225,11 @@ export function planStats(plan) {
     if (step.status === 'done') stats.done += 1;
     else if (step.status === 'in_progress') {
       stats.inProgress += 1;
-      if (!stats.current) stats.current = { id: step.id, title: step.title };
+      if (!stats.current) stats.current = { id: step.id, content: step.content };
     } else if (step.status === 'blocked') stats.blocked += 1;
     else if (step.status === 'pending') {
       stats.pending += 1;
-      if (!stats.next) stats.next = { id: step.id, title: step.title };
+      if (!stats.next) stats.next = { id: step.id, content: step.content };
     }
     const state = step.verification?.state;
     if (state === 'passed') stats.passed += 1;
@@ -230,7 +245,7 @@ export function planStats(plan) {
 
 const canonicalStep = (step) => ({
   id: step.id,
-  title: step.title,
+  content: step.content,
   status: step.status,
   ...(step.verification
     ? {
@@ -291,21 +306,21 @@ const verificationNotice = (before, after) => {
 };
 
 /**
- * 按标题优先匹配新旧步骤：同名步骤视为同一项（重排/重编号不算标题变更）；
- * 剩余步骤再按 id 匹配，用于识别真正的改名；两边都匹配不上的分别是删除和新增。
+ * 按内容优先匹配新旧步骤：同内容步骤视为同一项（重排/重编号不算内容变更）；
+ * 剩余步骤再按 id 匹配，用于识别真正的内容修改；两边都匹配不上的分别是删除和新增。
  */
 const matchSteps = (before, after) => {
   const usedBefore = new Set();
   const usedAfter = new Set();
   const pairs = [];
-  const byTitle = new Map();
+  const byContent = new Map();
   before.forEach((step, index) => {
-    const list = byTitle.get(step.title) || [];
+    const list = byContent.get(step.content) || [];
     list.push(index);
-    byTitle.set(step.title, list);
+    byContent.set(step.content, list);
   });
   after.forEach((step, index) => {
-    const list = byTitle.get(step.title);
+    const list = byContent.get(step.content);
     if (!list || !list.length) return;
     const beforeIndex = list.shift();
     usedBefore.add(beforeIndex);
@@ -326,7 +341,7 @@ const matchSteps = (before, after) => {
     pairs.push({
       before: before[beforeIndex],
       after: step,
-      renamed: before[beforeIndex].title !== step.title,
+      renamed: before[beforeIndex].content !== step.content,
     });
   });
   return {
@@ -356,7 +371,7 @@ function startsNewPlanAfterDone(prev, next) {
 
 /**
  * 两份快照之间是否代表“换成了新计划”：plan_id 不同，或旧会话没有 plan_id 时用
- * “旧计划全部完成 + 出现新/改标题步骤”的兜底判断。
+ * “旧计划全部完成 + 出现新/改内容步骤”的兜底判断。
  */
 export function isNewPlanBoundary(prev, next) {
   if (!prev || !next) return false;
@@ -390,7 +405,7 @@ export function diffPlans(prev, next) {
       kind: 'step_removed',
       severity: 'notice',
       id: step.id,
-      before: step.title,
+      before: step.content,
       status: step.status,
     });
   }
@@ -402,7 +417,7 @@ export function diffPlans(prev, next) {
         kind: 'step_added',
         severity: 'normal',
         id: step.id,
-        after: step.title,
+        after: step.content,
         status: step.status,
       });
       continue;
@@ -410,11 +425,11 @@ export function diffPlans(prev, next) {
     const old = pair.before;
     if (pair.renamed) {
       changes.push({
-        kind: 'title_changed',
+        kind: 'content_changed',
         severity: 'notice',
         id: step.id,
-        before: old.title,
-        after: step.title,
+        before: old.content,
+        after: step.content,
       });
     }
     if (old.status !== step.status) {
@@ -438,8 +453,8 @@ export function planChangeText(change) {
   switch (change.kind) {
     case 'goal_changed':
       return `目标从「${shortText(change.before ?? '', 60)}」改为「${shortText(change.after ?? '', 60)}」`;
-    case 'title_changed':
-      return `步骤 ${id} 标题从「${shortText(change.before ?? '', 60)}」改为「${shortText(change.after ?? '', 60)}」`;
+    case 'content_changed':
+      return `步骤 ${id} 内容从「${shortText(change.before ?? '', 60)}」改为「${shortText(change.after ?? '', 60)}」`;
     case 'step_removed':
       return `移除了步骤 ${id}「${shortText(change.before ?? '', 60)}」（原状态：${CHANGE_STATUS_LABEL[change.status] || change.status || '未知'}）`;
     case 'step_added':
@@ -465,7 +480,7 @@ const changeTagText = (change) => {
         before: shortText(change.before ?? '', 60),
         after: shortText(change.after ?? '', 60),
       });
-    case 'title_changed':
+    case 'content_changed':
     case 'status_changed':
     case 'verification_changed':
       return tagSelf('change', {
@@ -500,6 +515,17 @@ export function planResultText(
   const attrs = { action };
   if (action !== 'delete' && planId) attrs.plan_id = planId;
   const lines = [];
+  if (action === 'new' && steps.length) {
+    const idRef = planId ? `plan_id="${planId}"` : '上次返回的 plan_id';
+    lines.push(
+      `<hint>${escapeTagText(
+        [
+          `后续更新同一计划请带上 ${idRef}，并提交完整 steps（含所有已完成步骤及其 verification）；开始新计划时省略 plan_id。`,
+          '开始某步时把它标 in_progress（可多个）；每完成一步就立即更新：标 done 并写 verification，不要等全部做完再补；未开始的保持 pending。没验证不要标 done，验证没过如实标 failed；blocked 必须在 note 写明原因和下一步。',
+        ].join('\n'),
+      )}</hint>`,
+    );
+  }
   const notices = action === 'update' && steps.length ? noticeChangesOf(changes) : [];
   if (notices.length) {
     const max = 5;
@@ -655,10 +681,10 @@ export function planBrief(plan, updatedAt = 0) {
 
 const goalText = (goal) => String(goal ?? '').trim() || '（未填写）';
 
-export function inProgressList(steps, titleMax = 24, max = 2) {
+export function inProgressList(steps, contentMax = 24, max = 2) {
   const items = (Array.isArray(steps) ? steps : []).filter((step) => step?.status === 'in_progress');
   if (!items.length) return '';
-  const shown = items.slice(0, max).map((step) => `${step.id} ${shortText(step.title, titleMax)}`);
+  const shown = items.slice(0, max).map((step) => `${step.id} ${shortText(step.content, contentMax)}`);
   const more = items.length > max ? ` 等 ${items.length} 步` : '';
   return shown.join('、') + more;
 }
@@ -707,7 +733,7 @@ const statusLabel = (step) => {
 };
 
 const contextStepLine = (step) => {
-  const parts = [`- ${step.id} [${statusLabel(step)}] ${step.title}`];
+  const parts = [`- ${step.id} [${statusLabel(step)}] ${step.content}`];
   if (step.verification) {
     const bits = [step.verification.state];
     if (step.verification.command) bits.push(step.verification.command);
@@ -723,7 +749,7 @@ const omittedDoneWarning = (count) => `⚠ 已省略较早的 ${count} 个已完
 const summaryCountsLine = (plan, stats) => {
   const current = inProgressList(plan?.steps, 40);
   const currentText = current ? `（${current}）` : '';
-  const nextText = stats.next ? `；下一步 ${stats.next.id} ${shortText(stats.next.title, 40)}` : '';
+  const nextText = stats.next ? `；下一步 ${stats.next.id} ${shortText(stats.next.content, 40)}` : '';
   return `进度：${stats.done}/${stats.total} 完成（${verificationCounts(stats)}） · 进行中 ${stats.inProgress}${currentText} · 阻塞 ${stats.blocked} · 待办 ${stats.pending}${nextText}`;
 };
 
