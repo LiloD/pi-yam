@@ -47,6 +47,7 @@ import {
   sessionTextPath,
   attachmentCard,
   stripAttachmentPaths,
+  sessionPreviewOf,
   fmtTokens,
   msgTime,
   planStripHtml,
@@ -1455,6 +1456,20 @@ test('附件：会话名/预览里不带附件路径', () => {
 
   assert.equal(stripAttachmentPaths('错误在 /Users/x/app.js 第 3 行'), '错误在 /Users/x/app.js 第 3 行');
   assert.equal(stripAttachmentPaths('看看\n\n\n\n后面'), '看看\n\n后面');
+});
+
+test('附件：只有附件的消息用附件名当会话预览', () => {
+  const imagePath = '/Users/x/.yam/attachments/w/s/20261207-120301-ab12__shot.png';
+  const filePath = '/Users/x/.yam/attachments/w/s/20261207-120302-cd34__report.pdf';
+  const text = (t) => [{ type: 'text', text: t }];
+
+  assert.equal(sessionPreviewOf(text(imagePath)), '[图片] shot.png');
+  assert.equal(sessionPreviewOf(text(`${imagePath}\n\n${filePath}`)), '[图片] shot.png [文件] report.pdf');
+  assert.equal(sessionPreviewOf(text(`看看这个\n\n${imagePath}`)), '看看这个');
+  assert.equal(sessionPreviewOf([{ type: 'image' }]), '[图片]');
+  assert.equal(sessionPreviewOf([{ type: 'image' }, { type: 'image' }]), '[图片] 2 张');
+  assert.equal(sessionPreviewOf([{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }]), '第一段 第二段');
+  assert.equal(sessionPreviewOf(text('')), '');
 });
 
 test('render：压缩标记单独成段，不会混进一轮里被当成工具结果', () => {

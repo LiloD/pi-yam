@@ -1748,6 +1748,23 @@ export function stripAttachmentPaths(text) {
     .trim();
 }
 
+function previewTextOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+}
+
+export function sessionPreviewOf(content) {
+  const raw = previewTextOf(content);
+  const plain = stripAttachmentPaths(raw);
+  if (plain) return plain;
+  const files = raw.split('\n').map(attachmentPathOf).filter(Boolean);
+  if (files.length) return files.map((file) => `[${isImage(file) ? '图片' : '文件'}] ${displayNameOf(file)}`).join(' ');
+  const images = Array.isArray(content) ? content.filter((b) => b?.type === 'image').length : 0;
+  if (images) return images > 1 ? `[图片] ${images} 张` : '[图片]';
+  return '';
+}
+
 export function attachmentCard(file) {
   const url = attachmentUrl(file);
   const name = displayNameOf(file);

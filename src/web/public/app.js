@@ -41,7 +41,7 @@ import {
   wrapSpacedImagePaths,
   setAttachmentRoot,
   setImageToken,
-  stripAttachmentPaths,
+  sessionPreviewOf,
   planStripHtml,
   planMetricsHtml,
   waitingStripHtml,
@@ -7502,7 +7502,7 @@ function sessionName() {
   let main = String(s?.name || s?.preview || '').replace(/\s+/g, ' ').trim();
   if (!main) {
     const first = (S.messages || []).find((m) => m.role === 'user');
-    const text = first ? stripAttachmentPaths(textOf(first.content)).replace(/\s+/g, ' ').trim() : '';
+    const text = first ? sessionPreviewOf(first.content).replace(/\s+/g, ' ').trim() : '';
     main = text ? text.slice(0, 72) : '(空会话)';
   }
   return main;

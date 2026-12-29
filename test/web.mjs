@@ -1628,6 +1628,43 @@ test('web：会话元数据增量扫描——追加只读新行，半行不吞�
   assert.equal(it.name, null, '旧文件的名字不能留在新内容上');
 });
 
+test('web：只发附件的会话预览用附件名，不显示为空会话', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+  const wsDir = created.workspace;
+  const shot = path.join(home, 'attachments', 'w1', 's1', '20261207-120301-ab12__shot.png');
+  const doc = path.join(home, 'attachments', 'w1', 's1', '20261207-120302-cd34__report.pdf');
+  const write = (name, text) =>
+    writeSession(sessionsRoot, wsDir, [
+      { type: 'session', version: 3, id: name, timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text }], timestamp: 1 } },
+    ], name);
+  const imageOnly = write('img', shot);
+  const mixed = write('mix', `${shot}\n\n${doc}`);
+
+  const state = await (await get('/api/state')).json();
+  const items = state.workspaces.find((w) => w.id === 'w1').sessions.items;
+  assert.equal(items.find((x) => x.file === imageOnly).preview, '[图片] shot.png');
+  assert.equal(items.find((x) => x.file === mixed).preview, '[图片] shot.png [文件] report.pdf');
+});
+
 test('web：会话按「最后一次用户提问的时间」排序，改名和 agent 输出都不动顺序', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');

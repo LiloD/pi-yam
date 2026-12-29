@@ -18,7 +18,7 @@ import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } 
 import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isHtml, isViewable } from './attachments.mjs';
 
-import { stripAttachmentPaths, setAttachmentRoot } from './public/render.js';
+import { sessionPreviewOf, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
@@ -634,7 +634,7 @@ export async function serve({
     if (e.type !== 'message') return;
     out.messages += 1;
     if (e.message?.role !== 'user') return;
-    if (!out.preview) out.preview = stripAttachmentPaths(textOf(e.message.content)).slice(0, 160);
+    if (!out.preview) out.preview = sessionPreviewOf(e.message.content).slice(0, 160);
 
     const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
     if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
@@ -2751,12 +2751,6 @@ export async function serve({
 
 export function encodeSessionDir(cwd) {
   return `--${String(cwd).replace(/^[/\\]/, '').replace(/[:\\/]/g, '-')}--`;
-}
-
-function textOf(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
-  return '';
 }
 
 function readBinary(req, limit) {
