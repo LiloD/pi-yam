@@ -7417,13 +7417,31 @@ ${w1b}`)}]`),
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
 
-    // 7) 拖到 Settled 架：手动沉淀
+    // 7) 拖到 Settled 架：手动沉淀，展开停约 0.5s 后自动折叠
+    await page.evaluate(`(() => {
+      window.__shelfAnims = [];
+      if (window.__shelfAnimHooked) return true;
+      window.__shelfAnimHooked = true;
+      const orig = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        if (this.dataset?.morph === 'shelf-body:settled') {
+          window.__shelfAnims.push({
+            from: args[0]?.[0]?.height,
+            to: args[0]?.[args[0].length - 1]?.height,
+            duration: args[1]?.duration,
+          });
+        }
+        return orig.apply(this, args);
+      };
+      return true;
+    })()`);
     await startDrag(w1a);
     const settledHead = await targetRect('#inbox-shelf-settled');
     assert.ok(settledHead, 'Settled 架标题存在');
     await moveTo(settledHead.x, settledHead.y);
     assert.ok(await page.waitFor(`!!document.querySelector('#inbox-shelf-settled.drop-hot')`));
     assert.equal(await page.evaluate(`document.getElementById('inbox-drag-tip')?.innerText`), '沉淀');
+    const settledAt = Date.now();
     await release(settledHead.x, settledHead.y);
     assert.ok(
       await page.waitFor(
@@ -7440,8 +7458,35 @@ ${w1b}`)}]`),
       await page.waitFor(`document.querySelector('#inbox-shelf-settled').getAttribute('aria-expanded') === 'true'`),
       '沉淀后自动展开 Settled 方便看到结果',
     );
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('#inbox-shelf-settled').getAttribute('aria-expanded') === 'false' && !document.querySelector('[data-morph="shelf-body:settled"]')`,
+      ),
+      '展开约 0.5s 后 Settled 自动折叠',
+    );
+    assert.ok(Date.now() - settledAt >= 400, '折叠前先停留约 0.5s 让用户看到刚沉淀的会话');
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-shelves') || '{}').settled`),
+      false,
+      '自动折叠后的收起状态持久化',
+    );
+    const shelfAnims = await page.evaluate(`window.__shelfAnims`);
+    assert.ok(
+      shelfAnims.length >= 2 &&
+        shelfAnims[0].from === '0px' &&
+        shelfAnims.at(-1).to === '0px' &&
+        shelfAnims.every((a) => a.duration > 0),
+      'Settled 展开和折叠都有高度动画',
+    );
 
-    // 已沉淀行的菜单给唤醒
+    // 手动展开后，已沉淀行的菜单给唤醒
+    await page.evaluate(`document.getElementById('inbox-shelf-settled').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1a)})`,
+      ),
+      '手动展开 Settled 列出已沉淀会话',
+    );
     await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="wake"]')`), '已沉淀行的菜单是唤醒');
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
@@ -7635,7 +7680,7 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     assert.ok(await waitAgents(idleA, (list) => list.length === 1, '连接后 hub 里应有 agent'));
 
     // 2) 空闲已连接的行拖到 Settled：落位 + 自动断开
-    const rowRect = await page.evaluate(`(() => { const r = ${rowSel(idleA)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    const rowRect = await page.evaluate(`(() => { for (const x of document.querySelectorAll('[data-sess-file]')) for (const a of x.getAnimations()) a.cancel(); const r = ${rowSel(idleA)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     const headRect = await page.evaluate(`(() => { const r = document.getElementById('inbox-shelf-settled').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     await mouse('mouseMoved', rowRect.x, rowRect.y, { button: 'none', buttons: 0 });
     await mouse('mousePressed', rowRect.x, rowRect.y, { button: 'left', buttons: 1, clickCount: 1 });
@@ -7654,8 +7699,14 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
       'settle 后 hub 里 idleA 的 agent 被断开',
     );
     assert.ok(
-      await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`),
-      '正在看的会话 settle 后界面也清掉连接状态（按钮回到连接 agent）',
+      await page.waitFor(`!!document.querySelector('.new-session-page') && !document.querySelector('.sess.on')`),
+      '正在看的会话 settle 后取消选择，回到新会话页',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-shelf-settled').getAttribute('aria-expanded') === 'false' && !(${rowCall(idleA, `row !== null`)})`,
+      ),
+      '自动折叠后已沉淀会话不再因选中而留在收起的分区里',
     );
     assert.equal(
       await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${idleA}`)}]?.state`),
@@ -7712,7 +7763,7 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
 
     // 运行中的 Pinned 行拖到 Settled：不出现沉淀落点，松开不生效
-    const runRect = await page.evaluate(`(() => { const r = ${rowSel(runB)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    const runRect = await page.evaluate(`(() => { for (const x of document.querySelectorAll('[data-sess-file]')) for (const a of x.getAnimations()) a.cancel(); const r = ${rowSel(runB)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     await mouse('mouseMoved', runRect.x, runRect.y, { button: 'none', buttons: 0 });
     await mouse('mousePressed', runRect.x, runRect.y, { button: 'left', buttons: 1, clickCount: 1 });
     await mouse('mouseMoved', runRect.x, runRect.y + 8, { button: 'left', buttons: 1 });
@@ -7735,6 +7786,81 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
       await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[${JSON.stringify(`w1\n${runB}`)}]`),
       undefined,
       '运行中的行不会被写入 settled 覆盖',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：沉淀后搜索打断展开，计时仍会收起 Settled 架（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) =>
+      writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const activeA = write('active-a', 's-active-a', '活跃会话甲');
+    const oldAuto = write('old-auto', 's-old-auto', '旧沉淀会话');
+    const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+    fs.utimesSync(oldAuto, old, old);
+
+    page = await openBrowser({ tag: 'inbox-settle-search', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length >= 1`));
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-shelf-settled')`));
+
+    await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(activeA)});
+      row.querySelector('[data-row-menu-ws]').click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="settle"]')`));
+    await page.evaluate(`(() => {
+      document.querySelector('#row-menu [data-row-action="settle"]').click();
+      const input = document.getElementById('inbox-search-input');
+      input.value = '活跃';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-shelves') || '{}').settled`),
+      true,
+      '沉淀后自动展开状态先落盘',
+    );
+    assert.ok(
+      await page.waitFor(`JSON.parse(localStorage.getItem('yam-inbox-shelves') || '{}').settled === false`),
+      '搜索期间停留计时仍会把自动展开的 Settled 架收起并落盘',
+    );
+    await page.evaluate(`(() => {
+      const input = document.getElementById('inbox-search-input');
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-shelf-settled')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('[data-morph="shelf-body:settled"]')`,
+      ),
+      '清空搜索后 Settled 架回到收起态',
     );
   } finally {
     if (page) await page.close();
