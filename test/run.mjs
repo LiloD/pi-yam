@@ -7,7 +7,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseYaml } from '../src/yaml.mjs';
 import { loadProfile } from '../src/profile.mjs';
-import { init, list, remove, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf, roleMemoryOf } from '../src/commands.mjs';
+import { init, list, remove, renameWorkspace, prepareWorkspace, buildPiArgs, generatedId, wantsNonInteractive, roleAgentsOf, roleFileOf, roleMemoryOf } from '../src/commands.mjs';
 import { resolveShimEntry } from '../src/spawn.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { yamExtensionArgs } from '../src/extensions.mjs';
@@ -171,6 +171,54 @@ test('实例生命周期：init / 幂等 / ls / rm', () => {
     fs.writeFileSync(path.join(ws, 'wip.txt'), 'x', 'utf8');
     remove({ home, instance: 'backend-dev' });
     assert.ok(!fs.existsSync(ws));
+  } finally {
+    removeDirSync(root);
+  }
+});
+
+test('workspace 名称：创建可设、不唯一、改了不换目录、能清掉、重 init 保留', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ws-name-'));
+  try {
+    const home = path.join(root, '.yam');
+    writeRole(home, 'dev', ['prompt: hi']);
+
+    const a = init({ home, role: 'dev', as: 'w1', name: '  前端  项目 ' });
+    assert.equal(a.instance, 'w1');
+    assert.equal(a.workspace, path.join(home, 'workspaces', 'w1'));
+    const metaOf = (ws) => JSON.parse(fs.readFileSync(path.join(ws, '.yam.json'), 'utf8'));
+    assert.equal(metaOf(a.workspace).name, '前端 项目');
+
+    const b = init({ home, role: 'dev', as: 'w2', name: '前端 项目' });
+    assert.equal(metaOf(b.workspace).name, '前端 项目', '名字不要求唯一');
+    assert.equal(b.workspace, path.join(home, 'workspaces', 'w2'), '本地路径仍然按 id');
+
+    assert.equal(list({ home }).find((r) => r.instance === 'w1').name, '前端 项目');
+
+    init({ home, role: 'dev', as: 'w1' });
+    assert.equal(metaOf(a.workspace).name, '前端 项目', '重新 init 不传 name 要保留原名');
+
+    const renamed = renameWorkspace({ home, instance: 'w1', name: '另一个名字' });
+    assert.deepEqual(renamed, { instance: 'w1', name: '另一个名字' });
+    assert.equal(metaOf(a.workspace).name, '另一个名字');
+    assert.ok(fs.existsSync(a.workspace), '改名不动目录');
+    assert.ok(!fs.existsSync(path.join(home, 'workspaces', '另一个名字')));
+
+    renameWorkspace({ home, instance: 'w1', name: '   ' });
+    assert.equal(metaOf(a.workspace).name, undefined, '清空名称后回退显示 id');
+    assert.equal(list({ home }).find((r) => r.instance === 'w1').name, null);
+    assert.throws(() => renameWorkspace({ home, instance: 'nope', name: 'x' }), /不是 yam 实例/);
+
+    const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'yam.mjs');
+    execFileSync(process.execPath, [bin, '--home', home, 'init', 'dev', 'w3', '--name', '命令行起的'], { encoding: 'utf8' });
+    assert.equal(metaOf(path.join(home, 'workspaces', 'w3')).name, '命令行起的');
+    execFileSync(process.execPath, [bin, '--home', home, 'rename', 'w3', '命令行改的'], { encoding: 'utf8' });
+    assert.equal(metaOf(path.join(home, 'workspaces', 'w3')).name, '命令行改的');
+    execFileSync(process.execPath, [bin, '--home', home, 'rename', 'w3', '--name', '命令行再改的'], { encoding: 'utf8' });
+    assert.equal(metaOf(path.join(home, 'workspaces', 'w3')).name, '命令行再改的');
+    assert.throws(
+      () => execFileSync(process.execPath, [bin, '--home', home, 'rename', 'w3', '位置名', '--name', '选项名'], { stdio: 'pipe' }),
+      /只能给一个/,
+    );
   } finally {
     removeDirSync(root);
   }

@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-import { list, paths, prepareWorkspace, roleFileOf, roleMemoryOf, findExe, init, generatedId, remove, META } from '../commands.mjs';
+import { list, paths, prepareWorkspace, roleFileOf, roleMemoryOf, findExe, init, generatedId, remove, renameWorkspace, normalizeWorkspaceName, META } from '../commands.mjs';
 import { sharedPresetsDirOf } from '../subagent-presets.mjs';
 import { sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
@@ -875,6 +875,7 @@ export async function serve({
 
     return {
       id: row.instance,
+      name: typeof meta?.name === 'string' ? normalizeWorkspaceName(meta.name) || null : null,
       role: row.role,
       dir: row.workspace,
       resources,
@@ -2058,13 +2059,30 @@ export async function serve({
           if (body.id && !LOWER_ID_RE.test(body.id)) {
             return json(400, { error: 'id 只能用小写字母、数字、. _ -，且以字母或数字开头' });
           }
-          const r = init({ home: root, role: body.role, as: body.id || undefined });
+          if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') {
+            return json(400, { error: 'name 必须是字符串' });
+          }
+          const r = init({ home: root, role: body.role, as: body.id || undefined, name: body.name });
           return json(200, {
             instance: r.instance,
             workspace: r.workspace,
             created: r.created,
             rows: r.rows,
           });
+        }
+
+        if (req.method === 'PATCH' && parts[2]) {
+          const id = decodeURIComponent(parts[2]);
+          if (!isSafePathName(id)) return json(400, { error: '非法 id' });
+          if (!fs.existsSync(wsDir(id))) return json(404, { error: `没有这个 workspace: ${id}` });
+          const body = await readRequestBody(req);
+          if (!body || typeof body.name !== 'string') return json(400, { error: '缺少 name 字符串' });
+          try {
+            const r = renameWorkspace({ home: root, instance: id, name: body.name });
+            return json(200, { instance: r.instance, name: r.name });
+          } catch (err) {
+            return json(400, { error: err.message || String(err) });
+          }
         }
 
         if (req.method === 'DELETE' && parts[2]) {

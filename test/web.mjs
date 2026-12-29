@@ -3725,3 +3725,53 @@ test('web：重启失败会恢复旧服务并复位 updating', async (t) => {
   assert.equal(stateRes.status, 200, '即使 agentd 没起来，恢复的 web 也要能提供只读接口');
 });
 
+test('web：workspace 名称创建可设、改/清、不唯一，state/detail 都带 name，目录仍按 id', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(dir, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  const send = (method, p, body) => fetch(base + p, { method, headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const created1 = await (
+    await send('POST', '/api/workspaces', { role: 'dev', id: 'w1', name: '  前端  项目 ' })
+  ).json();
+  assert.equal(created1.instance, 'w1');
+  assert.equal(created1.workspace, path.join(home, 'workspaces', 'w1'), '目录按 id 不按名称');
+  const created2 = await (
+    await send('POST', '/api/workspaces', { role: 'dev', id: 'w2', name: '前端 项目' })
+  ).json();
+  assert.equal(created2.instance, 'w2', '名称可以重复');
+
+  const state = await (await get('/api/state')).json();
+  assert.equal(state.workspaces.find((w) => w.id === 'w1').name, '前端 项目');
+  assert.equal(state.workspaces.find((w) => w.id === 'w2').name, '前端 项目');
+  assert.equal((await (await get('/api/ws/w1')).json()).name, '前端 项目');
+
+  const patched = await send('PATCH', '/api/workspaces/w1', { name: '改过的名字' });
+  assert.equal(patched.status, 200);
+  assert.deepEqual(await patched.json(), { instance: 'w1', name: '改过的名字' });
+  assert.equal((await (await get('/api/state')).json()).workspaces.find((w) => w.id === 'w1').name, '改过的名字');
+  assert.ok(fs.existsSync(path.join(home, 'workspaces', 'w1')));
+  assert.ok(!fs.existsSync(path.join(home, 'workspaces', '改过的名字')));
+
+  const cleared = await send('PATCH', '/api/workspaces/w1', { name: '  ' });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(await cleared.json(), { instance: 'w1', name: null });
+  assert.equal((await (await get('/api/state')).json()).workspaces.find((w) => w.id === 'w1').name, null);
+  assert.equal((await send('PATCH', '/api/workspaces/w1', { name: 1 })).status, 400);
+  assert.equal((await send('PATCH', '/api/workspaces/missing', { name: 'x' })).status, 404);
+});

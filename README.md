@@ -15,7 +15,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **role + workspace**：role 是模板（身份、资源地图、读取路由），workspace 是实例（一块具体干活的目录）。一个 role 可以开多个 workspace 并行。
 - **Web 控制台**：最常用的入口。看 workspace 和会话、继续对话、编辑 role、看文件与 watch 状态都在浏览器里。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
-- **CLI**：`yam init / up / ls / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
+- **CLI**：`yam init / up / ls / rename / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
 - **长任务计划（Plan）**：agent 用 `plan_upsert` 维护整表替换的计划清单（目标 + 可验证步骤 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走；主区域还有「计划」tab 实时展示这个会话的 plan 过程指标。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
@@ -66,7 +66,7 @@ resources:
 yam web
 ```
 
-把打印出的 URL 粘到浏览器（只监听本机，带 token）。点侧栏顶部的 `+`（多 workspace 视图里是新建 workspace）选 role 建 workspace，进去发消息即可。
+把打印出的 URL 粘到浏览器（只监听本机，带 token）。点侧栏顶部的 `+`（多 workspace 视图里是新建 workspace）选 role 建 workspace（可顺手起个显示名称），进去发消息即可。
 
 也可以走命令行：
 
@@ -179,7 +179,7 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
   - 联网搜索：`deepseekApiKey`（对应 `DEEPSEEK_API_KEY`；保存后界面只显示已配置，不回传明文）。
 - **role**：左边编辑 YAML，右边实时预览两份文本，`Ctrl+S` 或「保存并应用」立即生效。
 - **更新并重启**：只有远端真有新提交（且能 fast-forward），或者 yam 源码 HEAD 已比当前运行的 web 进程新时，才显示醒目的「更新并重启 / 重启生效」按钮（要求 yam 是 git checkout；需要 pull 时工作区必须干净）。源码已经更新时跳过 `git pull` 直接重启；其它情况先执行 `git pull --ff-only`，然后重启 `yam web`、`agentd` 及运行中的 subagent manager / watchd。正在运行的 agent 会被中断，会话保留。
-- **workspace 与会话**：侧栏有三个视图，用头部右侧的图标按钮切换：`workspace 视图`（按 workspace 平铺分组，支持拖动排序、一键收起/展开，分组头显示未读/连接/运行中徽章和行内新建会话 `+`）、`inbox 视图`（跨 workspace 按置顶/活跃/运行中/已沉淀/归档分区）和 `marked 视图`（只显示标色会话，复用 inbox 分区）。头部最左是当前视图名，最右是新建会话按钮（`+` 仍是新建 workspace），旁边是跨 workspace / 已标记按钮；视图名下方是搜索栏和按 workspace/role 筛选按钮，搜索与筛选在三个视图中都生效；有未读时浏览器标签页标题带 `(N)` 前缀、图标加红点，点开会话即还原；可以手动给会话标一个预设颜色（8 色，存 `~/.yam/.session-colors.json`，不动 Pi 会话文件）：侧栏会话行左侧的圆点就是选色入口，点它打开调色板（再点当前色或「清除标记」取消），未标色为灰点；有 agent 连接时圆点带绿色光晕，正在工作时变成转圈；会话标题右边也有一个同样的圆点（颜色、连接光晕、转圈逻辑一致，点它也能改色）；选中标色会话时行背景是该色左浓右淡的渐变 + 同色渐变描边环 + 同色粗左竖条；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
+- **workspace 与会话**：workspace 可以起一个不要求唯一的显示名称（建的时候可填，侧栏里双击 workspace 改名，双击留空清掉）；本地目录和路径始终用 workspace id，Web 里有名字显示名字、没名字显示 id。侧栏有三个视图，用头部右侧的图标按钮切换：`workspace 视图`（按 workspace 平铺分组，支持拖动排序、一键收起/展开，分组头显示未读/连接/运行中徽章和行内新建会话 `+`）、`inbox 视图`（跨 workspace 按置顶/活跃/运行中/已沉淀/归档分区）和 `marked 视图`（只显示标色会话，复用 inbox 分区）。头部最左是当前视图名，最右是新建会话按钮（`+` 仍是新建 workspace），旁边是跨 workspace / 已标记按钮；视图名下方是搜索栏和按 workspace/role 筛选按钮，搜索与筛选在三个视图中都生效；有未读时浏览器标签页标题带 `(N)` 前缀、图标加红点，点开会话即还原；可以手动给会话标一个预设颜色（8 色，存 `~/.yam/.session-colors.json`，不动 Pi 会话文件）：侧栏会话行左侧的圆点就是选色入口，点它打开调色板（再点当前色或「清除标记」取消），未标色为灰点；有 agent 连接时圆点带绿色光晕，正在工作时变成转圈；会话标题右边也有一个同样的圆点（颜色、连接光晕、转圈逻辑一致，点它也能改色）；选中标色会话时行背景是该色左浓右淡的渐变 + 同色渐变描边环 + 同色粗左竖条；侧栏里新建、归档会话；历史会话直接读 Pi 的 JSONL，点开不启动进程；点「连接 agent」或发消息才起 Pi。
 - **subagent**：主会话上方列出它动态派出的 subagent（chip 显示名称、状态和 preset 标签）；点开可只读查看它的会话时间线、状态、session 信息，banner 简洁显示描述、context 使用百分比和错误，「详细信息」modal 里看 role/preset/tools/web_search/exclude、模型、token 明细（input/output/cacheRead/cacheWrite）、费用和 context tokens/window/percent。侧栏仍只列主 agent session。
 - **对话**：消息流带复制、时间、从任意用户消息分叉重开；粘贴或拖入图片/文件作为附件，回复里的本地图片路径直接显示，本地文件路径（markdown 里的 `file://` / 绝对路径 / 相对路径，以及行内代码里的绝对路径）点开就是新标签里的只读预览，html 会在沙箱里按页面渲染（内联脚本/样式能跑，页内相对链接可以继续点）；输入框里打 `/` 可列出当前会话的 skills 和 prompts，上下键选择后补全；扩展命令的通知、状态、widget 和选择/确认/输入对话框也会在网页里处理；有计划清单时对话顶部显示 Plan strip、折叠摘要带完成/验证计数；草稿、高亮标记、上次停留位置都会保留。
 - **Role / 文件 / Watch / 计划**：Role tab 浏览 role 目录（`profile.yaml`、`AGENTS.md`、`memory/`、`prompts/`、`subagents/` 等），并可切到 `global-prompts`、`global-subagents` 根查看 yam 级 prompt 模板和 subagent preset；文件 tab 只读预览 workspace 和资源根内的文件；查看当前会话（含它派出的 subagent）的 watch 状态；计划 tab 实时展示当前会话（或子 agent）的 plan 过程指标仪表盘。
@@ -188,9 +188,11 @@ token 存在 `~/.yam/.token`，重启不变；删掉它就换一个。
 ## 命令
 
 ```
-yam init <role> [<id>] [--force]    建 workspace；不给 id 就生成 <role>-xxxxxx
+yam init <role> [<id>] [--name <名称>] [--force]
+                                    建 workspace；不给 id 就生成 <role>-xxxxxx；名称只用于显示
 yam up <id> [--new] [-- <pi 参数>]  渲染 AGENTS.md 并启动 pi
 yam ls                              列出 workspace
+yam rename <id> [<名称>]            改 workspace 的显示名称（不给名称就清掉）
 yam rm <id>                         删 workspace（停掉它的 subagent 进程并清理状态/会话）
 yam web [--port 7777] [--idle 60]   起控制台（退出 web 不会停掉 agentd 里的 agent）
 yam watch <子命令>                  等外部状态变化，变了叫醒当前会话
