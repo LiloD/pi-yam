@@ -26,11 +26,11 @@ test('style.css：关键选择器没有被误替换', () => {
   assert.doesNotMatch(css, /Array\.isArray|row\.role\b/, 'CSS 里不能混入 JS 代码');
 });
 
-test('style.css：选中态渐变只在 --active-bg 定义一次，workspace 头 / 下拉项 / 会话共用', () => {
+test('style.css：选中态渐变只在 --active-bg 定义一次，workspace 头 / 会话共用', () => {
   const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
   const hits = css.match(/rgba\(122, 162, 247, 0\.38\), rgba\(122, 162, 247, 0\.05\)/g) || [];
   assert.equal(hits.length, 1, '蓝色选中渐变只能写一次（--active-bg），其余地方一律 var(--active-bg)');
-  for (const sel of ['.ws-opt.active', '.item.active', '.sess.on']) {
+  for (const sel of ['.item.active', '.sess.on']) {
     const i = css.indexOf(`${sel} {`);
     assert.notEqual(i, -1, `缺少 ${sel} 规则`);
     assert.match(css.slice(i, css.indexOf('}', i)), /background: var\(--active-bg\);/, `${sel} 的背景用共享的 --active-bg`);

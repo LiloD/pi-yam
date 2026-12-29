@@ -3991,7 +3991,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
   }
 });
 
-test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（真浏览器）', async (t) => {
+test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视图（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -4040,264 +4040,217 @@ test('web：侧栏下拉框切到单个 workspace，列出它的全部会话（�
     assert.ok(hiddenW1File, 'w1 有会话落在 12 条窗口之外');
     assert.ok(w1Files.includes(hiddenW1File));
 
-    page = await openBrowser({ tag: 'sidebar-focus', width: 1100, height: 800, dpr: 1 });
+    page = await openBrowser({ tag: 'sidebar-workspaces', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '默认平铺所有 workspace');
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部', '默认选中全部');
-    assert.equal(await page.evaluate(`!!document.getElementById('ws-menu')`), false, '菜单默认收起');
+    assert.equal(await page.evaluate(`document.querySelector('.side-view-label')?.innerText`), 'workspace 视图', '头部显示当前视图名');
     assert.equal(
-      await page.evaluate(`document.querySelectorAll('[data-block="w1"] [data-sess-file]').length`),
-      8,
-      '平铺模式每个 workspace 仍只展示前 8 条',
-    );
-
-    const openPicker = async () => {
-      await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
-      return page.waitFor(`!!document.getElementById('ws-menu')`);
-    };
-    assert.ok(await openPicker(), '点下拉按钮展开自定义菜单');
-    assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
-      ['w1', 'w2'],
-      '已在「全部」时菜单只列各 workspace，不再重复「全部 workspace」',
-    );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-menu .ws-opt.active')`),
+      await page.evaluate(`!!document.getElementById('ws-picker-btn') || !!document.querySelector('.ws-picker') || !!document.getElementById('ws-menu')`),
       false,
-      '全部模式下菜单里没有需要高亮的项',
+      '侧栏不再有 workspace 下拉框',
     );
     assert.equal(
-      await page.evaluate(`document.activeElement?.dataset.wsPick`),
-      'w1',
-      '展开菜单后焦点落在第一项',
+      await page.evaluate(`document.querySelector('.side-title.ws-head > .side-view-label')?.innerText`),
+      'workspace 视图',
+      '头部左侧是当前视图名',
     );
-    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })), true`);
-    assert.equal(
-      await page.waitFor(`document.activeElement?.dataset.wsPick === 'w2'`),
-      true,
-      '方向键能在菜单项之间移动焦点',
-    );
-
-    // Escape / 点外面都能收起，再点还能重新展开
-    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
-    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), 'Esc 收起菜单');
-    assert.equal(
-      await page.evaluate(`document.activeElement?.id`),
-      'ws-picker-btn',
-      'Esc 收起后焦点回到下拉按钮',
-    );
-    assert.ok(await openPicker(), '收起后还能再展开');
-    await page.evaluate(`document.getElementById('main').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
-    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '点菜单外面收起');
-    assert.ok(await openPicker(), '点外面收起后还能再展开');
-
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0`), '切到单个 workspace 后不再平铺 workspace 块');
-    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '选完菜单收起');
-    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 15`), '列出这个 workspace 的全部会话，不只 8 条（也不止状态接口默认的 12 条）');
-    assert.equal(
-      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].every((x) => x.getAttribute('data-sess-ws') === 'w1')`),
-      true,
-      '不混入别的 workspace 的会话',
-    );
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '下拉按钮停在被选 workspace');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.title-actions > *')].map((x) => x.id)`),
-      ['btn-ws-home', 'btn-new-sess', 'btn-side-inbox', 'btn-side-mode'],
-      '单 workspace 视图里色板按钮固定在最右边（和全部 / 已标记视图对齐）',
+      ['btn-expand-all', 'btn-new-ws', 'btn-side-workspace', 'btn-side-inbox', 'btn-side-mode', 'btn-inbox-new'],
+      '新建会话按钮在头部最右侧',
     );
-    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 0);
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '切换 workspace 也切换主区域');
-
-    await page.evaluate(`(() => {
-      const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(w1Files[0])});
-      el.click();
-      return true;
+    const align = await page.evaluate(`(() => {
+      const rect = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right };
+      };
+      return {
+        label: rect('.side-view-label'),
+        search: rect('.side-search'),
+        newBtn: rect('#btn-inbox-new'),
+        filter: rect('#btn-inbox-filter'),
+      };
     })()`);
-    assert.ok(await page.waitFor(`!!document.querySelector('.sess.on')`), '点会话会高亮');
-    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '打开会话后侧栏仍只列当前 workspace 的全部会话');
-
-    // 单 workspace 视图里的 + 是在当前 workspace 下新建对话，而不是新建 workspace
-    await page.evaluate(`document.getElementById('btn-new-sess').click(), true`);
-    assert.match(
-      await page.evaluate(`document.getElementById('input')?.placeholder || ''`),
-      /新开一条会话/,
-      '+ 在当前 workspace 下开一条新会话',
-    );
-    assert.equal(await page.evaluate(`!!document.getElementById('session-name')`), false, '+ 清掉当前会话');
-    assert.equal(await page.evaluate(`document.getElementById('new-session-ws-picker')?.innerText`), 'w1', '+ 进入独立新会话页且目标仍是 w1');
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), 'w1', '+ 后仍在单个 workspace 视图');
-    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 15, '+ 后侧栏会话列表不变');
-    assert.equal(await page.evaluate(`!!document.querySelector('h1')?.innerText.includes('新建 workspace')`), false, '+ 不会进新建 workspace 页面');
-
-    // ⌂ 返回多 workspace 视图
-    await page.evaluate(`document.getElementById('btn-ws-home').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '⌂ 返回多 workspace 视图');
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部', '⌂ 后下拉按钮回到「全部」');
-    assert.equal(await page.evaluate(`!!document.getElementById('btn-ws-home')`), false, '多 workspace 视图里没有 ⌂');
+    assert.equal(align.label.left, align.search.left, '头部视图名和搜索框左边对齐');
+    assert.equal(align.newBtn.right, align.filter.right, '新建会话按钮和搜索框右侧筛选按钮右边对齐');
     assert.equal(
-      await page.evaluate(`document.getElementById('btn-new-ws')?.title`),
-      '新建 workspace',
-      '多 workspace 视图里的 + 仍是新建 workspace',
-    );
-
-    // 重新进单个 workspace 视图，继续测菜单
-    assert.ok(await openPicker());
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w1'`), '从多 workspace 视图重新进 w1');
-    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 15`), '回到 w1 单 workspace 视图');
-
-    assert.ok(await openPicker());
-    assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
-      ['', 'w1', 'w2'],
-      '单个 workspace 视图里菜单才出现「全部 workspace」入口',
+      await page.evaluate(`!!document.getElementById('btn-ws-home') || !!document.getElementById('btn-new-sess') || !!document.getElementById('btn-new-session')`),
+      false,
+      '不再有单 workspace 视图专属按钮或旧新建会话按钮',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu .ws-opt.active')?.dataset.wsPick`),
-      'w1',
-      '菜单高亮当前 workspace',
+      await page.evaluate(`[...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].length`),
+      8,
+      '每个 workspace 仍只展示前 8 条',
     );
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '切到 w2 后只列它的 2 条会话');
-    assert.equal(
-      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].every((x) => x.getAttribute('data-sess-ws') === 'w2')`),
-      true,
-    );
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w2'`), '主区域切到 w2');
-
-    // 切到已标记会话再回来，回到之前的单个 workspace 视图
-    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('已标记会话')`), '能切到已标记会话视图');
-    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w2'`), '退出已标记会话回到之前的 workspace');
-    assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 2);
-
-    assert.ok(await openPicker());
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '选「全部 workspace」回到平铺视图');
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部');
     assert.equal(
       await page.evaluate(`document.querySelectorAll('[data-block="w2"] [data-sess-file]').length`),
       2,
-      '平铺视图里各 workspace 照旧',
+      'w2 的 2 条都在',
     );
 
-    // 未读聚合：w2 两条 + w1 窗口外的一条；计数来自 activity，不受 12 条窗口影响
+    // 点 workspace 行只是选中主区域，侧栏仍保持平铺
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '点 workspace 行切换主区域');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 2, '侧栏不切到单 workspace 视图');
+    assert.equal(await page.evaluate(`document.querySelector('.side-view-label')?.innerText`), 'workspace 视图');
+
+    // 行内 + 在当前 workspace 新建会话
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w1' && !!document.querySelector('[data-new-page]')`),
+      '行内 + 直接进独立新会话页，目标仍是 w1',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 2, '新建后仍留在 workspace 分组视图');
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-new-ws')?.title`),
+      '新建 workspace',
+      '头部的 + 仍是新建 workspace',
+    );
+
+    // 在新会话页里带搜索词再点新建会话（普通 / Shift）要清空搜索并保持一致
+    const setSideSearch = (value) =>
+      page.evaluate(`(() => {
+        const el = document.getElementById('inbox-search-input');
+        el.value = ${JSON.stringify(value)};
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+    await setSideSearch('会话');
+    await page.waitFor(`!!document.querySelector('.side-summary')`);
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-search-input')?.value === '' && !document.querySelector('.side-summary')`),
+      '同 workspace 新会话提前返回路径也会清空搜索并重绘',
+    );
+    await setSideSearch('会话');
+    await page.waitFor(`!!document.querySelector('.side-summary')`);
+    await page.evaluate(`document.getElementById('btn-inbox-new').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-search-input')?.value === '' && !document.querySelector('.side-summary')`),
+      'Shift+点击新建会话同样清空搜索',
+    );
+
+    // 折叠 / 展开
+    await page.evaluate(`document.querySelector('[data-toggle="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-block="w1"] [data-sess-file]').length === 0`), '点折叠箭头收起该 workspace');
+    await page.evaluate(`document.querySelector('[data-toggle="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-block="w1"] [data-sess-file]').length === 8`), '再点展开');
+
+    // 已标记视图来回切，回到之前的全部视图
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'marked 视图'`), '能切到已标记会话视图');
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'workspace 视图' && document.querySelectorAll('.ws-block').length === 2`), '退出已标记回到全部 workspace');
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-workspace')?.classList.contains('cur')`),
+      true,
+      '回到 workspace 视图后按钮重新选中',
+    );
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'marked 视图'`));
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-workspace').classList.contains('cur')`),
+      false,
+      'marked 视图下 workspace 按钮不是选中态',
+    );
+    await page.evaluate(`document.getElementById('btn-side-workspace').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'workspace 视图' && document.querySelectorAll('.ws-block').length === 2`),
+      'marked 视图点 workspace 图标按钮直接回到 workspace 视图',
+    );
+
+    // 搜索/筛选时不能拖拽排序，避免把隐藏的 workspace 从保存顺序里丢掉；清空后拖拽恢复
+    const dragWs = (fromId, toId) =>
+      page.evaluate(`(() => {
+        const fromRow = document.querySelector('[data-ws="${fromId}"]');
+        const toRow = document.querySelector('[data-ws="${toId}"]');
+        const fr = fromRow.getBoundingClientRect();
+        const tr = toRow.getBoundingClientRect();
+        const sx = fr.left + 12;
+        const sy = fr.top + fr.height / 2;
+        const ty = tr.top - 12;
+        const ev = (type, y) => new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 9,
+          isPrimary: true,
+          button: 0,
+          buttons: type === 'pointerup' ? 0 : 1,
+          clientX: sx,
+          clientY: y,
+        });
+        fromRow.dispatchEvent(ev('pointerdown', sy));
+        window.dispatchEvent(ev('pointermove', sy - 10));
+        window.dispatchEvent(ev('pointermove', ty));
+        window.dispatchEvent(ev('pointerup', ty));
+        return [...document.querySelectorAll('.ws-block')].map((b) => b.dataset.block);
+      })()`);
+    await setSideSearch('会话');
+    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '搜索命中两个 workspace');
+    await dragWs('w2', 'w1');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-ws-order')`), null, '搜索状态下拖拽 workspace 不写入顺序');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('.ws-block')].map((b) => b.dataset.block)`),
+      ['w1', 'w2'],
+      '搜索状态下拖拽不改变顺序',
+    );
+    await setSideSearch('');
+    assert.ok(await page.waitFor(`!document.querySelector('.side-summary')`));
+    await dragWs('w2', 'w1');
+    assert.ok(
+      await page.waitFor(`JSON.parse(localStorage.getItem('yam-ws-order') || 'null')?.length === 2`),
+      '没有搜索/筛选时 workspace 拖拽排序仍然可用',
+    );
+    await page.evaluate(`localStorage.removeItem('yam-ws-order'), true`);
+
+    // 未读聚合徽章直接挂在 workspace 行上（以前在下拉菜单里）
     const seenSeed = Object.fromEntries([...w2Files, hiddenW1File].map((f) => [f, 1]));
     await page.evaluate(`localStorage.setItem('yam-seen', ${JSON.stringify(JSON.stringify(seenSeed))}), true`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '刷新后回到平铺视图');
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
-      false,
-      '下拉按钮本身不挂状态圆点（状态只在菜单项和侧栏里看）',
+    assert.ok(
+      await page.waitFor(`document.querySelector('[data-ws="w2"] .ws-badge.unread')?.innerText === '2'`),
+      'w2 workspace 行显示 2 条未读',
     );
     assert.equal(
-      await page.evaluate(`document.getElementById('ws-picker-btn').title`),
-      '切换 workspace',
-      '下拉按钮的提示只说明操作，不重复聚合计数',
-    );
-    assert.ok(await openPicker());
-    assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.unread')?.innerText`),
-      '2',
-      'w2 菜单项显示 2 条未读',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.unread')?.innerText`),
+      await page.evaluate(`document.querySelector('[data-ws="w1"] .ws-badge.unread')?.innerText`),
       '1',
-      'w1 窗口外的会话有未读也要算进去',
-    );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-menu [data-ws-pick=""]')`),
-      false,
-      '全部模式下菜单里没有「全部 workspace」项',
-    );
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0`), '切到 w2 单 workspace 视图');
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w2'`), '主区域切到 w2');
-    assert.ok(await openPicker());
-    assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""] .ws-badge.unread')?.innerText`),
-      '3',
-      '单个 workspace 视图下「全部 workspace」项也聚合未读总数',
+      'w1 窗口外会话的未读也算进去',
     );
 
-    // 运行中徽章：SSE 状态变化时菜单不重建、焦点不丢
-    await page.evaluate(`window.__menuOpt = document.activeElement, true`);
+    // 运行中 / 连接徽章也在 workspace 行上
     await post('/api/ws/w2/prompt', { message: 'hold:15000', session: w2Files[1], fresh: false });
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')`, { tries: 100 }),
-      '运行中的 workspace 出现绿色运行中徽章',
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"] .ws-badge.run')`, { tries: 100 }),
+      '运行中的 workspace 行出现运行中徽章',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')?.innerText`),
+      await page.evaluate(`document.querySelector('[data-ws="w2"] .ws-badge.run')?.innerText`),
       '1',
       '运行中徽章计数正确',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.connected')?.innerText`),
+      await page.evaluate(`document.querySelector('[data-ws="w2"] .ws-badge.connected')?.innerText`),
       '1',
-      '连接了 agent 的 workspace 出现连接徽章并显示数量',
+      '连接了 agent 的 workspace 行显示连接徽章',
     );
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.connected')`),
+      await page.evaluate(`!!document.querySelector('[data-ws="w1"] .ws-badge.connected')`),
       false,
       '没有连接 agent 的 workspace 不显示连接徽章',
     );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""] .ws-badge.connected')?.innerText`),
-      '1',
-      '单 workspace 视图下「全部 workspace」项也聚合连接数',
-    );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
-      false,
-      '单 workspace 视图下拉按钮不显示状态圆点（菜单项和会话列表里已有）',
-    );
-    assert.deepEqual(
-      await page.evaluate(`(() => ({
-        open: !!document.getElementById('ws-menu'),
-        same: document.activeElement === window.__menuOpt,
-        pick: document.activeElement?.dataset.wsPick,
-      }))()`),
-      { open: true, same: true, pick: 'w2' },
-      '状态刷新后菜单和焦点都保持，不被整体重建',
-    );
-
-    // 全部视图下拉按钮同样只显示当前项和箭头，不重复显示任何状态点或动画
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '切回全部视图');
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-picker-btn .dot, #ws-picker-btn .ws-picker-signals')`),
-      false,
-      '全部视图下拉按钮不显示运行中/等待/未读状态点',
-    );
-    assert.equal(
-      await page.evaluate(`document.getElementById('ws-picker-btn').title`),
-      '切换 workspace',
-      '全部视图下拉按钮的提示里不带聚合计数',
-    );
-    assert.ok(await openPicker());
-    assert.equal(
-      await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"] .ws-badge.unread')?.innerText`),
-      '1',
-      '全部视图下未读仍在对应 workspace 菜单项上显示',
-    );
-    assert.ok(
-      await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick="w2"] .ws-badge.run')`, { tries: 100 }),
-      '全部视图下运行中徽章仍在对应 workspace 菜单项上显示',
-    );
   } finally {
     if (page) await page.close();
-    await srv.hub.stopAll();
+    await srv.hub.stopAll().catch(() => {});
     await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }
 });
 
-test('web：单 workspace 视图下没有 workspace 时 + 回落到新建 workspace（真浏览器）', async (t) => {
+test('web：没有 workspace 时头部新建和 + 都能进新建 workspace（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -4313,19 +4266,24 @@ test('web：单 workspace 视图下没有 workspace 时 + 回落到新建 worksp
   let page;
   try {
     const url = `http://127.0.0.1:${srv.port}`;
-    page = await openBrowser({ tag: 'sidebar-focus-empty', width: 1100, height: 800, dpr: 1 });
-    await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 0 && document.getElementById('btn-new-ws')`), '空列表默认在多 workspace 视图');
-    await page.evaluate(`localStorage.setItem('yam-side-mode', 'focus'), true`);
+    page = await openBrowser({ tag: 'sidebar-empty', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.getElementById('btn-new-ws') && !document.getElementById('btn-new-sess')`),
-      'focus 模式但没有 workspace 时 + 回落到新建 workspace，而不是无响应的新建对话',
+      await page.waitFor(`document.querySelectorAll('.ws-block').length === 0 && !!document.getElementById('btn-new-ws') && !!document.getElementById('btn-inbox-new')`),
+      '空列表默认在多 workspace 视图，头部有新建会话和新建 workspace',
     );
+    assert.equal(await page.evaluate(`!!document.getElementById('ws-picker-btn')`), false, '没有 workspace 下拉框');
     await page.evaluate(`document.getElementById('btn-new-ws').click(), true`);
     assert.ok(
       await page.waitFor(`document.querySelector('h1')?.innerText.includes('新建 workspace')`),
-      '回落的 + 能打开新建 workspace 页面',
+      '+ 能打开新建 workspace 页面',
+    );
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-new')`));
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('h1')?.innerText.includes('新建 workspace')`),
+      '没有 workspace 时新建会话按钮也落到新建 workspace 页面',
     );
   } finally {
     if (page) await page.close();
@@ -4352,11 +4310,11 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
     page = await openBrowser({ tag: 'new-session-picker', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`document.querySelectorAll('.ws-block').length === 2 && !!document.getElementById('btn-new-session')`),
+      await page.waitFor(`document.querySelectorAll('.ws-block').length === 2 && !!document.getElementById('btn-inbox-new')`),
       '多 workspace 视图有全局新建会话按钮',
     );
 
-    await page.evaluate(`document.getElementById('btn-new-session').click(), true`);
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
     assert.ok(
       await page.waitFor(`!!document.getElementById('new-session-menu') && document.activeElement?.id === 'new-sess-search-input'`),
       '全局新建按钮打开可搜索的 workspace 选择器',
@@ -4488,8 +4446,8 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
     );
 
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-new-session')`), '已标记视图也能新建会话');
-    await page.evaluate(`document.getElementById('btn-new-session').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-new')`), '已标记视图复用 inbox 工具栏的新建会话入口');
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
     assert.ok(
       await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`),
       '已标记视图点击新建直接进入独立新会话页',
@@ -6250,7 +6208,16 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       '选色后行带上蓝色标记',
     );
     assert.equal(await colorOf(fileA), 'blue', '颜色存到服务端');
-    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1', '标记计数显示 1');
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`),
+      '',
+      '色板按钮不显示标记数量',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-mode')?.querySelector('.mark-ico')?.classList.contains('on')`),
+      true,
+      '有标记时色板图标亮起',
+    );
     const markedIdle = await page.evaluate(`(() => {
       const row = ${rowExpr(fileA)};
       const dot = row.querySelector('.sess-dot');
@@ -6400,7 +6367,11 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="green"]')`));
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="green"]').click(), true`);
     assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
-    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '2');
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`),
+      '',
+      '有两条标记也不显示数量',
+    );
     assert.equal(
       await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; const dot = row.querySelector('.sess-dot'); return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on'); })()`),
       'rgba(63, 185, 80, 0.12)|rgb(74, 74, 74)|false',
@@ -6414,74 +6385,85 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
           const r = el.getBoundingClientRect();
           return { x: r.x, y: r.y, w: r.width, h: r.height };
         };
-        const label = document.querySelector('.ws-picker-label');
+        const label = document.querySelector('.side-view-label');
         return {
           head: box(document.querySelector('.side-title')),
-          picker: box(document.getElementById('ws-picker-btn')),
           chip: box(document.getElementById('btn-side-mode')),
+          newBtn: box(document.getElementById('btn-inbox-new')),
           label: label?.innerText,
           labelFont: label && getComputedStyle(label).font,
           morph: document.querySelector('.side-title')?.dataset.morph,
         };
       })()`);
     const headAll = await headBox();
-    assert.equal(headAll.label, '全部');
+    assert.equal(headAll.label, 'workspace 视图');
 
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.side-title')?.innerText.includes('已标记会话') && document.querySelectorAll('[data-sess-file]').length === 2`),
-      '已标记会话视图只列标了颜色的 2 条会话',
-    );
-
-    // 3a. 头部和 workspace 下拉栏同一套结构、同一个位置
-    const headMarked = await headBox();
-    assert.equal(headMarked.label, '已标记会话', '已标记视图的下拉按钮显示当前视图名');
-    assert.equal(headMarked.morph, headAll.morph, '已标记视图和全部视图共用同一个头部结构');
-    assert.deepEqual(headMarked.head, headAll.head, '切换视图后头部高度/位置不变');
-    assert.equal(headMarked.picker.x, headAll.picker.x, '下拉按钮左边对齐');
-    assert.equal(headMarked.picker.y, headAll.picker.y, '下拉按钮上边对齐');
-    assert.equal(headMarked.picker.h, headAll.picker.h, '下拉按钮高度一致（列宽随动作按钮多少伸缩）');
-    assert.equal(headMarked.labelFont, headAll.labelFont, '视图名和 workspace 名用同一套字体');
-    assert.deepEqual(headMarked.chip, headAll.chip, '色板按钮固定在同一个位置，不随视图漂移');
-
-    // 3b. 已标记视图里也能用同一个下拉菜单切回全部或某个 workspace
-    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('ws-menu')`), '已标记视图也能展开下拉菜单');
-    assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('#ws-menu [data-ws-pick]')].map((o) => o.dataset.wsPick)`),
-      ['', 'w1', 'w2'],
-      '已标记视图的菜单列「全部 workspace」和各 workspace',
+      await page.waitFor(
+        `document.querySelector('.side-title')?.innerText.includes('marked 视图') && !!document.getElementById('inbox-shelf-working') && document.querySelectorAll('[data-sess-file]').length === 1`,
+      ),
+      '已标记会话视图复用 inbox 分区，运行中的已标记会话默认收在 Working 架里',
     );
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#ws-menu .ws-opt.active')`),
-      false,
-      '已标记视图不高亮任何 workspace',
+      await page.evaluate(`document.getElementById('inbox-shelf-working')?.innerText.includes('1')`),
+      true,
+      'Working 架显示运行中的已标记会话数',
     );
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick="w1"]').click(), true`);
+    await page.evaluate(`document.getElementById('inbox-shelf-working').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === 'w1' && !!document.getElementById('btn-new-sess')`),
-      '从已标记视图的菜单能直接跳到单个 workspace 视图',
+      await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`),
+      '展开 Working 架后只列标了颜色的 2 条会话',
+    );
+
+    // 3a. 头部结构在全部 / 已标记视图一致
+    const headMarked = await headBox();
+    assert.equal(headMarked.label, 'marked 视图', '头部显示当前视图名');
+    assert.equal(headMarked.morph, headAll.morph, '已标记视图和全部视图共用同一个头部结构');
+    assert.deepEqual(headMarked.head, headAll.head, '切换视图后头部高度/位置不变');
+    assert.equal(headMarked.labelFont, headAll.labelFont, '视图名的字体各视图一致');
+    assert.deepEqual(headMarked.newBtn, headAll.newBtn, '新建会话按钮固定在头部最右，不随视图漂移');
+    assert.equal(
+      await page.evaluate(`!!document.getElementById('ws-picker-btn') || !!document.querySelector('.ws-picker') || !!document.getElementById('ws-menu')`),
+      false,
+      '已标记视图没有 workspace 下拉框',
+    );
+
+    // 3b. 再点色板按钮回到全部 workspace，再点回已标记视图
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'workspace 视图' && document.querySelectorAll('.ws-block').length === 2`),
+      '退出已标记回到全部 workspace',
     );
     assert.equal(
       await page.evaluate(`document.getElementById('btn-side-mode').classList.contains('cur')`),
       false,
-      '跳走后色板按钮不再是当前视图',
+      '退出后色板按钮不再是当前视图',
     );
-    // 用同一个菜单回「全部 workspace」，再点色板按钮回已标记视图（之前视图是全部，退出时会回全部）
-    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#ws-menu [data-ws-pick=""]')`), '单个 workspace 视图的下拉菜单有「全部 workspace」');
-    await page.evaluate(`document.querySelector('#ws-menu [data-ws-pick=""]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('.ws-block').length === 2`), '从下拉菜单回到全部 workspace');
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '已标记会话' && document.querySelectorAll('[data-sess-file]').length === 2`),
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'marked 视图' && document.querySelectorAll('[data-sess-file]').length === 2`),
       '再点色板按钮回到已标记视图',
     );
 
+    assert.equal(
+      await page.evaluate(
+        `!!document.querySelector('#ws-list.side-shell #inbox-scroll #inbox-rows') && document.querySelectorAll('.sess.inbox-row').length === 2`,
+      ),
+      true,
+      '已标记视图复用 inbox 的固定头部 + 滚动区与行结构',
+    );
+    assert.equal(
+      await page.evaluate(
+        `!!document.getElementById('inbox-search-input') && !!document.getElementById('btn-inbox-filter') && !!document.querySelector('.side-title #btn-inbox-new') && !document.querySelector('.side-bar #btn-inbox-new')`,
+      ),
+      true,
+      '已标记视图复用 inbox 搜索/筛选，新建会话按钮在上层头部',
+    );
     assert.deepEqual(
-      await page.evaluate(`[...document.querySelectorAll('.mark-group-head')].map((x) => x.querySelector('span')?.textContent)`),
+      (await page.evaluate(`[...document.querySelectorAll('.sess.inbox-row .sess-ws')].map((x) => x.innerText)`)).sort(),
       ['w1', 'w2'],
-      '按 workspace 分组',
+      '行上标出所属 workspace',
     );
     assert.equal(
       await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((x) => x.dataset.sessFile === ${JSON.stringify(fileA)}) && [...document.querySelectorAll('[data-sess-file]')].some((x) => x.dataset.sessFile === ${JSON.stringify(fileC)})`),
@@ -6494,6 +6476,20 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       '没标记的会话不出现',
     );
 
+    // 3c. 已标记视图里的搜索只在已标记会话里找
+    await page.evaluate(`(() => {
+      const el = document.getElementById('inbox-search-input');
+      el.value = '没标记';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-search-input') && document.querySelectorAll('[data-sess-file]').length === 0`),
+      '已标记视图搜索不会找到没标记的会话',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '清除搜索后回到两条已标记会话');
+
     // 4. 在已标记视图里再点一次当前颜色 -> 清除标记并从列表消失
     await page.evaluate(`(() => { const row = ${rowExpr(fileA)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
     assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="red"]')`));
@@ -6503,7 +6499,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       '再点一次已选颜色会清除标记，列表移除该会话',
     );
     assert.equal(await colorOf(fileA), null, '清除后服务端颜色为 null');
-    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1');
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '');
 
     // 5. 退出已标记视图回到之前的视图
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
@@ -6787,11 +6783,11 @@ test('web：已标记会话视图能加载默认 12 条窗口外的老会话（�
     await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.side-title')?.innerText.includes('已标记会话') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(oldest)})`,
+        `document.querySelector('.side-title')?.innerText.includes('marked 视图') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(oldest)})`,
       ),
       '已标记会话视图要拉到窗口外的老会话',
     );
-    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '1');
+    assert.equal(await page.evaluate(`document.getElementById('btn-side-mode')?.innerText.trim()`), '');
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-sess-file]').length`), 1);
   } finally {
     if (page) await page.close();
@@ -6855,7 +6851,7 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && !!document.getElementById('inbox-shelf-settled') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w2Active)})`,
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && !!document.getElementById('inbox-shelf-settled') && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w2Active)})`,
       ),
       '切到跨 workspace 会话视图，出现已沉淀架子并拉到全部 workspace 的会话',
     );
@@ -6994,7 +6990,7 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
     assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('14')`), true, '取消归档不影响 Settled 计数');
 
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '全部会话'`), '刷新后仍在跨 workspace 视图');
+    assert.ok(await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'inbox 视图'`), '刷新后仍在跨 workspace 视图');
     assert.ok(await page.waitFor(`document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1Active)}`), '刷新后置顶状态与顺序仍在');
     assert.deepEqual((await visibleFiles()).slice(0, 2), [w1Active, w1Pin], '刷新后置顶区顺序不变');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1Old)})`), true, '刷新后 Settled 架的展开状态仍在');
@@ -7069,7 +7065,7 @@ test('web：跨 workspace 视图的拖拽重排/拖架动作 + 搜索/筛选/新
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1a)})`,
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && [...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(w1a)})`,
       ),
     );
 
@@ -7164,7 +7160,7 @@ ${w1b}`)}]`),
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1b)}`,
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && document.querySelector('[data-sess-file]')?.dataset.sessFile === ${JSON.stringify(w1b)}`,
       ),
       '刷新后 Active 手动顺序还在',
     );
@@ -7318,7 +7314,7 @@ ${w1b}`)}]`),
     assert.ok(await page.waitFor(`document.getElementById('inbox-search-input')?.value === '搜索'`));
     assert.equal(await page.evaluate(`document.activeElement?.id`), 'inbox-search-input', '重渲染后搜索框仍保持焦点');
     assert.deepEqual(await visibleFiles(), [w1a, w2c], '搜索「搜索」命中 w1a 和 w2c（按活动倒序）');
-    assert.match(await page.evaluate(`document.querySelector('.inbox-summary')?.innerText`), /找到 2 条会话/);
+    assert.match(await page.evaluate(`document.querySelector('.side-summary')?.innerText`), /找到 2 条会话/);
     assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-settled')`), false, '搜索时拍平结果，不显示架子');
 
     await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.value = 'ops 搜索'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
@@ -7328,7 +7324,7 @@ ${w1b}`)}]`),
     await page.evaluate(`document.getElementById('inbox-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })), true`);
     assert.ok(await page.waitFor(`document.querySelector('.sess.kbd')?.dataset.sessFile === ${JSON.stringify(w2c)}`), '搜索框 ↓ 高亮第一条结果');
     await page.evaluate(`document.getElementById('inbox-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
-    assert.ok(await page.waitFor(`!document.querySelector('.inbox-summary') && !!document.getElementById('inbox-shelf-settled')`), 'Esc 清空搜索回到架子视图');
+    assert.ok(await page.waitFor(`!document.querySelector('.side-summary') && !!document.getElementById('inbox-shelf-settled')`), 'Esc 清空搜索回到架子视图');
     assert.equal(await page.evaluate(`document.activeElement?.id === 'inbox-search-input'`), true, 'Esc 清空后焦点留在搜索框');
 
     await page.evaluate(`(() => { const el = document.getElementById('inbox-search-input'); el.value = 'Delta'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
@@ -7339,7 +7335,7 @@ ${w1b}`)}]`),
       '搜索结果带架子标记',
     );
     await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
-    assert.ok(await page.waitFor(`!document.querySelector('.inbox-summary') && !!document.getElementById('inbox-shelf-settled')`), '清除按钮清掉搜索');
+    assert.ok(await page.waitFor(`!document.querySelector('.side-summary') && !!document.getElementById('inbox-shelf-settled')`), '清除按钮清掉搜索');
 
     // 10) 范围筛选：项目 workspace + role，持久化，全不选给空态与清除
     await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
@@ -7347,12 +7343,12 @@ ${w1b}`)}]`),
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-filter-kind="workspaces"]').length`), 2);
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-filter-kind="roles"]').length`), 2);
     assert.equal(
-      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-workspaces:w2"] .inbox-filter-count')?.innerText`),
+      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-workspaces:w2"] .side-filter-count')?.innerText`),
       '2',
       'workspace 计数不把归档会话算进去（w2 有 2 条未归档 + 1 条归档）',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-roles:ops"] .inbox-filter-count')?.innerText`),
+      await page.evaluate(`document.querySelector('[data-morph="inbox-filter-opt-roles:ops"] .side-filter-count')?.innerText`),
       '2',
       'role 计数与 workspace 口径一致（不把归档会话算进去）',
     );
@@ -7379,7 +7375,7 @@ ${w1b}`)}]`),
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && [...document.querySelectorAll('[data-sess-file]')].length === 0 && document.querySelector('#inbox-rows .item .sub')?.innerText === '没有符合筛选的会话'`,
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && [...document.querySelectorAll('[data-sess-file]')].length === 0 && document.querySelector('#inbox-rows .item .sub')?.innerText === '没有符合筛选的会话'`,
       ),
       '刷新后范围筛选仍生效',
     );
@@ -7400,7 +7396,7 @@ ${w1b}`)}]`),
     );
     await page.evaluate(`document.querySelector('#new-session-menu [data-new-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '选 workspace 后进入新建会话输入框');
-    assert.equal(await page.evaluate(`document.querySelector('.ws-picker-label')?.innerText`), '全部会话', '新建后仍留在跨 workspace 视图');
+    assert.equal(await page.evaluate(`document.querySelector('.side-view-label')?.innerText`), 'inbox 视图', '新建后仍留在跨 workspace 视图');
     assert.ok(await page.waitFor(`!document.getElementById('new-session-menu')`));
 
     // 12) 搜索框里回车打开结果
@@ -7453,7 +7449,7 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length >= 2`));
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.ws-picker-label')?.innerText === '全部会话'`));
+    assert.ok(await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'inbox 视图'`));
 
     const rowSel = (file) => `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)})`;
     const rowCall = (file, fn) => `(() => { const row = ${rowSel(file)}; return row ? (${fn}) : null; })()`;
@@ -7631,7 +7627,7 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('.ws-picker-label')?.innerText === '全部会话' && !!document.getElementById('inbox-scroll') && !!document.getElementById('inbox-shelf-settled')`,
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && !!document.getElementById('inbox-scroll') && !!document.getElementById('inbox-shelf-settled')`,
       ),
       '进入跨 workspace 视图，头部与列表分区存在',
     );
@@ -7666,11 +7662,17 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     await page.evaluate(`document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
 
     // 2) 固定搜索/筛选栏 + 隐藏原生滚动条 + 上下渐隐
-    assert.equal(await page.evaluate(`document.getElementById('ws-list').classList.contains('inbox-mode')`), true);
-    assert.equal(await page.evaluate(`!!document.querySelector('.inbox-fixed #inbox-search-input') && !!document.querySelector('.inbox-fixed #btn-inbox-filter') && !!document.querySelector('.inbox-fixed #btn-inbox-new')`), true, '搜索/筛选/新建在固定头部里');
+    assert.equal(await page.evaluate(`document.getElementById('ws-list').classList.contains('side-shell')`), true);
+    assert.equal(
+      await page.evaluate(
+        `!!document.querySelector('.side-fixed .side-bar #inbox-search-input') && !!document.querySelector('.side-fixed #btn-inbox-filter') && !!document.querySelector('.side-title #btn-inbox-new') && !document.querySelector('.side-bar #btn-inbox-new')`,
+      ),
+      true,
+      '搜索/筛选在固定头部的搜索栏里，新建会话在上层头部',
+    );
     const metrics = await page.evaluate(`(() => {
       const s = document.getElementById('inbox-scroll');
-      const bar = document.querySelector('.inbox-bar').getBoundingClientRect();
+      const bar = document.querySelector('.side-bar').getBoundingClientRect();
       return { scrollHeight: s.scrollHeight, clientHeight: s.clientHeight, scrollbarWidth: getComputedStyle(s).scrollbarWidth, barTop: bar.top, wsScrollTop: document.getElementById('ws-list').scrollTop };
     })()`);
     assert.ok(metrics.scrollHeight > metrics.clientHeight, '20 条活跃会话超出滚动区');
@@ -7687,7 +7689,7 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     const afterScroll = await page.evaluate(`(() => {
       const s = document.getElementById('inbox-scroll');
       return {
-        barTop: document.querySelector('.inbox-bar').getBoundingClientRect().top,
+        barTop: document.querySelector('.side-bar').getBoundingClientRect().top,
         wsScrollTop: document.getElementById('ws-list').scrollTop,
         mask: getComputedStyle(s).maskImage,
       };
@@ -7772,28 +7774,12 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     );
     assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText || ''`), /2/, 'Settled 计数不变');
 
-    // 5b) inbox 模式打开 workspace 下拉菜单：固定头部不能是滚动裁剪盒
-    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('ws-menu')`), 'inbox 模式能打开 workspace 下拉菜单');
-    const menuBox = await page.evaluate(`(() => {
-      const fixed = document.querySelector('.inbox-fixed');
-      const menu = document.getElementById('ws-menu');
-      const fr = fixed.getBoundingClientRect();
-      const mr = menu.getBoundingClientRect();
-      return {
-        fixedOverflowY: getComputedStyle(fixed).overflowY,
-        fixedBottom: fr.bottom,
-        menuHeight: mr.height,
-        menuBottom: mr.bottom,
-        options: menu.querySelectorAll('[data-ws-pick]').length,
-        lastVisible: menu.querySelector('[data-ws-pick]:last-child')?.getBoundingClientRect().bottom <= window.innerHeight,
-      };
-    })()`);
-    assert.equal(menuBox.fixedOverflowY, 'visible', '固定头部不裁剪下拉菜单');
-    assert.ok(menuBox.menuBottom > menuBox.fixedBottom + 1, '下拉菜单延伸到固定头部之外也不会被裁剪');
-    assert.ok(menuBox.options >= 2 && menuBox.menuHeight > 30 && menuBox.lastVisible, '菜单各项都在视口内');
-    await page.evaluate(`document.getElementById('ws-picker-btn').click(), true`);
-    assert.ok(await page.waitFor(`!document.getElementById('ws-menu')`), '收起 workspace 下拉菜单');
+    // 5b) 侧栏没有 workspace 下拉框
+    assert.equal(
+      await page.evaluate(`!!document.getElementById('ws-picker-btn') || !!document.querySelector('.ws-picker') || !!document.getElementById('ws-menu')`),
+      false,
+      'inbox 视图也没有 workspace 下拉框',
+    );
 
     // 6) 小视口打开筛选面板：面板内部滚动，不把会话滚动区压成 0 / 裁掉面板底部
     await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1000, height: 320, deviceScaleFactor: 1, mobile: false });
@@ -7801,10 +7787,10 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('inbox-filter-panel')`), '小视口下能打开筛选面板');
     const small = await page.evaluate(`(() => {
-      const fixed = document.querySelector('.inbox-fixed');
+      const fixed = document.querySelector('.side-fixed');
       const scroll = document.getElementById('inbox-scroll');
       const panel = document.getElementById('inbox-filter-panel');
-      const groups = document.querySelector('.inbox-filter-groups');
+      const groups = document.querySelector('.side-filter-groups');
       return {
         fixedOverflowY: getComputedStyle(fixed).overflowY,
         fixedClient: fixed.clientHeight,
@@ -7819,11 +7805,11 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.ok(small.panelClient <= 101, '小视口下筛选面板高度被限制');
     assert.ok(small.groupsScroll > small.groupsClient, '筛选选项区内部可滚');
     assert.ok(small.scrollClient > 0, '会话滚动区仍保留高度');
-    await page.evaluate(`(() => { const g = document.querySelector('.inbox-filter-groups'); g.scrollTop = g.scrollHeight; g.dispatchEvent(new Event('scroll')); return true; })()`);
+    await page.evaluate(`(() => { const g = document.querySelector('.side-filter-groups'); g.scrollTop = g.scrollHeight; g.dispatchEvent(new Event('scroll')); return true; })()`);
     const footVisible = await page.evaluate(`(() => {
-      const fixed = document.querySelector('.inbox-fixed');
+      const fixed = document.querySelector('.side-fixed');
       const panel = document.getElementById('inbox-filter-panel');
-      const foot = document.querySelector('.inbox-filter-foot');
+      const foot = document.querySelector('.side-filter-foot');
       const fr = fixed.getBoundingClientRect();
       const pr = panel.getBoundingClientRect();
       const r = foot.getBoundingClientRect();
@@ -8206,6 +8192,197 @@ test('web：「计划」tab 在没选中会话的 workspace 里给出空态而�
     );
   } finally {
     if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：侧栏搜索框在所有视图都可用，新建会话入口在头部（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created1 = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const created2 = await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json();
+
+    let needleOld = null;
+    for (let i = 0; i < 15; i += 1) {
+      const file = writeSession(
+        sessionsRoot,
+        created1.workspace,
+        [{ role: 'user', content: [{ type: 'text', text: i === 0 ? 'needle w1' : `普通会话 ${i}` }] }],
+        `s${String(i).padStart(2, '0')}`,
+        `id${String(i).padStart(2, '0')}`,
+      );
+      const mtime = new Date(Date.now() - (20 - i) * 60_000);
+      fs.utimesSync(file, mtime, mtime);
+      if (i === 0) needleOld = file;
+    }
+    const needleW2 = writeSession(
+      sessionsRoot,
+      created2.workspace,
+      [{ role: 'user', content: [{ type: 'text', text: 'needle w2' }] }],
+      'w2-needle',
+      'id-w2',
+    );
+
+    const typeQuery = (value) =>
+      page.evaluate(`(() => {
+        const el = document.getElementById('inbox-search-input');
+        el.value = ${JSON.stringify(value)};
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+    const visibleFiles = () =>
+      page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((el) => el.dataset.sessFile).sort()`);
+    const pressKey = (key, opts = '') =>
+      page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}${opts} })), true`);
+
+    page = await openBrowser({ tag: 'side-search', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length > 0`), '默认视图列出会话');
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-fixed .side-bar #inbox-search-input')`),
+      true,
+      '全部 workspace 视图也有搜索框',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-title #btn-inbox-new') && !document.querySelector('.side-bar #btn-inbox-new')`),
+      true,
+      '全部 workspace 视图的新建会话按钮在头部，不在搜索栏里',
+    );
+    assert.equal(
+      (await visibleFiles()).includes(needleOld),
+      false,
+      '默认窗口里看不到最老的那条会话',
+    );
+
+    await typeQuery('needle');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.side-summary')?.innerText.includes('找到 2 条会话') && document.querySelectorAll('[data-sess-file]').length === 2`,
+      ),
+      '全部 workspace 视图搜索会拉到窗口外的老会话并跨 workspace 过滤',
+    );
+    assert.deepEqual(await visibleFiles(), [needleOld, needleW2].sort(), '只显示匹配的会话');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 2, '匹配的 workspace 分组自动展开');
+    assert.equal(await page.evaluate(`!!document.querySelector('#inbox-search-input')`), true);
+
+    await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('.side-summary') && document.querySelectorAll('[data-sess-file]').length < 16`),
+      '清除搜索后回到正常窗口列表',
+    );
+
+    // 全部 workspace 视图：筛选面板 + 键盘导航也在
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-bar #btn-inbox-filter')`),
+      true,
+      '全部 workspace 视图也有筛选按钮',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-filter-panel')`), '全部 workspace 视图能打开筛选面板');
+    await page.evaluate(`document.querySelector('[data-filter-kind="workspaces"][data-filter-id="w2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `!!document.querySelector('.ws-block[data-block="w1"]') && !document.querySelector('.ws-block[data-block="w2"]') && document.getElementById('btn-inbox-filter').classList.contains('cur')`,
+      ),
+      '筛选掉 w2 后只剩 w1 分组',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-filter-clear').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.ws-block[data-block="w1"]') && !!document.querySelector('.ws-block[data-block="w2"]')`),
+      '清除筛选恢复全部 workspace',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-filter-panel')`), '再次点击收起筛选面板');
+    await pressKey('ArrowDown');
+    assert.ok(await page.waitFor(`!!document.querySelector('.sess.kbd')`), '全部 workspace 视图方向键能选中行');
+    await pressKey('F2');
+    assert.ok(await page.waitFor(`document.querySelector('.modal .modal-title')?.innerText === '重命名会话'`), '经典行也能用 F2 重命名');
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('.modal')`), 'Esc 关掉重命名弹窗');
+    await pressKey('ContextMenu');
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu')`), '经典行也能用菜单键打开行菜单');
+    await pressKey('Escape');
+    assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), 'Esc 收起行菜单');
+    await pressKey('Escape');
+    assert.ok(await page.waitFor(`!document.querySelector('.sess.kbd')`), 'Esc 清掉键盘选中行');
+
+    // 已标记会话视图：复用同一套搜索与头部动作
+    await page.evaluate(`document.getElementById('btn-side-mode').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'marked 视图'`),
+      '进入已标记会话视图',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-title #btn-inbox-new') && !document.querySelector('.side-bar #btn-inbox-new') && !!document.querySelector('.side-bar #inbox-search-input') && !!document.querySelector('.side-bar #btn-inbox-filter')`),
+      true,
+      '已标记视图的新建会话按钮在头部，搜索框在搜索栏',
+    );
+    await typeQuery('needle');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-summary')?.innerText.includes('找到 0 条会话')`),
+      '已标记视图搜索也生效',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
+
+    // 跨 workspace 会话视图
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && !!document.getElementById('inbox-scroll')`),
+      '进入跨 workspace 会话视图',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-title #btn-inbox-new') && !document.querySelector('.side-bar #btn-inbox-new') && !!document.querySelector('.side-bar #inbox-search-input') && !document.querySelector('.side-bar #btn-inbox-filter + #btn-inbox-new')`),
+      true,
+      '跨 workspace 视图的新建会话按钮也在头部，搜索框与筛选按钮在下一排',
+    );
+    const actionIcons = await page.evaluate(`(() => {
+      const box = (id) => {
+        const el = document.getElementById(id);
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return { w: r.width, h: r.height, radius: cs.borderRadius };
+      };
+      return {
+        inboxNew: box('btn-inbox-new'),
+        workspace: box('btn-side-workspace'),
+        inbox: box('btn-side-inbox'),
+        mark: box('btn-side-mode'),
+        filter: box('btn-inbox-filter'),
+        markBg: getComputedStyle(document.querySelector('#btn-side-mode .mark-ico')).backgroundImage,
+        markSvg: !!document.querySelector('#btn-side-mode .mark-ico svg'),
+      };
+    })()`);
+    assert.deepEqual(actionIcons.workspace, actionIcons.inboxNew, 'workspace 按钮和新建会话按钮同尺寸同形状');
+    assert.deepEqual(actionIcons.inbox, actionIcons.inboxNew, '跨 workspace 按钮和新建会话按钮同尺寸同形状');
+    assert.deepEqual(actionIcons.mark, actionIcons.inboxNew, '标记按钮和新建会话按钮同尺寸同形状');
+    assert.deepEqual(actionIcons.filter, actionIcons.inboxNew, '搜索栏筛选按钮和头部按钮同尺寸同形状');
+    assert.equal(actionIcons.markSvg, true, '标记按钮用 SVG 书签图标');
+    assert.equal(actionIcons.markBg, 'none', '标记图标不再是彩色拼盘');
+    await typeQuery('needle');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-summary')?.innerText.includes('找到 2 条会话') && document.querySelectorAll('[data-sess-file]').length === 2`),
+      '跨 workspace 视图搜索不受影响',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
     await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }
