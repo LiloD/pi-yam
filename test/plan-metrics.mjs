@@ -87,14 +87,14 @@ test('plan-metrics：空会话与没有任何计划时计数为 0', () => {
 test('plan-metrics：单计划创建 + 更新，统计请求/token/工具调用/验证分布', () => {
   const c = chain();
   const plan1 = stepsPlan('p1', '做 A', [
-    { id: '1', title: '第一步', status: 'in_progress' },
-    { id: '2', title: '第二步', status: 'pending' },
+    { id: '1', content: '第一步', status: 'in_progress' },
+    { id: '2', content: '第二步', status: 'pending' },
   ]);
   const plan2 = stepsPlan('p1', '做 A', [
-    { id: '1', title: '第一步', status: 'done', verification: { state: 'passed', summary: 'npm test 通过' } },
-    { id: '2', title: '第二步', status: 'done', verification: { state: 'failed', summary: '环境挂了' } },
-    { id: '3', title: '第三步', status: 'done' },
-    { id: '4', title: '第四步', status: 'blocked' },
+    { id: '1', content: '第一步', status: 'done', verification: { state: 'passed', summary: 'npm test 通过' } },
+    { id: '2', content: '第二步', status: 'done', verification: { state: 'failed', summary: '环境挂了' } },
+    { id: '3', content: '第三步', status: 'done' },
+    { id: '4', content: '第四步', status: 'blocked', note: '等外部' },
   ]);
   const entries = [
     sessionLine(),
@@ -136,22 +136,22 @@ test('plan-metrics：单计划创建 + 更新，统计请求/token/工具调用/
   assert.equal(m.plans.latestPlan.failed, 1);
   assert.equal(m.plans.latestPlan.doneFailed, 1);
   assert.equal(m.plans.latestPlan.doneUnverified, 1);
-  assert.equal(m.plans.latestPlan.blockedWithoutNote, 1, 'blocked 没写 note 计数');
+  assert.equal(m.plans.latestPlan.blockedWithoutNote, 0, 'blocked 写了 note 不计数');
   assert.equal(m.changes.notices, 0, '普通推进不算 notice 变更');
 });
 
 test('plan-metrics：notice 变更区分静默改计划与有用户消息的调整', () => {
   const c = chain();
   const plan1 = stepsPlan('p1', '旧目标', [
-    { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: '做 B', status: 'pending' },
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'pending' },
   ]);
   const plan2 = stepsPlan('p1', '新目标', [
-    { id: '1', title: '做 A2', status: 'in_progress', verification: { state: 'not_run' } },
+    { id: '1', content: '做 A2', status: 'in_progress', verification: { state: 'not_run' } },
   ]);
   const plan3 = stepsPlan('p1', '用户要求的目标', [
-    { id: '1', title: '做 A2', status: 'in_progress' },
-    { id: '2', title: '做 B', status: 'pending' },
+    { id: '1', content: '做 A2', status: 'in_progress' },
+    { id: '2', content: '做 B', status: 'pending' },
   ]);
   const entries = [
     sessionLine(),
@@ -180,7 +180,7 @@ test('plan-metrics：notice 变更区分静默改计划与有用户消息的调�
     { events: 2, notices: 6, silentEvents: 1, silentNotices: 5, userEvents: 1, userNotices: 1 },
   );
   assert.equal(m.changes.goalChanged, 2);
-  assert.equal(m.changes.titleChanged, 1);
+  assert.equal(m.changes.contentChanged, 1);
   assert.equal(m.changes.reopened, 1);
   assert.equal(m.changes.removed, 1);
   assert.equal(m.changes.verificationDowngraded, 1);
@@ -192,11 +192,25 @@ test('plan-metrics：notice 变更区分静默改计划与有用户消息的调�
   assert.equal(m.recentChanges[1].texts.length, 1);
 });
 
+test('plan-metrics：旧快照里 blocked 没写 note 仍计入 blockedWithoutNote', () => {
+  const c = chain();
+  const legacy = stepsPlan('', '旧计划', [{ id: '1', content: '等你', status: 'blocked' }]);
+  const entries = [
+    sessionLine(),
+    c.push({ type: 'message', message: userMsg('开始', BASE_TS + 1000) }),
+    c.push({ type: 'message', message: assistantMsg({ ts: BASE_TS + 2000 }) }),
+    c.push({ type: 'message', message: planResult(legacy, { ts: BASE_TS + 3000 }) }),
+  ];
+  const m = planMetrics(entries);
+  assert.equal(m.plans.latestPlan.blocked, 1);
+  assert.equal(m.plans.latestPlan.blockedWithoutNote, 1);
+});
+
 test('plan-metrics：换计划 / 清空 / 失败调用 / settle 噪声', () => {
   const c = chain();
-  const plan1 = stepsPlan('p1', '第一件事', [{ id: '1', title: '做 A', status: 'done' }]);
+  const plan1 = stepsPlan('p1', '第一件事', [{ id: '1', content: '做 A', status: 'done' }]);
   const empty = stepsPlan('', '', []);
-  const plan2 = stepsPlan('p2', '第二件事', [{ id: '1', title: '做 B', status: 'pending' }]);
+  const plan2 = stepsPlan('p2', '第二件事', [{ id: '1', content: '做 B', status: 'pending' }]);
   const entries = [
     sessionLine(),
     c.push({ type: 'message', message: userMsg('开始', BASE_TS + 1000) }),
@@ -226,9 +240,9 @@ test('plan-metrics：换计划 / 清空 / 失败调用 / settle 噪声', () => {
 
 test('plan-metrics：旧 progress_write / codemode 嵌套快照兼容', () => {
   const c = chain();
-  const legacy = stepsPlan('', '旧计划', [{ id: '1', title: '旧步骤', status: 'in_progress' }]);
+  const legacy = stepsPlan('', '旧计划', [{ id: '1', content: '旧步骤', status: 'in_progress' }]);
   const nested = stepsPlan('p2', '嵌套新计划', [
-    { id: '1', title: '嵌套步骤', status: 'done', verification: { state: 'skipped', summary: '跳过' } },
+    { id: '1', content: '嵌套步骤', status: 'done', verification: { state: 'skipped', summary: '跳过' } },
   ]);
   const entries = [
     sessionLine(),
@@ -265,7 +279,7 @@ test('plan-metrics：只统计当前分支（fork 出去的旁支不算）', () 
     parentId: 'u1',
     timestamp: '2026-01-01T00:00:02.000Z',
     type: 'message',
-    message: planResult(stepsPlan('p1', '旁支', [{ id: '1', title: 'b', status: 'done' }]), { ts: BASE_TS + 2000 }),
+    message: planResult(stepsPlan('p1', '旁支', [{ id: '1', content: 'b', status: 'done' }]), { ts: BASE_TS + 2000 }),
   };
   const a = { id: 'a1', parentId: 'u1', timestamp: '2026-01-01T00:00:03.000Z', type: 'message', message: assistantMsg({ ts: BASE_TS + 3000 }) };
   const p = {
@@ -273,7 +287,7 @@ test('plan-metrics：只统计当前分支（fork 出去的旁支不算）', () 
     parentId: 'a1',
     timestamp: '2026-01-01T00:00:04.000Z',
     type: 'message',
-    message: planResult(stepsPlan('p1', '主分支', [{ id: '1', title: 'a', status: 'in_progress' }]), { ts: BASE_TS + 4000 }),
+    message: planResult(stepsPlan('p1', '主分支', [{ id: '1', content: 'a', status: 'in_progress' }]), { ts: BASE_TS + 4000 }),
   };
   const entries = [s, u, fork, a, p];
   const m = planMetrics(entries);
@@ -285,15 +299,15 @@ test('plan-metrics：只统计当前分支（fork 出去的旁支不算）', () 
 test('plan-metrics：全部计划时间线按出现顺序归组，带快照轨迹与每计划变更/状态', () => {
   const c = chain();
   const p1a = stepsPlan('p1', '第一件事', [
-    { id: '1', title: 'A', status: 'in_progress' },
-    { id: '2', title: 'B', status: 'pending' },
+    { id: '1', content: 'A', status: 'in_progress' },
+    { id: '2', content: 'B', status: 'pending' },
   ]);
   const p1b = stepsPlan('p1', '第一件事', [
-    { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', title: 'B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '1', content: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: 'B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
-  const p2 = stepsPlan('p2', '第二件事', [{ id: '1', title: 'C', status: 'pending' }]);
-  const p3 = stepsPlan('p3', '第三件事', [{ id: '1', title: 'D', status: 'done', verification: { state: 'passed', summary: 'ok' } }]);
+  const p2 = stepsPlan('p2', '第二件事', [{ id: '1', content: 'C', status: 'pending' }]);
+  const p3 = stepsPlan('p3', '第三件事', [{ id: '1', content: 'D', status: 'done', verification: { state: 'passed', summary: 'ok' } }]);
   const entries = [
     sessionLine(),
     c.push({ type: 'message', message: userMsg('开始', BASE_TS + 1000) }),
@@ -336,8 +350,8 @@ test('plan-metrics：全部计划时间线按出现顺序归组，带快照轨�
 
 test('plan-metrics：计划时间线把清空记到上一份非空计划上，无 id 旧格式靠边界切分', () => {
   const c = chain();
-  const legacy1 = stepsPlan('', '旧计划一', [{ id: '1', title: 'A', status: 'done' }]);
-  const legacy2 = stepsPlan('', '旧计划二', [{ id: '1', title: 'B', status: 'in_progress' }]);
+  const legacy1 = stepsPlan('', '旧计划一', [{ id: '1', content: 'A', status: 'done' }]);
+  const legacy2 = stepsPlan('', '旧计划二', [{ id: '1', content: 'B', status: 'in_progress' }]);
   const empty = stepsPlan('', '', []);
   const entries = [
     sessionLine(),
@@ -364,8 +378,8 @@ test('plan-metrics：计划时间线把清空记到上一份非空计划上，�
 
 test('plan-metrics：compaction 条目不打断统计（压缩前后都在同一分支上被计入）', () => {
   const c = chain();
-  const p1 = stepsPlan('p1', '压缩前的计划', [{ id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }]);
-  const p2 = stepsPlan('p2', '压缩后的计划', [{ id: '1', title: 'B', status: 'in_progress' }]);
+  const p1 = stepsPlan('p1', '压缩前的计划', [{ id: '1', content: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } }]);
+  const p2 = stepsPlan('p2', '压缩后的计划', [{ id: '1', content: 'B', status: 'in_progress' }]);
   const entries = [
     sessionLine(),
     c.push({ type: 'message', message: userMsg('开始', BASE_TS + 1000) }),
@@ -401,11 +415,11 @@ test('plan-metrics：compaction 条目不打断统计（压缩前后都在同一
 test('plan-metrics：清空后同一 plan_id 再继续，时间线不保留 cleared，跨清空的 notice 变更仍计入', () => {
   const c = chain();
   const p1a = stepsPlan('p1', '旧目标', [
-    { id: '1', title: 'A', status: 'in_progress' },
-    { id: '2', title: 'B', status: 'pending' },
+    { id: '1', content: 'A', status: 'in_progress' },
+    { id: '2', content: 'B', status: 'pending' },
   ]);
   const empty = stepsPlan('', '', []);
-  const p1b = stepsPlan('p1', '清空后的新目标', [{ id: '1', title: 'A', status: 'in_progress' }]);
+  const p1b = stepsPlan('p1', '清空后的新目标', [{ id: '1', content: 'A', status: 'in_progress' }]);
   const entries = [
     sessionLine(),
     c.push({ type: 'message', message: userMsg('开始', BASE_TS + 1000) }),
@@ -446,7 +460,7 @@ test('plan-metrics：清空后同一 plan_id 再继续，时间线不保留 clea
       type: 'message',
       message: planResult(
         stepsPlan('p1', '清空后的新目标', [
-          { id: '1', title: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+          { id: '1', content: 'A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
         ]),
         { ts: BASE_TS + 9000 },
       ),

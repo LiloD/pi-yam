@@ -908,7 +908,7 @@ function planSubagentHtml(row) {
     if (Number(p.skipped) > 0) bits.push(`跳过 ${Number(p.skipped)}`);
     if (Number(p.failed) > 0) bits.push(`验证失败 ${Number(p.failed)}`);
     if (Number(p.inProgress) > 1) bits.push(`进行中 ${Number(p.inProgress)}`);
-    else if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.title, 24)}`);
+    else if (p.current) bits.push(`当前 ${p.current.id} ${shortText(p.current.content, 24)}`);
     if (Number(p.blocked) > 0) bits.push(`阻塞 ${Number(p.blocked)}`);
   } else if (status === 'starting' || status === 'running') {
     bits.push('还没有计划');
@@ -974,7 +974,7 @@ export function planStripHtml(plan, updatedAt = 0, opts = {}) {
     .map((step) => {
       const status = PLAN_STATUS_TEXT[step.status] || step.status;
       const note = step.note ? `<span class="plan-note">${esc(step.note)}</span>` : '';
-      return `<li class="plan-item status-${esc(step.status)}" data-status="${esc(step.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(step.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(step.title)}</span>${planVerifyHtml(step)}${note}</li>`;
+      return `<li class="plan-item status-${esc(step.status)}" data-status="${esc(step.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(step.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(step.content)}</span>${planVerifyHtml(step)}${note}</li>`;
     })
     .join('');
   const changeRows = [...history].reverse().map(planChangeRowHtml).filter(Boolean).join('');
@@ -1243,7 +1243,7 @@ export function planMetricsHtml(metrics) {
     pmRow('用户消息后的调整', `${c.userNotices ?? 0}`),
     pmRow('重开已完成步骤', `${c.reopened ?? 0}`, { warn: Number(c.reopened) > 0 }),
     pmRow('删除步骤', `${c.removed ?? 0}`),
-    pmRow('改目标 / 改标题', `${c.goalChanged ?? 0} / ${c.titleChanged ?? 0}`),
+    pmRow('改目标 / 改内容', `${c.goalChanged ?? 0} / ${c.contentChanged ?? 0}`),
     pmRow('验证结论降级', `${c.verificationDowngraded ?? 0}`, { warn: Number(c.verificationDowngraded) > 0 }),
   ].join('');
 

@@ -33,7 +33,7 @@ const PARAMETERS = {
     },
     goal: {
       type: 'string',
-      description: `本次计划的一句话目标（≤${PLAN_LIMITS.goal} 字符；清空计划时传空字符串）`,
+      description: `本次计划的一句话目标（≤${PLAN_LIMITS.goal} 字符，不能为空；清空计划时传空字符串）`,
     },
     steps: {
       type: 'array',
@@ -43,17 +43,17 @@ const PARAMETERS = {
         properties: {
           id: {
             type: 'string',
-            description: '稳定短 id（如 1、1.2；[A-Za-z0-9][A-Za-z0-9._-]{0,15}；列表内唯一）',
+            description: `数字步骤编号（如 1、2、3…；≤${PLAN_LIMITS.id} 位正整数；列表内唯一）`,
           },
-          title: {
+          content: {
             type: 'string',
-            description: `一条可验证的短任务描述（≤${PLAN_LIMITS.title} 字符）`,
+            description: `一条可验证的任务内容（≤${PLAN_LIMITS.content} 字符；写清要做什么以及怎样算完成）`,
           },
           status: {
             type: 'string',
             enum: ['pending', 'in_progress', 'done', 'blocked'],
             description:
-              'pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，建议在 note 写明原因和下一步）',
+              'pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，必须在 note 写明原因和下一步）',
           },
           verification: {
             type: 'object',
@@ -74,10 +74,10 @@ const PARAMETERS = {
           },
           note: {
             type: 'string',
-            description: `备注（可选；blocked 时写清原因和下一步；其他状态可用于补充说明，如环境限制，≤${PLAN_LIMITS.note} 字符）`,
+            description: `备注（可选；blocked 时必填，写清原因和下一步；其他状态可用于补充说明，如环境限制，≤${PLAN_LIMITS.note} 字符）`,
           },
         },
-        required: ['id', 'title', 'status'],
+        required: ['id', 'content', 'status'],
       },
     },
   },
@@ -169,7 +169,9 @@ const settleAlreadyNudged = (entries, drafts, plan) => {
     const entry = all[i];
     if (isPlanSettleEntry(entry)) {
       if (i > boundary) count += 1;
-      if (samePlan(entry.details?.progress ?? entry.details?.plan, plan)) sameSnapshot = true;
+      const raw = entry.details?.progress ?? entry.details?.plan;
+      const settled = raw === undefined ? null : normalizePlanSnapshot(raw);
+      if (settled && samePlan(settled, plan)) sameSnapshot = true;
       continue;
     }
     if (entry?.type !== 'message' || !entry.message) continue;

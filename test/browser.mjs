@@ -4867,13 +4867,13 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
       steps: [
         {
           id: '1',
-          title: '做 <i>A</i>',
+          content: '做 <i>A</i>',
           status: 'done',
           verification: { state: 'passed', command: 'node test.mjs', summary: '12 pass' },
           note: '备注 <u>x</u>',
         },
-        { id: '2', title: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-        { id: '3', title: '做 C', status: 'pending' },
+        { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '3', content: '做 C', status: 'pending' },
       ],
     };
     const mainFile = writeSession(sessionsRoot, created.workspace, [
@@ -4924,8 +4924,8 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
       plan_id: 'p2',
       goal: '子任务目标',
       steps: [
-        { id: 's1', title: '子项一', status: 'done', verification: { state: 'skipped', summary: '不必做' } },
-        { id: 's2', title: '子项二', status: 'blocked', note: '等外部接口' },
+        { id: '1', content: '子项一', status: 'done', verification: { state: 'skipped', summary: '不必做' } },
+        { id: '2', content: '子项二', status: 'blocked', note: '等外部接口' },
       ],
     };
     const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
@@ -5084,8 +5084,8 @@ test('web：codemode 嵌套 plan_upsert 也展示 Plan strip 与折叠摘要（�
       plan_id: 'p1',
       goal: '用 codemode 记进度',
       steps: [
-        { id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-        { id: '2', title: '做 B', status: 'in_progress' },
+        { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', content: '做 B', status: 'in_progress' },
       ],
     };
     const mainFile = writeSession(sessionsRoot, created.workspace, [
@@ -5156,7 +5156,7 @@ test('web：已完成的计划在后续用户消息后归档为上次计划摘�
     const plan = {
       plan_id: 'p9',
       goal: '已完成的归档目标',
-      steps: [{ id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+      steps: [{ id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
     };
     const archivedFile = writeSession(sessionsRoot, created.workspace, [
       { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '开始干活' }] },
@@ -5255,15 +5255,15 @@ test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）
       plan_id: 'p1',
       goal: '旧目标',
       steps: [
-        { id: '1', title: '做 <i>A</i>', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-        { id: '2', title: '要删的 <b>B</b>', status: 'pending' },
+        { id: '1', content: '做 <i>A</i>', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', content: '要删的 <b>B</b>', status: 'pending' },
       ],
     };
     const plan2 = {
       plan_id: 'p1',
       goal: '新目标',
       steps: [
-        { id: '1', title: '做 A2', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '1', content: '做 A2', status: 'done', verification: { state: 'passed', summary: 'ok' } },
       ],
     };
     const mainFile = writeSession(sessionsRoot, created.workspace, [
@@ -5351,7 +5351,7 @@ test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）
     const changeText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-changes').innerText`);
     assert.match(changeText, /有新用户消息/);
     assert.match(changeText, /目标从「旧目标」改为「新目标」/);
-    assert.match(changeText, /步骤 1 标题从「做 <i>A<\/i>」改为「做 A2」/);
+    assert.match(changeText, /步骤 1 内容从「做 <i>A<\/i>」改为「做 A2」/);
     assert.match(changeText, /移除了步骤 2「要删的 <b>B<\/b>」（原状态：待办）/);
     assert.equal(
       await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-changes script, #plan-strip-host .plan-changes b, #plan-strip-host .plan-changes i').length`),
@@ -5579,8 +5579,8 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       plan_id: 'p1',
       goal: '主目标',
       steps: [
-        { id: '1', title: '主任务一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-        { id: '2', title: '主任务二', status: 'in_progress' },
+        { id: '1', content: '主任务一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', content: '主任务二', status: 'in_progress' },
       ],
     };
     const mainFile = writeSession(sessionsRoot, created.workspace, [
@@ -5654,8 +5654,8 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       plan_id: 'p2',
       goal: '<b>子目标</b>',
       steps: [
-        { id: 's1', title: '子项一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-        { id: 's2', title: '<i>子项二</i>', status: 'in_progress' },
+        { id: '1', content: '子项一', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '2', content: '<i>子项二</i>', status: 'in_progress' },
       ],
     };
     writeChild(childPlan1, 10);
@@ -5715,7 +5715,7 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     const donePlan = {
       plan_id: 'p3',
       goal: '已完成的计划',
-      steps: [{ id: '1', title: '完成项', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+      steps: [{ id: '1', content: '完成项', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
     };
     fs.writeFileSync(
       doneFile,
@@ -5786,7 +5786,7 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     assert.match(subText, /worker/);
     assert.match(subText, /运行中/);
     assert.match(subText, /目标：<b>子目标<\/b>/);
-    assert.match(subText, /1\/2 步 · 验证通过 1 · 当前 s2 <i>子项二<\/i>/);
+    assert.match(subText, /1\/2 步 · 验证通过 1 · 当前 2 <i>子项二<\/i>/);
     assert.equal(
       await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-subagents script, #plan-strip-host .plan-subagents b, #plan-strip-host .plan-subagents i').length`),
       0,
@@ -5799,12 +5799,12 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       steps: [
         childPlan1.steps[0],
         {
-          id: 's2',
-          title: childPlan1.steps[1].title,
+          id: '2',
+          content: childPlan1.steps[1].content,
           status: 'done',
           verification: { state: 'passed', summary: 'ok' },
         },
-        { id: 's3', title: '子项三', status: 'in_progress' },
+        { id: '3', content: '子项三', status: 'in_progress' },
       ],
     };
     writeChild(childPlan2, 20);
@@ -5822,7 +5822,7 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       steps: [
         childPlan1.steps[0],
         childPlan2.steps[1],
-        { id: 's3', title: '子项三', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+        { id: '3', content: '子项三', status: 'done', verification: { state: 'passed', summary: 'ok' } },
       ],
     };
     writeChild(childPlan3, 30);
@@ -7986,11 +7986,11 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
       (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
 
     const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
-    const plan1 = { plan_id: 'p1', goal: '仪表盘目标', steps: [{ id: '1', title: '做 A', status: 'in_progress' }] };
+    const plan1 = { plan_id: 'p1', goal: '仪表盘目标', steps: [{ id: '1', content: '做 A', status: 'in_progress' }] };
     const plan2 = {
       plan_id: 'p1',
       goal: '仪表盘目标 v2',
-      steps: [{ id: '1', title: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
+      steps: [{ id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }],
     };
     const file = writeSession(
       sessionsRoot,

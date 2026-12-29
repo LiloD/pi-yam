@@ -1,6 +1,6 @@
 # 长任务计划清单（Plan）设计
 
-> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12；第 3 期（计划变更记录与展示）见 §13；第 3 期补丁（codemode 嵌套）见 §14；本轮统一概念与命名（Plan + Step、`plan_upsert`、`plan_id`、文案/校验/归档展示）见 §15。§1–§14 是历史设计记录，已按现行名字与字段改写（`Progress Ledger`→Plan、`progress_write`→`plan_upsert`、`items`→`steps`、`details.progress`→`details.plan`、`yam_progress`→`yam_plan`），与 §0/§15 冲突处以 §0/§15 与代码为准。
+> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12；第 3 期（计划变更记录与展示）见 §13；第 3 期补丁（codemode 嵌套）见 §14；本轮统一概念与命名（Plan + Step、`plan_upsert`、`plan_id`、文案/校验/归档展示）见 §15。§1–§14 是历史设计记录，已按现行名字与字段改写（`Progress Ledger`→Plan、`progress_write`→`plan_upsert`、`items`→`steps`、`details.progress`→`details.plan`、`yam_progress`→`yam_plan`），与 §0/§15 冲突处以 §0/§15 与代码为准；§17 是 Step 契约（数字 id、content、blocked note、goal 非空、new hint）的最新约定，覆盖此前相关旧字段名与校验描述。
 
 ## 0. 术语表（现行概念，代码与 UI 都按这套）
 
@@ -8,16 +8,16 @@
 |---|---|---|---|---|
 | **Plan** | 计划 | 一次任务的完整计划：目标 + 多个步骤；当前分支上只保留一份当前 Plan（最后一个成功快照） | `{ plan_id, goal, steps }`；`details.plan` | 计划、Plan strip |
 | **plan_id** | 计划短 id | 标识会话里的一份计划；值始终由 yam 生成（`p1`、`p2`…）。继续已有计划时必须回传上次返回的 id；省略或传空表示创建新计划 | `plan_id: string`（清空快照为空串） | Plan strip 头部标签（如 `p1`；归档时 `上次计划 p1`） |
-| **Goal** | 目标 | 一句话任务目标（可用空字符串，展示为「未填写」） | `goal: string`（≤200，清空时为空串） | `目标：…` / `目标：（未填写）` |
-| **Step** | 步骤 | Plan 下一条可验证任务（原“条目”） | `steps[i]: { id, title, status, verification?, note? }` | 条目行 |
-| **Step.id** | 步骤 id | 稳定短 id，列表内唯一 | `id: string`（`[A-Za-z0-9][A-Za-z0-9._-]{0,15}`） | `1.1` |
-| **Step.title** | 步骤标题 | 一条可验证的短任务描述（允许不同步骤同名，不再查重） | `title: string`（≤120） | 标题 |
+| **Goal** | 目标 | 一句话任务目标（`steps` 非空时不能为空；旧快照可能为空，展示为「未填写」） | `goal: string`（≤200，清空时为空串） | `目标：…` / `目标：（未填写）` |
+| **Step** | 步骤 | Plan 下一条可验证任务（原“条目”） | `steps[i]: { id, content, status, verification?, note? }` | 条目行 |
+| **Step.id** | 步骤编号 | 数字步骤编号，列表内唯一（不强制连续；旧快照兼容旧格式） | `id: string`（`[1-9][0-9]*`，≤16 位） | `1`、`2`、`3`… |
+| **Step.content** | 步骤内容 | 一条可验证的任务内容（允许重复） | `content: string`（≤120） | 内容 |
 | **Step.status** | 状态 | `pending` / `in_progress` / `done` / `blocked`；`in_progress` 可以同时多个（并行/子 agent 场景） | `status` | 待办 / 进行中 / 已完成 / 阻塞 |
 | **Verification** | 验证 | 本次验证的结论；有验证结论时填写（`state` + `summary`，`command` 可选），没有验证结论就省略该字段；可与任意 `status` 搭配 | `verification: { state, command?, summary }` | 验证通过 / 验证失败 / 验证跳过 / 未验证 |
-| **Note** | 备注 | 失败原因、下一步、等待说明或补充说明；`blocked` 时建议写明原因和下一步（非强制） | `note: string`（≤300） | 备注 |
+| **Note** | 备注 | 失败原因、下一步、等待说明或补充说明；`blocked` 时必须写明原因和下一步 | `note: string`（≤300；blocked 时必填） | 备注 |
 | **`plan_upsert`** | 提交计划 | 提交/整表替换 Plan 的工具（upsert：首次调用即创建，之后整表替换；`steps: []` 清空） | 工具名 `plan_upsert`，label `Plan Upsert` | 工具卡 `Plan Upsert` |
 | **Plan strip** | 计划条 | Web 对话顶部常驻只读投影 | `#plan-strip-host` | 计划 / 最近变更 tab、子任务区 |
-| **Plan changes** | 计划变更 | notice 级变更（改 goal/title、删步骤、完成或验证降级）的提示与历史 | `diffPlans` / `planHistory` / `<yam_plan_notice>` | `计划变更 N`、最近变更 |
+| **Plan changes** | 计划变更 | notice 级变更（改 goal/content、删步骤、完成或验证降级）的提示与历史 | `diffPlans` / `planHistory` / `<yam_plan_notice>` | `计划变更 N`、最近变更 |
 | **Waiting** | 等待态 | 从 watch/subagent 真实运行状态派生的显示态，**不是 Plan 的属性**，不写进 schema | `src/plan-wait.mjs` | `等待子 agent（…）` / `等待外部（…）` |
 | **Reminder / Settle** | 提醒 / 收尾对账 | 扩展内部机制名，不是领域概念 | customType `yam-plan-reminder` / `yam-plan-settle` | 不可见（`display: false`） |
 
@@ -79,15 +79,15 @@ interface Plan {
 }
 
 interface Step {
-  id: string;                   // /^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$/；列表内唯一（title 允许重复）
-  title: string;                // 去除首尾空白后非空；≤120 字符
+  id: string;                   // /^[1-9][0-9]*$/，≤16 位；列表内唯一；旧快照可读旧格式
+  content: string;              // 去除首尾空白后非空；≤120 字符（允许重复）
   status: "pending" | "in_progress" | "done" | "blocked"; // in_progress 可多个
   verification?: {
     state: "passed" | "failed" | "skipped"; // 旧会话快照仍可读 "not_run"（等价未验证）
     command?: string;           // 可选；≤200 字符
     summary: string;            // 必填（schema required）；≤200 字符
   };
-  note?: string;                // 可选；≤300 字符；blocked 时建议填写
+  note?: string;                // ≤300 字符；blocked 时必填，其他状态可选
 }
 ```
 
@@ -95,20 +95,20 @@ interface Step {
 
 ### 不变量（运行时校验）
 
-**没有跨字段条件校验**（schema/描述一眼可见全部合法用法）：`done` 可无 `verification`、`blocked` 可无 `note`、`steps` 非空时 `goal` 可为空、`in_progress` 可多个、`verification` 可搭配任意 `status`。
+**保留少量跨字段校验**（§17 覆盖 §15.15）：`steps` 非空时 `goal` 必须非空；`blocked` 必须带非空 `note`；`done` 可无 `verification`、`in_progress` 可多个、`verification` 可搭配任意 `status` 仍允许；旧快照兼容读取时可缺 goal/note。
 
-- `id` 唯一（`title` 允许重复）。
+- `id` 为数字且唯一（`content` 允许重复）；旧快照兼容读取旧 id 与 `title`。
 - `verification` 只在有验证结论时填写：写入接受 `passed` / `failed` / `skipped`（`summary` 非空）；旧会话快照仍可读显式 `not_run`（等价于未验证）。
 - `steps: []` 表示清空进度（忽略 `goal`/`plan_id`，规范化为 `{ plan_id: "", goal: "", steps: [] }`）。
-- 除 `id / title / status / verification / note` 和 `verification.state / command / summary` 外不接受未知字段。
-- 字段级限制：`goal` ≤200；`steps` ≤30；`id` 匹配短 id 格式；`title` 非空 ≤120；`command` ≤200；`summary` 非空 ≤200；`note` ≤300。
+- 除 `id / content / status / verification / note` 和 `verification.state / command / summary` 外不接受未知字段（旧快照兼容读取时接受 `title`）。
+- 字段级限制：`goal` ≤200（`steps` 非空时不能为空）；`steps` ≤30；`id` 为 ≤16 位正整数且唯一；`content` 非空 ≤120；`command` ≤200；`summary` 非空 ≤200；`note` ≤300（`blocked` 时必填）。
 
 派生统计（`planStats(plan)`）：
 
 - `total` = steps.length；`done` / `inProgress` / `blocked` / `pending` 按 status 计数（`inProgress` 可 ≥2）；
 - `passed` / `failed` / `skipped` / `notRun` 按 `verification.state` 计数（无 verification 视作 `not_run`）；
 - `unverifiedDone` = `status === "done"` 且没有有效 `verification` 的步骤数（展示「未验证 n」用）；
-- `current` = 第一个 `in_progress` 步骤（`{id,title}`）或 null（多进行中列表按 `steps` 顺序另算）；
+- `current` = 第一个 `in_progress` 步骤（`{id,content}`）或 null（多进行中列表按 `steps` 顺序另算）；
 - `next` = 第一个 `pending` 步骤或 null。
 
 ## 5. 工具契约：`plan_upsert`
@@ -133,7 +133,7 @@ interface Step {
   3. `plan_upsert 的 status=done 必须带 verification：state 为 passed 或 skipped 且 summary 非空（做过的给命令和结果摘要，跳过的写原因）；没验证过不要标 done。做不了或要等外部条件时标 blocked 并在 note 写清原因和下一步。`
   4. `最终回复按 plan_upsert 的计划清单逐项对账（完成并验证 / 跳过 / 阻塞 / 未做），不要只报一个总数。`
   5. `收到子 agent 完成通知（yam msg）后，按结果用 plan_upsert 更新你的清单：完成项写 verification，仍有后续步骤再更新状态；等待子 agent 或外部 watch 时，把等待项标 blocked 并在 note 写明在等什么。`（第 2 期新增）
-  6. `计划清单不要静默修改 goal、步骤 title 或删除未完成项；如果用户要求调整计划或确需变更，正常用 plan_upsert 更新并在最终回复中说明变更，误改时恢复完整清单。`（第 3 期新增）
+  6. `计划清单不要静默修改 goal、步骤 content 或删除未完成项；如果用户要求调整计划或确需变更，正常用 plan_upsert 更新并在最终回复中说明变更，误改时恢复完整清单。`（第 3 期新增）
 
 ### 5.3 JSON Schema
 
@@ -147,7 +147,7 @@ interface Step {
     },
     "goal": {
       "type": "string",
-      "description": "本次计划的一句话目标（≤200 字符；清空计划时传空字符串）"
+      "description": "本次计划的一句话目标（≤200 字符，不能为空；清空计划时传空字符串）"
     },
     "steps": {
       "type": "array",
@@ -155,12 +155,12 @@ interface Step {
       "items": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "description": "稳定短 id（如 1、1.2；[A-Za-z0-9][A-Za-z0-9._-]{0,15}；列表内唯一）" },
-          "title": { "type": "string", "description": "一条可验证的短任务描述（≤120 字符）" },
+          "id": { "type": "string", "description": "数字步骤编号（如 1、2、3…；≤16 位正整数；列表内唯一）" },
+          "content": { "type": "string", "description": "一条可验证的任务内容（≤120 字符；写清要做什么以及怎样算完成）" },
           "status": {
             "type": "string",
             "enum": ["pending", "in_progress", "done", "blocked"],
-            "description": "pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，建议在 note 写明原因和下一步）"
+            "description": "pending（未开始）| in_progress（正在做，可多个）| done（已完成）| blocked（受阻，必须在 note 写明原因和下一步）"
           },
           "verification": {
             "type": "object",
@@ -172,9 +172,9 @@ interface Step {
             },
             "required": ["state", "summary"]
           },
-          "note": { "type": "string", "description": "备注（可选；blocked 时写清原因和下一步；其他状态可用于补充说明，如环境限制，≤300 字符）" }
+          "note": { "type": "string", "description": "备注（可选；blocked 时必填，写清原因和下一步；其他状态可用于补充说明，如环境限制，≤300 字符）" }
         },
-        "required": ["id", "title", "status"]
+        "required": ["id", "content", "status"]
       }
     }
   },
@@ -192,9 +192,11 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 - `未知字段：<names>`（顶层/步骤/verification 都检查）
 - `goal 必须是不超过 200 字符的字符串`
 - `steps 必须是最多 30 项的数组`
-- `steps[<i>].id 必须匹配 [A-Za-z0-9][A-Za-z0-9._-]{0,15}`
+- `steps[<i>].id 必须是不超过 16 位的正整数（如 1、2、3）`
 - `steps[<i>].id 重复："<id>"`
-- `steps[<i>].title 必须是不超过 120 字符的非空字符串`
+- `steps[<i>].content 必须是不超过 120 字符的非空字符串`
+- `goal 不能为空（steps 非空时必须填写一句话目标）`
+- `steps[<i>].note 不能为空（status=blocked 时必填，请写明原因和下一步）`
 - `steps[<i>].status 必须是 pending / in_progress / done / blocked`
 - `steps[<i>].note 必须是不超过 300 字符的字符串`
 - `steps[<i>].verification 必须是对象`
@@ -204,7 +206,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 - `steps[<i>].verification.summary 不能为空（state=<state> 时必填）`
 - `plan_id` 不存在等状态类错误由 `execute` 抛出
 
-不再有跨字段条件校验错误（done 缺 verification、blocked 缺 note、steps 非空 goal 为空、多个 in_progress 均合法）。
+保留跨字段校验：`steps` 非空时 `goal` 不能为空、`status=blocked` 时 `note` 不能为空；`done` 缺 `verification`、多个 `in_progress`、`verification` 搭配任意 status 仍合法（历史快照兼容读取时可缺 goal/note）。
 
 非法调用直接 `throw Error`；Pi 记录为失败 tool result（`isError: true`），没有 `details.plan`，因此不会改写当前进度。
 
@@ -215,7 +217,7 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 - 清空（`steps` 为空）：`进度已清空。`
 - 非空：
   - 第一行：`进度已更新：<done>/<total> 完成（验证通过 <passed>） · 进行中 <inProgress> · 阻塞 <blocked> · 待办 <pending>`；若存在当前项（`in_progress`），在 `进行中 <inProgress>` 后紧接 `（<当前项 id> <标题截断到 40 字符>）`
-  - 第二行（存在 `pending` 步骤的 `next` 时才有）：`下一步：<next.id> <next.title 截断到 40 字符>`
+  - 第二行（存在 `pending` 步骤的 `next` 时才有）：`下一步：<next.id> <next.content 截断到 40 字符>`
 
 `details`：`{ "plan": { "plan_id": "...", "goal": "...", "steps": [...] } }`（规范化后的完整快照，不镜像派生计数）。
 
@@ -259,14 +261,14 @@ Schema 只负责引导和尽早报错；上述不变量由运行时校验统一�
 ```text
 <yam_plan kind="snapshot">
 目标：<goal>
-进度：<done>/<total> 完成（验证通过 <passed> · 未验证 <unverifiedDone>） · 进行中 <inProgress>（<id> <title>、…） · 阻塞 <blocked> · 待办 <pending>
+进度：<done>/<total> 完成（验证通过 <passed> · 未验证 <unverifiedDone>） · 进行中 <inProgress>（<id> <content>、…） · 阻塞 <blocked> · 待办 <pending>
 步骤：
-- <id> [已完成·验证通过] <title>（验证：passed · <command> · <summary>）
-- <id> [进行中] <title>（备注：...）
-- <id> [已完成·验证跳过] <title>（验证：skipped · <summary>）
-- <id> [已完成·验证失败] <title>（验证：failed · <command> · <summary>）
-- <id> [已完成·未验证] <title>
-- <id> [阻塞] <title>（验证：failed · <command> · <summary>）（备注：...）
+- <id> [已完成·验证通过] <content>（验证：passed · <command> · <summary>）
+- <id> [进行中] <content>（备注：...）
+- <id> [已完成·验证跳过] <content>（验证：skipped · <summary>）
+- <id> [已完成·验证失败] <content>（验证：failed · <command> · <summary>）
+- <id> [已完成·未验证] <content>
+- <id> [阻塞] <content>（验证：failed · <command> · <summary>）（备注：...）
 plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所有已完成步骤及其 verification），不要只提交未完成步骤。此快照只在 compaction 后首个请求出现一次；如需继续维护该计划，请立即调用 plan_upsert 提交完整列表。
 </yam_plan>
 ```
@@ -366,7 +368,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 **`test/plan.mjs`（新增）**
 
-- 校验：成功规范化（trim、缺省字段省略）；`steps: []` 清空；每条错误消息（缺 goal、未知字段、超长、坏 id、重复 id（title 允许重复）、写入拒绝 not_run、summary 必填）；跨字段规则已取消（多 in_progress、done 无 verification、done+failed、blocked 无 note、空 goal、验证结论可用于任意状态均合法）；历史快照可读显式 `not_run`。
+- 校验：成功规范化（trim、缺省字段省略）；`steps: []` 清空；每条错误消息（缺 goal、未知字段、超长、坏数字 id、重复 id、`content` 允许重复、写入拒绝 not_run、summary 必填、blocked 缺 note、goal 为空）；仍允许多 in_progress、done 无 verification、done+failed、验证结论可用于任意状态；历史快照可读显式 `not_run`、旧 `title`、旧 id、空 goal 与 blocked 无 note。
 - 派生：`planFromMessage` 对成功/失败/其他工具/畸形 details；`planPoints` 多次更新 last-wins、清空快照、失败结果不覆盖；`planStats`；`samePlan`；`shortText`（CJK/emoji 码点截断）。
 - 文本：结构化工具返回 `planResultText`（见 §15.10；历史为 `modelSummaryText`）、`planHeadline`（全通过/部分/跳过/失败/阻塞/运行中）、`planContextText`（小清单包含全部步骤与 verification/note、总长 ≤4000 字符、超长时保留未完成与最近已完成项并带 `已省略较早的 N 个已完成项` 提示、含“整表替换要提交完整列表”引导）。
 - 扩展（stub `pi`/`ctx`，仿 `test/extension.mjs`）：工具注册名/描述/guidelines/schema；`execute` 成功 content+details、错误 throw 且无 details；`context` hook：有 plan 且模型可见消息含同快照 → 不注入；compaction 后首个请求（event.messages 无该 toolResult、branch 有 compaction entry 且其后没有 assistant）→ 可推进清单追加一条完整 `<yam_plan kind="snapshot">`，已完成/仅阻塞清单追加一条 `<yam_plan kind="archived">` 且都不落盘；第二个请求不再重复注入；无 compaction 时不注入；重复 old context 被替换而非累积；清空/无 plan 不注入；工具不在 `getActiveTools()` 时不注入；branch 切换（`ctx.sessionManager.getBranch()` 返回不同分支）后状态随之变化。
@@ -375,7 +377,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 **`test/render.mjs`（扩展）**
 
 - 折叠摘要：无 plan 文案不变；全完成全通过、部分完成/跳过/失败/阻塞、运行中有当前项/无当前项、清空后回退旧文案；两轮不同快照时历史轮次保持各自快照；运行中摘要本轮有快照时用本轮最新快照，本轮无快照时回退等待态或 `正在运行中`；上一轮的计划快照不进入新一轮无关动作组的摘要；同一轮里被 subagent 卡等隔开的多组动作只有最后一组带快照（运行中同样只有最后一组用运行态文案）。
-- `planStripHtml`：目标/计数/当前项/更新时间；展开列表状态、verification 四种状态、note；HTML 转义（goal/title/note/summary/command 含 `<script>`、`&`、引号）；`steps: []` 返回空串或隐藏。
+- `planStripHtml`：目标/计数/当前项/更新时间；展开列表状态、verification 四种状态、note；HTML 转义（goal/content/note/summary/command 含 `<script>`、`&`、引号）；`steps: []` 返回空串或隐藏。
 
 **`test/web.mjs`（扩展）**
 
@@ -387,7 +389,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 - 折叠轮次摘要显示计数版本（完成/验证通过/用时）。
 - 子 agent 只读会话视图显示子 agent 自己的 plan，不显示 root 的 plan。
 - 给 `fake-pi.mjs` 加一个 `progress` 任务场景（发 `plan_upsert` toolCall 和带 `details.plan` 的 toolResult），验证运行中通过 SSE 实时更新 Plan strip 与运行中摘要（`进行中 x/y · 当前 … · 已用时 …`）。
-- XSS：goal/title/note 里含 HTML 时按文本展示。
+- XSS：goal/content/note 里含 HTML 时按文本展示。
 
 ### 9.2 真实 Pi 验证（context probe）
 
@@ -538,22 +540,22 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 - `PlanChange` 结构：
   ```ts
   interface PlanChange {
-    kind: "goal_changed" | "title_changed" | "item_added" | "item_removed" |
+    kind: "goal_changed" | "content_changed" | "step_added" | "step_removed" |
           "status_changed" | "verification_changed";
     severity: "normal" | "notice";
     id?: string;
     before?: string;
     after?: string;
-    status?: string; // item_removed 时的原状态 / item_added 时的新状态
+    status?: string; // step_removed 时的原状态 / step_added 时的新状态
   }
   ```
 - 比较顺序：
   - 仅当 `prev` 和 `next` 的 `steps` 都非空时比较 `goal`：字符串不同 → `goal_changed`（`notice`）；任一侧为空（清空 / 从空清单重建）跳过 goal 比较，避免清空重建被当成改目标
-  - 新计划边界：若旧快照非空且所有步骤都是 `done`，新快照非空且至少有一个「新 id 或改标题」的步骤，同时没有同 id+同 title 的保留步骤被重开（`done → 非 done`）或验证状态降级（notice 级），则视为旧计划完成后的新计划，直接返回空 `changes`（不产生 notice，工具不追加提示、历史不记录）；重开旧步骤、降级已完成步骤验证状态，或仅修改已完成旧计划的 goal/验证内容，仍按下面的规则产生 notice。新旧快照都全 `done` 时也适用同一判定
-  - 按 id 匹配步骤：
-    - 旧有新无 → `item_removed`（`notice`，带原 `id`/`title`/`status`）
-    - 新有旧无 → `item_added`（`normal`）
-    - 同 id 标题不同 → `title_changed`（`notice`）
+  - 新计划边界：若旧快照非空且所有步骤都是 `done`，新快照非空且至少有一个「新 id 或改内容」的步骤，同时没有同 id+同 content 的保留步骤被重开（`done → 非 done`）或验证状态降级（notice 级），则视为旧计划完成后的新计划，直接返回空 `changes`（不产生 notice，工具不追加提示、历史不记录）；重开旧步骤、降级已完成步骤验证状态，或仅修改已完成旧计划的 goal/验证内容，仍按下面的规则产生 notice。新旧快照都全 `done` 时也适用同一判定
+  - 先按 content 匹配同名步骤（重排/重编号不算变更），剩余按 id 匹配：
+    - 旧有新无 → `step_removed`（`notice`，带原 `id`/`content`/`status`）
+    - 新有旧无 → `step_added`（`normal`）
+    - 同 id content 不同 → `content_changed`（`notice`）
     - 状态不同：旧状态为 `done` 且新状态非 `done` → `status_changed`（`notice`）；其余状态变化 → `normal`
     - `verification.state`（缺省视作 `not_run`）不同：旧为 `passed` 且新非 `passed`，或旧为 `skipped` 且新既非 `passed` 也非 `skipped` → `verification_changed`（`notice`）；其余变化 → `normal`
   - 命令行/摘要等普通 verification 内容改写不产生 notice；已有 `details.plan` 数据模型不变。
@@ -883,4 +885,27 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 ## 16. 过程指标（「计划」tab 仪表盘与基线）
 
-不改 `plan_upsert` 契约和会话文件格式：`src/plan-metrics.mjs` 提供纯函数 `planMetrics(entries)`，从 Pi 会话 JSONL（当前分支）算会话级过程指标（口径表见 `docs/plan-metrics.md` 文件头与其中文文档）。`GET /api/ws/:id/plan-metrics?session=|subagent=` 暴露给 Web（按 `ino/size/mtime` 缓存整文件重算结果），Web 主区域固定新增「计划」tab（`#tab-plan` / `#pane-plan`，`planMetricsHtml` 渲染），打开时加载并随 SSE 事件与 2 秒轮询刷新；`scripts/plan-metrics.mjs` 可对真实会话目录出基线表（`--json` / `--all`）。指标覆盖：请求/用户轮/工具调用/tokens/时长/settle 条数，计划与快照数、失败调用、首次建计划请求序号，最新计划进度与 done 验证分布（含未验证、阻塞无 note），提示级变更/静默改计划/重开已完成步骤/删步骤/改目标/改标题/验证降级，最近 8 次变更，以及全部计划时间线（每个计划的创建/最后更新请求序号、状态 complete/cleared/superseded/active、每次快照的完成度轨迹、该计划自己的变更）。测试：`test/plan-metrics.mjs`（口径用例）、`test/web.mjs`（接口 + 追加文件后版本刷新）、`test/render.mjs`（HTML 渲染与转义）、`test/browser.mjs`（真浏览器打开 tab、文件追加后自动刷新）。
+不改 `plan_upsert` 契约和会话文件格式：`src/plan-metrics.mjs` 提供纯函数 `planMetrics(entries)`，从 Pi 会话 JSONL（当前分支）算会话级过程指标（口径表见 `docs/plan-metrics.md` 文件头与其中文文档）。`GET /api/ws/:id/plan-metrics?session=|subagent=` 暴露给 Web（按 `ino/size/mtime` 缓存整文件重算结果），Web 主区域固定新增「计划」tab（`#tab-plan` / `#pane-plan`，`planMetricsHtml` 渲染），打开时加载并随 SSE 事件与 2 秒轮询刷新；`scripts/plan-metrics.mjs` 可对真实会话目录出基线表（`--json` / `--all`）。指标覆盖：请求/用户轮/工具调用/tokens/时长/settle 条数，计划与快照数、失败调用、首次建计划请求序号，最新计划进度与 done 验证分布（含未验证、阻塞无 note），提示级变更/静默改计划/重开已完成步骤/删步骤/改目标/改内容/验证降级，最近 8 次变更，以及全部计划时间线（每个计划的创建/最后更新请求序号、状态 complete/cleared/superseded/active、每次快照的完成度轨迹、该计划自己的变更）。测试：`test/plan-metrics.mjs`（口径用例）、`test/web.mjs`（接口 + 追加文件后版本刷新）、`test/render.mjs`（HTML 渲染与转义）、`test/browser.mjs`（真浏览器打开 tab、文件追加后自动刷新）。
+
+
+## 17. Step 契约调整：数字 id、content、blocked note 必填与 new hint
+
+本轮对 `plan_upsert` 的 step 契约做如下调整（覆盖 §15.15 中“不做跨字段校验 / new 无 hint”和 §15.10 的旧 new hint）：
+
+- **id 固定为数字**：`id` 为 `[1-9][0-9]*` 的正整数数字字符串（≤16 位），列表内唯一；不强制连续（如 `1,2,3…`，增删后可不重编号）。旧会话的 `1.2`、`s1` 等旧 id 仍可读取。
+- **`title` → `content`**：步骤字段改名为 `content`（≤120 字符），描述为“一条可验证的任务内容（写清要做什么以及怎样算完成）”；旧快照的 `title` 在 `normalizePlanSnapshot` 时映射为 `content`，新写入 unknown 字段直接报错。
+- **校验变化**：
+  - `steps` 非空时 `goal` 必须非空（清空 `steps: []` 仍允许传空 `goal` 并规范化为 `{ plan_id: '', goal: '', steps: [] }`）；
+  - `status=blocked` 必须带非空 `note`，错误文案 `steps[i].note 不能为空（status=blocked 时必填，请写明原因和下一步）`；
+  - `done` 可无 `verification`、`in_progress` 可多个、`verification` 可搭配任意 `status` 保持不变；
+  - 旧快照兼容读取允许空 goal / blocked 无 note / 旧 id 与 `title`。
+- **变更类型与指标**：`diffPlans` 的 `title_changed` 改为 `content_changed`（匹配按 `content` 优先，再按 id 识别内容修改）；`planChangeText` / Web 展示改为“内容”；`plan-metrics` 细项 `titleChanged` 改为 `contentChanged`。
+- **`action="new"` 回执带 `<hint>`**：
+  ```xml
+  <yam_plan_notice action="new" plan_id="p1">
+  <hint>后续更新同一计划请带上 plan_id="p1"，并提交完整 steps（含所有已完成步骤及其 verification）；开始新计划时省略 plan_id。
+  开始某步时把它标 in_progress（可多个）；每完成一步就立即更新：标 done 并写 verification，不要等全部做完再补；未开始的保持 pending。没验证不要标 done，验证没过如实标 failed；blocked 必须在 note 写明原因和下一步。</hint>
+  </yam_plan_notice>
+  ```
+  `update` / `delete` 返回形态不变（`update` 仍只在 notice 级变更时带 `<change>` + `<hint>`）。
+- **测试与文档**：`test/plan.mjs` 覆盖数字 id/未知 title 字段/blocked 必填 note/goal 非空/旧快照兼容/new hint；`test/render.mjs`、`test/web.mjs`、`test/browser.mjs`、`test/plan-metrics.mjs` 同步 `content` 与 `contentChanged`；`README.md`、`docs/plan-metrics.md` 同步。
