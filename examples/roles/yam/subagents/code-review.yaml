@@ -71,7 +71,7 @@ args:
     description: 复审时上一轮 findings；首轮省略
 
 # 必填：任务模板正文，渲染后拼在 yam runtime 信封之后，作为子 agent 的第一条 user 消息。
-# 用 {{参数名}} 引用上面声明的 args；只能引用已声明参数，不能写字面量 {{。
+# 用 {{参数名}} 引用上面声明的 args（只能引用已声明参数）；还可用内置 {{message}} 引用 subagent_send 附带的 message（未写占位符时非空 message 自动追加到末尾）；不能写字面量 {{。
 # 单个参数值上限 8000 字符，渲染结果不能为空且不能超过 64KB。
 # prompt 是 user 级任务说明，不是系统提示；真正强制限制靠 role / tools / web_search / mcp / exclude_tools。
 prompt: |

@@ -62,7 +62,7 @@ manager 启动时扫描 `subagents/*.json` 做恢复；stop 时停掉所有子�
 ## 工具（由 yam 注入的 `yam-subagent` 扩展提供）
 
 - `subagent_create({ prompt?, name?, description?, role?, cwd?, preset?, args? })`：派一个动态子 agent。`prompt` 与 `preset` 必须且只能提供一个（schema 与运行时都会校验）：传 `preset` 时走具名 preset（见下节），不能再传 `role`；`args` 只能配合 `preset` 使用；`cwd` 可以传，显式 cwd 覆盖 preset 的 cwd（preset 没写时沿用调用方 cwd）。默认 fresh：全新上下文，看不到当前对话。`cwd` 可指定子 agent 的 Pi 进程及其工具的工作目录：相对当前调用方的工作目录（根 agent 是 workspace 目录，子 agent 是自己的 cwd）或绝对路径，必须是已存在的目录；省略沿用调用方目录。立刻返回 `started subagent <路径>`（可附带 role/preset/cwd 摘要，`details.messageId` 是首次输入的 id）；子 agent 在独立 Pi 会话里运行，完成后结果作为一条 yam msg 消息送回直接创建者。`role` 省略时继承当前 workspace 的 role；`description` 省略时取 prompt 折叠空白后的前 80 字（单行，超出加 `…`）作为描述。
-- `subagent_send({ agent, message?, mode?, intent?, preset?, args? })`：给同树成员发消息。传 `preset` 时不再传 `message`，要求目标条目的 `preset` 与传入值相同，并用当前 preset 文件重新渲染本次消息（role/cwd/exclude_tools 仍沿用创建时记录）。目标是子 agent 时：
+- `subagent_send({ agent, message?, mode?, intent?, preset?, args? })`：给同树成员发消息。传 `preset` 时要求目标条目的 `preset` 与传入值相同，并用当前 preset 文件重新渲染本次消息（role/cwd/exclude_tools 仍沿用创建时记录）；可同时传非空 `message` 作为额外补充信息：preset 模板里写了 `{{message}}` 就原位替换，没写则在渲染结果末尾追加（空白 `message` 不追加）。目标是子 agent 时：
   - 已完成：如果进程还在（`YAM_SUBAGENT_IDLE_MS` 配了正数宽限窗口）就直接复用；默认已回收或已空闲回收就 spawn 新进程，用 `--session` 冷恢复同一会话；
   - 运行中：默认 `mode: "steer"` 立刻插话，`mode: "followUp"` 排队到当前轮之后；若目标正处在中断窗口里，消息不会静默丢弃，而是返回 `disposition: "dropped"` 并在工具结果里提示未投递；
   - 子进程还在启动时：消息先排队，启动完成后投递。
@@ -117,7 +117,7 @@ prompt: |
 - 查找顺序：先找调用方当前 role 的 `subagents/`（根 agent 是 workspace role，子 agent 是自身 role），找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。`role` 省略时继承调用方 role；`cwd` 省略时用 preset 的 cwd，preset 也没写则沿用调用方 cwd；调用时显式传 `cwd` 覆盖 preset 的 cwd。
 - 不传 preset 时 `args` 不能使用：传了 `args`（即使空对象）会报错（避免模型误以为参数生效）；不传 preset 仍可用自由 `prompt` 模式。
 - `subagent_list` 的 `details.presets` 和文本 `Presets:` 行会带出每个 preset 的 `name`、`description`、`role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools` 与 `args` 定义（`required` / `default` / `description`，文本里必填 arg 标 `*`）；父 agent 选择前先看这些信息，而不是靠猜。
-- `args` 值是字符串；必填缺失、未知参数、类型不对、模板引用未声明参数、未闭合 `{{`、渲染结果为空或超过消息上限都会在启动子进程前报错。未知 preset 的错误会列出当前可用 preset。
+- `args` 值是字符串；必填缺失、未知参数、类型不对、模板引用未声明参数、未闭合 `{{`、渲染结果为空或超过消息上限都会在启动子进程前报错。未知 preset 的错误会列出当前可用 preset；`{{message}}` 是内置占位符，不需要也不能在 `args` 里声明。
 - YAML 使用 yam 的 YAML 子集：不支持行尾 `#` 注释（整行 `#` 注释可以；`prompt: |` 块内缩进的 `#` 行会保留为 Markdown 内容）；块内容必须保持同一缩进；`default` 等字符串值里的 `true`/`false`/数字建议加引号；模板里不能写字面量 `{{`。
 - `prompt` 只是自由文本模板，yam 核心不规定也不校验输出格式/结构化输出；固定规则和输出格式由 preset 作者写在模板里。
 - `subagent_create` 用 preset 时固定 `role`/`tools`/`web_search`/`mcp`/`excludeTools`，`cwd` 按「显式 cwd > preset.cwd > 调用方 cwd」解析并写入 entry；`subagent_send` 用同 preset 时只重新渲染消息，目标 preset 不同会报错；不传 preset 的普通续发仍可给 preset 子代理发送自由消息。
@@ -138,8 +138,8 @@ prompt: |
 
 ## Prompt 约定与多轮复审
 
-- 工具定义（`src/extension/yam-subagent.mjs`）里的 `description`、`promptSnippet`、`promptGuidelines` 就是 Pi 最终呈现给模型的工具说明；`promptGuidelines` 采用命令式、触发时机/使用场景前置（工具名紧随其后）：`subagent_create` 保留何时创建、prompt 参数要求、preset/role/name/description、共享 workspace 与 cwd 语义，`subagent_send` 2 条（何时发/续做、不要轮询或 sleep）、`subagent_list` 1 条（创建或复用/发消息前先查成员，按 `canDelegate` 切换），`subagent_read` / `subagent_interrupt` 只靠 `description` 和 `promptSnippet`；当前 depth/并发上限放在 `subagent_create` 的 `description` 里按环境动态生成。
-- 模型常把未使用的可选字段填成空字符串或 `null`；`subagent_create` / `subagent_send` 通过 Pi 的 `prepareArguments` 在 schema 校验前按未传清理空的可选字段（`prompt` / `message` / `role` / `cwd` / `name` / `description` / `mode` / `intent` / `preset` / 空 `args`），避免 `prompt: ""` 与 `preset` 同传触发 schema 互斥错误；非空的互斥值仍由 schema 和运行时校验拒绝。
+- 工具定义（`src/extension/yam-subagent.mjs`）里的 `description`、`promptSnippet`、`promptGuidelines` 就是 Pi 最终呈现给模型的工具说明；`promptGuidelines` 采用命令式、触发时机/使用场景前置（工具名紧随其后）：`subagent_create` 保留何时创建、prompt 参数要求、preset/role/name/description、共享 workspace 与 cwd 语义，`subagent_send` 3 条（何时发/续做、不要轮询或 sleep、preset 续发时 `args` 与 `message` 的分工）、`subagent_list` 1 条（创建或复用/发消息前先查成员，按 `canDelegate` 切换），`subagent_read` / `subagent_interrupt` 只靠 `description` 和 `promptSnippet`；当前 depth/并发上限放在 `subagent_create` 的 `description` 里按环境动态生成。
+- 模型常把未使用的可选字段填成空字符串或 `null`；`subagent_create` / `subagent_send` 通过 Pi 的 `prepareArguments` 在 schema 校验前按未传清理空的可选字段（`prompt` / `message` / `role` / `cwd` / `name` / `description` / `mode` / `intent` / `preset` / 空 `args`），避免 `prompt: ""` 与 `preset` 同传触发 schema 互斥错误；非空的互斥值仍由 schema 和运行时校验拒绝（`message` 与 `preset` 不再互斥）。
 - 续做或复审同一职责的工作时，先用 `subagent_list` 查已有成员，再用 `subagent_send` 给已有 subagent 发新一轮任务；done/空闲目标会恢复原会话并保留上一轮上下文，不要习惯性地重复 `subagent_create` 新建 `review2-*` 之类的新成员。只有需要全新独立视角或新的并行范围时才 fresh spawn。
 - manager 启动子 agent 时，会在首次任务 prompt 前注入固定的 runtime 信封：subagent 名字/路径、id、父/根 agent、workspace、role、depth（作为 `<yam_subagent_runtime>` 的属性），以及返回约定——最终回答会自动投递给父 agent，父 agent 看不到完整会话、工具输出和 reasoning，所以最终回答必须自包含（结论、证据、文件路径/行号、未覆盖点）；消息来自其他 agent 会以 `<yam_msg>`（收件箱投递）或 `<yam_agent_message>`（直接发给子 agent 的消息）块出现，可用 `subagent_send` 提问或同步进展；同时写明当前 depth/最多委派层数/并发上限和剩余委派空间（到达上限时明确说明不能再创建 subagent）、共享 workspace 写范围/整合测试纪律。任务正文放在 `<yam_task>` 块里（任务正文和信封正文里的 `& < >` 会转义成实体，避免提前闭合或伪造边界）；信封只在创建时注入一次，后续 `subagent_send` 续跑沿用同一会话上下文。
 - Prompt 模板分两层：yam 级 `~/.yam/presets/prompts/*.md` 和 role 级 `~/.yam/roles/<role>/prompts/*.md`；文件名为命令名，支持 Pi 的 frontmatter（`description`、`argument-hint`）与参数替换（`$ARGUMENTS` / `$1` 等）。启动 Pi（含动态 subagent）时按「role → yam 共享」顺序传 `--prompt-template`，Pi 同名去重先到先得，所以 role 级覆盖共享。

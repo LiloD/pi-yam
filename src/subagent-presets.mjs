@@ -9,6 +9,7 @@ import { MESSAGE_TEXT_MAX } from './message.mjs';
 const PRESET_EXT = '.yaml';
 const ARG_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const PLACEHOLDER_RE = /\{\{([^{}]*)\}\}/g;
+const MESSAGE_PLACEHOLDER = 'message';
 const MAX_PRESET_ARG_CHARS = 8000;
 const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
 const ARG_FIELDS = new Set(['required', 'default', 'description']);
@@ -118,6 +119,9 @@ function loadPresetFile(file, expectedName) {
     if (!isPlain(raw.args)) throw fail('args 必须是键值映射');
     for (const [name, def] of Object.entries(raw.args)) {
       if (!ARG_NAME_RE.test(name)) throw fail(`arg 名不合法: ${JSON.stringify(name)}`);
+      if (name === MESSAGE_PLACEHOLDER) {
+        throw fail(`args.message 是保留名（模板里可直接用内置占位符 {{message}} 引用调用方附带的 message）`);
+      }
       if (!isPlain(def)) throw fail(`args.${name} 必须是键值映射`);
       for (const key of Object.keys(def)) {
         if (!ARG_FIELDS.has(key)) throw fail(`args.${name} 有未知字段: ${key}`);
@@ -149,7 +153,9 @@ function loadPresetFile(file, expectedName) {
   const rest = prompt.replace(PLACEHOLDER_RE, (_all, inner) => {
     const name = inner.trim();
     if (!ARG_NAME_RE.test(name)) throw fail(`模板占位符不合法: {{${inner}}}`);
-    if (!Object.hasOwn(argDefs, name)) throw fail(`模板使用了未声明参数: {{${name}}}`);
+    if (name !== MESSAGE_PLACEHOLDER && !Object.hasOwn(argDefs, name)) {
+      throw fail(`模板使用了未声明参数: {{${name}}}`);
+    }
     return '';
   });
   if (rest.includes('{{')) throw fail('模板里有未闭合的占位符');
@@ -256,10 +262,15 @@ function loadSharedPreset(home, name) {
   return loadPresetLocation({ file, source: 'shared', sourceRole: null }, name);
 }
 
-export function renderPresetPrompt(preset, rawArgs = {}) {
+export function renderPresetPrompt(preset, rawArgs = {}, options = {}) {
   if (rawArgs !== undefined && rawArgs !== null && !isPlain(rawArgs)) {
     throw new Error(`preset "${preset.name}" 的 args 必须是键值对象`);
   }
+  const rawMessage = options?.message ?? '';
+  if (typeof rawMessage !== 'string') {
+    throw new Error(`preset "${preset.name}" 的 message 必须是字符串`);
+  }
+  const message = rawMessage;
   const args = rawArgs || {};
   for (const name of Object.keys(args)) {
     if (!Object.hasOwn(preset.args, name)) {
@@ -285,7 +296,14 @@ export function renderPresetPrompt(preset, rawArgs = {}) {
     }
     values[name] = value;
   }
-  const out = preset.prompt.replace(PLACEHOLDER_RE, (_all, inner) => values[inner.trim()] ?? '');
+  const hasMessagePlaceholder = [...preset.prompt.matchAll(PLACEHOLDER_RE)].some(
+    (match) => match[1].trim() === MESSAGE_PLACEHOLDER,
+  );
+  let out = preset.prompt.replace(PLACEHOLDER_RE, (_all, inner) => {
+    const name = inner.trim();
+    return name === MESSAGE_PLACEHOLDER ? message : (values[name] ?? '');
+  });
+  if (!hasMessagePlaceholder && message.trim()) out = `${out.replace(/\n+$/, '')}\n\n${message}`;
   if (!out.trim()) throw new Error(`preset "${preset.name}" 渲染后的 prompt 为空`);
   if (Buffer.byteLength(out, 'utf8') > MESSAGE_TEXT_MAX) {
     throw new Error(`preset "${preset.name}" 渲染后的 prompt 太长（上限 ${MESSAGE_TEXT_MAX} 字节）`);
@@ -295,17 +313,17 @@ export function renderPresetPrompt(preset, rawArgs = {}) {
 
 export function resolvePresetForRole(home, role, name, args = {}, options = {}) {
   const preset = loadPreset(home, role, name, options);
-  const prompt = renderPresetPrompt(preset, args);
+  const prompt = renderPresetPrompt(preset, args, { message: options.message });
   return { ...preset, prompt, callerRole: role };
 }
 
-export function resolveSharedPreset(home, name, args = {}) {
+export function resolveSharedPreset(home, name, args = {}, options = {}) {
   const preset = loadSharedPreset(home, name);
-  const prompt = renderPresetPrompt(preset, args);
+  const prompt = renderPresetPrompt(preset, args, { message: options.message });
   return { ...preset, prompt, callerRole: null };
 }
 
-export function resolveCallerPreset(home, workspace, parent = {}, name, args = {}) {
+export function resolveCallerPreset(home, workspace, parent = {}, name, args = {}, options = {}) {
   const callerRole = callerRoleOf(home, workspace, parent);
-  return resolvePresetForRole(home, callerRole, name, args);
+  return resolvePresetForRole(home, callerRole, name, args, options);
 }

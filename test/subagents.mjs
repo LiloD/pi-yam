@@ -158,8 +158,10 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
     assert.doesNotMatch(create.properties.name.description, /lead/);
     const send = tools.get('subagent_send').parameters;
     assert.deepEqual(send.anyOf, [{ required: ['message'] }, { required: ['preset'] }]);
-    assert.deepEqual(send.not, { required: ['message', 'preset'] });
+    assert.equal(send.not, undefined, 'preset 和 message 可以同时传');
     assert.deepEqual(send.dependentRequired, { args: ['preset'] });
+    assert.match(send.properties.message.description, /配合 preset 时作为额外补充信息/);
+    assert.match(send.properties.preset.description, /可同时传 message 作为额外补充信息/);
 
     const prepareCreate = tools.get('subagent_create').prepareArguments;
     const prepareSend = tools.get('subagent_send').prepareArguments;
@@ -188,6 +190,11 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
     );
     assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', preset: '' }), { agent: 'a', message: 'hi' });
     assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', mode: '', intent: ' ' }), { agent: 'a', message: 'hi' });
+    assert.deepEqual(
+      prepareSend({ agent: 'a', message: 'hi', preset: 'p', args: { scope: 'x' } }),
+      { agent: 'a', message: 'hi', preset: 'p', args: { scope: 'x' } },
+      '非空 message 与 preset 同时保留',
+    );
     const sid = 'sess-schema';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
       await assert.rejects(
@@ -209,10 +216,6 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
       await assert.rejects(
         () => tools.get('subagent_send').execute('s1', { agent: 'x' }, null, () => {}, parentCtx(sid)),
         /message 不能为空/,
-      );
-      await assert.rejects(
-        () => tools.get('subagent_send').execute('s2', { agent: 'x', message: 'm', preset: 'p' }, null, () => {}, parentCtx(sid)),
-        /不能同时传 message/,
       );
     });
   } finally {
@@ -1711,6 +1714,9 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(sendGuidelines, /不要轮询或 sleep/);
     assert.match(sendGuidelines, /只剩等结果时结束本轮/);
     assert.match(sendGuidelines, /结果会作为 yam msg 唤醒/);
+    assert.match(sendGuidelines, /用 preset 续发\/复审时，结构化参数传 args，额外补充说明可传 message/);
+    assert.match(sendGuidelines, /preset 模板可用 \{\{message\}\} 引用/);
+    assert.match(sendGuidelines, /没有占位符时自动附在渲染结果末尾/);
     assert.match(mainTools.get('subagent_send').description, /不要发“收到\/谢谢”/);
     assert.match(mainTools.get('subagent_send').description, /不要回复 note/);
     assert.match(
@@ -2648,7 +2654,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
   }
 });
 
-test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；错误参数与混用被拒绝', async () => {
+test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；附带 message 自动追加；错误参数被拒绝', async () => {
   const { root, home, wsDir } = makeHome();
   try {
     const focus = path.join(wsDir, 'focus');
@@ -2709,12 +2715,31 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       assert.ok(tl >= 0, '冷恢复仍保留 preset 的 tools 白名单');
       assert.deepEqual(argvs[1][tl + 1].split(','), ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
 
-      await assert.rejects(
-        () =>
-          tools
-            .get('subagent_send')
-            .execute('s2', { agent: 'review-one', preset: 'code-review', args: { scope: 'x' }, message: 'hi' }, null, () => {}, parentCtx(sid)),
-        /不能同时传 message/,
+      const extra = await tools
+        .get('subagent_send')
+        .execute(
+          's2',
+          { agent: 'review-one', preset: 'code-review', args: { scope: 'round 3' }, message: '额外补充：注意并发' },
+          null,
+          () => {},
+          parentCtx(sid),
+        );
+      assert.equal(extra.details.preset, 'code-review');
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 3;
+      });
+      const promptsAfterExtra = fs
+        .readFileSync(promptFile, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      assert.equal(promptsAfterExtra.length, 3, '首次创建 + 两次复审');
+      assert.match(promptsAfterExtra[2], /审查范围：round 3/);
+      assert.match(promptsAfterExtra[2], /额外补充：注意并发/);
+      assert.ok(
+        promptsAfterExtra[2].indexOf('额外补充：注意并发') > promptsAfterExtra[2].indexOf('审查范围：round 3'),
+        '没有 {{message}} 占位符时追加在渲染结果之后',
       );
       await assert.rejects(
         () =>
@@ -3052,6 +3077,9 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
         args: { a: { required: false, default: 'hi' } },
       },
     ]);
+    write('bad-message-arg', 'name: bad-message-arg\nargs:\n  message:\n    default: x\nprompt: x {{message}}\n');
+    write('msg-inline', 'name: msg-inline\nargs:\n  a:\n    default: x\nprompt: |\n  A={{a}}\n  MSG={{message}}\n  END\n');
+    write('msg-append', 'name: msg-append\nprompt: |\n  BODY\n');
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-top', {}), /未知字段: unknown/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-type', {}), /tools 必须是字符串数组/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-empty', {}), /tools 不能为空数组/);
@@ -3063,6 +3091,7 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-mcp', {}), /mcp 必须是 true \/ false/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
+    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-message-arg', {}), /args\.message 是保留名/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-empty', {}), /prompt 必填且不能为空/);
     assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-unclosed', {}), /模板里有未闭合的占位符/);
@@ -3072,6 +3101,19 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.match(good.prompt, /\n$/);
     assert.throws(() => renderPresetPrompt(good, { a: 'x'.repeat(8001) }), /太长/);
     assert.throws(() => renderPresetPrompt(good, { a: 1 }), /必须是字符串/);
+
+    const inline = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {}, { message: '补充说明' });
+    assert.equal(inline.prompt, 'A=x\nMSG=补充说明\nEND\n');
+    const inlineEmpty = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {});
+    assert.equal(inlineEmpty.prompt, 'A=x\nMSG=\nEND\n');
+    const inlineLiteral = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {}, { message: '{{a}}' });
+    assert.equal(inlineLiteral.prompt, 'A=x\nMSG={{a}}\nEND\n', 'message 内容不会被再次当作模板替换');
+
+    const appended = resolveCallerPreset(home, 'w1', {}, 'msg-append', {}, { message: '额外说明' });
+    assert.equal(appended.prompt, 'BODY\n\n额外说明');
+    const appendedBlank = resolveCallerPreset(home, 'w1', {}, 'msg-append', {}, { message: '   ' });
+    assert.equal(appendedBlank.prompt, 'BODY\n');
+    assert.throws(() => renderPresetPrompt(appended, {}, { message: 1 }), /message 必须是字符串/);
   } finally {
     removeDirSync(root);
   }

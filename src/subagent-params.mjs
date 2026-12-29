@@ -60,11 +60,7 @@ export function validateCreateParams(params = {}) {
 // 校验 subagent_send 的参数组合；规则与 subagent_create 的 preset 模式保持一致。
 export function validateSendParams(params = {}) {
   const preset = presetNameOf(params?.preset);
-  if (preset) {
-    if (typeof params?.message === 'string' && params.message.trim()) {
-      throw new Error('使用 preset 时不能同时传 message');
-    }
-  } else {
+  if (!preset) {
     if (typeof params?.message !== 'string' || !params.message.trim()) throw new Error('message 不能为空');
     if (argsProvided(params?.args)) throw new Error('使用 args 需要同时传 preset');
   }

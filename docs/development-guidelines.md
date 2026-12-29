@@ -28,7 +28,7 @@
 
 ### 1.2 参数、默认值与 schema
 
-- 参数语义要显式、正交，避免一个字段承担多种含义。互斥组合（如 `prompt` / `preset`、`message` / `preset`）优先用 JSON Schema（`anyOf` / `not` / `if-then` / `dependentRequired`）表达，让模型在调用前得到约束反馈，而不是只靠 `execute` 抛错。
+- 参数语义要显式、正交，避免一个字段承担多种含义。互斥组合（如 `prompt` / `preset`、`preset` / `role`）优先用 JSON Schema（`anyOf` / `not` / `if-then` / `dependentRequired`）表达，让模型在调用前得到约束反馈，而不是只靠 `execute` 抛错。
 - schema 不能替代运行时校验：测试、直接调用 manager/HTTP 入口不经过 Pi 的工具 schema 校验。把参数校验集中在共享模块里，由 extension 和 manager 共用同一套规则，避免两处规则漂移。
 - 注意不同模型/provider 对根级 JSON Schema 条件关键字支持可能不同：schema 负责模型引导和尽早报错，运行时校验负责最终正确性。
 - 默认值、覆盖顺序和不合法输入要写清楚（例如显式 `cwd` 覆盖 preset cwd，preset 缺省时沿用调用方 cwd）；不要依赖调用方猜。

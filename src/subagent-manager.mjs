@@ -1387,12 +1387,16 @@ export class SubagentManager {
           `subagent "${entry.path || entry.name}" 不是用 preset "${presetName}" 创建的（当前 preset: ${entry.preset || '无'}）`,
         );
       }
+      const presetOptions = { message: payload.message };
       const resolved =
         entry.presetSource === 'shared'
-          ? resolveSharedPreset(this.home, presetName, payload.args)
+          ? resolveSharedPreset(this.home, presetName, payload.args, presetOptions)
           : entry.presetRole
-            ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args, { sharedFallback: false })
-            : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args);
+            ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args, {
+                sharedFallback: false,
+                ...presetOptions,
+              })
+            : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args, presetOptions);
       rawMessage = resolved.prompt;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
