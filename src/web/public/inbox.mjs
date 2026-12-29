@@ -1,5 +1,6 @@
 import { isUnread } from './unread.mjs';
 import { isValidOrderKey, orderKeyBetween, topOrderKey } from './order-key.mjs';
+import { COLOR_BY_ID } from '../../session-colors.mjs';
 
 export const INBOX_SETTLED_AFTER_DAYS = 7;
 export const INBOX_SETTLED_INITIAL_COUNT = 10;
@@ -193,6 +194,21 @@ export function inboxScopeActive(scope) {
   return Array.isArray(scope?.workspaces) || Array.isArray(scope?.roles);
 }
 
+export function matchesInboxScope(scope, w) {
+  return (
+    (scope?.workspaces === null || scope?.workspaces === undefined || scope.workspaces.includes(w?.id)) &&
+    (scope?.roles === null || scope?.roles === undefined || scope.roles.includes(w?.role || '?'))
+  );
+}
+
+export function filterMarkedWorkspaces(ws = []) {
+  return (ws || []).map((w) => {
+    const items = (w?.sessions?.items || []).filter((s) => Boolean(COLOR_BY_ID[s?.color]));
+    const count = items.filter((s) => !s.archived).length;
+    return { ...w, sessions: { ...w.sessions, count, items } };
+  });
+}
+
 // ---------- 搜索 ----------
 
 export function matchesInboxQuery(row, query) {
@@ -207,6 +223,13 @@ export function matchesInboxQuery(row, query) {
     .join('\n')
     .toLowerCase();
   return tokens.every((token) => hay.includes(token));
+}
+
+export function matchesSessionQuery(wsRow, session, query) {
+  return matchesInboxQuery(
+    { ...session, wsId: wsRow?.id, role: wsRow?.role },
+    query,
+  );
 }
 
 /** Active 预览截断：默认只露前 limit 条，当前选中的会话始终保留；展开后显示全部。 */

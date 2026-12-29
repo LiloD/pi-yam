@@ -7,11 +7,14 @@ import {
   buildInboxView,
   inboxActiveSlice,
   inboxDropVerb,
+  filterMarkedWorkspaces,
   inboxScopeActive,
   inboxSearchResults,
   inboxSessionKey,
   isPinned,
   matchesInboxQuery,
+  matchesInboxScope,
+  matchesSessionQuery,
   normalizeInboxScope,
   pinSession,
   planInboxDrop,
@@ -581,6 +584,41 @@ test('手动顺序只存 Active，坏掉的/旧的 working 条目读到就丢', 
     }),
   );
   assert.deepEqual(readInboxOrders(storage), { a: { shelf: 'active', rank: 123, at: 456 } });
+});
+
+test('范围筛选：workspace / role 命中判断在全部视图共用', () => {
+  const w1 = { id: 'w1', role: 'dev' };
+  const w2 = { id: 'w2', role: 'ops' };
+  assert.equal(matchesInboxScope({ workspaces: null, roles: null }, w1), true);
+  assert.equal(matchesInboxScope({ workspaces: ['w1'], roles: null }, w1), true);
+  assert.equal(matchesInboxScope({ workspaces: ['w1'], roles: null }, w2), false);
+  assert.equal(matchesInboxScope({ workspaces: null, roles: ['ops'] }, w2), true);
+  assert.equal(matchesInboxScope({ workspaces: null, roles: ['ops'] }, w1), false);
+  assert.equal(matchesInboxScope({ workspaces: ['w1'], roles: ['ops'] }, w1), false);
+  assert.equal(matchesInboxScope({ workspaces: [], roles: null }, w1), false);
+  assert.equal(matchesInboxScope({ workspaces: null, roles: null }, { id: 'w3' }), true, '没有 role 的按 ? 处理');
+});
+
+test('搜索：经典行也能按 workspace + role 匹配', () => {
+  const w = { id: 'w2', role: 'ops' };
+  const s = sess('x', { name: '部署脚本', preview: 'deploy' });
+  assert.equal(matchesSessionQuery(w, s, '部署'), true);
+  assert.equal(matchesSessionQuery(w, s, 'w2 ops'), true);
+  assert.equal(matchesSessionQuery(w, s, 'w1'), false);
+  assert.equal(matchesSessionQuery(w, s, '  '), true);
+});
+
+test('已标记视图：过滤出带颜色的会话并同步 count', () => {
+  const workspaces = [
+    ws('w1', [sess('a', { color: 'red' }), sess('b'), sess('c', { color: 'blue', archived: true })], 'dev'),
+    ws('w2', [sess('d'), sess('e', { color: 'unknown' })], 'ops'),
+  ];
+  const out = filterMarkedWorkspaces(workspaces);
+  assert.deepEqual(out[0].sessions.items.map((s) => s.file), ['/s/a.jsonl', '/s/c.jsonl'], '归档的标色会话保留给 Archived 架');
+  assert.equal(out[0].sessions.count, 1, '筛选面板计数不把归档算进去');
+  assert.deepEqual(out[1].sessions.items, []);
+  assert.equal(out[1].sessions.count, 0);
+  assert.equal(workspaces[0].sessions.items.length, 3, '不改原数据');
 });
 
 test('范围筛选：读取校验、归一化与持久化', () => {

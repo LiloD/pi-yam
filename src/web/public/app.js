@@ -70,12 +70,15 @@ import {
   buildInboxView,
   clearInboxOrder,
   clearManual,
+  filterMarkedWorkspaces,
   inboxActiveSlice,
   inboxDropVerb,
   inboxScopeActive,
   inboxSearchResults,
   inboxSessionKey,
   isPinned,
+  matchesInboxScope,
+  matchesSessionQuery,
   normalizeInboxScope,
   pinSession,
   planInboxDrop,
@@ -162,16 +165,8 @@ function applySessionColor(wsId, file, color) {
   }
 }
 
-function markedGroups(ws = []) {
-  const groups = [];
-  let total = 0;
-  for (const w of ws) {
-    const items = withUnread(w.sessions?.items || []).filter((s) => !s.archived && validColor(s.color));
-    if (!items.length) continue;
-    groups.push({ w, items });
-    total += items.length;
-  }
-  return { groups, total };
+function inboxSideMode() {
+  return S.sideMode === 'inbox' || S.sideMode === 'marked';
 }
 
 let colorPopCleanup = null;
@@ -589,14 +584,12 @@ const S = {
   inboxOrders: readInboxOrders(),
   inboxManual: readInboxManual(),
   inboxScope: readInboxScope(),
-  inboxQuery: '',
+  sideQuery: '',
   inboxPointerArea: null,
   inboxFilterOpen: false,
   inboxDragging: false,
   inboxDragEndAt: 0,
   pins: readPins(),
-  sideWs: null,
-  wsMenuOpen: false,
   moreOpen: false,
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
   models: null,
@@ -975,43 +968,6 @@ function init() {
 
   setImageToken(S.token);
 
-  document.addEventListener('pointerdown', (e) => {
-    if (!S.wsMenuOpen) return;
-    if (e.target instanceof Element && e.target.closest('.ws-picker')) return;
-    closeWsMenuDom();
-  });
-  document.addEventListener('focusin', (e) => {
-    if (!S.wsMenuOpen) return;
-    if (e.target instanceof Element && e.target.closest('.ws-picker')) return;
-    closeWsMenuDom();
-  });
-  document.addEventListener('keydown', (e) => {
-    if (!S.wsMenuOpen) return;
-    if (e.key === 'Escape') {
-      closeWsMenuDom();
-      focusWsPickerBtn();
-      return;
-    }
-    const menu = document.getElementById('ws-menu');
-    if (!menu || !(e.target instanceof Element)) return;
-    const option = e.target.closest('.ws-opt');
-    if (!option || !menu.contains(option)) return;
-    const options = [...menu.querySelectorAll('.ws-opt')];
-    const i = options.indexOf(option);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      options[(i + 1) % options.length]?.focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      options[(i - 1 + options.length) % options.length]?.focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      options[0]?.focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      options[options.length - 1]?.focus();
-    }
-  });
 
   document.addEventListener('pointerdown', (e) => {
     if (!S.moreOpen) return;
@@ -1022,10 +978,6 @@ function init() {
     if (!S.moreOpen || e.key !== 'Escape') return;
     closeSideMore();
     document.getElementById('btn-side-more')?.focus();
-  });
-
-  window.addEventListener('resize', () => {
-    if (S.wsMenuOpen) fitWsMenu();
   });
 
   document.addEventListener(
@@ -1067,7 +1019,6 @@ function init() {
 
   S.sideMode = readSideMode();
   S.prevSideMode = S.sideMode === 'marked' ? 'workspaces' : S.sideMode;
-  S.sideWs = readSideWs();
   build();
   restoreSideWidth();
   wireResizer();
@@ -1079,7 +1030,7 @@ function init() {
   wireQuoteView();
   wireWsDrag();
   wireInboxDrag();
-  wireInboxKeys();
+  wireSidebarKeys();
   wireInboxScrollFade();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
 
@@ -1119,7 +1070,7 @@ function init() {
   void loadModels();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
-    const onlyWs = S.view.kind === 'ws' ? S.view.id : S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
+    const onlyWs = S.view.kind === 'ws' ? S.view.id : undefined;
     refreshSidebarOnly(onlyWs);
   }, 15_000);
   setInterval(() => {
@@ -1309,7 +1260,7 @@ function build() {
     <div class="layout">
       <aside class="side" id="side">
         <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
-        <div class="side-section" id="ws-list"></div>
+        <div class="side-section side-shell" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
         <div class="side-foot" id="side-foot">
           <div class="side-more" id="side-more">
@@ -1458,17 +1409,32 @@ function applyState(next) {
 let stateRequestSeq = 0;
 let fullStateSeq = 0;
 const rowStateSeq = new Map();
-let focusSidebarSeq = 0;
+
+function sidebarFullStateNeeded() {
+  return inboxSideMode() || Boolean(S.sideQuery.trim());
+}
+
+function sidebarStateParams(onlyWsParam) {
+  const fullSearch = !inboxSideMode() && Boolean(S.sideQuery.trim());
+  let onlyWs = onlyWsParam;
+  if (inboxSideMode() || fullSearch) onlyWs = null;
+  const params = new URLSearchParams();
+  if (onlyWs) {
+    params.set('ws', onlyWs);
+  } else if (inboxSideMode() || fullSearch) {
+    params.set('full', '*');
+    if (inboxSideMode()) params.set('archived', '1');
+  }
+  return { onlyWs, params };
+}
 
 async function refresh() {
   const seq = ++stateRequestSeq;
   try {
-    const focusHint = S.sideMode === 'focus' ? S.sideWs || null : null;
     const params = new URLSearchParams();
-    if (focusHint) params.set('full', focusHint);
-    else if (S.sideMode === 'marked' || S.sideMode === 'inbox') {
+    if (sidebarFullStateNeeded()) {
       params.set('full', '*');
-      if (S.sideMode === 'inbox') params.set('archived', '1');
+      if (inboxSideMode()) params.set('archived', '1');
     }
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
@@ -1480,11 +1446,6 @@ async function refresh() {
     if (wsIds.length) pruneMarks(wsIds);
     renderSidebar();
     if (S.view.kind === 'empty') await restoreLastView();
-    if (S.sideMode === 'focus' && S.view.kind !== 'ws') {
-      const id = focusWsOf(S.state?.workspaces || []);
-      const w = (S.state?.workspaces || []).find((x) => x.id === id);
-      if (id && w && (w.sessions?.items || []).length < (w.sessions?.count || 0)) await refreshSidebarOnly(id);
-    }
   } catch (err) {
     app.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
@@ -1526,22 +1487,10 @@ function mergeStateRows(next) {
   applyState({ ...S.state, ...next, roles: next.roles || S.state.roles, workspaces: ws });
 }
 
-async function refreshSidebarOnly(onlyWs) {
+async function refreshSidebarOnly(onlyWsParam) {
   const seq = ++stateRequestSeq;
   try {
-    const inbox = S.sideMode === 'inbox';
-    const focusId = S.sideMode === 'focus' ? focusWsOf(S.state?.workspaces || []) : null;
-    if (!onlyWs && focusId) onlyWs = focusId;
-    if (inbox) onlyWs = null;
-    const full = Boolean(onlyWs && focusId && onlyWs === focusId);
-    const params = new URLSearchParams();
-    if (onlyWs) {
-      params.set('ws', onlyWs);
-      if (full || S.sideMode === 'marked') params.set('all', '1');
-    } else if (S.sideMode === 'marked' || inbox) {
-      params.set('full', '*');
-      if (inbox) params.set('archived', '1');
-    }
+    const { onlyWs, params } = sidebarStateParams(onlyWsParam);
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
     if (onlyWs) {
@@ -1559,19 +1508,6 @@ async function refreshSidebarOnly(onlyWs) {
     await refreshTranscriptIfIdle();
 
     if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
-  } catch {}
-}
-
-async function ensureFocusSidebar(id) {
-  if (S.sideMode !== 'focus') return;
-  const w = (S.state?.workspaces || []).find((x) => x.id === id);
-  if (!w || (w.sessions?.items || []).length >= (w.sessions?.count || 0)) return;
-  const seq = ++focusSidebarSeq;
-  try {
-    const next = await api(`/api/state?ws=${encodeURIComponent(id)}&all=1`);
-    if (seq !== focusSidebarSeq) return;
-    mergeStateRows(next);
-    renderSidebar();
   } catch {}
 }
 
@@ -1696,7 +1632,7 @@ function sideNodeKey(el) {
   if (el.classList.contains('side-title')) return 'side-title';
   if (el.classList.contains('role-drawer')) return 'role-drawer';
   if (el.classList.contains('side-fold')) return `fold:${el.id || el.textContent}`;
-  if (el.classList.contains('item')) return `item:${el.dataset.ws || el.dataset.sideMode || el.textContent}`;
+  if (el.classList.contains('item')) return `item:${el.dataset.ws || el.textContent}`;
   if (el.classList.contains('more')) return `more:${el.textContent}`;
   return '';
 }
@@ -1756,6 +1692,9 @@ function morphSideChildren(parent, nextParent) {
       } else if (sameBlock || sameMorph) {
         if (sameMorph) syncMorphAttrs(old, next);
         morphSideChildren(old, next);
+        if (!next.children.length && !old.children.length && old.textContent !== next.textContent) {
+          old.textContent = next.textContent;
+        }
         chosen = old;
       } else if (stripDelay(old.outerHTML) === stripDelay(next.outerHTML)) {
         chosen = old;
@@ -1777,10 +1716,7 @@ const sideMoveAnims = new WeakMap();
 let sideMoveContext = null;
 
 function sideMoveContextOf() {
-  if (S.sideMode === 'inbox') return `inbox:${S.inboxQuery.trim() ? 'query' : 'all'}`;
-  if (S.sideMode === 'focus') return 'focus';
-  if (S.sideMode === 'marked') return 'marked';
-  return 'ws';
+  return `${S.sideMode}:${S.sideQuery.trim() ? 'query' : 'all'}`;
 }
 
 function sideRowKeyOf(el) {
@@ -1858,7 +1794,7 @@ function setSideHtml(key, id, html) {
   return true;
 }
 
-/** Inbox 模式把头部固定在滚动区外，这里拿到当前正在滚的那个元素。 */
+/** 侧栏列表的滚动容器：头部和搜索栏固定，只有行区在滚。 */
 function sideScrollEl() {
   return document.getElementById('inbox-scroll') || document.getElementById('ws-list');
 }
@@ -1893,31 +1829,14 @@ function wireInboxScrollFade() {
 }
 
 const SIDE_MODE_KEY = 'yam-side-mode';
-const SIDE_WS_KEY = 'yam-side-ws';
 
 function readSideMode() {
   try {
     const mode = localStorage.getItem(SIDE_MODE_KEY);
-    return mode === 'marked' || mode === 'focus' || mode === 'inbox' ? mode : 'workspaces';
+    return mode === 'marked' || mode === 'inbox' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
   }
-}
-
-function readSideWs() {
-  try {
-    return localStorage.getItem(SIDE_WS_KEY) || null;
-  } catch {
-    return null;
-  }
-}
-
-function saveSideWs(id) {
-  S.sideWs = id || null;
-  try {
-    if (S.sideWs) localStorage.setItem(SIDE_WS_KEY, S.sideWs);
-    else localStorage.removeItem(SIDE_WS_KEY);
-  } catch {}
 }
 
 function saveSideMode(mode) {
@@ -1926,77 +1845,33 @@ function saveSideMode(mode) {
   } catch {}
 }
 
+function setSideQuery(value) {
+  if (S.sideQuery === value) return;
+  const had = Boolean(S.sideQuery.trim());
+  const has = Boolean(value.trim());
+  S.sideQuery = value;
+  S.inboxKbdKey = null;
+  renderSidebar();
+  if (!inboxSideMode() && had !== has) void refreshSidebarOnly();
+}
+
 function setSideMode(mode) {
-  const next = mode === 'marked' ? 'marked' : mode === 'focus' ? 'focus' : mode === 'inbox' ? 'inbox' : 'workspaces';
+  const next = mode === 'marked' ? 'marked' : mode === 'inbox' ? 'inbox' : 'workspaces';
   if (next === 'inbox' && S.sideMode !== 'inbox' && S.sideMode !== 'marked') S.inboxReturn = S.sideMode;
   if (next === 'marked' && S.sideMode !== 'marked') S.prevSideMode = S.sideMode;
   else if (next !== 'marked' && next !== 'inbox') S.prevSideMode = next;
-  if (next === 'marked' || next === 'inbox') S.wsMenuOpen = false;
-  if (next === 'inbox') {
+  if (next === 'inbox' || next === 'marked') {
     S.inboxSettledLimit = INBOX_SETTLED_INITIAL_COUNT;
     S.inboxActiveExpanded = false;
   }
   S.sideMode = next;
   S.inboxKbdKey = null;
-  S.inboxQuery = '';
+  S.sideQuery = '';
   S.inboxFilterOpen = false;
   closeInboxNewMenu();
   saveSideMode(next);
   renderSidebar();
-  const onlyWs = next === 'focus' ? focusWsOf(S.state?.workspaces || []) : undefined;
-  void refreshSidebarOnly(onlyWs);
-}
-
-function focusWsOf(ws = []) {
-  if (!ws.length) return null;
-  if (S.sideWs && ws.some((w) => w.id === S.sideWs)) return S.sideWs;
-  if (S.view.kind === 'ws' && ws.some((w) => w.id === S.view.id)) return S.view.id;
-  return ws[0].id;
-}
-
-async function switchSideWorkspace(id) {
-  if (!id) return setSideMode('workspaces');
-  closeNewSessionMenu();
-  S.wsMenuOpen = false;
-  saveSideWs(id);
-  S.sideMode = 'focus';
-  S.prevSideMode = 'focus';
-  saveSideMode('focus');
-  renderSidebar();
-  await selectWorkspace(id);
-  if (S.wsMenuOpen) return;
-  if (!(S.view.kind === 'ws' && S.view.id === id)) return;
-  const active = document.activeElement;
-  const nearPicker = active instanceof Element && active.closest('.ws-picker');
-  if (!active || active === document.body || nearPicker) focusWsPickerBtn();
-}
-
-function closeWsMenuDom() {
-  S.wsMenuOpen = false;
-  S.sideHtml.ws = '';
-  document.getElementById('ws-menu')?.remove();
-  const btn = document.getElementById('ws-picker-btn');
-  if (!btn) return;
-  btn.classList.remove('open');
-  btn.setAttribute('aria-expanded', 'false');
-}
-
-function focusWsPickerBtn() {
-  document.getElementById('ws-picker-btn')?.focus();
-}
-
-function focusWsMenuOption() {
-  const menu = document.getElementById('ws-menu');
-  if (!menu) return;
-  (menu.querySelector('.ws-opt.active') || menu.querySelector('.ws-opt'))?.focus();
-}
-
-function fitWsMenu() {
-  const btn = document.getElementById('ws-picker-btn');
-  const list = document.getElementById('ws-list');
-  if (!btn || !list) return;
-  const avail = list.getBoundingClientRect().bottom - btn.getBoundingClientRect().bottom - 16;
-  document.documentElement.style.setProperty('--ws-menu-max', `${Math.max(96, Math.min(360, Math.floor(avail)))}px`);
+  void refreshSidebarOnly();
 }
 
 function statsOfWorkspace(w) {
@@ -2046,52 +1921,59 @@ function wsBadgesHtml(stats) {
   }</span>`;
 }
 
-// label：下拉按钮上显示的当前视图；selected：菜单里要高亮的 workspace（null 表示不高亮任何一项）；
-// showAll：菜单顶部是否给一个「全部 workspace」入口。
-function wsSwitcherHtml(ws, wsStats, { label, selected = null, showAll = false } = {}) {
-  const total = { unread: 0, running: 0, mainRunning: 0, subagentWaiting: 0, connected: 0 };
-  for (const st of wsStats.values()) {
-    total.unread += st.unread;
-    total.running += st.running;
-    total.mainRunning += st.mainRunning || 0;
-    total.subagentWaiting += st.subagentWaiting || 0;
-    total.connected += st.connected || 0;
-  }
-  const opt = (id, name, stats) => {
-    const active = selected != null && (id || '') === selected;
-    return `<button type="button" class="ws-opt${active ? ' active' : ''}" role="menuitemradio"
-      aria-checked="${active}" data-morph="ws-opt" data-ws-pick="${esc(id)}">
-      <span class="ws-opt-name">${esc(name)}</span>
-      ${wsBadgesHtml(stats)}
-    </button>`;
-  };
-  const menu = S.wsMenuOpen
-    ? `<div class="ws-menu" id="ws-menu" role="menu" aria-label="切换 workspace" data-morph="ws-menu">
-        ${
-          showAll
-            ? `${opt('', '全部 workspace', total)}${ws.length ? '<div class="ws-menu-sep" role="separator"></div>' : ''}`
-            : ''
-        }
-        ${ws.map((w) => opt(w.id, w.id, wsStats.get(w.id))).join('')}
-      </div>`
-    : '';
-  return `<div class="ws-picker" data-morph="ws-picker">
-    <button type="button" class="ws-picker-btn${S.wsMenuOpen ? ' open' : ''}" id="ws-picker-btn" data-morph="ws-picker-btn"
-      aria-haspopup="menu" aria-expanded="${S.wsMenuOpen}" title="切换 workspace">
-      <span class="ws-picker-label">${esc(label)}</span>
-      <span class="caret"></span>
-    </button>
-    ${menu}
+// 侧栏头部各视图共用：新建会话固定在最左，中间视图名，右边动作按钮（色板固定在最右）。
+function sideNewSessionButtonHtml() {
+  return `<button type="button" class="mini icon" id="btn-inbox-new" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" title="新建会话" aria-label="新建会话">${ICON_NEW_SESSION}</button>`;
+}
+
+function sideHeadHtml(label, actions) {
+  return `<div class="side-title ws-head" data-morph="ws-head">
+    <span class="side-view-label">${esc(label)}</span>
+    <span class="title-actions">${actions}${sideNewSessionButtonHtml()}</span>
   </div>`;
 }
 
-// 侧栏头部三种视图（全部 / 单个 workspace / 已标记会话）共用同一套结构：左边下拉切视图，右边动作按钮，
-// 色板按钮固定在最右边，这样切换视图时头部高度和按钮位置都不动。
-function sideHeadHtml(picker, actions) {
-  return `<div class="side-title ws-head" data-morph="ws-head">
-    ${picker}
-    <span class="title-actions">${actions}</span>
+function sideSearchBarHtml(scopeOn = false) {
+  const q = S.sideQuery;
+  return `<div class="side-bar" data-morph="inbox-bar">
+    <div class="side-search" data-morph="inbox-search">
+      <span class="side-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+      <input type="search" id="inbox-search-input" data-morph="inbox-search-input" class="side-search-input"
+        placeholder="搜索会话" aria-label="搜索会话" value="${esc(q)}" autocomplete="off" spellcheck="false" />
+      <button type="button" class="side-search-clear" id="btn-inbox-search-clear" title="清除搜索" aria-label="清除搜索"${q ? '' : ' hidden'}>×</button>
+    </div>
+    <button type="button" class="mini icon side-tool${scopeOn ? ' cur' : ''}" id="btn-inbox-filter" aria-expanded="${S.inboxFilterOpen}" aria-label="按 workspace / role 筛选" title="按 workspace / role 筛选">${ICON_FILTER}${scopeOn ? '<span class="side-tool-dot" aria-hidden="true"></span>' : ''}</button>
   </div>`;
+}
+
+function sideFrameHtml(fixed, rows) {
+  return `<div class="side-fixed" data-morph="inbox-fixed">${fixed}</div>
+  <div class="side-scroll" id="inbox-scroll" data-morph="inbox-scroll">
+    <div class="side-rows" id="inbox-rows" data-morph="inbox-rows">${rows}</div>
+  </div>`;
+}
+
+function sideSearchSummaryHtml(query, count) {
+  return `<div class="side-summary" data-morph="inbox-summary">搜索「${esc(query)}」找到 ${count} 条会话</div>`;
+}
+
+function sideSearchResultsHtml(query, count, rowsHtml) {
+  return `${sideSearchSummaryHtml(query, count)}${
+    rowsHtml || '<div class="item"><span class="sub">没有匹配的会话</span></div>'
+  }`;
+}
+
+function sideFilterEmptyHtml(text = '没有符合筛选的会话') {
+  return `<div class="item"><span class="sub">${text}</span> <button type="button" class="side-clear-inline" id="btn-inbox-empty-clear">清除筛选</button></div>`;
+}
+
+function sideScopeState(ws = []) {
+  const scopeAll = {
+    workspaces: ws.map((w) => w.id),
+    roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
+  };
+  const scope = normalizeInboxScope(S.inboxScope, scopeAll);
+  return { scope, scopeAll, scopeOn: inboxScopeActive(scope) };
 }
 
 const ICON_PIN =
@@ -2101,11 +1983,20 @@ const ICON_SEARCH =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
   '<circle cx="7" cy="7" r="4"/><path d="M10.2 10.2 13.5 13.5"/></svg>';
 const ICON_FILTER =
-  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">' +
   '<path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg>';
 const ICON_NEW_SESSION =
   '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M11.7 2.3a1.5 1.5 0 0 1 2.1 2.1L6.1 12.1l-3.2.9.9-3.2z"/><path d="M10.5 3.5 12.6 5.6"/></svg>';
+const ICON_WORKSPACE =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>';
+const ICON_INBOX =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>';
+const ICON_MARK =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M4.5 2.5h7v11l-3.5-2.4-3.5 2.4z"/></svg>';
 const ICON_MODEL =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M8 1.8 9.4 5l3.2 1.4-3.2 1.4L8 11 6.6 7.8 3.4 6.4 6.6 5z"/><path d="M12.6 10.4 13.2 12l1.4.6-1.4.5-.6 1.6-.5-1.6-1.5-.5 1.5-.6z"/></svg>';
@@ -2115,23 +2006,31 @@ function inboxWhenText(s, busy, dot) {
   return ago(s.at || s.mtime);
 }
 
-function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, pinned = false, tag = null }) {
+function sessionDotHtmlOf(wsId, s, busy) {
   const dot = sessionDotOf(s, { busy });
-  const here = current != null && current === s.file;
   const color = validColor(s.color);
   const colorTitle = color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色';
   const dotDelay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
   const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''} · ${colorTitle}（点击${color ? '改色' : '标色'}）`;
   const dotHtml = `<button type="button" class="dot sess-dot${dot.cls ? ` ${dot.cls}` : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
-  if (!inbox) {
-    return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
+  return { dot, color, dotHtml };
+}
+
+function classicSessHtml(wsId, s, { current, busy, flat = false }) {
+  const { color, dotHtml } = sessionDotHtmlOf(wsId, s, busy);
+  const here = current != null && current === s.file;
+  return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
     data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
     title="${esc(time(s.mtime))} · 双击改名">
     ${dotHtml}
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
-  }
+}
+
+function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, tag = null }) {
+  const { dot, color, dotHtml } = sessionDotHtmlOf(wsId, s, busy);
+  const here = current != null && current === s.file;
   const key = inboxSessionKey(wsId, s.file);
   // 只有 Settled / Archived 的行整体压暗；Active / Pinned / Working 的标题保持正常亮度（T3 的做法）。
   const shelf = s.shelf || '';
@@ -2162,19 +2061,7 @@ function sessHtml(wsId, s, { current, busy, flat = false, inbox = false, pinned 
   </div>`;
 }
 
-function inboxToolbarHtml(scopeOn) {
-  const q = S.inboxQuery;
-  return `<div class="inbox-bar" data-morph="inbox-bar">
-    <div class="inbox-search" data-morph="inbox-search">
-      <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
-      <input type="search" id="inbox-search-input" data-morph="inbox-search-input" class="inbox-search-input"
-        placeholder="搜索会话" aria-label="搜索会话" value="${esc(q)}" autocomplete="off" spellcheck="false" />
-      <button type="button" class="inbox-search-clear" id="btn-inbox-search-clear" title="清除搜索" aria-label="清除搜索"${q ? '' : ' hidden'}>×</button>
-    </div>
-    <button type="button" class="mini icon inbox-tool${scopeOn ? ' cur' : ''}" id="btn-inbox-filter" aria-expanded="${S.inboxFilterOpen}" aria-label="按 workspace / role 筛选" title="按 workspace / role 筛选">${ICON_FILTER}${scopeOn ? '<span class="inbox-tool-dot" aria-hidden="true"></span>' : ''}</button>
-    <button type="button" class="mini icon inbox-tool" id="btn-inbox-new" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" aria-label="新建会话" title="新建会话">${ICON_NEW_SESSION}</button>
-  </div>`;
-}
+
 
 function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
   const group = (kind, title, options) => {
@@ -2183,19 +2070,19 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
     const isNone = Array.isArray(selected) && selected.length === 0;
     const partial = !isAll && !isNone;
     const chosen = (id) => isAll || (Array.isArray(selected) && selected.includes(id));
-    return `<div class="inbox-filter-group" data-morph="inbox-filter-group-${kind}">
-      <div class="inbox-filter-title">${title}</div>
-      <label class="inbox-filter-opt inbox-filter-all" data-morph="inbox-filter-all-${kind}">
+    return `<div class="side-filter-group" data-morph="inbox-filter-group-${kind}">
+      <div class="side-filter-title">${title}</div>
+      <label class="side-filter-opt side-filter-all" data-morph="inbox-filter-all-${kind}">
         <input type="checkbox" data-filter-all="${kind}"${isAll ? ' checked' : ''}${partial ? ' data-indeterminate="1"' : ''} />
         <span>全部${options.length ? `（${options.length}）` : ''}</span>
       </label>
       ${options
         .map(
-          (o) => `<label class="inbox-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(o.id)}">
+          (o) => `<label class="side-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(o.id)}">
         <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(o.id)}"${chosen(o.id) ? ' checked' : ''} />
-        <span class="inbox-filter-label">${esc(o.label)}</span>
-        ${o.sub ? `<span class="inbox-filter-sub">${esc(o.sub)}</span>` : ''}
-        <span class="inbox-filter-count">${o.count}</span>
+        <span class="side-filter-label">${esc(o.label)}</span>
+        ${o.sub ? `<span class="side-filter-sub">${esc(o.sub)}</span>` : ''}
+        <span class="side-filter-count">${o.count}</span>
       </label>`,
         )
         .join('')}
@@ -2220,38 +2107,28 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
       .filter((w) => (w.role || '?') === r)
       .reduce((n, w) => n + unarchivedCountOf(w), 0),
   }));
-  return `<div class="inbox-filter-panel" id="inbox-filter-panel" data-morph="inbox-filter-panel" role="region" aria-label="范围筛选">
-    <div class="inbox-filter-groups" data-morph="inbox-filter-groups">
+  return `<div class="side-filter-panel" id="inbox-filter-panel" data-morph="inbox-filter-panel" role="region" aria-label="范围筛选">
+    <div class="side-filter-groups" data-morph="inbox-filter-groups">
       ${group('workspaces', 'workspace', wsOptions)}
       ${group('roles', 'role', roleOptions)}
     </div>
-    <div class="inbox-filter-foot">
+    <div class="side-filter-foot">
       ${
         scopeOn
-          ? '<button type="button" class="inbox-filter-clear" id="btn-inbox-filter-clear">清除筛选</button>'
-          : '<span class="inbox-filter-hint">默认全选；取消勾选即筛选</span>'
+          ? '<button type="button" class="side-filter-clear" id="btn-inbox-filter-clear">清除筛选</button>'
+          : '<span class="side-filter-hint">默认全选；取消勾选即筛选</span>'
       }
     </div>
   </div>`;
 }
 
-function inboxSideHtml(ws, wsStats, actions) {
+function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false } = {}) {
   const onWs = S.view.kind === 'ws' ? S.view.id : null;
   const current = onWs ? S.view.session : null;
   const currentKey = onWs && current ? inboxSessionKey(onWs, current) : null;
-  const scopeAll = {
-    workspaces: ws.map((w) => w.id),
-    roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
-  };
-  const scope = normalizeInboxScope(S.inboxScope, scopeAll);
-  const scopeOn = inboxScopeActive(scope);
-  const filteredWs = scopeOn
-    ? ws.filter(
-        (w) =>
-          (scope.workspaces === null || scope.workspaces.includes(w.id)) &&
-          (scope.roles === null || scope.roles.includes(w.role || '?')),
-      )
-    : ws;
+  const sourceWs = markedOnly ? filterMarkedWorkspaces(ws) : ws;
+  const { scopeAll, scope, scopeOn } = sideScopeState(sourceWs);
+  const filteredWs = scopeOn ? sourceWs.filter((w) => matchesInboxScope(scope, w)) : sourceWs;
   const now = Date.now();
   const view = buildInboxView({
     workspaces: filteredWs,
@@ -2264,41 +2141,25 @@ function inboxSideHtml(ws, wsStats, actions) {
   const rowHtml = (r, { tag = null } = {}) => {
     const here = onWs === r.wsId && current != null && sameLoose(current, r.file);
     const busy = r.streaming || (here && S.streaming);
-    return sessHtml(r.wsId, r, {
+    return inboxSessHtml(r.wsId, r, {
       current: here ? r.file : null,
       busy,
       flat: true,
-      inbox: true,
       pinned: r.pinned,
       tag,
     });
   };
-  const head = sideHeadHtml(
-    wsSwitcherHtml(ws, wsStats, { label: '全部会话', showAll: true }),
-    actions,
-  );
-  const bar = inboxToolbarHtml(scopeOn);
-  const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) : '';
-  const fixed = `<div class="inbox-fixed" data-morph="inbox-fixed">
-    ${head}
-    ${bar}
-    ${panel}
-  </div>`;
-  const scroller = (inner) => `<div class="inbox-scroll" id="inbox-scroll" data-morph="inbox-scroll">
-    <div class="inbox-rows" id="inbox-rows" data-morph="inbox-rows">${inner}</div>
-  </div>`;
-  const query = S.inboxQuery.trim();
+  const head = sideHeadHtml(label, actions);
+  const bar = sideSearchBarHtml(scopeOn);
+  const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(sourceWs, scope, scopeAll, scopeOn) : '';
+  const fixed = `${head}${bar}${panel}`;
+  const query = S.sideQuery.trim();
   if (query) {
     const results = inboxSearchResults(view, query);
     const rows = results
       .map((r) => rowHtml(r, { tag: r.shelf === 'settled' ? '已沉淀' : null }))
       .join('');
-    return `
-    ${fixed}
-    ${scroller(`
-      <div class="inbox-summary" data-morph="inbox-summary">搜索「${esc(query)}」找到 ${results.length} 条会话</div>
-      ${rows || '<div class="item"><span class="sub">没有匹配的会话</span></div>'}
-    `)}`;
+    return sideFrameHtml(fixed, sideSearchResultsHtml(query, results.length, rows));
   }
   const shelves = S.inboxShelves;
   const shelfOpen = (name) => shelves[name] === true;
@@ -2344,9 +2205,13 @@ function inboxSideHtml(ws, wsStats, actions) {
       view.settled.length +
       view.archived.length ===
     0;
-  return `
-    ${fixed}
-    ${scroller(`
+  const emptyText = scopeOn ? '没有符合筛选的会话' : markedOnly ? '还没有标记颜色的会话' : '还没有会话';
+  const emptyHtml = scopeOn
+    ? sideFilterEmptyHtml()
+    : `<div class="item"><span class="sub">${emptyText}</span></div>`;
+  return sideFrameHtml(
+    fixed,
+    `
       ${view.pinned.map((r) => rowHtml(r)).join('')}
       ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
       ${activeMore}${activeLess}
@@ -2368,14 +2233,9 @@ function inboxSideHtml(ws, wsStats, actions) {
             archivedRows.map((r) => rowHtml(r)).join('')
           : ''
       }
-      ${
-        empty
-          ? `<div class="item"><span class="sub">${scopeOn ? '没有符合筛选的会话' : '还没有会话'}</span>${
-              scopeOn ? ' <button type="button" class="inbox-clear-inline" id="btn-inbox-empty-clear">清除筛选</button>' : ''
-            }</div>`
-          : ''
-      }
-    `)}`;
+      ${empty ? emptyHtml : ''}
+    `,
+  );
 }
 
 function renderSidebar() {
@@ -2385,29 +2245,25 @@ function renderSidebar() {
   const ws = S.state?.workspaces || [];
   const roles = S.state?.roles || [];
   const markedMode = S.sideMode === 'marked';
-  const focusMode = S.sideMode === 'focus';
   const inboxMode = S.sideMode === 'inbox';
-  document.getElementById('ws-list')?.classList.toggle('inbox-mode', inboxMode);
-  const marked = markedGroups(ws);
-  const markedCount = marked.total;
+  const hasMarks = ws.some((w) => (w.sessions?.items || []).some((s) => validColor(s.color)));
   const prevMode = S.prevSideMode || 'workspaces';
-  const inboxReturnLabel =
-    S.inboxReturn === 'focus' ? 'workspace 会话' : S.inboxReturn === 'marked' ? '已标记会话' : '全部 workspace';
+  const inboxReturnLabel = S.inboxReturn === 'marked' ? '已标记会话' : '全部 workspace';
 
-  const modeBtn = `<button class="mini chip-active${markedMode ? ' cur' : ''}" id="btn-side-mode"
+  const modeBtn = `<button type="button" class="mini icon${markedMode ? ' cur' : ''}" id="btn-side-mode"
     title="${
       markedMode
-        ? prevMode === 'focus'
-          ? '回到 workspace 会话'
-          : prevMode === 'inbox'
-            ? '回到跨 workspace 会话'
-            : '回到全部 workspace'
-        : `只看标记了颜色的会话（${markedCount} 个）`
+        ? prevMode === 'inbox'
+          ? '回到跨 workspace 会话'
+          : '回到全部 workspace'
+        : '只看标记了颜色的会话'
     }"
-    aria-pressed="${markedMode}"><span class="mark-ico${markedCount ? ' on' : ''}"></span>${markedCount}</button>`;
-  const inboxBtn = `<button class="mini chip-active${inboxMode ? ' cur' : ''}" id="btn-side-inbox"
+    aria-pressed="${markedMode}" aria-label="已标记会话"><span class="mark-ico${hasMarks ? ' on' : ''}" aria-hidden="true">${ICON_MARK}</span></button>`;
+  const inboxBtn = `<button type="button" class="mini icon${inboxMode ? ' cur' : ''}" id="btn-side-inbox"
     title="${inboxMode ? `回到${inboxReturnLabel}` : '跨 workspace 会话（置顶 / 活跃 / 运行中 / 已沉淀）'}"
-    aria-pressed="${inboxMode}" aria-label="跨 workspace 会话"><span class="inbox-ico"></span></button>`;
+    aria-pressed="${inboxMode}" aria-label="跨 workspace 会话"><span class="inbox-ico" aria-hidden="true">${ICON_INBOX}</span></button>`;
+  const workspaceBtn = `<button type="button" class="mini icon${inboxSideMode() ? '' : ' cur'}" id="btn-side-workspace"
+    title="workspace 视图" aria-pressed="${!inboxSideMode()}" aria-label="workspace 视图"><span class="workspace-ico" aria-hidden="true">${ICON_WORKSPACE}</span></button>`;
 
   if (!S.expandedReady && ws.length > 0) {
     for (const w of ws) S.expanded.add(w.id);
@@ -2415,121 +2271,84 @@ function renderSidebar() {
   }
 
   const allFolded = S.allFolded && ws.length > 0;
-  const focusId = focusMode ? focusWsOf(ws) : null;
   const wsStats = new Map(ws.map((w) => [w.id, statsOfWorkspace(w)]));
 
-  if (inboxMode) {
-    wsChanged = setSideHtml('ws', 'ws-list', inboxSideHtml(ws, wsStats, `${inboxBtn}${modeBtn}`));
-  } else if (markedMode) {
-    const hereWs = S.view.kind === 'ws' ? S.view.id : null;
-    const groups = marked.groups
-      .map(
-        ({ w, items }) => `<div class="mark-group" data-mark-ws="${esc(w.id)}">
-          <div class="mark-group-head"><span>${esc(w.id)}</span><span class="role">${esc(w.role)}</span></div>
-          ${items
-            .map((s) => {
-              const here = hereWs === w.id && S.view.session === s.file;
-              const busy = s.streaming || (here && S.streaming);
-              return sessHtml(w.id, s, { current: here ? s.file : null, busy, flat: true });
-            })
-            .join('')}
-        </div>`,
-      )
-      .join('');
-    wsChanged = setSideHtml('ws', 'ws-list', `
-      ${sideHeadHtml(
-        wsSwitcherHtml(ws, wsStats, { label: '已标记会话', showAll: true }),
-        `<button type="button" class="mini icon" id="btn-new-session" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" title="新建会话" aria-label="新建会话">${ICON_NEW_SESSION}</button>${inboxBtn}${modeBtn}`,
-      )}
-      ${
-        groups ||
-        `<div class="item"><span class="sub">还没有标记颜色的会话</span></div>
-        <div class="item"><span class="sub">悬停会话行，点色块选一个颜色</span></div>
-        <div class="item" data-side-mode="workspaces"><span class="id">全部 workspace</span></div>`
-      }
-    `);
-  } else if (focusMode) {
-    const w = ws.find((x) => x.id === focusId);
-    const onWs = S.view.kind === 'ws' && S.view.id === focusId;
-    const current = onWs ? S.view.session : null;
+  if (inboxSideMode()) {
+    wsChanged = setSideHtml(
+      'ws',
+      'ws-list',
+      inboxSideHtml(ws, `${workspaceBtn}${inboxBtn}${modeBtn}`, {
+        label: markedMode ? 'marked 视图' : 'inbox 视图',
+        markedOnly: markedMode,
+      }),
+    );
+  } else {
+    const q = S.sideQuery.trim();
+    const { scope, scopeAll, scopeOn } = sideScopeState(ws);
+    const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) : '';
+    const scopedWs = scopeOn ? ws.filter((w) => matchesInboxScope(scope, w)) : ws;
+    const itemsByWs = new Map(
+      scopedWs.map((w) => {
+        const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived));
+        return [w.id, q ? all.filter((s) => matchesSessionQuery(w, s, q)) : all];
+      }),
+    );
+    const visibleWs = q ? scopedWs.filter((w) => itemsByWs.get(w.id).length > 0) : scopedWs;
+    const matchedCount = q ? visibleWs.reduce((n, w) => n + itemsByWs.get(w.id).length, 0) : 0;
+    const blocks = visibleWs
+      .map((w) => {
+        const onWs = S.view.kind === 'ws' && S.view.id === w.id;
 
-    const source = (w?.sessions?.items || []).filter((s) => !s.archived);
-    const all = withUnread(source);
-    const rows = all
-      .map((s) => {
-        const here = current && current === s.file;
-        const busy = s.streaming || (here && S.streaming);
-        return sessHtml(focusId, s, { current, busy, flat: true });
+        const active = onWs && !S.view.session;
+        const expanded = q || S.expanded.has(w.id);
+        const onlyAttached = S.attachedOnly.has(w.id);
+        const current = onWs ? S.view.session : null;
+        const all = itemsByWs.get(w.id);
+        const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8 });
+        const more = q || onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
+
+        return `<div class="ws-block" data-block="${esc(w.id)}">
+          <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
+            <span class="id">${esc(w.id)}</span>
+            ${wsBadgesHtml(wsStats.get(w.id))}
+            <button type="button" class="ws-row-new" data-new-sess-ws="${esc(w.id)}"
+              title="在 ${esc(w.id)} 新建会话" aria-label="在 ${esc(w.id)} 新建会话">+</button>
+            <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
+              title="${expanded ? '收起' : '展开'}"></span>
+          </div>
+          ${
+            expanded
+              ? items
+                  .map((s) => {
+                    const here = current && current === s.file;
+                    const busy = s.streaming || (here && S.streaming);
+                    return classicSessHtml(w.id, s, { current, busy });
+                  })
+                  .join('') + (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
+              : ''
+          }</div>`;
       })
       .join('');
-    const hidden = Math.max(0, (w?.sessions?.count || 0) - all.length);
-
-    wsChanged = setSideHtml('ws', 'ws-list', `
-      ${sideHeadHtml(
-        wsSwitcherHtml(ws, wsStats, {
-          label: w ? focusId : '全部',
-          selected: w ? focusId : '',
-          showAll: !!focusId,
-        }),
-        `${focusId ? `<button class="mini icon" id="btn-ws-home" title="返回全部 workspace">⌂</button>` : ''}${
-          focusId
-            ? `<button class="mini icon" id="btn-new-sess" title="在 ${esc(focusId)} 下新建对话">${ICON_NEW_SESSION}</button>`
-            : `<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>`
-        }${inboxBtn}${modeBtn}`,
-      )}
-      ${
-        rows
-          ? rows + (hidden > 0 ? `<div class="sess more">还有 ${hidden} 条更早的会话…</div>` : '')
-          : `<div class="item"><span class="sub">${w ? '这个 workspace 还没有会话' : '（空）'}</span></div>`
-      }
-    `);
-  } else {
-    wsChanged = setSideHtml('ws', 'ws-list', `
-      ${sideHeadHtml(
-        wsSwitcherHtml(ws, wsStats, { label: '全部', selected: '' }),
-        `${
-          ws.length > 0
-            ? `<button class="mini icon" id="btn-expand-all" title="${
-                allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
-              }">${allFolded ? '⇊' : '⇈'}</button>`
-            : ''
-        }<button type="button" class="mini icon" id="btn-new-session" data-new-session-btn aria-haspopup="dialog" aria-expanded="false" title="新建会话" aria-label="新建会话">${ICON_NEW_SESSION}</button><button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${inboxBtn}${modeBtn}`,
-      )}
-      ${ws
-        .map((w) => {
-          const onWs = S.view.kind === 'ws' && S.view.id === w.id;
-
-          const active = onWs && !S.view.session;
-          const expanded = S.expanded.has(w.id);
-          const onlyAttached = S.attachedOnly.has(w.id);
-          const current = onWs ? S.view.session : null;
-          const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived));
-          const items = sessionRows(all, { onlyAttached, current });
-          const more = onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
-
-          return `<div class="ws-block" data-block="${esc(w.id)}">
-            <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-              <span class="id">${esc(w.id)}</span>
-              <button type="button" class="ws-row-new" data-new-sess-ws="${esc(w.id)}"
-                title="在 ${esc(w.id)} 新建会话" aria-label="在 ${esc(w.id)} 新建会话">+</button>
-              <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
-                title="${expanded ? '收起' : '展开'}"></span>
-            </div>
-            ${
-              expanded
-                ? items
-                    .map((s) => {
-                      const here = current && current === s.file;
-                      const busy = s.streaming || (here && S.streaming);
-                      return sessHtml(w.id, s, { current, busy });
-                    })
-                    .join('') +
-                  (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
-                : ''
-            }</div>`;
-        })
-        .join('') || '<div class="item"><span class="sub">（空）</span></div>'}
-    `);
+    const body = q
+      ? sideSearchResultsHtml(q, matchedCount, blocks)
+      : blocks || (scopeOn ? sideFilterEmptyHtml() : '<div class="item"><span class="sub">（空）</span></div>');
+    wsChanged = setSideHtml(
+      'ws',
+      'ws-list',
+      sideFrameHtml(
+        `${sideHeadHtml(
+          'workspace 视图',
+          `${
+            ws.length > 0
+              ? `<button class="mini icon" id="btn-expand-all" title="${
+                  allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
+                }">${allFolded ? '⇊' : '⇈'}</button>`
+              : ''
+          }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${workspaceBtn}${inboxBtn}${modeBtn}`,
+        )}${sideSearchBarHtml(scopeOn)}${panel}`,
+        body,
+      ),
+    );
   }
 
   const rolesChanged = setSideHtml('roles', 'role-list', `
@@ -2573,62 +2392,12 @@ function renderSidebar() {
       e.stopPropagation();
       setSideMode(inboxMode ? S.inboxReturn || 'workspaces' : 'inbox');
     };
-  const pickerBtnEl = document.getElementById('ws-picker-btn');
-  if (pickerBtnEl && wsChanged)
-    pickerBtnEl.onclick = (e) => {
+  const workspaceBtnEl = document.getElementById('btn-side-workspace');
+  if (workspaceBtnEl && wsChanged)
+    workspaceBtnEl.onclick = (e) => {
       e.stopPropagation();
-      const open = !S.wsMenuOpen;
-      S.wsMenuOpen = open;
-      renderSidebar();
-      if (open) {
-        fitWsMenu();
-        focusWsMenuOption();
-      } else focusWsPickerBtn();
+      if (inboxSideMode()) setSideMode('workspaces');
     };
-  if (wsChanged)
-    for (const el of document.querySelectorAll('[data-ws-pick]')) {
-      el.onclick = (e) => {
-        e.stopPropagation();
-        const id = el.dataset.wsPick || '';
-        S.wsMenuOpen = false;
-        if (!id) {
-          setSideMode('workspaces');
-          focusWsPickerBtn();
-          return;
-        }
-        if (focusMode && focusId === id) {
-          renderSidebar();
-          focusWsPickerBtn();
-          return;
-        }
-        switchSideWorkspace(id);
-      };
-    }
-  const wsHome = document.getElementById('btn-ws-home');
-  if (wsHome && wsChanged)
-    wsHome.onclick = (e) => {
-      e.stopPropagation();
-      S.wsMenuOpen = false;
-      setSideMode('workspaces');
-    };
-  const newSessBtn = document.getElementById('btn-new-sess');
-  if (newSessBtn && wsChanged)
-    newSessBtn.onclick = (e) => {
-      e.stopPropagation();
-      const id = focusWsOf(ws);
-      if (!id) return openNewWorkspace();
-      void openNewSessionPage(id);
-    };
-  const globalNewBtn = document.getElementById('btn-new-session');
-  if (globalNewBtn && wsChanged)
-    globalNewBtn.onclick = (e) => {
-      e.stopPropagation();
-      openNewSessionMenuFor(globalNewBtn, e);
-    };
-  if (wsChanged)
-    for (const el of document.querySelectorAll('[data-side-mode]')) {
-      el.onclick = () => setSideMode(el.dataset.sideMode);
-    }
   const expandAll = document.getElementById('btn-expand-all');
   if (expandAll && wsChanged)
     expandAll.onclick = (e) => {
@@ -2692,19 +2461,16 @@ function renderSidebar() {
         if (Date.now() < S.inboxDragEndAt) return;
         const wsId = el.dataset.sessWs;
         const file = el.dataset.sessFile;
-        if (S.sideMode === 'inbox' && S.inboxQuery) {
-          S.inboxQuery = '';
-          S.inboxKbdKey = null;
-          renderSidebar();
+        if (S.sideQuery) {
+          setSideQuery('');
         }
         openSession(wsId, file);
       };
       el.oncontextmenu = (e) => {
         const btn = el.querySelector('[data-row-menu-ws]');
-        if (!btn) return;
         e.preventDefault();
         e.stopPropagation();
-        openRowMenu(el.dataset.sessWs, el.dataset.sessFile, btn, { x: e.clientX, y: e.clientY });
+        openRowMenu(el.dataset.sessWs, el.dataset.sessFile, btn || el, { x: e.clientX, y: e.clientY });
       };
     }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
@@ -2766,29 +2532,21 @@ function renderSidebar() {
         renderSidebar();
       };
     }
-    wireInboxToolbar();
+    wireSidebarToolbar();
   }
   if (rolesChanged)
     for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
   queueInboxScrollFade();
 }
 
-function inboxAllScopes() {
-  const ws = S.state?.workspaces || [];
-  return {
-    workspaces: ws.map((w) => w.id),
-    roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
-  };
+function sidebarScopeAll() {
+  return sideScopeState(S.state?.workspaces || []).scopeAll;
 }
 
-function inboxNewCandidates() {
+function newSessionWorkspaceCandidates() {
   const ws = S.state?.workspaces || [];
-  const scope = normalizeInboxScope(S.inboxScope, inboxAllScopes());
-  const scoped = ws.filter(
-    (w) =>
-      (scope.workspaces === null || scope.workspaces.includes(w.id)) &&
-      (scope.roles === null || scope.roles.includes(w.role || '?')),
-  );
+  const { scope } = sideScopeState(ws);
+  const scoped = ws.filter((w) => matchesInboxScope(scope, w));
   return scoped.length ? scoped : ws;
 }
 
@@ -2800,7 +2558,7 @@ function toggleInboxScopeAll(kind, checked) {
 }
 
 function toggleInboxScopeId(kind, id, checked) {
-  const all = inboxAllScopes();
+  const all = sidebarScopeAll();
   const scope = normalizeInboxScope(S.inboxScope, all);
   const options = all[kind];
   const current = scope[kind] === null ? [...options] : [...scope[kind]];
@@ -3093,7 +2851,7 @@ function toggleNewSessionModelMenu(anchor, opts = {}) {
   menu.setAttribute('aria-label', '选择模型');
   menu.innerHTML = `<div class="model-menu-title"><span>模型</span><span class="model-menu-count">${list.length}</span></div>
     <div class="model-menu-search">
-      <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+      <span class="side-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
       <input type="search" id="new-sess-model-search" class="new-sess-search-input"
         placeholder="搜索 provider 或模型…" aria-label="搜索模型" autocomplete="off" spellcheck="false" />
     </div>
@@ -3244,7 +3002,6 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
   closeNewSessionMenu();
   closeRowMenu();
   closeColorPicker();
-  if (S.wsMenuOpen) closeWsMenuDom();
   const ws = candidates || S.state?.workspaces || [];
   const currentId = currentSideWorkspaceId();
   const ordered = currentId
@@ -3261,7 +3018,7 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
     scopeNote ? `<span class="new-sess-scope">${esc(scopeNote)}</span>` : ''
   }</div>
   <div class="new-sess-search">
-    <span class="inbox-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
+    <span class="side-search-ico" aria-hidden="true">${ICON_SEARCH}</span>
     <input type="search" id="new-sess-search-input" class="new-sess-search-input"
       placeholder="搜索 workspace 或 role…" aria-label="搜索 workspace 或 role" autocomplete="off" spellcheck="false" />
   </div>
@@ -3397,31 +3154,25 @@ function defaultNewSessionWorkspaceId() {
   if (!ws.length) return null;
   const current = currentSideWorkspaceId();
   if (current && ws.some((w) => w.id === current)) return current;
-  if (S.sideWs && ws.some((w) => w.id === S.sideWs)) return S.sideWs;
   return ws[0].id;
 }
 
-function openNewSessionMenuFor(anchor, event) {
-  const ws = S.state?.workspaces || [];
+function sidebarNewSessionCandidates() {
+  return newSessionWorkspaceCandidates();
+}
+
+function openSidebarNewSession(anchor, event) {
+  const ws = sidebarNewSessionCandidates();
   if (!ws.length) return openNewWorkspace();
   const current = currentSideWorkspaceId();
   if (event?.shiftKey && current && ws.some((w) => w.id === current)) {
-    void openNewSessionPage(current);
+    void startInboxNewSession(current);
     return;
   }
-  const scoped = S.sideMode === 'inbox' ? inboxNewCandidates() : ws;
-  const candidates = scoped.length ? scoped : ws;
-  if (candidates.length === 1) {
-    void openNewSessionPage(candidates[0].id);
-    return;
-  }
-  const inCandidates = Boolean(current && candidates.some((w) => w.id === current));
-  const preferred = inCandidates
-    ? current
-    : S.sideWs && candidates.some((w) => w.id === S.sideWs)
-      ? S.sideWs
-      : candidates[0].id;
-  void openNewSessionPage(preferred, { openPicker: !inCandidates });
+  if (ws.length === 1) return void startInboxNewSession(ws[0].id);
+  if (current && ws.some((w) => w.id === current)) return void startInboxNewSession(current);
+  const scope = normalizeInboxScope(S.inboxScope, sidebarScopeAll());
+  openNewSessionMenu(anchor, ws, { scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '' });
 }
 
 async function openNewSessionPage(wsId, opts = {}) {
@@ -3472,10 +3223,7 @@ async function startNewSessionInWorkspace(wsId, opts = {}) {
   closeNewSessionMenu();
   closeRowMenu();
   closeColorPicker();
-  if (S.sideMode === 'inbox') {
-    S.inboxQuery = '';
-    S.inboxKbdKey = null;
-  }
+  if (S.sideQuery) setSideQuery('');
   if (opts.carryDraft) return switchNewSessionWorkspace(wsId);
   if (S.view.kind === 'ws' && S.view.id === wsId && S.view.newPage && !S.view.session) {
     document.getElementById('input')?.focus();
@@ -3488,24 +3236,17 @@ function startInboxNewSession(wsId) {
   return startNewSessionInWorkspace(wsId);
 }
 
-function wireInboxToolbar() {
+function wireSidebarToolbar() {
   const input = document.getElementById('inbox-search-input');
   if (input) {
-    input.oninput = () => {
-      if (S.inboxQuery === input.value) return;
-      S.inboxQuery = input.value;
-      S.inboxKbdKey = null;
-      renderSidebar();
-    };
+    input.oninput = () => setSideQuery(input.value);
     input.onkeydown = (e) => {
-      if (e.isComposing || S.sideMode !== 'inbox') return;
+      if (e.isComposing) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (S.inboxQuery) {
-          S.inboxQuery = '';
-          S.inboxKbdKey = null;
-          renderSidebar();
+        if (S.sideQuery) {
+          setSideQuery('');
           const el = document.getElementById('inbox-search-input');
           el?.focus();
           el?.select?.();
@@ -3540,9 +3281,7 @@ function wireInboxToolbar() {
         e.preventDefault();
         const wsId = row.dataset.sessWs;
         const file = row.dataset.sessFile;
-        S.inboxQuery = '';
-        S.inboxKbdKey = null;
-        renderSidebar();
+        setSideQuery('');
         openSession(wsId, file);
       }
     };
@@ -3551,9 +3290,7 @@ function wireInboxToolbar() {
   if (clearBtn) {
     clearBtn.onclick = (e) => {
       e.stopPropagation();
-      S.inboxQuery = '';
-      S.inboxKbdKey = null;
-      renderSidebar();
+      setSideQuery('');
       document.getElementById('inbox-search-input')?.focus();
     };
   }
@@ -3569,16 +3306,7 @@ function wireInboxToolbar() {
   if (newBtn) {
     newBtn.onclick = (e) => {
       e.stopPropagation();
-      const ws = inboxNewCandidates();
-      if (!ws.length) return openNewWorkspace();
-      if (ws.length === 1) return void startInboxNewSession(ws[0].id);
-      if (S.view.kind === 'ws' && ws.some((w) => w.id === S.view.id)) {
-        return void startInboxNewSession(S.view.id);
-      }
-      const scope = normalizeInboxScope(S.inboxScope, inboxAllScopes());
-      openNewSessionMenu(newBtn, ws, {
-        scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '',
-      });
+      openSidebarNewSession(newBtn, e);
     };
   }
   for (const el of document.querySelectorAll('[data-filter-all]')) {
@@ -3604,7 +3332,7 @@ function setInboxKbd(row) {
   row.scrollIntoView({ block: 'nearest' });
 }
 
-function wireInboxKeys() {
+function wireSidebarKeys() {
   document.addEventListener(
     'pointerdown',
     (e) => {
@@ -3616,7 +3344,7 @@ function wireInboxKeys() {
     true,
   );
   document.addEventListener('keydown', (e) => {
-    if (S.sideMode !== 'inbox' || e.defaultPrevented || e.isComposing || S.wsMenuOpen) return;
+    if (e.defaultPrevented || e.isComposing) return;
     if (S.inboxDragging || document.querySelector('.modal')) return;
     const target = e.target instanceof Element ? e.target : null;
     if (
@@ -3694,10 +3422,90 @@ const INBOX_VERB_LABEL = {
   wake: '唤醒',
 };
 
+function bindSidebarDrag({ list, createDrag, shouldStart, begin, paint, finish }) {
+  let drag = null;
+
+  const autoScroll = () => {
+    if (!drag?.started) return;
+    drag.raf = requestAnimationFrame(autoScroll);
+    const scroller = sideScrollEl();
+    const box = scroller.getBoundingClientRect();
+    let v = 0;
+    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
+    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
+    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
+    if (!v) return;
+    const before = scroller.scrollTop;
+    scroller.scrollTop = before + v;
+    if (scroller.scrollTop !== before) paint(drag);
+  };
+
+  const end = (commit) => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (d.raf) cancelAnimationFrame(d.raf);
+    finish(d, commit);
+  };
+
+  list.addEventListener('pointerdown', (e) => {
+    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
+    const d = createDrag(e);
+    if (!d) return;
+    d.pointerId = e.pointerId;
+    d.startX = e.clientX;
+    d.startY = e.clientY;
+    d.x = e.clientX;
+    d.y = e.clientY;
+    d.started = false;
+    d.raf = 0;
+    drag = d;
+  });
+
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      if (!drag.started) {
+        const ready = shouldStart
+          ? shouldStart(drag)
+          : Math.hypot(drag.x - drag.startX, drag.y - drag.startY) >= DRAG_SLOP;
+        if (!ready) return;
+        drag.started = true;
+        begin(drag);
+        drag.raf = requestAnimationFrame(autoScroll);
+      }
+      e.preventDefault();
+      paint(drag);
+    },
+    { passive: false },
+  );
+
+  window.addEventListener('pointerup', (e) => {
+    if (drag && e.pointerId === drag.pointerId) end(true);
+  });
+  window.addEventListener('pointercancel', (e) => {
+    if (drag && e.pointerId === drag.pointerId) end(false);
+  });
+  window.addEventListener('blur', () => end(false));
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (drag?.started && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        end(false);
+      }
+    },
+    true,
+  );
+}
+
 function wireInboxDrag() {
   const list = document.getElementById('ws-list');
   if (!list) return;
-  let drag = null;
 
   const findTarget = (d) => {
     const y = d.y;
@@ -3754,295 +3562,179 @@ function wireInboxDrag() {
     return null;
   };
 
-  const begin = (d) => {
-    d.started = true;
-    S.inboxDragging = true;
-    closeRowMenu();
-    closeColorPicker();
-    closeInboxNewMenu();
-    d.row.classList.add('dragging');
-    document.body.classList.add('inbox-dragging');
-    const tip = document.createElement('div');
-    tip.id = 'inbox-drag-tip';
-    tip.className = 'drag-tip';
-    tip.hidden = true;
-    document.body.append(tip);
-    d.tip = tip;
-    d.raf = requestAnimationFrame(autoScroll);
-  };
-
-  const autoScroll = () => {
-    if (!drag?.started) return;
-    drag.raf = requestAnimationFrame(autoScroll);
-    const scroller = sideScrollEl();
-    const box = scroller.getBoundingClientRect();
-    let v = 0;
-    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
-    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
-    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
-    if (!v) return;
-    const before = scroller.scrollTop;
-    scroller.scrollTop = before + v;
-    if (scroller.scrollTop !== before) paint();
-  };
-
-  const paint = () => {
-    const d = drag;
-    if (!d?.started) return;
-    for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
-      el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
-    }
-    const raw = findTarget(d);
-    let target = null;
-    if (raw) {
-      const verb = inboxDropVerb(d.shelf, raw.shelf, { allowSettle: !d.settleBlocked });
-      if (verb) target = { ...raw, verb };
-    }
-    d.target = target;
-    if (target) {
-      if (target.kind === 'row') {
-        if (target.verb === 'reorder') {
-          target.el.classList.add(target.placement === 'after' ? 'drop-after' : 'drop-before');
+  bindSidebarDrag({
+    list,
+    createDrag(e) {
+      if (!inboxSideMode() || S.sideQuery.trim()) return null;
+      if (e.target.closest('button, input, .shelf-head')) return null;
+      const row = e.target.closest('[data-sess-file]');
+      if (!row || !list.contains(row)) return null;
+      const shelf = row.dataset.shelf || '';
+      if (shelf !== 'pinned' && shelf !== 'active' && shelf !== 'settled') return null;
+      cancelSideRowMoves();
+      return {
+        row,
+        shelf,
+        key: inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile),
+        settleBlocked: inboxSessionState(row.dataset.sessWs, row.dataset.sessFile).busy,
+        target: null,
+        tip: null,
+      };
+    },
+    begin(d) {
+      S.inboxDragging = true;
+      closeRowMenu();
+      closeColorPicker();
+      closeInboxNewMenu();
+      d.row.classList.add('dragging');
+      document.body.classList.add('inbox-dragging');
+      const tip = document.createElement('div');
+      tip.id = 'inbox-drag-tip';
+      tip.className = 'drag-tip';
+      tip.hidden = true;
+      document.body.append(tip);
+      d.tip = tip;
+    },
+    paint(d) {
+      if (!d.started) return;
+      for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
+        el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
+      }
+      const raw = findTarget(d);
+      let target = null;
+      if (raw) {
+        const verb = inboxDropVerb(d.shelf, raw.shelf, { allowSettle: !d.settleBlocked });
+        if (verb) target = { ...raw, verb };
+      }
+      d.target = target;
+      if (target) {
+        if (target.kind === 'row') {
+          if (target.verb === 'reorder') {
+            target.el.classList.add(target.placement === 'after' ? 'drop-after' : 'drop-before');
+          } else {
+            target.el.classList.add('drop-action');
+          }
         } else {
-          target.el.classList.add('drop-action');
+          target.el.classList.add('drop-hot');
         }
-      } else {
-        target.el.classList.add('drop-hot');
-      }
-      d.tip.textContent = INBOX_VERB_LABEL[target.verb];
-      d.tip.hidden = false;
-      const left = Math.max(8, Math.min(d.x + 14, window.innerWidth - d.tip.offsetWidth - 8));
-      const top = Math.max(8, Math.min(d.y + 16, window.innerHeight - d.tip.offsetHeight - 8));
-      d.tip.style.left = `${left}px`;
-      d.tip.style.top = `${top}px`;
-    } else if (d.tip) {
-      d.tip.hidden = true;
-    }
-  };
-
-  const finish = (commit) => {
-    if (!drag) return;
-    const d = drag;
-    drag = null;
-    if (d.raf) cancelAnimationFrame(d.raf);
-    document.body.classList.remove('inbox-dragging');
-    d.row.classList.remove('dragging');
-    d.tip?.remove();
-    for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
-      el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
-    }
-    S.inboxDragging = false;
-    if (!d.started) return;
-    S.inboxDragEndAt = Date.now() + 250;
-    if (commit && d.target && d.target.verb) {
-      const plan = planInboxDrop({
-        view: fullInboxView(),
-        pins: S.pins,
-        orders: S.inboxOrders,
-        manual: S.inboxManual,
-        fromKey: d.key,
-        target: { shelf: d.target.shelf, key: d.target.key, placement: d.target.placement },
-        now: Date.now(),
-        allowSettle: !d.settleBlocked,
-      });
-      if (plan.kind === 'settle') {
-        void settleInboxSession(d.row.dataset.sessWs, d.row.dataset.sessFile);
-        return;
-      }
-      if (plan.kind !== 'none') {
-        applyInboxPlan(plan);
-        return;
-      }
-    }
-    S.sideHtml.ws = '';
-    renderSidebar();
-  };
-
-  list.addEventListener('pointerdown', (e) => {
-    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
-    if (S.sideMode !== 'inbox' || S.inboxQuery.trim()) return;
-    if (e.target.closest('button, input, .shelf-head')) return;
-    const row = e.target.closest('[data-sess-file]');
-    if (!row || !list.contains(row)) return;
-    const shelf = row.dataset.shelf || '';
-    if (shelf !== 'pinned' && shelf !== 'active' && shelf !== 'settled') return;
-    cancelSideRowMoves();
-    drag = {
-      row,
-      shelf,
-      key: inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile),
-      settleBlocked: inboxSessionState(row.dataset.sessWs, row.dataset.sessFile).busy,
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      x: e.clientX,
-      y: e.clientY,
-      started: false,
-      raf: 0,
-      target: null,
-      tip: null,
-    };
-  });
-
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      if (!drag || e.pointerId !== drag.pointerId) return;
-      drag.x = e.clientX;
-      drag.y = e.clientY;
-      if (!drag.started) {
-        if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < DRAG_SLOP) return;
-        begin(drag);
-      }
-      e.preventDefault();
-      paint();
-    },
-    { passive: false },
-  );
-
-  window.addEventListener('pointerup', (e) => {
-    if (drag && e.pointerId === drag.pointerId) finish(true);
-  });
-  window.addEventListener('pointercancel', (e) => {
-    if (drag && e.pointerId === drag.pointerId) finish(false);
-  });
-  window.addEventListener('blur', () => finish(false));
-  window.addEventListener(
-    'keydown',
-    (e) => {
-      if (drag?.started && e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        finish(false);
+        d.tip.textContent = INBOX_VERB_LABEL[target.verb];
+        d.tip.hidden = false;
+        const left = Math.max(8, Math.min(d.x + 14, window.innerWidth - d.tip.offsetWidth - 8));
+        const top = Math.max(8, Math.min(d.y + 16, window.innerHeight - d.tip.offsetHeight - 8));
+        d.tip.style.left = `${left}px`;
+        d.tip.style.top = `${top}px`;
+      } else if (d.tip) {
+        d.tip.hidden = true;
       }
     },
-    true,
-  );
+    finish(d, commit) {
+      document.body.classList.remove('inbox-dragging');
+      d.row.classList.remove('dragging');
+      d.tip?.remove();
+      for (const el of list.querySelectorAll('.drop-before, .drop-after, .drop-action, .drop-hot')) {
+        el.classList.remove('drop-before', 'drop-after', 'drop-action', 'drop-hot');
+      }
+      S.inboxDragging = false;
+      if (!d.started) return;
+      S.inboxDragEndAt = Date.now() + 250;
+      if (commit && d.target && d.target.verb) {
+        const plan = planInboxDrop({
+          view: fullInboxView(),
+          pins: S.pins,
+          orders: S.inboxOrders,
+          manual: S.inboxManual,
+          fromKey: d.key,
+          target: { shelf: d.target.shelf, key: d.target.key, placement: d.target.placement },
+          now: Date.now(),
+          allowSettle: !d.settleBlocked,
+        });
+        if (plan.kind === 'settle') {
+          void settleInboxSession(d.row.dataset.sessWs, d.row.dataset.sessFile);
+          return;
+        }
+        if (plan.kind !== 'none') {
+          applyInboxPlan(plan);
+          return;
+        }
+      }
+      S.sideHtml.ws = '';
+      renderSidebar();
+    },
+  });
 }
 
 function wireWsDrag() {
   const list = document.getElementById('ws-list');
   if (!list) return;
-  let drag = null;
 
-  list.addEventListener('pointerdown', (e) => {
-    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element)) return;
-
-    const row = e.target.closest('.item[data-ws]');
-    const block = row?.closest('.ws-block');
-    if (!block) return;
-
-    if (e.target.closest('button, [data-toggle]')) return;
-    cancelSideRowMoves();
-    const blocks = [...list.querySelectorAll('.ws-block')];
-    const from = blocks.indexOf(block);
-    if (from < 0 || blocks.length < 2) return;
-    const scroll0 = list.scrollTop;
-
-    drag = {
-      block,
-      blocks,
-      from,
-      ins: from,
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      y: e.clientY,
-      scroll0,
-      centers: [],
-      height: 0,
-      started: false,
-      raf: 0,
-    };
-    measure(drag);
-  });
-
-  function measure(d) {
+  const measure = (d) => {
     const rects = d.blocks.map((b) => b.getBoundingClientRect());
     d.centers = rects.map((r) => r.top + r.height / 2 + d.scroll0);
     d.height = rects[d.from].height;
-  }
+  };
 
-  function paint() {
-
-    const dy = drag.y - drag.startY + (list.scrollTop - drag.scroll0);
-    drag.ins = dropIndex(drag.centers, drag.from, drag.centers[drag.from] + dy);
-    drag.block.style.transform = `translateY(${dy}px)`;
-    for (let i = 0; i < drag.blocks.length; i++) {
-      if (i === drag.from) continue;
-      const shift = shiftOf(i, drag.from, drag.ins, drag.height);
-      drag.blocks[i].style.transform = shift ? `translateY(${shift}px)` : '';
-    }
-  }
-
-  function autoScroll() {
-    if (!drag?.started) return;
-    drag.raf = requestAnimationFrame(autoScroll);
-    const box = list.getBoundingClientRect();
-    let v = 0;
-    if (drag.y < box.top + DRAG_EDGE) v = -Math.ceil((box.top + DRAG_EDGE - drag.y) / 3);
-    else if (drag.y > box.bottom - DRAG_EDGE) v = Math.ceil((drag.y - box.bottom + DRAG_EDGE) / 3);
-    v = Math.max(-DRAG_SCROLL_MAX, Math.min(DRAG_SCROLL_MAX, v));
-    if (!v) return;
-    const before = list.scrollTop;
-    list.scrollTop = before + v;
-    if (list.scrollTop !== before) paint();
-  }
-
-  window.addEventListener(
-    'pointermove',
-    (e) => {
-      if (!drag || e.pointerId !== drag.pointerId) return;
-      drag.y = e.clientY;
-      if (!drag.started) {
-        if (Math.abs(drag.y - drag.startY) < DRAG_SLOP) return;
-        drag.started = true;
-        S.wsDragging = true;
-
-        drag.block.classList.add('dragging');
-        document.body.classList.add('ws-dragging');
-        measure(drag);
-        drag.raf = requestAnimationFrame(autoScroll);
-      }
-      e.preventDefault();
-      paint();
+  bindSidebarDrag({
+    list,
+    shouldStart: (d) => Math.abs(d.y - d.startY) >= DRAG_SLOP,
+    createDrag(e) {
+      const row = e.target.closest('.item[data-ws]');
+      const block = row?.closest('.ws-block');
+      if (!block) return null;
+      if (e.target.closest('button, [data-toggle]')) return null;
+      cancelSideRowMoves();
+      const blocks = [...list.querySelectorAll('.ws-block')];
+      const from = blocks.indexOf(block);
+      if (from < 0 || blocks.length < 2) return null;
+      if (S.sideQuery.trim() || blocks.length !== (S.state?.workspaces || []).length) return null;
+      const scroller = sideScrollEl();
+      const d = {
+        block,
+        blocks,
+        from,
+        ins: from,
+        scroll0: scroller.scrollTop,
+        centers: [],
+        height: 0,
+      };
+      measure(d);
+      return d;
     },
-    { passive: false },
-  );
-
-  function finish(commit) {
-    if (!drag) return;
-    const d = drag;
-    drag = null;
-    if (d.raf) cancelAnimationFrame(d.raf);
-    document.body.classList.remove('ws-dragging');
-    d.block.classList.remove('dragging');
-
-    for (const b of d.blocks) b.style.transform = '';
-    S.wsDragging = false;
-    if (!d.started) return;
-
-    S.wsDragEndAt = Date.now() + 200;
-    if (commit) {
-      const next = reorder(
-        d.blocks.map((b) => b.dataset.block),
-        d.from,
-        d.ins,
-      );
-      writeOrder(next);
-      if (S.state) S.state.workspaces = applyOrder(S.state.workspaces || [], next);
-    }
-    renderSidebar();
-  }
-
-  window.addEventListener('pointerup', (e) => {
-    if (drag && e.pointerId === drag.pointerId) finish(true);
+    begin(d) {
+      S.wsDragging = true;
+      d.block.classList.add('dragging');
+      document.body.classList.add('ws-dragging');
+      measure(d);
+    },
+    paint(d) {
+      const scroller = sideScrollEl();
+      const dy = d.y - d.startY + (scroller.scrollTop - d.scroll0);
+      d.ins = dropIndex(d.centers, d.from, d.centers[d.from] + dy);
+      d.block.style.transform = `translateY(${dy}px)`;
+      for (let i = 0; i < d.blocks.length; i++) {
+        if (i === d.from) continue;
+        const shift = shiftOf(i, d.from, d.ins, d.height);
+        d.blocks[i].style.transform = shift ? `translateY(${shift}px)` : '';
+      }
+    },
+    finish(d, commit) {
+      document.body.classList.remove('ws-dragging');
+      d.block.classList.remove('dragging');
+      for (const b of d.blocks) b.style.transform = '';
+      S.wsDragging = false;
+      if (!d.started) return;
+      S.wsDragEndAt = Date.now() + 200;
+      if (commit) {
+        const next = reorder(
+          d.blocks.map((b) => b.dataset.block),
+          d.from,
+          d.ins,
+        );
+        writeOrder(next);
+        if (S.state) S.state.workspaces = applyOrder(S.state.workspaces || [], next);
+      }
+      renderSidebar();
+    },
   });
-
-  window.addEventListener('pointercancel', (e) => {
-    if (drag && e.pointerId === drag.pointerId) finish(false);
-  });
-
-  window.addEventListener('blur', () => finish(false));
 }
 
 function renderEmpty() {
@@ -4096,8 +3788,6 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   S.openDetails.clear();
   clearToolBodies();
   S.expanded.add(id);
-  if (S.sideWs !== id) saveSideWs(id);
-  if (S.sideMode === 'focus') ensureFocusSidebar(id);
 
   resetPane(id, session || null);
   renderSidebar();
@@ -5617,9 +5307,6 @@ async function deleteWorkspace() {
   }
   S.view = { kind: 'empty' };
   clearLastView();
-  if (S.sideWs === id) {
-    saveSideWs((S.state?.workspaces || []).find((w) => w.id !== id)?.id || null);
-  }
   forgetPaneMemo(id);
 
   removeDraftsOf(id);
