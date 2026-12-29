@@ -44,6 +44,14 @@ test('style.css：选中态渐变只在 --active-bg 定义一次，workspace 头
   assert.doesNotMatch(css.slice(css.indexOf('.sess.on {'), css.indexOf('.sess.on::before {')), /box-shadow:/, '会话选中环不再用 box-shadow');
 });
 
+test('style.css：整个 Web 隐藏原生滚动条，且没有局部重新启用滚动条', () => {
+  const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\*\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/, '全局隐藏 Firefox 滚动条');
+  assert.match(css, /\*::-webkit-scrollbar\s*\{[^}]*display:\s*none;[^}]*\}/, '全局隐藏 WebKit 滚动条');
+  assert.doesNotMatch(css, /scrollbar-width:\s*thin\b/, '不再局部使用 thin 滚动条');
+  assert.doesNotMatch(css, /scrollbar-gutter:\s*stable\b/, '滚动条隐藏后不再预留 gutter');
+});
+
 test('style.css：折叠卡片共用 .fold / .fold-body 基础规则，不另造一套箭头和正文样式', () => {
   const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
   assert.match(css, /details\.fold > summary::before\s*\{/, '折叠箭头只在 .fold 基础规则里定义');
