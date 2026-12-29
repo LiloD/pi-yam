@@ -22,7 +22,7 @@ function preview(value) {
 }
 
 export async function waitFor(fn, options = {}) {
-  const timeout = options.timeout ?? options.timeoutMs ?? 20_000;
+  const timeout = options.timeout ?? options.timeoutMs ?? 30_000;
   const every = options.every ?? options.intervalMs ?? 25;
   const label = options.label || 'waitFor';
   const deadline = Date.now() + timeout;

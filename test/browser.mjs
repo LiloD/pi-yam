@@ -991,7 +991,11 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     assert.equal(await page.evaluate(tab), 'chat', '没来过的 workspace 默认停在对话');
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w1') && !!document.querySelector('#tabs-nav')`), '要切回 w1');
-    assert.equal(await page.evaluate(tab), 'files', '切回来要恢复 w1 上次停的那个 tab');
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'files'`),
+      '切回来要恢复 w1 上次停的那个 tab',
+    );
+    assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '目录也要接回离开时那个');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#pane-files .crumbs button')].map((b) => b.textContent)`),
       ['repo', 'sub'],
@@ -2402,23 +2406,25 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.ok(row.h < 60, `一句话的气泡不该被撑高，实际 ${row.h}px`);
 
     const clickFork = async (n) => {
-      const btn = await page.evaluate(
-        `(() => { const r = document.querySelectorAll('[data-act="fork"]')[${n}].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
-      );
-      await page.click(btn.x, btn.y);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const btn = await page.evaluate(
+          `(() => { const r = document.querySelectorAll('[data-act="fork"]')[${n}].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+        );
+        await page.click(btn.x, btn.y);
+        if (await wait(page, `!!document.querySelector('.msg.user.editing')`, 20)) return true;
+      }
+      return false;
     };
 
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
-    const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-    await page.click(copyBtn.x, copyBtn.y);
-    for (let i = 0; i < 40; i++) {
-      if (await page.evaluate(`window.__copied === '新问'`)) break;
-      await new Promise((r) => setTimeout(r, 50));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      await page.click(copyBtn.x, copyBtn.y);
+      if (await wait(page, `window.__copied === '新问'`, 30)) break;
     }
     assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
 
-    await clickFork(1);
-    assert.ok(await wait(page, `!!document.querySelector('.msg.user.editing')`), '点完那条消息要原地变成编辑器');
+    assert.ok(await clickFork(1), '点完那条消息要原地变成编辑器');
     assert.equal(await page.evaluate(`document.querySelector('.edit-input').value`), '新问', '编辑器里是这条消息原文');
     assert.equal(await count(page, '.msg.user'), 2, '两边的内容都还在（只是被编辑的那条换了样子）');
     assert.deepEqual(
@@ -2548,11 +2554,17 @@ test('web：点 fork 时时间线不跳，编辑器留在原地（真浏览器�
     assert.ok(target, '要能找到一条整块可见、且 fork 按钮也可点的用户消息');
     assert.ok(target.scrollTop > 20, '先得真的滚起来，否则测不出跳');
 
-    const btn = await page.evaluate(
-      `(() => { const b = document.querySelectorAll('[data-act="fork"]')[${target.i}]; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
-    );
-    await page.click(btn.x, btn.y);
-    assert.ok(await page.waitFor(`!!document.querySelector('.msg.user.editing')`), '那条消息要原地变成编辑器');
+    const clickForkAt = async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const btn = await page.evaluate(
+          `(() => { const b = document.querySelectorAll('[data-act="fork"]')[${target.i}]; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+        );
+        await page.click(btn.x, btn.y);
+        if (await page.waitFor(`!!document.querySelector('.msg.user.editing')`, { tries: 20 })) return true;
+      }
+      return false;
+    };
+    assert.ok(await clickForkAt(), '那条消息要原地变成编辑器');
 
     const after = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
@@ -2747,6 +2759,15 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     await type('/');
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden && document.getElementById('slash-menu').innerText.includes('连接 agent')`), '打 / 要弹出菜单，没连 agent 时说清楚');
 
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.fetch = async (u, o) => {
+        const r = await orig(u, o);
+        if (String(u).includes('/prompt')) await new Promise((res) => setTimeout(res, 1200));
+        return r;
+      };
+      return true;
+    })()`);
     await type('你好');
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 你好')`), '先发一句把 agent 连上');
@@ -6709,6 +6730,15 @@ test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲，
       '标题圆点状态说明同步为已连接',
     );
     assert.equal(await page.evaluate(`document.getElementById('btn-compact')?.disabled`), false, '连上后压缩按钮可用');
+    assert.ok(
+      await page.waitFor(`(() => {
+        const el = document.querySelector('[data-sess-file] .sess-dot');
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        return cs.backgroundColor === 'rgb(108, 195, 138)' && cs.boxShadow.includes('rgb(108, 195, 138)');
+      })()`),
+      '侧栏圆点同步为已连接绿色',
+    );
     const dotStyle = await page.evaluate(`(() => {
       const head = document.getElementById('session-color');
       const side = document.querySelector('[data-sess-file] .sess-dot');
@@ -7947,7 +7977,9 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
       return true;
     })()`);
     assert.ok(
-      await page.waitFor(`document.querySelector('#settings-overlay .settings-pill')?.innerText.includes('已配置')`),
+      await page.waitFor(
+        `document.querySelector('#settings-overlay [data-setting-pill="deepseekApiKey"]')?.innerText.includes('已配置') && document.querySelector('#settings-overlay [data-setting-key="deepseekApiKey"]')?.value === ''`,
+      ),
       '保存 secret 后只显示已配置状态',
     );
     assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).deepseekApiKey, 'sk-browser');

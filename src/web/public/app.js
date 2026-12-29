@@ -7099,6 +7099,10 @@ function paintHead() {
   paintConnectBtn();
   paintCompactBtn();
   updatePlaceholder();
+  if (S.slash.open) {
+    ensureCommands();
+    paintSlashMenu();
+  }
 }
 
 function paintConnectBtn() {

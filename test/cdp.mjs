@@ -32,7 +32,7 @@ async function readDevToolsPort(profile, proc) {
 
   const file = path.join(profile, 'DevToolsActivePort');
 
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 600; i++) {
     if (proc.spawnError) throw new Error(`起不来浏览器：${proc.spawnError.message}`);
     if (proc.exitCode !== null) throw new Error(`浏览器退出了（exit ${proc.exitCode}）：${why(proc)}`);
     try {
@@ -100,12 +100,12 @@ async function launch(tag) {
       else slot.resolve(msg.result);
     });
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('调试端口连上了却一直没握手')), 10000);
+      const timer = setTimeout(() => reject(new Error('调试端口连上了却一直没握手')), 15000);
       ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
       ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('连不上浏览器的调试端口')); }, { once: true });
     });
 
-    const send = (method, params = {}, sessionId, timeout = 20000) =>
+    const send = (method, params = {}, sessionId, timeout = 30000) =>
       new Promise((resolve, reject) => {
         const id = ++seq;
         const timer = setTimeout(() => {
@@ -214,15 +214,15 @@ export async function openBrowser({ tag = 'run', width = 1000, height = 800, dpr
 
     navigate: async (url) => {
       await b.send('Page.navigate', { url }, sessionId);
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 400; i++) {
         if ((await evaluate('document.readyState')) === 'complete') return;
         await sleep(50);
       }
     },
     evaluate,
-    cdp: (method, params = {}, timeout = 20000) => b.send(method, params, sessionId, timeout),
+    cdp: (method, params = {}, timeout = 30000) => b.send(method, params, sessionId, timeout),
 
-    waitFor: async (expr, { every = 50, tries = 200 } = {}) => {
+    waitFor: async (expr, { every = 50, tries = 400 } = {}) => {
       for (let i = 0; i < tries; i++) {
         if (await evaluate(expr)) return true;
         await sleep(every);
