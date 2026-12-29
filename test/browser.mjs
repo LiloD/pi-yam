@@ -2761,10 +2761,11 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
 
     await page.evaluate(`(() => {
       const orig = window.fetch.bind(window);
-      window.fetch = async (u, o) => {
-        const r = await orig(u, o);
-        if (String(u).includes('/prompt')) await new Promise((res) => setTimeout(res, 1200));
-        return r;
+      window.__releasePrompt = null;
+      window.fetch = (u, o) => {
+        const p = orig(u, o);
+        if (!String(u).includes('/prompt')) return p;
+        return p.then((r) => new Promise((resolve) => { window.__releasePrompt = () => resolve(r); }));
       };
       return true;
     })()`);
@@ -2774,6 +2775,9 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '新会话发完消息输入框还在');
 
     await type('/');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
+    assert.equal(await page.evaluate(`typeof window.__releasePrompt === 'function'`), true, 'prompt 响应确实还扣在测试手里');
+    await page.evaluate(`window.__releasePrompt()`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 3`), '连上后要列出三条命令');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),

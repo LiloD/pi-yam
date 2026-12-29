@@ -55,7 +55,9 @@ const groups = [];
 if (otherFiles.length) groups.push({ files: otherFiles, timeoutMs: DEFAULT_TIMEOUT_MS });
 if (browserFiles.length) groups.push({ files: browserFiles, timeoutMs: BROWSER_TIMEOUT_MS });
 
+let exitCode = 0;
 for (const group of groups) {
   const code = await runTest(withTimeout(group.files, group.timeoutMs));
-  if (code !== 0) process.exit(code);
+  if (code !== 0 && exitCode === 0) exitCode = code;
 }
+process.exit(exitCode);

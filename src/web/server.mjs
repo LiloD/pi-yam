@@ -2472,7 +2472,9 @@ export async function serve({
       } catch {}
     }
     clients.clear();
+    let forceTimer = null;
     rawClose(async (err) => {
+      if (forceTimer) clearTimeout(forceTimer);
       if (stopAgentdOnClose) {
         try {
           await stopAgentd(root);
@@ -2482,9 +2484,15 @@ export async function serve({
     });
     setImmediate(() => {
       try {
-        server.closeAllConnections?.();
+        server.closeIdleConnections?.();
       } catch {}
     });
+    forceTimer = setTimeout(() => {
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+    }, 1500);
+    forceTimer.unref?.();
     return server;
   };
 
