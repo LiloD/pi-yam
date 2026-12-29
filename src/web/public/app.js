@@ -3066,7 +3066,7 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
           const label = workspaceLabelOf(w);
           const dir = workspaceShortPath(w.dir);
           return `<button type="button" class="new-sess-item${current ? ' current' : ''}" role="option"
-            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.name || ''} ${w.role || ''} ${w.dir || ''}`.toLowerCase())}"
+            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.name || ''} ${w.role || ''}`.toLowerCase())}"
             title="${esc(w.dir || label)}">
             <span class="new-sess-ico" aria-hidden="true">${esc(newSessionInitials(label))}</span>
             <span class="new-sess-body">

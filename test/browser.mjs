@@ -30,8 +30,11 @@ after(async () => {
   await closeBrowser();
 });
 
+let homeSeq = 0;
+
 function makeHome() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-browser-test-'));
+  const base = path.join(os.tmpdir(), `yam-browser-test-${process.pid}-${Date.now()}-${++homeSeq}`);
+  fs.mkdirSync(base);
   const home = path.join(base, 'home');
   const repo = path.join(base, 'repo');
   testHomes.add(home);
@@ -4432,6 +4435,16 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
       '全局新建按钮打开可搜索的 workspace 选择器',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('#new-session-menu .new-sess-item').length`), 2);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-sess-search-input');
+      el.value = 'home';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#new-session-menu .new-sess-item')].filter((x) => !x.hidden).length === 0`),
+      '过滤不看公共父路径，避免路径里偶然出现 id 时误命中',
+    );
     await page.evaluate(`(() => {
       const el = document.getElementById('new-sess-search-input');
       el.value = 'w2';
