@@ -218,7 +218,7 @@ export function matchesInboxQuery(row, query) {
     .split(/\s+/)
     .filter(Boolean);
   if (!tokens.length) return true;
-  const hay = [row?.name, row?.preview, row?.wsId, row?.role, row?.file]
+  const hay = [row?.name, row?.preview, row?.wsId, row?.wsName, row?.role, row?.file]
     .filter((v) => v != null)
     .join('\n')
     .toLowerCase();
@@ -227,7 +227,7 @@ export function matchesInboxQuery(row, query) {
 
 export function matchesSessionQuery(wsRow, session, query) {
   return matchesInboxQuery(
-    { ...session, wsId: wsRow?.id, role: wsRow?.role },
+    { ...session, wsId: wsRow?.id, wsName: wsRow?.name || wsRow?.id, role: wsRow?.role },
     query,
   );
 }
@@ -325,6 +325,7 @@ export function buildInboxView({
       const row = {
         ...s,
         wsId: w.id,
+        wsName: w.name || w.id,
         role: w.role || null,
         key,
         at,

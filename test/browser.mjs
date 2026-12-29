@@ -8387,3 +8387,122 @@ test('web：侧栏搜索框在所有视图都可用，新建会话入口在头�
     removeDirSync(base);
   }
 });
+
+test('web：workspace 名称创建可设、双击改名，侧栏/头部/选择器/inbox 都优先显示名称（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const url = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+
+  let page;
+  try {
+    page = await openBrowser({ tag: 'workspace-name', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-new-ws')`), '空列表能进入新建 workspace');
+    await page.evaluate(`document.getElementById('btn-new-ws').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-name') && !!document.getElementById('new-id')`));
+    await page.evaluate(`(() => {
+      const el = document.getElementById('new-name');
+      el.value = '前端项目';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('new-id').value.length > 0`), '自动生成 id');
+    await page.evaluate(`document.getElementById('btn-create').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.head .ws')?.innerText === '前端项目'`),
+      '新建时设置的名称立刻显示在 workspace 头部',
+    );
+
+    const state = await (await fetch(`${url}/api/state`, { headers: H })).json();
+    const ws = state.workspaces[0];
+    assert.equal(ws.name, '前端项目');
+    assert.match(ws.id, /^dev-/);
+    assert.equal(ws.dir, path.join(home, 'workspaces', ws.id), '目录和本地路径仍按 id');
+
+    writeSession(sessionsRoot, ws.dir, [{ role: 'user', content: [{ type: 'text', text: '给这条会话起个标题' }] }], 'named');
+    await fetch(`${url}/api/workspaces`, {
+      method: 'POST',
+      headers: H,
+      body: JSON.stringify({ role: 'dev', id: 'plain' }),
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('[data-ws="${ws.id}"] .id')?.innerText === '前端项目' && document.querySelector('[data-ws="plain"] .id')?.innerText === 'plain'`,
+      ),
+      '侧栏有名字显示名字，没名字显示 id',
+    );
+
+    await page.evaluate(`document.querySelector('[data-ws="${ws.id}"]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === '前端项目'`), '会话页头部显示名称');
+
+    await page.evaluate(
+      `document.querySelector('[data-ws="${ws.id}"] .id').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })), true`,
+    );
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal .modal-input')`), '双击 workspace 打开改名');
+    assert.equal(await page.evaluate(`document.querySelector('.modal .modal-input').value`), '前端项目');
+    await page.evaluate(`(() => {
+      const el = document.querySelector('.modal .modal-input');
+      el.value = '改过的名字';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.closest('form').requestSubmit();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(
+        `!document.getElementById('modal') && !document.querySelector('.modal') && document.querySelector('[data-ws="${ws.id}"] .id')?.innerText === '改过的名字' && document.querySelector('.head .ws')?.innerText === '改过的名字'`,
+      ),
+      '改名后侧栏和头部一起更新',
+    );
+    assert.ok(
+      await page.evaluate(`!!document.querySelector('[data-block="${ws.id}"]') && !document.querySelector('[data-block="改过的名字"]')`) ,
+      '改名不换 workspace id 和数据属性',
+    );
+
+    await page.evaluate(`document.getElementById('btn-inbox-new').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.new-session-hero .new-session-ws-picker')?.innerText === '改过的名字'`),
+      '新会话页显示 workspace 名称',
+    );
+    await page.evaluate(`document.getElementById('new-session-ws-picker').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('new-session-menu')`), '打开新会话选择器');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.new-sess-item[data-new-ws="${ws.id}"] .new-sess-name')?.innerText`),
+      '改过的名字',
+      '新会话选择器显示名称',
+    );
+    await page.evaluate(
+      `document.querySelector('#new-sess-search-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`,
+    );
+
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.inbox-row[data-sess-ws="${ws.id}"] .sess-ws')?.innerText === '改过的名字'`),
+      'inbox 行显示 workspace 名称',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-filter').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('[data-morph="inbox-filter-opt-workspaces:${ws.id}"] .side-filter-label')?.innerText === '改过的名字'`,
+      ),
+      '筛选面板显示 workspace 名称',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});

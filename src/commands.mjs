@@ -79,7 +79,13 @@ export function ensureRoleMemory(home, role) {
   return dir;
 }
 
-export function init({ home, role, as, force }) {
+export function normalizeWorkspaceName(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new Error('workspace 名称必须是字符串');
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+export function init({ home, role, as, force, name }) {
   const p = paths(home);
   const roleFile = roleFileOf(home, role);
   if (!fs.existsSync(roleFile)) throw new Error(`找不到 role: ${roleFile}`);
@@ -94,12 +100,12 @@ export function init({ home, role, as, force }) {
   const wsDir = p.workspace(instance);
 
   const existed = fs.existsSync(wsDir);
+  const existingMeta = existed ? readJson(path.join(wsDir, META)) : null;
   if (existed) {
-    const meta = readJson(path.join(wsDir, META));
-    if (meta && meta.role !== role) {
-      throw new Error(`这个 workspace 是 role "${meta.role}" 的，不是 "${role}"；要换 role 先 yam rm`);
+    if (existingMeta && existingMeta.role !== role) {
+      throw new Error(`这个 workspace 是 role "${existingMeta.role}" 的，不是 "${role}"；要换 role 先 yam rm`);
     }
-    if (!force && !meta && fs.readdirSync(wsDir).some((n) => n !== META)) {
+    if (!force && !existingMeta && fs.readdirSync(wsDir).some((n) => n !== META)) {
       throw new Error(`目录已存在且不是 yam workspace: ${wsDir}\n确认要接管就加 --force（rm 时会整个目录删掉）`);
     }
   }
@@ -107,7 +113,14 @@ export function init({ home, role, as, force }) {
 
   writeRoleAgents(home, role, profile, { strict: true });
   writeWorkspaceAgents(wsDir);
-  writeMeta(wsDir, { role, instance });
+  const inheritedName = typeof existingMeta?.name === 'string' ? existingMeta.name : undefined;
+  const workspaceName = normalizeWorkspaceName(name === undefined ? inheritedName : name);
+  writeMeta(wsDir, {
+    role,
+    instance,
+    ...(workspaceName ? { name: workspaceName } : {}),
+    ...(existingMeta?.createdAt ? { createdAt: existingMeta.createdAt } : {}),
+  });
 
   return {
     instance,
@@ -135,10 +148,23 @@ export function list({ home }) {
       const meta = readJson(path.join(p.workspaces, d.name, META));
       return {
         instance: d.name,
+        name: typeof meta?.name === 'string' ? normalizeWorkspaceName(meta.name) || null : null,
         role: meta ? meta.role : '(unknown)',
         workspace: path.join(p.workspaces, d.name),
       };
     });
+}
+
+export function renameWorkspace({ home, instance, name }) {
+  const wsDir = paths(home).workspace(instance);
+  const meta = readJson(path.join(wsDir, META));
+  if (!meta) throw new Error(`不是 yam 实例: ${wsDir}`);
+  const next = { ...meta };
+  const normalized = normalizeWorkspaceName(name);
+  if (normalized) next.name = normalized;
+  else delete next.name;
+  writeFileAtomic(path.join(wsDir, META), JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8' });
+  return { instance, name: normalized || null };
 }
 
 export function remove({ home, instance }) {
@@ -580,7 +606,7 @@ function writeRoleAgents(home, role, profile, { strict = false } = {}) {
 function writeMeta(wsDir, data) {
   writeFileAtomic(
     path.join(wsDir, META),
-    JSON.stringify({ ...data, createdAt: new Date().toISOString() }, null, 2) + '\n',
+    JSON.stringify({ ...data, createdAt: data.createdAt || new Date().toISOString() }, null, 2) + '\n',
     { encoding: 'utf8' },
   );
 }

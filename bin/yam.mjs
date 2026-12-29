@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { init, list, remove, up } from '../src/commands.mjs';
+import { init, list, remove, renameWorkspace, up } from '../src/commands.mjs';
 import { defaultHome } from '../src/home.mjs';
 import { watchCommand, watchdCommand } from '../src/watch-cli.mjs';
 import { AgentdClient, daemonStatus as agentdStatus, stopAgentd } from '../src/agentd-client.mjs';
@@ -25,9 +25,12 @@ import {
 const USAGE = `yam — Pi 之上的角色与资源层
 
 用法:
-  yam init <role> [<id>] [--force]      按 role 建一个 workspace；不给 id 就起一个 <role>-xxxxxx
+  yam init <role> [<id>] [--name <名称>] [--force]
+                                        按 role 建一个 workspace；不给 id 就起一个 <role>-xxxxxx
+                                        名称只用于显示，可留空，也不要求和别人不同
   yam up <id> [选项] [-- <pi 参数>]     渲染两份 AGENTS.md 并启动 pi
   yam ls                                列出 workspace
+  yam rename <id> [<名称>]              改 workspace 的显示名称（不给名称就清掉）
   yam rm <id>                           删 workspace（整个目录，不检查 git 状态）
   yam web [--port 7777] [--idle 60]
                                         起控制台：看/改 role、看 workspace、在里面跟 agent 说话
@@ -134,9 +137,9 @@ async function main(argv) {
         return process.stdout.write(USAGE);
 
       case 'init': {
-        if (!arg) throw new Error('用法: yam init <role> [<id>]');
+        if (!arg) throw new Error('用法: yam init <role> [<id>] [--name <名称>]');
         if (rest.length > 1) throw new Error(`多余的参数: ${rest.slice(1).join(' ')}`);
-        const r = init({ home, role: arg, as: rest[0], force: values.force });
+        const r = init({ home, role: arg, as: rest[0], force: values.force, name: values.name });
         console.log(`${r.instance}  ${r.created ? '(new)' : '(refresh)'}`);
         console.log(`workspace  ${r.workspace}\n`);
         for (const row of r.rows) console.log(`  ${row.id}  ${row.path}`);
@@ -148,8 +151,22 @@ async function main(argv) {
         const rows = list({ home });
         if (rows.length === 0) return console.log('(空)');
         const w1 = Math.max(...rows.map((r) => r.instance.length));
+        const named = rows.filter((r) => r.name);
+        const wName = named.length ? Math.max(...named.map((r) => r.name.length)) : 0;
         const w2 = Math.max(...rows.map((r) => r.role.length));
-        for (const r of rows) console.log(`${r.instance.padEnd(w1)}  ${r.role.padEnd(w2)}  ${r.workspace}`);
+        for (const r of rows) {
+          const name = wName ? `${(r.name || '').padEnd(wName)}  ` : '';
+          console.log(`${r.instance.padEnd(w1)}  ${name}${r.role.padEnd(w2)}  ${r.workspace}`);
+        }
+        return;
+      }
+
+      case 'rename': {
+        if (!arg) throw new Error('用法: yam rename <id> [<名称>]');
+        if (rest.length > 1) throw new Error(`多余的参数: ${rest.slice(1).join(' ')}`);
+        if (rest.length > 0 && values.name !== undefined) throw new Error('位置参数和 --name 只能给一个');
+        const r = renameWorkspace({ home, instance: arg, name: rest[0] ?? values.name ?? '' });
+        console.log(r.name ? `${r.instance} 已命名为 ${r.name}` : `${r.instance} 已清掉名称`);
         return;
       }
 
@@ -328,6 +345,7 @@ function parseCli(argv) {
         port: { type: 'string', short: 'p' },
         idle: { type: 'string' },
         ws: { type: 'string' },
+        name: { type: 'string' },
         all: { type: 'boolean' },
         json: { type: 'boolean' },
 

@@ -2040,7 +2040,7 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
   const archived = s.archived ? ' archived' : '';
   const tagText = s.archived ? '已归档' : tag;
   const tagHtml = tagText ? `<span class="sess-archived">${esc(tagText)}</span>` : '';
-  const wsLabel = esc(wsId);
+  const wsLabel = esc(workspaceLabel(wsId));
   const pinMark =
     pinned && !s.archived ? `<span class="pin-mark" title="已置顶" aria-label="已置顶">${ICON_PIN}</span>` : '';
   const when = esc(inboxWhenText(s, busy, dot));
@@ -2050,7 +2050,7 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
     ${dotHtml}
     <div class="sess-body">
       <div class="sess-line1">
-        <span class="sess-ws" title="workspace">${wsLabel}</span>${tagHtml}${pinMark}
+        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}
         <span class="sess-right">
           <span class="sess-when">${when}</span>
           <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
@@ -2095,7 +2095,7 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
   };
   const wsOptions = ws.map((w) => ({
     id: w.id,
-    label: w.id,
+    label: workspaceLabelOf(w),
     sub: w.role || '',
     count: unarchivedCountOf(w),
   }));
@@ -2307,12 +2307,13 @@ function renderSidebar() {
         const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8 });
         const more = q || onlyAttached ? 0 : (w.sessions?.count || 0) - items.length;
 
+        const label = workspaceLabelOf(w);
         return `<div class="ws-block" data-block="${esc(w.id)}">
           <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-            <span class="id">${esc(w.id)}</span>
+            <span class="id"${w.name ? ` title="${esc(w.id)}"` : ''}>${esc(label)}</span>
             ${wsBadgesHtml(wsStats.get(w.id))}
             <button type="button" class="ws-row-new" data-new-sess-ws="${esc(w.id)}"
-              title="在 ${esc(w.id)} 新建会话" aria-label="在 ${esc(w.id)} 新建会话">+</button>
+              title="在 ${esc(label)} 新建会话" aria-label="在 ${esc(label)} 新建会话">+</button>
             <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
               title="${expanded ? '收起' : '展开'}"></span>
           </div>
@@ -2437,6 +2438,12 @@ function renderSidebar() {
         S.expanded.add(el.dataset.ws);
         S.attachedOnly.delete(el.dataset.ws);
         selectWorkspace(el.dataset.ws);
+      };
+      el.ondblclick = (e) => {
+        if (Date.now() < S.wsDragEndAt) return;
+        if (e.target.closest('button, [data-toggle]')) return;
+        e.stopPropagation();
+        void startRenameWorkspace(el.dataset.ws);
       };
     }
     for (const el of document.querySelectorAll('[data-new-sess-ws]')) {
@@ -2988,6 +2995,18 @@ function workspaceShortPath(dir) {
   return raw;
 }
 
+function workspaceLabelOf(ws) {
+  if (!ws) return '';
+  return ws.name || ws.id || '';
+}
+
+function workspaceLabel(wsId) {
+  const ws = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  if (ws) return workspaceLabelOf(ws);
+  if (S.detail && S.detail.id === wsId) return S.detail.name || S.detail.id;
+  return wsId || '';
+}
+
 function currentSideWorkspaceId() {
   return S.view.kind === 'ws' ? S.view.id : null;
 }
@@ -3027,14 +3046,15 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
       ordered
         .map((w) => {
           const current = w.id === currentId;
+          const label = workspaceLabelOf(w);
           const dir = workspaceShortPath(w.dir);
           return `<button type="button" class="new-sess-item${current ? ' current' : ''}" role="option"
-            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.role || ''} ${w.dir || ''}`.toLowerCase())}"
-            title="${esc(w.dir || w.id)}">
-            <span class="new-sess-ico" aria-hidden="true">${esc(newSessionInitials(w.id))}</span>
+            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.name || ''} ${w.role || ''} ${w.dir || ''}`.toLowerCase())}"
+            title="${esc(w.dir || label)}">
+            <span class="new-sess-ico" aria-hidden="true">${esc(newSessionInitials(label))}</span>
             <span class="new-sess-body">
               <span class="new-sess-line1">
-                <span class="new-sess-name">${esc(w.id)}</span>
+                <span class="new-sess-name">${esc(label)}</span>
                 ${current ? '<span class="new-sess-current">当前</span>' : ''}
                 ${w.role ? `<span class="new-sess-role">${esc(w.role)}</span>` : ''}
               </span>
@@ -3745,7 +3765,10 @@ function renderEmpty() {
     </div>`;
 }
 
+let workspaceDetailSeq = 0;
+
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
+  const detailSeq = ++workspaceDetailSeq;
   endEditQuietly();
   if (opts.skipSaveDraft) clearTimeout(draftTimer);
   else saveDraftNow();
@@ -3764,6 +3787,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     savePaneMemo();
   }
   const sig = currentViewSig();
+  const stale = () => detailSeq !== workspaceDetailSeq || currentViewSig() !== sig;
   rememberView(subagent);
   S.detail = null;
   S.messages = [];
@@ -3795,7 +3819,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
 
   try {
     const detail = await api(`/api/ws/${encodeURIComponent(id)}`);
-    if (currentViewSig() !== sig) return;
+    if (stale()) return;
     S.detail = detail;
 
     const target = session || null;
@@ -3806,11 +3830,11 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
       if (attached) await attachSnapshot(target);
       else await loadTranscript(target);
     }
-    if (currentViewSig() !== sig) return;
+    if (stale()) return;
     S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
     await loadSubagents({ quiet: true });
-    if (currentViewSig() !== sig) return;
+    if (stale()) return;
     if (subagent) {
       const row = subagentById(subagent);
       const rootId = currentMainSessionId();
@@ -3822,10 +3846,10 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
       rememberView(null);
     }
   } catch (err) {
-    if (currentViewSig() !== sig) return;
+    if (stale()) return;
     showError(err);
   }
-  if (currentViewSig() !== sig) return;
+  if (stale()) return;
   if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
@@ -5199,6 +5223,40 @@ function ingestPendingUi(snap) {
   }
 }
 
+async function startRenameWorkspace(wsId) {
+  const ws = (S.state?.workspaces || []).find((w) => w.id === wsId) || (S.detail?.id === wsId ? S.detail : null);
+  const { ok, value } = await openModal({
+    title: '重命名 workspace',
+    value: ws?.name || '',
+    placeholder: ws?.id || '留空就显示 id',
+    okText: '保存',
+  });
+  if (ok) await saveWorkspaceName(wsId, value || '');
+}
+
+async function saveWorkspaceName(wsId, name) {
+  let res;
+  try {
+    res = await api(`/api/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    });
+  } catch (err) {
+    await alertModal(err.message, '改名失败');
+    return;
+  }
+  await refreshSidebarOnly(wsId);
+  const ws = (S.state?.workspaces || []).find((w) => w.id === wsId);
+  if (ws) ws.name = res?.name || null;
+  if (S.view.kind === 'ws' && S.view.id === wsId) {
+    if (S.detail) S.detail.name = res?.name || null;
+    renderSidebar();
+    if (!S.detail) renderWorkspaceShell(true);
+    else if (S.view.newPage && !S.view.session) renderNewSessionPage(false);
+    else if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
+  }
+}
+
 async function startRename(wsId, file) {
   const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => sameLoose(x.file, file));
   const { ok, value } = await openModal({
@@ -5291,10 +5349,12 @@ async function unarchiveSession(wsId, file) {
 
 async function deleteWorkspace() {
   const id = S.view.id;
+  const label = workspaceLabel(id);
+  const shown = label && label !== id ? `"${label}"（${id}）` : `"${id}"`;
   if (
     !(await confirmModal(
       '删除 workspace？',
-      `"${id}" 整个目录会删掉，里面没提交的改动也跟着没。\n主 agent 的 Pi 会话不会被删；这个 workspace 的动态 subagent 会话会一起清理。`,
+      `${shown} 整个目录会删掉，里面没提交的改动也跟着没。\n主 agent 的 Pi 会话不会被删；这个 workspace 的动态 subagent 会话会一起清理。`,
       '删除',
     ))
   )
@@ -6720,7 +6780,7 @@ function shellHeadHtml() {
   const title = sessionName();
   const updated = sessionTime();
   return `<div class="head">
-      <h1 class="title"><span class="ws">${esc(d.id)}</span>${
+      <h1 class="title"><span class="ws" title="${esc(d.id)}">${esc(workspaceLabel(d.id))}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
       ${
@@ -6865,7 +6925,7 @@ function updateWorkspaceShellInPlace() {
 }
 
 function newSessionPageHtml(d) {
-  const id = S.view.id;
+  const label = workspaceLabel(d.id) || S.view.id;
   const role = d?.role || '';
   const dir = d?.dir || '';
   const meta = [role ? `role: ${role}` : '', workspaceShortPath(dir)].filter(Boolean).join(' · ');
@@ -6873,7 +6933,7 @@ function newSessionPageHtml(d) {
     <div class="new-session-body">
       <div class="new-session-center">
         <h1 class="new-session-hero">在 <button type="button" class="new-session-ws-picker" id="new-session-ws-picker"
-          title="切换 workspace" aria-haspopup="dialog" aria-expanded="false">${esc(id)}</button> 里做点什么？</h1>
+          title="切换 workspace" aria-haspopup="dialog" aria-expanded="false">${esc(label)}</button> 里做点什么？</h1>
         <div class="new-session-sub" id="new-session-sub">${esc(meta)}</div>
         <div class="new-session-composer">
           <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
@@ -6909,12 +6969,14 @@ function renderNewSessionPage(loading) {
   if (!d) {
     if (loading) {
       main.dataset.wsId = '';
-      main.innerHTML = `<div class="head"><h1>${esc(id)}</h1></div><div class="empty">读取 workspace…</div>`;
+      main.innerHTML = `<div class="head"><h1>${esc(workspaceLabel(id))}</h1></div><div class="empty">读取 workspace…</div>`;
     }
     return;
   }
   const existing = main.querySelector('[data-new-page]');
   if (existing && main.dataset.wsId === id && document.getElementById('input')) {
+    const picker = document.getElementById('new-session-ws-picker');
+    if (picker) picker.textContent = workspaceLabel(id);
     const sub = document.getElementById('new-session-sub');
     if (sub) {
       sub.textContent = [d.role ? `role: ${d.role}` : '', workspaceShortPath(d.dir)]
@@ -6967,12 +7029,12 @@ function renderWorkspaceShell(loading) {
   }
   if (!d && loading) {
     if (main) main.dataset.wsId = '';
-    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div><div class="empty">读取 workspace…</div>`;
+    main.innerHTML = `<div class="head"><h1>${esc(workspaceLabel(S.view.id))}</h1></div><div class="empty">读取 workspace…</div>`;
     return;
   }
   if (!d) {
     main.dataset.wsId = '';
-    main.innerHTML = `<div class="head"><h1>${esc(S.view.id)}</h1></div>${banner()}${loading ? '' : '<div class="empty">加载失败</div>'}`;
+    main.innerHTML = `<div class="head"><h1>${esc(workspaceLabel(S.view.id))}</h1></div>${banner()}${loading ? '' : '<div class="empty">加载失败</div>'}`;
     return;
   }
 
@@ -9740,7 +9802,7 @@ async function compactContext() {
   }
 }
 
-let newWs = { role: null, id: '', auto: true, busy: false };
+let newWs = { role: null, id: '', name: '', auto: true, busy: false };
 
 function openNewWorkspace() {
   closeNewSessionMenu();
@@ -9749,6 +9811,7 @@ function openNewWorkspace() {
   newWs = {
     role: roles.some((r) => r.name === newWs.role) ? newWs.role : roles[0]?.name || null,
     id: '',
+    name: '',
     auto: true,
     busy: false,
   };
@@ -9781,6 +9844,10 @@ function renderNewWorkspace() {
         </select>
       </div>
       <div>
+        <label for="new-name">名称</label>
+        <input id="new-name" spellcheck="false" placeholder="workspace 名字，可以重复" />
+      </div>
+      <div>
         <label for="new-id">id</label>
         <input id="new-id" spellcheck="false" placeholder="留空会自动生成 &lt;role&gt;-xxxxxx" />
         <div class="hint" id="new-id-hint"></div>
@@ -9801,6 +9868,12 @@ function renderNewWorkspace() {
     newWs.role = sel.value;
     newWs.auto = true;
     refreshSuggestion();
+  };
+
+  const nameInp = document.getElementById('new-name');
+  nameInp.value = newWs.name;
+  nameInp.oninput = () => {
+    newWs.name = nameInp.value;
   };
 
   const inp = document.getElementById('new-id');
@@ -9888,7 +9961,7 @@ async function createWorkspace() {
   try {
     const r = await api('/api/workspaces', {
       method: 'POST',
-      body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined }),
+      body: JSON.stringify({ role: newWs.role, id: newWs.id || undefined, name: newWs.name || undefined }),
     });
     applyState(await api('/api/state'));
     S.expanded.add(r.instance);
