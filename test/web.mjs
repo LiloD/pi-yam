@@ -362,14 +362,6 @@ test('agents：fork 后事件和退出都用新 key，进程退出会从 hub 移
   const dir = tmp('yam-fork-key-');
   const events = [];
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: (e) => events.push(e) });
-  const waitFor = async (fn, ms = 4000) => {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      if (fn()) return;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    throw new Error('waitFor timeout');
-  };
   try {
     const sessionFile = path.join(dir, 'session.jsonl');
     fs.writeFileSync(
@@ -423,6 +415,80 @@ test('agents：并发 fresh 启动去重，先后两次仍然各自新建', asyn
     assert.equal(hub.listByWs('w').length, 1, '只能起一个 pi');
     const c = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true });
     assert.notEqual(c.key, a.key, '上一次完成后的 fresh 仍然各自新建');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+test('agents：不同请求的 fresh 启动不共用进行中的作业，第二个被 workspace 锁拒绝', async () => {
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const [a, b] = await Promise.allSettled([
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, dedupeFresh: false }),
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, dedupeFresh: false }),
+    ]);
+    const ok = [a, b].filter((r) => r.status === 'fulfilled');
+    const failed = [a, b].filter((r) => r.status === 'rejected');
+    assert.equal(ok.length, 1, '只能有一个新会话启动成功');
+    assert.equal(failed.length, 1, '并发第二个新会话不能复用第一个的 agent');
+    assert.match(String(failed[0].reason?.message), /已有新会话正在启动/);
+    assert.equal(hub.listByWs('w').length, 1, '只起一个 pi');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+test('agents：同一会话已有运行中实例时 fresh 启动不会开出双写 agent', async () => {
+  const dir = tmp('yam-fresh-conflict-');
+  const sessionFile = path.join(dir, 'sess.jsonl');
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const first = await hub.start({ ws: 'w', dir: HERE, session: sessionFile, snapshot: false });
+    await assert.rejects(
+      () => hub.start({ ws: 'w', dir: HERE, session: sessionFile, fresh: true, dedupeFresh: false, snapshot: false }),
+      /这个会话已经有 agent 在运行/,
+    );
+    assert.equal(hub.listByWs('w').length, 1, '同一会话只能有一个 agent');
+    assert.equal(hub.agents.get(first.key)?.stopping, false);
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+    removeDirSync(dir);
+  }
+});
+
+test('agents：快照缓存已建立后迟到的同一 message_end 不会追加出重复消息', async () => {
+  const dir = tmp('yam-snap-dedupe-');
+  const prev = process.env.FAKE_PI_REPLAY_USER_END_MS;
+  process.env.FAKE_PI_REPLAY_USER_END_MS = '300';
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, '你好');
+    const snap = await hub.snapshotOf(a.key);
+    assert.deepEqual(snap.messages.map((m) => m.role), ['user', 'assistant'], '先拿到包含这次问答的快照');
+    await sleep(450);
+    const again = await hub.snapshotOf(a.key);
+    assert.deepEqual(again.messages.map((m) => m.role), ['user', 'assistant'], '迟到的重复 message_end 不能再追加一份');
+  } finally {
+    if (prev === undefined) delete process.env.FAKE_PI_REPLAY_USER_END_MS;
+    else process.env.FAKE_PI_REPLAY_USER_END_MS = prev;
+    await hub.stopAll();
+    hub.dispose();
+    removeDirSync(dir);
+  }
+});
+
+test('agents：启动请求带 requestId 时该 agent 的每条事件都带回同一个 requestId', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, requestId: 'req-123' });
+    await hub.prompt(a.key, '你好');
+    await waitFor(() => events.length > 0, { label: '等待请求事件' });
+    assert.ok(events.every((e) => e.requestId === 'req-123'), '该 agent 的所有事件都要带 requestId，前端才能和发起请求对齐');
   } finally {
     await hub.stopAll();
     hub.dispose();
@@ -714,6 +780,74 @@ test('web：/commands 从 pi 读命令，去掉本机路径，按 workspace 校�
   assert.deepEqual(crossWs, { connected: false, commands: [] }, '别的 workspace 的 key 不能用');
 });
 
+test('web：带 key 的 prompt / compact / abort 遇到失效 agent 时 fail-closed，不落到别的会话', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const otherFile = writeSession(
+    sessionsRoot,
+    created.workspace,
+    [
+      { type: 'session', version: 3, id: 's-other', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '另一个会话' }], timestamp: 1000 } },
+    ],
+    'other',
+  );
+  const startFile = writeSession(
+    sessionsRoot,
+    created.workspace,
+    [
+      { type: 'session', version: 3, id: 's-start', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '待恢复会话' }], timestamp: 1000 } },
+    ],
+    'start',
+  );
+  const started = await (await post('/api/ws/w1/start', { session: startFile })).json();
+  const latest = await (await post('/api/ws/w1/start', { session: otherFile })).json();
+  assert.notEqual(latest.key, started.key, '再起一个同 workspace 的另一个会话 agent');
+  await srv.hub.stop(started.key);
+
+  const prompt = await post('/api/ws/w1/prompt', { key: started.key, message: '串台？' });
+  assert.equal(prompt.status, 409, '失效 key 的 prompt 不能回退到同 workspace 的 latest/新会话');
+  const compact = await post('/api/ws/w1/compact', { key: started.key });
+  assert.equal(compact.status, 409, '失效 key 的 compact 不能压到别的 agent');
+  const abort = await (await post('/api/ws/w1/abort', { key: started.key })).json();
+  assert.deepEqual(abort, { steering: [], followUp: [], interrupted: false }, '失效 key 的 abort 不能中止别的 agent');
+  const commands = await (await get(`/api/ws/w1/commands?key=${encodeURIComponent(started.key)}&session=${encodeURIComponent(started.sessionFile)}`)).json();
+  assert.deepEqual(commands, { connected: false, commands: [] }, '失效 key 的 commands 不能落回别的 agent');
+  const still = await (await get(`/api/ws/w1/commands?key=${encodeURIComponent(latest.key)}`)).json();
+  assert.equal(still.connected, true, '另一个 agent 没被误伤');
+
+  const recovered = await post('/api/ws/w1/prompt', {
+    key: started.key,
+    session: startFile,
+    message: '同一会话恢复',
+    requestId: 'req-recover',
+  });
+  assert.equal(recovered.status, 200, '失效 key 但明确带了 session 时要能接回同一条会话');
+  const rj = await recovered.json();
+  assert.equal(rj.sessionFile, startFile, '不能落回别的会话');
+  const compact2 = await post('/api/ws/w1/compact', { key: started.key, session: startFile });
+  assert.equal(compact2.status, 200, 'compact 带失效 key + session 时按同一条会话找回 agent');
+});
+
 test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发给 pi', async (t) => {
   const { base: dir, home } = makeHome();
   const srv = await serve({
@@ -738,13 +872,14 @@ test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发
   const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
   await post('/api/ws/w1/prompt', { message: 'ext-select', key: started.key });
 
-  let pending = [];
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    pending = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (pending.length) break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const agentDetail = async () => (await (await get('/api/ws/w1')).json()).agents.find((a) => a.key === started.key);
+  const pending = await waitFor(
+    async () => {
+      const list = (await agentDetail())?.pendingUi || [];
+      return list.length ? list : null;
+    },
+    { timeoutMs: 10000, label: '等待扩展对话框挂起' },
+  );
   assert.equal(pending.length, 1, '挂起的扩展对话框要出现在 agent 状态里');
   assert.deepEqual(pending[0], {
     type: 'extension_ui_request',
@@ -763,25 +898,18 @@ test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发
   assert.deepEqual(after.agents.find((a) => a.key === started.key)?.pendingUi || [], [], '响应之后挂起项要清掉');
 
   await post('/api/ws/w1/prompt', { message: 'ext-timed', key: started.key });
-  let timed = [];
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    timed = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (timed.some((x) => x.id === 'tm1')) break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.ok(timed.some((x) => x.id === 'tm1' && x.timeout === 80), '带 timeout 的对话框也要挂起并保留 timeout');
-  let cleared = false;
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    const left = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (!left.some((x) => x.id === 'tm1')) {
-      cleared = true;
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  assert.equal(cleared, true, 'timeout 之后服务端挂起项要自己清掉');
+  const timed = await waitFor(
+    async () => {
+      const list = (await agentDetail())?.pendingUi || [];
+      return list.some((x) => x.id === 'tm1') ? list : null;
+    },
+    { timeoutMs: 10000, label: '等待带 timeout 的扩展对话框挂起' },
+  );
+  assert.ok(timed.some((x) => x.id === 'tm1' && x.timeout === 1200), '带 timeout 的对话框也要挂起并保留 timeout');
+  await waitFor(
+    async () => !((await agentDetail())?.pendingUi || []).some((x) => x.id === 'tm1'),
+    { timeoutMs: 10000, label: '等待 timeout 后挂起项自动清除' },
+  );
 });
 
 test('web：Role tab 的 role 根能浏览 role 目录，坏 role 不越界', async (t) => {
@@ -1245,13 +1373,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(attachedItem.lastPreview, '收到', 'launcher 用最新消息预览');
   assert.equal(attachedItem.lastRole, 'assistant');
   assert.equal('usage' in attachedItem, false, 'state 请求不阻塞查 get_session_stats');
-  const statKey = `w1\n${sessionFile}`;
-  const launcherStats = await (await get('/api/launcher')).json();
-  assert.equal(launcherStats.stats[statKey].usage.total, 15, '/api/launcher 带 token 总数');
-  assert.equal(launcherStats.stats[statKey].contextUsage.percent, 1.5, '/api/launcher 带 context 百分比');
   await post('/api/ws/w1/stop', { key: attachedAgent.key });
-  const afterStopStats = await (await get('/api/launcher')).json();
-  assert.equal(statKey in afterStopStats.stats, false, '断开 agent 后不再返回统计');
 
   const transcript = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.deepEqual(transcript.messages.map((m) => m.role), ['user', 'assistant']);
@@ -2323,7 +2445,7 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   fs.utimesSync(same, stamp, stamp);
   const v1 = await versionOf();
 
-  await new Promise((r) => setTimeout(r, 5));
+  await sleep(50);
   fs.writeFileSync(same, Buffer.from('bbbb'));
   fs.utimesSync(same, stamp, stamp);
   assert.equal(fs.statSync(same).size, 4);
@@ -2817,6 +2939,93 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal(after.messages.at(-1).content[0].text, '追加的回复');
   const sameAfter = await (await get(`${urlPath}&v=${encodeURIComponent(after.version)}`)).json();
   assert.equal(sameAfter.unchanged, true);
+});
+
+test('web：transcript recent 模式只返回最近几条用户/助手文本消息', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (
+    await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })
+  ).json();
+  const wsDir = created.workspace;
+  const huge = 'H'.repeat(2000);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '第一问' }] } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: { role: 'assistant', content: [{ type: 'thinking', thinking: '内部思考' }, { type: 'text', text: '第一答' }] },
+    },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:03.000Z', message: { role: 'user', content: [{ type: 'text', text: '第二问' }] } },
+    {
+      type: 'message',
+      id: 'm4',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big' } }] },
+    },
+    { type: 'message', id: 'm5', parentId: 'm4', timestamp: '2026-01-01T00:00:05.000Z', message: { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: huge }] } },
+    { type: 'message', id: 'm6', parentId: 'm5', timestamp: '2026-01-01T00:00:06.000Z', message: { role: 'user', content: [{ type: 'text', text: '第二问' }] } },
+    {
+      type: 'message',
+      id: 'm7',
+      parentId: 'm6',
+      timestamp: '2026-01-01T00:00:07.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '第三答' }] },
+    },
+  ]);
+
+  const urlPath = `/api/ws/w1/transcript?session=${encodeURIComponent(file)}`;
+  const raw = await (await get(`${urlPath}&recent=2`)).text();
+  const recent = JSON.parse(raw);
+  assert.deepEqual(
+    recent.messages.map((m) => [m.role, m.content.map((b) => b.text).join('')]),
+    [
+      ['user', '第二问'],
+      ['assistant', '第三答'],
+    ],
+    'recent 只返回最近 N 条用户/助手文本消息',
+  );
+  assert.equal(raw.includes(huge), false, '不返回旧工具结果');
+  assert.equal(raw.includes('第一问'), false, '不返回更早的消息');
+  assert.equal(JSON.stringify(recent).includes('thinking'), false, '不返回 thinking 块');
+
+  fs.appendFileSync(
+    file,
+    JSON.stringify({
+      type: 'message',
+      id: 'm8',
+      parentId: 'm7',
+      timestamp: '2026-01-01T00:00:08.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: '第三问' }] },
+    }) + '\n',
+    'utf8',
+  );
+  const after = await (await get(`${urlPath}&recent=2`)).json();
+  assert.deepEqual(
+    after.messages.map((m) => m.content[0].text),
+    ['第三答', '第三问'],
+    '会话追加后 recent 缓存按版本失效',
+  );
 });
 
 test('web：onMetric 能收集请求、会话扫描、transcript 缓存和正文定位数据', async (t) => {
@@ -3315,7 +3524,17 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
     let seen = '';
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline && !seen) {
-      const { value, done } = await reader.read();
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('等待 SSE 心跳超时')), Math.max(1, deadline - Date.now()));
+      });
+      let read;
+      try {
+        read = await Promise.race([reader.read(), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+      const { value, done } = read;
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const m = /^data: (\{.*\})$/m.exec(buf);

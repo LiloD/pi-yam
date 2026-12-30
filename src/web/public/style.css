@@ -5630,7 +5630,7 @@ body,
 .launcher-panel {
   position: relative;
   z-index: 1;
-  width: min(860px, calc(100vw - 32px));
+  width: min(calc(var(--launcher-width, 86) * 1vw), calc(100vw - 48px));
   max-height: min(640px, calc(100vh - 80px));
   display: flex;
   flex-direction: column;
@@ -5681,14 +5681,14 @@ body,
   background: var(--bg-3);
 }
 .launcher-body {
-  flex: 1;
+  flex: 1 1 auto;
+  height: min(520px, calc(100vh - 190px));
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(260px, 0.85fr);
 }
 .launcher-list {
-  min-height: 180px;
-  max-height: min(460px, calc(100vh - 240px));
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -5697,25 +5697,16 @@ body,
   border-right: 1px solid var(--line);
 }
 .launcher-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   min-width: 0;
-  padding: 9px 12px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  cursor: pointer;
-}
-.launcher-row:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
-.launcher-row.on {
-  background: var(--active-bg);
-  border-color: rgba(122, 162, 247, 0.42);
-  box-shadow: inset 2px 0 0 var(--mark, var(--accent));
+  margin: 0;
+  gap: 8px;
+  padding: 9px 12px 9px 24px;
+  border-radius: 6px;
 }
 .launcher-dot {
   flex: none;
+  cursor: default;
+  pointer-events: none;
 }
 .launcher-row-main {
   flex: 1;
@@ -5738,6 +5729,9 @@ body,
   color: var(--text);
   font-size: 13.5px;
   font-weight: 500;
+}
+.launcher-row .launcher-row-name {
+  flex: 0 1 auto;
 }
 .launcher-tag {
   flex: none;
@@ -5764,13 +5758,6 @@ body,
   border-color: rgba(34, 211, 238, 0.45);
   background: rgba(34, 211, 238, 0.1);
 }
-.launcher-unread {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--unread);
-}
 .launcher-row-sub {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5787,7 +5774,8 @@ body,
 }
 .launcher-detail {
   min-width: 0;
-  overflow-y: auto;
+  min-height: 0;
+  overflow: hidden;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -5795,66 +5783,43 @@ body,
   background: rgba(0, 0, 0, 0.12);
 }
 .launcher-detail-title {
+  flex: none;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.launcher-detail-preview-head {
-  color: var(--dim);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+.launcher-detail-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
 }
-.launcher-detail-preview {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  overflow: hidden;
-  padding: 10px 12px;
-  background: var(--bg);
+.launcher-detail-msg {
+  flex: none;
+  padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.02);
   border: 1px solid var(--line);
   border-radius: 8px;
+}
+.launcher-detail-msg.user {
+  background: rgba(122, 162, 247, 0.07);
+}
+.launcher-detail-msg-role {
+  margin-bottom: 4px;
   color: var(--dim);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+}
+.launcher-detail-msg-text {
+  color: var(--text);
   font-size: 12.5px;
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.launcher-detail-section-title {
-  color: var(--dim);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-.launcher-detail-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.launcher-detail-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.02);
-  font-size: 12px;
-}
-.launcher-detail-key {
-  flex: none;
-  color: var(--dim);
-}
-.launcher-detail-val {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 11px;
-  text-align: right;
 }
 .launcher-empty {
   display: flex;
@@ -5931,7 +5896,6 @@ body,
   }
   .launcher-list {
     border-right: 0;
-    max-height: calc(100vh - 220px);
   }
   .launcher-detail {
     display: none;

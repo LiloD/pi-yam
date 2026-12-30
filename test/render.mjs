@@ -787,6 +787,29 @@ test('render：普通工具折叠组的起点仍取工具结果时间，不受 s
   assert.match(group, /已完成，用时 2 秒/, '普通工具折叠组应从工具结果时间算起，不把模型生成 toolCall 的时间算进去');
 });
 
+test('render：长工具调用不把耗时翻倍（toolResult 的时间戳已经是结束时间）', () => {
+  const t0 = 1_700_000_000_000;
+  const msgs = [
+    userMsg('跑个慢命令', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'sleep 8' } }], {
+      timestamp: t0 + 1000,
+      durationMs: 0,
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'ok' }],
+      timestamp: t0 + 9000,
+      durationMs: 8000,
+    },
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const group = turn.children.find((c) => c.includes('class="fold actions"'));
+  assert.ok(group, '应该有动作组');
+  assert.match(group, /已完成，用时 8 秒/, '8 秒的工具只算 8 秒，不能按 结束时间 + 时长 算成 16 秒');
+});
+
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
 
   const t0 = Date.now();
@@ -822,7 +845,15 @@ test('render：运行中还没收到任何内容块时先显示等待首 Token �
   const t0 = Date.now() - 2000;
   const user = userMsg('等一下', t0);
 
-  const justStarted = buildTurns([userMsg('刚发', Date.now())], null, true, md);
+  const now = Date.now();
+  const realNow = Date.now;
+  Date.now = () => now;
+  let justStarted;
+  try {
+    justStarted = buildTurns([userMsg('刚发', now)], null, true, md);
+  } finally {
+    Date.now = realNow;
+  }
   assert.match(justStarted[1].html, /等待首 Token，已用时 1 秒/, '刚开始等待也至少显示 1 秒');
 
   const beforeMessage = buildTurns([user], null, true, md);
@@ -903,16 +934,25 @@ test('render：跑着的组才有转圈点，相位从时钟来（整块重建�
     assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 500, durationMs: 200 }),
   ];
 
-  const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  const now = Date.now();
+  const realNow = Date.now;
+  Date.now = () => now;
+  let running;
+  let again;
+  try {
+    running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+    again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  } finally {
+    Date.now = realNow;
+  }
   const m = /<span class="dot running" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
   assert.ok(m, '跑着的组标题前面应该有个在转的小环');
 
   const phase = Number(m[1]);
   assert.ok(phase >= 0 && phase < 0.9, `相位越界：${phase}`);
 
-  const again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
   const m2 = /animation-delay:-([\d.]+)s/.exec(again);
-  assert.ok(Math.abs(Number(m2[1]) - phase) < 0.05, '相位应该只跟时钟有关');
+  assert.equal(Number(m2[1]), phase, '同一时刻相位应该只跟时钟有关');
 
   const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
   assert.ok(!done.includes('running'), '跑完了就别再转了');

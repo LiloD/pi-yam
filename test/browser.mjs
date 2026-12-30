@@ -365,9 +365,12 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
 
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1' && !!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
+      '侧栏里要有会话',
+    );
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '会话里要有输入框');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('btn-send')`), '会话里要有输入框');
 
     const say = async (text) => {
       await page.evaluate(
@@ -378,7 +381,12 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     };
 
     await say('第一句');
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`), '第一句要出现在时间流里');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline')?.innerText.includes('echo: 第一句') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
+      ),
+      '第一句要出现在时间流里',
+    );
 
     const oldKey = (await srv.hub.listByWs('w1'))[0]?.key;
     assert.match(String(oldKey), /^w1::/, '已经连到这条真实会话');
@@ -394,7 +402,9 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
     assert.match(String(again.key), /^w1::new-/, '新实例用 new-* key，但复用同一条会话文件');
 
     assert.ok(
-      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第二句') || false`),
+      await page.waitFor(
+        `document.getElementById('timeline')?.innerText.includes('echo: 第二句') && document.getElementById('session-color')?.classList.contains('on') && document.getElementById('session-color')?.title.includes('已连接') || false`,
+      ),
       '同一个会话换了实例，时间流照样要跟上（key 过期不该等于丢消息）',
     );
 
@@ -404,6 +414,86 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
         return { on: c.classList.contains('on'), dot: c.classList.contains('sess-dot'), connected: c.title.includes('已连接') };
       })()`),
       { on: true, dot: true, connected: true },
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [], 'load-race');
+
+    page = await openBrowser({ tag: 'load-race', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`), '侧栏里要有会话和输入框');
+
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__transcriptRequested = false;
+      window.__transcriptDone = false;
+      window.__resolveTranscript = null;
+      window.fetch = (u, o) => {
+        if (!String(u).includes('/transcript')) return orig(u, o);
+        window.__transcriptRequested = true;
+        return new Promise((resolve) => {
+          window.__resolveTranscript = () => {
+            resolve(new Response(JSON.stringify({ file: null, messages: [], total: 0, version: 'stale' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }));
+          };
+        }).then((r) => {
+          window.__transcriptDone = true;
+          return r;
+        });
+      };
+      return true;
+    })()`);
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`window.__transcriptRequested === true`), '会话切换开始加载 transcript');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '第一句';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`),
+      'transcript 还没回来时新消息已经渲染出来',
+    );
+
+    await page.evaluate(`window.__resolveTranscript(), true`);
+    assert.ok(await page.waitFor(`window.__transcriptDone === true && !!document.querySelector('[data-sess-file].on')`), '迟到的 transcript 已完成渲染');
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`),
+      '迟到的空 transcript 不能把切换期间到达的消息覆盖掉',
     );
   } finally {
     if (page) await page.close();
@@ -444,7 +534,7 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要列出会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '要进到对话里');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('btn-send')`), '要进到对话里');
 
     const say = async (text) => {
       await page.evaluate(
@@ -458,7 +548,12 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     const turns = () => page.evaluate(`document.querySelectorAll('.msg.assistant.turn').length`);
 
     await say('第一句');
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第一句')`), '第一句要出现');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline').innerText.includes('echo: 第一句') && document.querySelectorAll('.msg.user:not(.queued)').length === 2 && document.querySelectorAll('.msg.assistant.turn').length === 2 && !document.querySelector('#timeline [id^="live-b-"]')`,
+      ),
+      '第一句要出现并收尾',
+    );
 
     assert.equal(await users(), 2, '用户气泡一个不多一个不少');
     assert.equal(await turns(), 2, '第一句该自己开一轮（开场那一轮 + 它）');
@@ -466,7 +561,12 @@ test('web：事件连接久没动静时会在发送前重建，消息照样到�
     await page.evaluate(`window.__realNow = Date.now; Date.now = () => window.__realNow() + 600000; true`);
 
     await say('第二句');
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 第二句')`), '重建连接之后这一轮照样要出现');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline').innerText.includes('echo: 第二句') && document.querySelectorAll('.msg.user:not(.queued)').length === 3 && document.querySelectorAll('.msg.assistant.turn').length === 3 && !document.querySelector('#timeline [id^="live-b-"]')`,
+      ),
+      '重建连接之后这一轮照样要出现并收尾',
+    );
 
     assert.equal(await users(), 3, '第二句也只能出现一次');
     assert.equal(await turns(), 3, '第二句要开一轮（丢了用户消息就会并进上一轮）');
@@ -2188,12 +2288,17 @@ test('web：工具输出的高亮能精确跳回，并自动展开收起的组�
     );
     const landed = await page.evaluate(`(() => {
       const tl = document.getElementById('timeline');
+      const pre = document.querySelector('#timeline details[data-hl] pre');
       return {
         top: Math.round(tl.scrollTop),
+        preTop: Math.round(pre?.scrollTop || 0),
         text: [...(CSS.highlights.get('yam-mark') || [])].map((r) => r.toString()).join(''),
       };
     })()`);
-    assert.ok(landed.top > 100, `跳转要滚到工具输出里面（实际 scrollTop=${landed.top}）`);
+    assert.ok(
+      Math.max(landed.top, landed.preTop) > 100,
+      `跳转要滚到工具输出里面（实际 timeline.scrollTop=${landed.top}, pre.scrollTop=${landed.preTop}）`,
+    );
     assert.ok(landed.text.startsWith('line 299'), '高亮仍是选中的最后一行');
   } finally {
     if (page) await page.close();
@@ -3102,7 +3207,7 @@ test('web：中文输入法组合期间输入框文字要可见，引用高亮�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('input')`));
 
     await page.evaluate(`(() => {
       const p = document.querySelector('#timeline .md p') || document.querySelector('#timeline p');
@@ -3201,7 +3306,7 @@ test('web：输入框选中文字时选区不能盖住文字（真浏览器）',
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('input')`));
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('input')`));
 
     const sel = await page.evaluate(`(() => {
       const el = document.getElementById('input');
@@ -3563,6 +3668,14 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(sendText, /修复后请再复核/);
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子代理 tab 要能看到它的会话');
+    srv.hub.onEvent({ ws: 'w1', key: 'w1::other', sessionFile: secondFile, startedAt: 999, type: 'queue_update', steering: ['串台排队'], followUp: [] });
+    srv.hub.onEvent({ ws: 'w1', key: 'w1::other', sessionFile: secondFile, startedAt: 999, type: 'compaction_start' });
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '切回主会话');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('串台排队')`), false, '其他会话的排队消息不能串进当前视图');
+    assert.notEqual(await page.evaluate(`document.getElementById('btn-compact')?.innerText`), '压缩中…', '其他会话的压缩状态不能串过来');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '回到子代理视图');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '进入子代理 tab 要高亮它');
     assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), false, '子代理 tab 要显示 bar');
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
@@ -3938,7 +4051,7 @@ test('web：运行中的 subagent 最后一段显示正在运行中而不是已�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有主会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-subagents')`), '有 subagent 时要出现子代理 tab');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.querySelector('#tab-subagents')`), '有 subagent 时要出现子代理 tab');
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(
       await page.waitFor(`document.querySelector('#timeline details.actions summary#live-summary')?.innerText.includes('正在运行中') || false`),
@@ -4054,7 +4167,10 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1' && !!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
+      '侧栏里要有会话',
+    );
 
     await page.evaluate(`(() => {
       const orig = window.fetch.bind(window);
@@ -4612,6 +4728,302 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
     await new Promise((r) => srv.server.close(r));
     if (prevArgvLog === undefined) delete process.env.FAKE_PI_ARGV_FILE;
     else process.env.FAKE_PI_ARGV_FILE = prevArgvLog;
+    removeDirSync(base);
+  }
+});
+
+test('web：新建会话发送时不串入同 workspace 其他 agent 的事件（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const prevDelay = process.env.FAKE_PI_GET_STATE_DELAY_MS;
+  process.env.FAKE_PI_GET_STATE_DELAY_MS = '450';
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'new-session-event-leak', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-sess-ws="w1"]')`), '侧栏要有 workspace 行内新建入口');
+
+    const sendInComposer = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && !!document.getElementById('input')`), '进入独立新会话页');
+    await sendInComposer('pulse:15:300:LEAKED-A');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('LEAKED-A') || false`), '会话 A 要持续产出事件');
+
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('input')?.value === ''`), '再开一个新会话页');
+    await sendInComposer('thinkfirst:150');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline')?.innerText.includes('想好了') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && document.querySelectorAll('#timeline details.fold.actions').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
+      ),
+      '新会话 B 要收到自己的回复并收尾',
+    );
+
+    const snap = await page.evaluate(`(() => ({
+      users: document.querySelectorAll('#timeline .msg.user').length,
+      userText: [...document.querySelectorAll('#timeline .msg.user')].map((x) => x.innerText).join(String.fromCharCode(10)),
+      turns: document.querySelectorAll('#timeline .msg.assistant.turn').length,
+      groups: document.querySelectorAll('#timeline details.fold.actions').length,
+      text: document.getElementById('timeline').innerText,
+    }))()`);
+    assert.equal(snap.users, 1, '只发了一条消息，不能显示两个用户气泡');
+    assert.match(snap.userText, /thinkfirst:150/);
+    assert.ok(!snap.text.includes('LEAKED-A'), '同 workspace 其他 agent 的消息不能串进新会话');
+    assert.equal(snap.turns, 1, '新会话只有自己这一轮');
+    assert.equal(snap.groups, 1, '新会话只有一个动作组');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    if (prevDelay === undefined) delete process.env.FAKE_PI_GET_STATE_DELAY_MS;
+    else process.env.FAKE_PI_GET_STATE_DELAY_MS = prevDelay;
+    removeDirSync(base);
+  }
+});
+
+test('web：旧 agent 实例和重复 message_end 不污染时间线，agent 退出清掉残留 live（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [], 'stale-live');
+
+    page = await openBrowser({ tag: 'stale-live', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('input')`), '会话里要有输入框');
+    const send = async (text) => {
+      await page.evaluate(
+        `(() => { const el = document.getElementById('input'); el.focus(); el.value = ${JSON.stringify(text)};
+                  el.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btn-send').click(); })()`,
+      );
+    };
+    await send('第一句');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline')?.innerText.includes('echo: 第一句') && !document.querySelector('#timeline [id^="live-b-"]') || false`,
+      ),
+      '先建立正常连接并收尾',
+    );
+
+    const agent = (await srv.hub.listByWs('w1'))[0];
+    assert.ok(agent?.key && agent?.startedAt, '服务端要有运行中的 agent');
+    const event = (patch) => ({ ws: 'w1', key: agent.key, sessionFile, startedAt: agent.startedAt, ...patch });
+    const messageEvent = (base, text, extra = {}) =>
+      base({
+        type: 'message_end',
+        message: { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop', timestamp: Date.now() },
+        ...extra,
+      });
+
+    const dup = { role: 'assistant', content: [{ type: 'text', text: '重复只应出现一次' }], stopReason: 'stop', timestamp: Date.now(), durationMs: 1 };
+    srv.hub.onEvent(event({ type: 'message_end', message: dup }));
+    srv.hub.onEvent(event({ type: 'message_end', message: { ...dup, content: [{ type: 'text', text: '重复只应出现一次' }] } }));
+    srv.hub.onEvent(messageEvent(event, '屏障-重复'));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('屏障-重复') || false`), '重复事件之后的屏障已渲染');
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline').innerText.split('重复只应出现一次').length - 1`),
+      1,
+      '相同 message_end 只出现一次',
+    );
+
+    srv.hub.onEvent(messageEvent(event, '旧实例消息', { startedAt: agent.startedAt - 500, message: { role: 'assistant', content: [{ type: 'text', text: '旧实例消息' }], stopReason: 'stop', timestamp: Date.now() + 1 } }));
+    srv.hub.onEvent(messageEvent(event, '屏障-旧实例'));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('屏障-旧实例') || false`), '旧实例事件之后的屏障已渲染');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('旧实例消息')`), false, '旧 startedAt 的实例事件要丢掉');
+
+    const newKey = 'w1::new-later';
+    const newStart = agent.startedAt + 1000;
+    srv.hub.onEvent({ ws: 'w1', key: newKey, sessionFile, startedAt: newStart, type: 'agent_start' });
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '新实例接管同一个会话');
+    srv.hub.onEvent(messageEvent(event, '旧 key 消息'));
+    const next = (patch) => ({ ws: 'w1', key: newKey, sessionFile, startedAt: newStart, ...patch });
+    srv.hub.onEvent(messageEvent(next, '屏障-旧key'));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('屏障-旧key') || false`), '旧 key 事件之后的屏障已渲染');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('旧 key 消息')`), false, '旧实例的 key 不能抢回当前会话');
+    assert.equal(await page.evaluate(`document.getElementById('btn-connect')?.innerText`), '断开', '仍然连着新实例');
+
+    srv.hub.onEvent(next({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } }));
+    srv.hub.onEvent(next({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: '残留草稿' } }));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('残留草稿') || false`), 'live 内容先显示出来');
+    srv.hub.onEvent(next({ type: 'agent_exit' }));
+    srv.hub.onEvent(messageEvent(next, '屏障-退出'));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('屏障-退出') || false`), 'agent 退出事件之后的屏障已渲染');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('残留草稿')`), false, 'agent 退出要清掉残留 live 草稿');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：新会话等待发送时，其他会话的事件和扩展预填不串进来（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const otherFile = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: '另一个会话的问题' }], timestamp: 1000 },
+        { role: 'assistant', content: [{ type: 'text', text: '另一个会话的回答' }], timestamp: 2000 },
+      ],
+      'other',
+      's2',
+    );
+
+    page = await openBrowser({ tag: 'pending-peer-ext', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入 workspace 概览');
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__releasePrompt = null;
+      window.__promptRequestId = null;
+      window.fetch = (u, o) => {
+        const p = orig(u, o);
+        if (!String(u).includes('/prompt')) return p;
+        try { window.__promptRequestId = JSON.parse(o.body).requestId || null; } catch {}
+        return p.then((r) => new Promise((resolve) => { window.__releasePrompt = () => resolve(r); }));
+      };
+      return true;
+    })()`);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '你好';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('你好') || false`), '乐观回显先出来');
+    assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应扣在测试手里');
+    const reqId = await page.evaluate(`window.__promptRequestId`);
+    assert.ok(typeof reqId === 'string' && reqId.length > 0, '新会话 prompt 请求要带 requestId');
+    let agent = null;
+    for (let i = 0; i < 60 && !agent; i++) {
+      agent = (await srv.hub.listByWs('w1')).find((a) => String(a.key).startsWith('w1::new-'));
+      if (!agent) await sleep(25);
+    }
+    assert.ok(agent, '新会话 agent 已启动');
+
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: agent.key,
+      sessionFile: null,
+      startedAt: agent.startedAt,
+      requestId: reqId,
+      type: 'extension_ui_request',
+      id: 'ui-own',
+      method: 'set_editor_text',
+      text: '自己的预填',
+    });
+    assert.ok(
+      await page.waitFor(`document.getElementById('input')?.value === '自己的预填'`),
+      '自己的早到事件即使还没 sessionFile，也要按 requestId 接收',
+    );
+
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: 'w1::other',
+      sessionFile: otherFile,
+      startedAt: 555,
+      requestId: 'other-req',
+      type: 'extension_ui_request',
+      id: 'ui-other',
+      method: 'set_editor_text',
+      text: '串台预填',
+    });
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: 'w1::new-other',
+      sessionFile: '/tmp/other-new-session.jsonl',
+      startedAt: 556,
+      requestId: 'other-req',
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: '别的会话回复' }], stopReason: 'stop', timestamp: Date.now() },
+    });
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: agent.key,
+      sessionFile: null,
+      startedAt: agent.startedAt,
+      requestId: reqId,
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: '屏障-自己' }], stopReason: 'stop', timestamp: Date.now() },
+    });
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('屏障-自己') || false`),
+      '其他会话事件之后的自己会话屏障已渲染',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '自己的预填', '其他会话的预填不能覆盖新会话输入框');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('别的会话回复')`), false, '其他新会话的消息不能串进来');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .msg.user').length`), 1, '仍然只有一个用户气泡');
+
+    await page.evaluate(`window.__releasePrompt()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 你好') || false`), '新会话收到自己的回复');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('别的会话回复')`), false, '回复后也没有别的会话内容');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .msg.user').length`), 1, '回复后仍然只有一个用户气泡');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }
 });
@@ -6827,12 +7239,12 @@ test('web：主 agent 回合开始/结束后标题圆点同步转圈与空闲，
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('session-color')`));
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('session-color')`));
 
     await page.evaluate(`(() => {
       const el = document.getElementById('input');
       el.focus();
-      el.value = 'hold:1500';
+      el.value = 'hold:4000';
       el.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
@@ -7445,7 +7857,7 @@ ${w1b}`)}]`),
     await release(settledHead.x, settledHead.y);
     assert.ok(
       await page.waitFor(
-        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'settled'; })()`,
+        `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); return row?.dataset.shelf === 'settled' && document.querySelector('#inbox-shelf-settled')?.getAttribute('aria-expanded') === 'true'; })()`,
       ),
       '拖到 Settled 后进入沉淀架并自动展开',
     );
@@ -7454,10 +7866,6 @@ ${w1b}`)}]`),
       'settled',
     );
     assert.match(await page.evaluate(`document.getElementById('inbox-shelf-settled').innerText`), /2/, 'Settled 计数变成 2');
-    assert.ok(
-      await page.waitFor(`document.querySelector('#inbox-shelf-settled').getAttribute('aria-expanded') === 'true'`),
-      '沉淀后自动展开 Settled 方便看到结果',
-    );
     assert.ok(
       await page.waitFor(
         `document.querySelector('#inbox-shelf-settled').getAttribute('aria-expanded') === 'false' && !document.querySelector('[data-morph="shelf-body:settled"]')`,
@@ -8278,6 +8686,8 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       [
         { role: 'user', content: [{ type: 'text', text: 'alpha 会话内容' }] },
         { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新回复' }] },
+        { role: 'user', content: [{ type: 'text', text: 'alpha 追问' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新结论' }] },
       ],
       'alpha',
       'sa',
@@ -8299,11 +8709,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       'beta',
       'sb',
     );
-    fs.utimesSync(fileA, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
-    fs.utimesSync(fileB, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
+    fs.utimesSync(fileA, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
+    fs.utimesSync(fileB, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
     fs.utimesSync(fileC, new Date('2026-01-31T00:00:00Z'), new Date('2026-01-31T00:00:00Z'));
     await post('/api/ws/w1/start', { session: fileA });
     await post('/api/ws/w2/start', { session: fileB });
+    const colored = await post('/api/ws/w1/color', { session: fileA, color: 'blue' });
+    assert.equal(colored.color, 'blue');
     await waitFor(
       async () => {
         const res = await fetch(`${url}/api/state?full=*`, { headers: H });
@@ -8334,6 +8746,10 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
 
     assert.equal(await pressDefaultShortcut(), true, '默认快捷键被页面接住');
     assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '呼出会话 launcher');
+    const defaultWidthRatio = await page.evaluate(
+      `document.querySelector('.launcher-panel').getBoundingClientRect().width / window.innerWidth`,
+    );
+    assert.ok(Math.abs(defaultWidthRatio - 0.86) < 0.01, `默认宽度约为窗口宽度的 86%，实际 ${defaultWidthRatio}`);
     assert.equal(
       await page.evaluate(`document.activeElement?.id`),
       'launcher-input',
@@ -8342,33 +8758,57 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.launcher-row .launcher-row-name')].map((el) => el.textContent)`),
       ['alpha 会话内容', 'beta 会话内容'],
-      '只列出已连接 agent 的会话，未连接的不出现',
+      '未读会话即使活动更早也排最前，未连接的不出现',
     );
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
       'alpha 会话内容',
       '默认选中第一条',
     );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-unread')`),
-      true,
-      '未读会话在 launcher 行上显示未读圆点',
-    );
-    assert.equal(
-      await page.evaluate(`document.getElementById('launcher-detail')?.innerText.includes('Workspace')`),
-      true,
-      '右侧显示选中会话信息',
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const row = document.querySelector('.launcher-row.on');
+        const dot = row?.querySelector('.sess-dot');
+        const sideDot = document.querySelector('.sess.unread .sess-dot');
+        const cs = dot ? getComputedStyle(dot) : null;
+        const sideCs = sideDot ? getComputedStyle(sideDot) : null;
+        return {
+          classes:
+            row?.classList.contains('sess') &&
+            row.classList.contains('marked') &&
+            row.classList.contains('color-blue') &&
+            row.classList.contains('unread'),
+          noOldDot: !document.querySelector('.launcher-unread'),
+          leftUnread:
+            Boolean(cs && sideCs) &&
+            cs.backgroundColor === sideCs.backgroundColor &&
+            cs.backgroundColor === 'rgb(255, 158, 100)',
+          titleBold:
+            Boolean(row?.querySelector('.launcher-row-name')) &&
+            Number(getComputedStyle(row.querySelector('.launcher-row-name')).fontWeight) >= 600,
+          markedBg: Boolean(row) && getComputedStyle(row).backgroundImage.includes('linear-gradient'),
+        };
+      })()`),
+      { classes: true, noOldDot: true, leftUnread: true, titleBold: true, markedBg: true },
+      'launcher 行复用侧栏的标色与未读展示：选中标色渐变、未读左侧圆点变橙且标题加粗',
     );
     assert.ok(
-      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('1.5%')`),
-      '右侧异步加载 token 与 context 统计',
+      await page.waitFor(
+        `document.querySelectorAll('#launcher-detail .launcher-detail-msg').length === 4 && document.getElementById('launcher-detail')?.innerText.includes('alpha 会话内容')`,
+      ),
+      '右侧加载选中会话的最近对话',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('alpha 最新结论')`),
+      '右侧显示最新一条消息',
     );
     const detailText = await page.evaluate(`document.getElementById('launcher-detail')?.innerText`);
-    assert.match(detailText, /最近消息[\s\S]*助手/, '右侧预览标成最近消息并显示角色');
-    assert.match(detailText, /alpha 最新回复/, '右侧预览显示最新一条消息而不是首条');
-    assert.doesNotMatch(detailText, /最近消息[\s\S]*alpha 会话内容/, '不再把首条用户消息当预览');
-    assert.match(detailText, /Tokens[\s\S]*15/, '右侧显示 token 总数');
-    assert.match(detailText, /上下文[\s\S]*1\.5%（15 \/ 1\.0k）/, '右侧显示 context 百分比');
+    assert.doesNotMatch(detailText, /Information|Workspace|Tokens|上下文/, '右侧不再展示 Information 信息区');
+    assert.match(
+      detailText,
+      /用户[\s\S]*alpha 会话内容[\s\S]*助手[\s\S]*alpha 最新回复[\s\S]*用户[\s\S]*alpha 追问[\s\S]*助手[\s\S]*alpha 最新结论/,
+      '右侧按时间顺序显示最近多条对话',
+    );
     assert.match(
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
       /2 个已连接会话/,
@@ -8401,6 +8841,12 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
       'beta 会话内容',
       '下键移动选择',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.querySelectorAll('#launcher-detail .launcher-detail-msg').length === 2 && document.getElementById('launcher-detail')?.innerText.includes('beta 最新回复')`,
+      ),
+      '切换选中会话后右侧更新为对应会话的最近对话',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })), true`);
     assert.equal(
@@ -8455,6 +8901,23 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       /⌘K|Ctrl\+K/,
       '默认快捷键按平台显示',
     );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherWidth"]')?.value`),
+      '86',
+      '设置里有启动器宽度配置',
+    );
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="launcherWidth"]');
+      el.focus();
+      el.value = '70';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('settings-status')?.innerText === '已保存'`),
+      '修改启动器宽度后自动保存',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).launcherWidth, 70);
     await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]').click(), true`);
     assert.ok(
       await page.waitFor(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')?.classList.contains('recording')`),
@@ -8503,6 +8966,10 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     })()`);
     assert.equal(newPrevented, true, '新快捷键立刻生效');
     assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '用新快捷键呼出 launcher');
+    const configuredWidthRatio = await page.evaluate(
+      `document.querySelector('.launcher-panel').getBoundingClientRect().width / window.innerWidth`,
+    );
+    assert.ok(Math.abs(configuredWidthRatio - 0.7) < 0.01, `宽度设置调整后立即按新百分比显示，实际 ${configuredWidthRatio}`);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
@@ -8579,7 +9046,7 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_metrics')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '「计划」tab 要一直存在');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_metrics') && !!document.querySelector('#tab-plan')`), '「计划」tab 要一直存在');
     await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
     assert.ok(
       await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('仪表盘目标')`),
@@ -8672,7 +9139,7 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
     await page.evaluate(
       `[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_no-plan')).click(), true`,
     );
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '切会话后「计划」tab 仍在');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_no-plan') && !!document.querySelector('#tab-plan')`), '切会话后「计划」tab 仍在');
     await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
     assert.ok(
       await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('还没有 plan_upsert 快照')`),
@@ -9094,7 +9561,7 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_tree') && !!document.querySelector('#tab-tree')`), '有 Tree tab');
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
     assert.ok(
       await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('已经定位到原因了')`),
@@ -9202,7 +9669,7 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     fs.appendFileSync(file, `${newUser}\n`, 'utf8');
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
     assert.ok(
-      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('换个思路再试试')`, { tries: 120 }),
+      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('换个思路再试试')`),
       '新分支的消息出现在树里',
     );
     const branch = await page.evaluate(`(() => {
@@ -9282,7 +9749,7 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     assert.equal((await paneText()).includes('写到一半'), false, '写到一半的行不显示');
     fs.appendFileSync(file, `${partial.slice(30)}\n`, 'utf8');
     assert.ok(
-      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('写到一半的消息')`, { tries: 120 }),
+      await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('写到一半的消息')`),
       '整行落盘后 Tree 自动刷新',
     );
   } finally {
@@ -9334,7 +9801,7 @@ test('web：Tree tab 首次点用户节点（未附加 agent）也能回填输�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-first')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_tree-first') && !!document.querySelector('#tab-tree')`), '有 Tree tab');
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m3"]')`), '树里看到用户节点');
     await page.evaluate(`document.querySelector('#pane-tree [data-node="m3"]').click(), true`);
@@ -9382,7 +9849,7 @@ test('web：运行中点击 Tree 节点直接提示，不发切分支请求（�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-running')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '进入对话');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('btn-send')`), '进入对话');
     await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = 'toolstream:5000'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '进入运行中');
@@ -9451,7 +9918,7 @@ test('web：发送后等待响应窗口点 Tree 节点也直接提示，不发�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-pending')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '进入对话');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('btn-send')`), '进入对话');
     await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = '慢回复'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
@@ -9512,7 +9979,7 @@ test('web：Tree tab 长会话点很早的节点切分支后时间线整体重�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_long-tree')).click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-tree')`), '有 Tree tab');
+    assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_long-tree') && !!document.querySelector('#tab-tree')`), '有 Tree tab');
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m2"]')`), '树里能看到很早的节点');
     assert.equal(
@@ -9572,7 +10039,7 @@ test('web：刷新后运行中会话的已插入气泡还在（真浏览器）',
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`));
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file].on') && !!document.getElementById('btn-send')`));
 
     const send = async (text) => {
       await page.evaluate(`(() => {

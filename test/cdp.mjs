@@ -99,6 +99,11 @@ async function launch(tag) {
       if (msg.error) slot.reject(new Error(`${msg.error.message} ${msg.error.data || ''}`.trim()));
       else slot.resolve(msg.result);
     });
+    ws.addEventListener('close', () => {
+      const error = new Error('浏览器调试连接已关闭');
+      for (const slot of waiting.values()) slot.reject(error);
+      waiting.clear();
+    });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('调试端口连上了却一直没握手')), 15000);
       ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -141,7 +146,10 @@ async function ensureBrowser(tag) {
         }
       }
       throw last;
-    })();
+    })().catch((err) => {
+      launching = null;
+      throw err;
+    });
   }
   return launching;
 }
@@ -193,9 +201,7 @@ export async function openBrowser({ tag = 'run', width = 1000, height = 800, dpr
     ({ sessionId } = await b.send('Target.attachToTarget', { targetId, flatten: true }));
     await b.send('Page.enable', {}, sessionId);
     await b.send('Runtime.enable', {}, sessionId);
-    if (dpr !== 1) {
-      await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
-    }
+    await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
   } catch (err) {
     try { await b.send('Target.closeTarget', { targetId }); } catch {}
     throw err;
@@ -213,18 +219,35 @@ export async function openBrowser({ tag = 'run', width = 1000, height = 800, dpr
   return {
 
     navigate: async (url) => {
-      await b.send('Page.navigate', { url }, sessionId);
+      const marker = `nav-${Date.now()}-${Math.random()}`;
+      try {
+        await evaluate(`window.__yamNavMarker = ${JSON.stringify(marker)}, true`);
+      } catch {}
+      const res = await b.send('Page.navigate', { url }, sessionId);
+      if (res?.errorText) throw new Error(`页面导航失败：${res.errorText}`);
       for (let i = 0; i < 400; i++) {
-        if ((await evaluate('document.readyState')) === 'complete') return;
+        try {
+          if (
+            (await evaluate(`window.__yamNavMarker === undefined && location.href !== 'about:blank' && document.readyState === 'complete'`)) ===
+            true
+          ) {
+            return;
+          }
+        } catch {}
         await sleep(50);
       }
+      throw new Error(`页面加载超时：${url}`);
     },
     evaluate,
     cdp: (method, params = {}, timeout = 30000) => b.send(method, params, sessionId, timeout),
 
     waitFor: async (expr, { every = 50, tries = 400 } = {}) => {
       for (let i = 0; i < tries; i++) {
-        if (await evaluate(expr)) return true;
+        try {
+          if (await evaluate(expr)) return true;
+        } catch (err) {
+          if (!/context|destroyed|Target closed/i.test(err?.message || '')) throw err;
+        }
         await sleep(every);
       }
       return false;

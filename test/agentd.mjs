@@ -8,6 +8,8 @@ import { execFileSync } from 'node:child_process';
 
 import {
   AgentdClient,
+  AGENTD_API_VERSION,
+  agentdListHasNoLiveAgents,
   agentdInfoFile,
   daemonStatus,
   ensureAgentd,
@@ -55,6 +57,11 @@ test('agentd：启动、request/event、多客户端、pendingUi、stop', async 
     try {
       await c1.connect();
       await c2.connect();
+      assert.equal(c1.apiVersion, AGENTD_API_VERSION, '握手要带回 agentd 协议版本');
+      assert.equal(agentdListHasNoLiveAgents(null), false, 'list 失败/无结果时不能判定没有存活 agent');
+      assert.equal(agentdListHasNoLiveAgents({}), false, 'list 返回结构异常时不能判定没有存活 agent');
+      assert.equal(agentdListHasNoLiveAgents({ agents: [] }), true, '明确空列表才可安全重建旧 agentd');
+      assert.equal(agentdListHasNoLiveAgents({ agents: [{ key: 'a', stopping: false }] }), false, '有运行中 agent 时不能重启旧 agentd');
       await c1.subscribe();
       await c2.subscribe();
 
@@ -271,9 +278,11 @@ test('agentd：prompt 请求在途时不会被 idle 回收', async () => {
         snapshot: false,
         env: { ...process.env, FAKE_PI_PROMPT_DELAY_MS: '1200' },
       });
+      // 先把 prompt 发出去，再收紧 idle，避免慢机器上 agent 在 prompt 到达前就被回收
+      const promptP = c.request('prompt', { key: a.key, message: 'hello' });
       await c.request('set_idle', { idleMs: 150 });
       // prompt 往返延迟 1200ms 跨过至少一次 idle sweep：旧代码会把在途请求的 pi 停掉
-      const res = await c.request('prompt', { key: a.key, message: 'hello' });
+      const res = await promptP;
       assert.ok(res, 'prompt 请求完成');
       assert.ok(await c.request('status', { key: a.key }), 'prompt 期间 agent 没有被回收');
     } finally {
@@ -317,14 +326,14 @@ test('agentd：同一连接上的慢请求不阻塞其他请求', async () => {
         session: null,
         fresh: true,
         snapshot: false,
-        env: { ...process.env, FAKE_PI_COMPACT_DELAY_MS: '600' },
+        env: { ...process.env, FAKE_PI_COMPACT_DELAY_MS: '2000' },
       });
       const compactP = c.request('compact', { key: agent.key }, { timeoutMs: 20000 });
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 150));
       const t0 = Date.now();
       const list = await c.request('list');
       const elapsed = Date.now() - t0;
-      assert.ok(elapsed < 300, `list 不能被慢 compact 阻塞，实际 ${elapsed}ms`);
+      assert.ok(elapsed < 1500, `list 不能被慢 compact 阻塞，实际 ${elapsed}ms`);
       assert.ok(list.agents.some((a) => a.key === agent.key));
       const res = await compactP;
       assert.equal(res.tokensBefore, 84000);

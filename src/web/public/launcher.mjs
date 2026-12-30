@@ -10,7 +10,7 @@ function samePath(a, b) {
 
 export function launcherRowsFromState(
   workspaces = [],
-  { currentWs = null, currentSession = null, stats = {}, unreadOf = null } = {},
+  { currentWs = null, currentSession = null, unreadOf = null } = {},
 ) {
   const rows = [];
   for (const ws of workspaces || []) {
@@ -18,13 +18,6 @@ export function launcherRowsFromState(
       if (!s?.attached) continue;
       const at = Number(s.at || s.sentAt || s.mtime || 0);
       const key = `${ws.id}\n${s.file}`;
-      const stat = stats && typeof stats === 'object' ? stats[key] : null;
-      const usage = stat?.usage && typeof stat.usage === 'object' ? stat.usage : s.usage && typeof s.usage === 'object' ? s.usage : null;
-      const contextUsage = stat?.contextUsage && typeof stat.contextUsage === 'object'
-        ? stat.contextUsage
-        : s.contextUsage && typeof s.contextUsage === 'object'
-          ? s.contextUsage
-          : null;
       rows.push({
         key,
         wsId: ws.id,
@@ -37,8 +30,6 @@ export function launcherRowsFromState(
         preview: s.preview || '',
         lastPreview: s.lastPreview || '',
         lastRole: s.lastRole || null,
-        usage,
-        contextUsage,
         at,
         mtime: Number(s.mtime || 0),
         messages: Number(s.messages || 0),
@@ -51,7 +42,13 @@ export function launcherRowsFromState(
       });
     }
   }
-  rows.sort((a, b) => b.at - a.at || Number(b.current) - Number(a.current) || a.title.localeCompare(b.title));
+  rows.sort(
+    (a, b) =>
+      Number(b.unread) - Number(a.unread) ||
+      b.at - a.at ||
+      Number(b.current) - Number(a.current) ||
+      a.title.localeCompare(b.title),
+  );
   return rows;
 }
 
@@ -93,46 +90,19 @@ export function launcherStatusOf(row) {
   return { cls: 'on', label: '已连接 · 空闲' };
 }
 
-export function compactTokenCount(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
-}
-
-const finiteNumber = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
-
-export function launcherUsageSummary(row) {
-  const total = finiteNumber(row?.usage?.total);
-  if (total === null || total < 0) return null;
-  return {
-    total,
-    text: compactTokenCount(total),
-    title: `${Math.round(total).toLocaleString('en-US')} tokens`,
-  };
-}
-
-export function launcherContextSummary(row) {
-  const ctx = row?.contextUsage;
-  if (!ctx || typeof ctx !== 'object') return null;
-  const tokens = finiteNumber(ctx.tokens);
-  const contextWindow = finiteNumber(ctx.contextWindow);
-  const rawPercent = finiteNumber(ctx.percent);
-  const percent = rawPercent !== null
-    ? rawPercent
-    : tokens !== null && contextWindow !== null && contextWindow > 0
-      ? (tokens / contextWindow) * 100
-      : null;
-  if (percent === null) return null;
-  const detail = tokens !== null && contextWindow !== null
-    ? `（${compactTokenCount(tokens)} / ${compactTokenCount(contextWindow)}）`
-    : '';
-  return {
-    percent,
-    tokens,
-    contextWindow,
-    text: `${percent.toFixed(1)}%${detail}`,
-    title: `${percent.toFixed(1)}%${tokens !== null && contextWindow !== null ? ` · ${Math.round(tokens).toLocaleString('en-US')} / ${Math.round(contextWindow).toLocaleString('en-US')} tokens` : ''}`,
-  };
+export function launcherRecentMessages(messages = [], limit = 20) {
+  const out = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const blocks = typeof m.content === 'string'
+      ? [m.content]
+      : Array.isArray(m.content)
+        ? m.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text)
+        : [];
+    const text = blocks.join('\n\n').trim();
+    if (!text) continue;
+    out.push({ role: m.role, label: m.role === 'assistant' ? '助手' : '用户', text });
+  }
+  const n = Math.max(1, Math.trunc(Number(limit) || 20));
+  return out.slice(-n);
 }

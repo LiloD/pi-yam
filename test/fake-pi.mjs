@@ -603,7 +603,7 @@ function handle(cmd) {
           return;
         }
         if (extKind === 'timed') {
-          askUi({ id: 'tm1', method: 'confirm', title: '会超时的确认', message: '等待超时', timeout: 80 }, () => {});
+          askUi({ id: 'tm1', method: 'confirm', title: '会超时的确认', message: '等待超时', timeout: 1200 }, () => {});
           setTimeout(() => {
             if (!uiPending.has('tm1')) return;
             uiPending.delete('tm1');
@@ -627,6 +627,8 @@ function handle(cmd) {
       out({ type: 'agent_start' });
       out({ type: 'message_start', message: user });
       out({ type: 'message_end', message: user });
+      const replayUserMs = Number(process.env.FAKE_PI_REPLAY_USER_END_MS || 0);
+      if (replayUserMs > 0) setTimeout(() => out({ type: 'message_end', message: user }), replayUserMs);
       messages = messages.concat(user);
 
       if (task === 'image') {
@@ -1000,6 +1002,38 @@ function handle(cmd) {
           out({ type: 'agent_settled', aborted: false });
           messages = messages.concat(assistant);
         }, firstDelay + holdMs);
+        return;
+      }
+
+      const pulseMatch = /^pulse:(\d+):(\d+):(.*)$/.exec(task);
+      if (pulseMatch) {
+        streaming = true;
+        const gap = Math.max(1, Number(pulseMatch[1]) || 1);
+        const count = Math.max(1, Number(pulseMatch[2]) || 1);
+        const marker = pulseMatch[3] || 'pulse';
+        const startedAt = Date.now();
+        out({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: startedAt } });
+        let step = 0;
+        const tick = () => {
+          if (step >= count) {
+            streaming = false;
+            out({ type: 'agent_end', messages, willRetry: false });
+            out({ type: 'agent_settled', aborted: false });
+            return;
+          }
+          const msg = {
+            role: 'assistant',
+            content: [{ type: 'text', text: marker }],
+            stopReason: 'toolUse',
+            timestamp: Date.now(),
+          };
+          out({ type: 'message_start', message: { ...msg, content: [] } });
+          out({ type: 'message_end', message: msg });
+          messages = messages.concat(msg);
+          step += 1;
+          setTimeout(tick, gap);
+        };
+        setTimeout(tick, gap);
         return;
       }
 

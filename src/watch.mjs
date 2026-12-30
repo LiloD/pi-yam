@@ -328,7 +328,7 @@ export function addWatch({
   check,
   note = '',
   checkScript = null,
-  now = Date.now(),
+  now = null,
   cwd = process.cwd(),
   env = process.env,
   deferFirstTick = false,
@@ -369,29 +369,8 @@ export function addWatch({
     if (!st.isDirectory()) throw new Error(`检查目录不是目录: ${checkCwd}`);
   }
 
-  const spec = {
-    v: 1,
-    id: watchId,
-
-    instanceId: crypto.randomBytes(6).toString('hex'),
-    createdAt: now,
-    owner: finalOwner,
-    check: {
-      argv: [...check.argv],
-      cwd: checkCwd,
-      everyMs,
-      timeoutMs,
-      mode: check.mode === 'once' ? 'once' : 'each',
-      notifyInitial: Boolean(check.notifyInitial),
-      ttlMs,
-      maxFailures,
-      env: check.env && typeof check.env === 'object' ? check.env : {},
-    },
-    note: String(note ?? ''),
-  };
-  const state = initialState(now);
-  if (deferFirstTick) state.nextTickAt = now + everyMs + timeoutMs;
-
+  let spec;
+  let state;
   try {
     fs.mkdirSync(dir);
   } catch (e) {
@@ -407,6 +386,29 @@ export function addWatch({
       }
       fs.writeFileSync(path.join(dir, checkScript.name), checkScript.content);
     }
+    const stamp = now ?? Date.now();
+    spec = {
+      v: 1,
+      id: watchId,
+
+      instanceId: crypto.randomBytes(6).toString('hex'),
+      createdAt: stamp,
+      owner: finalOwner,
+      check: {
+        argv: [...check.argv],
+        cwd: checkCwd,
+        everyMs,
+        timeoutMs,
+        mode: check.mode === 'once' ? 'once' : 'each',
+        notifyInitial: Boolean(check.notifyInitial),
+        ttlMs,
+        maxFailures,
+        env: check.env && typeof check.env === 'object' ? check.env : {},
+      },
+      note: String(note ?? ''),
+    };
+    state = initialState(stamp);
+    if (deferFirstTick) state.nextTickAt = stamp + everyMs + timeoutMs;
     writeJsonAtomic(specFile(home, watchId), spec);
     writeJsonAtomic(stateFile(home, watchId), state);
   } catch (e) {

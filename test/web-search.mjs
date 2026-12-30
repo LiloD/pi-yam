@@ -52,17 +52,17 @@ test('resolveApiKey：优先环境变量，其次 Pi 的 auth.json，都没有�
     const writeAuth = (data) => fs.writeFileSync(path.join(root, 'auth.json'), JSON.stringify(data), 'utf8');
     writeAuth({ deepseek: { type: 'api_key', key: '  sk-auth  ' } });
 
-    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: ' sk-env ' }, () => {
+    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: ' sk-env ', YAM_HOME: undefined }, () => {
       assert.equal(resolveApiKey(), 'sk-env');
     });
-    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: undefined }, () => {
+    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: undefined, YAM_HOME: undefined }, () => {
       assert.equal(resolveApiKey(), 'sk-auth');
     });
     writeAuth({ deepseek: { type: 'api_key', key: '!op read op://x' } });
-    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: undefined }, () => {
+    await withEnv({ PI_CODING_AGENT_DIR: root, DEEPSEEK_API_KEY: undefined, YAM_HOME: undefined }, () => {
       assert.equal(resolveApiKey(), '', '命令型 key 不解析');
     });
-    await withEnv({ PI_CODING_AGENT_DIR: path.join(root, 'nope'), DEEPSEEK_API_KEY: undefined }, () => {
+    await withEnv({ PI_CODING_AGENT_DIR: path.join(root, 'nope'), DEEPSEEK_API_KEY: undefined, YAM_HOME: undefined }, () => {
       assert.equal(resolveApiKey(), '');
     });
   } finally {
@@ -314,7 +314,7 @@ test('扩展：注册 web_search / web_fetch，执行时带上当前问题并返
     return jsonResponse({ title: 'Article', content: 'hello world' });
   };
   try {
-    await withEnv({ DEEPSEEK_API_KEY: 'sk-test', PI_CODING_AGENT_DIR: root }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: 'sk-test', PI_CODING_AGENT_DIR: root, YAM_HOME: undefined }, async () => {
       const ctx = {
         sessionManager: {
           getBranch: () => [{ type: 'message', message: { role: 'user', content: '帮我查 DeepSeek V4 的最新消息' } }],
@@ -335,7 +335,7 @@ test('扩展：注册 web_search / web_fetch，执行时带上当前问题并返
       assert.deepEqual(fetched.details, { url: 'https://a.example/v4', title: 'Article', truncated: false });
     });
 
-    await withEnv({ DEEPSEEK_API_KEY: undefined, PI_CODING_AGENT_DIR: root }, async () => {
+    await withEnv({ DEEPSEEK_API_KEY: undefined, PI_CODING_AGENT_DIR: root, YAM_HOME: undefined }, async () => {
       await assert.rejects(
         () => tools.get('web_search').execute('t3', { query: 'x' }, undefined, undefined, {}),
         /未配置 DeepSeek API Key/,

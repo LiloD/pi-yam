@@ -47,6 +47,7 @@ function contentDigest(value) {
 
 function invalidateSnapshot(a) {
   a.snapshotMessages = null;
+  a.snapshotKeys = null;
   a.snapshotPending = null;
   a.snapshotQueued = null;
   a.snapshotAnswered = null;
@@ -103,6 +104,7 @@ function indexSnapshotTools(messages) {
 
 function setSnapshotCache(a, messages) {
   a.snapshotMessages = messages;
+  a.snapshotKeys = new Set(messages.map(snapshotMessageKey));
   a.snapshotQueued = null;
   const { answered, calls } = indexSnapshotTools(messages);
   a.snapshotAnswered = answered;
@@ -143,16 +145,24 @@ function appendSnapshotMessage(a, msg) {
   }
   const clean = withoutImageData([msg])[0];
   const next = slimMessage(clean, a.snapshotAnswered);
+  if (!a.snapshotKeys) a.snapshotKeys = new Set(a.snapshotMessages.map(snapshotMessageKey));
+  if (a.snapshotKeys.has(snapshotMessageKey(next))) return;
   if (next.role === 'toolResult' && next.toolCallId) {
     a.snapshotAnswered.add(next.toolCallId);
     const slot = a.snapshotToolCalls.get(next.toolCallId);
     if (slot) {
-      const old = a.snapshotMessages[slot.mi];
-      if (old) a.snapshotMessages[slot.mi] = slimMessage(old, a.snapshotAnswered);
+      const prev = a.snapshotMessages[slot.mi];
+      if (prev) {
+        const updated = slimMessage(prev, a.snapshotAnswered);
+        a.snapshotKeys.delete(snapshotMessageKey(prev));
+        a.snapshotMessages[slot.mi] = updated;
+        a.snapshotKeys.add(snapshotMessageKey(updated));
+      }
     }
   }
   const mi = a.snapshotMessages.length;
   a.snapshotMessages.push(next);
+  a.snapshotKeys.add(snapshotMessageKey(next));
   if (next.role === 'assistant' && Array.isArray(next.content)) {
     next.content.forEach((b, bi) => {
       if (b?.type === 'toolCall' && b.id) a.snapshotToolCalls.set(b.id, { mi, bi });
@@ -262,7 +272,19 @@ export class AgentHub {
       .map((a) => this.status(a));
   }
 
-  async start({ ws, dir, session, fresh = false, roleAgents = null, role = null, snapshot = true, env = null, model = null }) {
+  async start({
+    ws,
+    dir,
+    session,
+    fresh = false,
+    roleAgents = null,
+    role = null,
+    snapshot = true,
+    env = null,
+    model = null,
+    dedupeFresh = true,
+    requestId = null,
+  }) {
     if (!fresh) {
       const existing = this.findFor(ws, session);
       if (existing) return snapshot ? this.snapshotOf(existing.key) : this.status(existing);
@@ -272,7 +294,7 @@ export class AgentHub {
     const key = fresh
       ? `${ws}::new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
       : `${ws}::${session || 'latest'}`;
-    const slot = fresh ? `${ws}::new` : key;
+    const slot = fresh && dedupeFresh ? `${ws}::new` : key;
     const pendingStop = this.stopping.get(key);
     if (pendingStop) {
       await pendingStop.catch(() => {});
@@ -282,15 +304,21 @@ export class AgentHub {
       }
     }
     if (this.starting.has(slot)) return this.starting.get(slot);
-    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot, env, model }).finally(() => {
+    const job = this._start({ key, ws, dir, session, kind, fresh, roleAgents, role, snapshot, env, model, requestId }).finally(() => {
       if (this.starting.get(slot) === job) this.starting.delete(slot);
     });
     this.starting.set(slot, job);
     return job;
   }
 
-  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true, env = null, model = null }) {
+  async _start({ key, ws, dir, session, kind, fresh, roleAgents, role = null, snapshot = true, env = null, model = null, requestId = null }) {
     if (this.agents.has(key)) await this.stop(key);
+    if (session) {
+      const conflict = this.listByWs(ws).find(
+        (a) => a.key !== key && a.sessionFile && samePath(a.sessionFile, session),
+      );
+      if (conflict) throw new Error(conflict.stopping ? '这个会话正在切换 agent，请稍后重试' : '这个会话已经有 agent 在运行');
+    }
     const wsTarget = workspaceLockTarget(dir);
     const wsLock = isSessionLockedByOther(this.home, { sessionId: wsTarget });
     if (wsLock) {
@@ -373,10 +401,12 @@ export class AgentHub {
       queue: { steering: [], followUp: [] },
       startedAt: Date.now(),
       lastAt: Date.now(),
+      requestId: requestId || null,
       busy: 1,
       stopping: false,
 
       snapshotMessages: null,
+      snapshotKeys: null,
       snapshotPending: null,
       snapshotQueued: null,
       snapshotEpoch: 0,
@@ -409,6 +439,9 @@ export class AgentHub {
         code: info.code,
         signal: info.signal,
         startedAt: agent.startedAt,
+        sessionFile: agent.sessionFile || null,
+        sessionId: agent.sessionId || null,
+        ...(agent.requestId ? { requestId: agent.requestId } : {}),
         error: info.error ? String(info.error.message || info.error) : null,
         stderr: (info.stderr || '').slice(-2000),
       });
@@ -452,6 +485,7 @@ export class AgentHub {
         sessionId: agent.sessionId,
         startedAt: agent.startedAt,
         version: snapshotVersionOf(agent),
+        ...(agent.requestId ? { requestId: agent.requestId } : {}),
       };
       if (rec.type === 'agent_start') agent.streaming = true;
       if (rec.type === 'agent_settled') agent.streaming = false;

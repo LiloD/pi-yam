@@ -17,6 +17,7 @@ import {
   agentdLogFile,
   newAgentdToken,
   AGENTD_IDLE_EXIT_ENV,
+  AGENTD_API_VERSION,
 } from '../agentd-client.mjs';
 
 const MAX_CONCURRENT = 4;
@@ -179,6 +180,8 @@ export async function runAgentd({
           snapshot: msg.snapshot !== false,
           env: msg.env || null,
           model: msg.model || null,
+          dedupeFresh: msg.dedupeFresh !== false,
+          requestId: msg.requestId || null,
         });
       case 'snapshot':
         return hub.snapshotOf(msg.key);
@@ -287,7 +290,7 @@ export async function runAgentd({
         } catch {}
         return false;
       }
-      send(sock, { id: msg.id, type: 'response', success: true, data: { ok: true, pid: process.pid } });
+      send(sock, { id: msg.id, type: 'response', success: true, data: { ok: true, pid: process.pid, apiVersion: AGENTD_API_VERSION } });
       return true;
     }
     const started = performance.now();

@@ -14,7 +14,14 @@ import { sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
-import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
+import {
+  AgentdClient,
+  ensureAgentd,
+  stopAgentd,
+  daemonStatus as agentdStatus,
+  AGENTD_API_VERSION,
+  agentdListHasNoLiveAgents,
+} from '../agentd-client.mjs';
 import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isHtml, isViewable } from './attachments.mjs';
 
@@ -252,6 +259,7 @@ export async function serve({
 
   let shuttingDown = false;
   let connectPromise = null;
+  let warnedOldAgentd = false;
   let reconnectTimer = null;
   let updating = false;
   let updateCheckPromise = null;
@@ -367,6 +375,23 @@ export async function serve({
           const nextIdleMs = effectiveIdleMs();
           await ensureAgentd(root, { pi: exe, idleMs: nextIdleMs });
           await client.connect();
+          if (client.apiVersion !== AGENTD_API_VERSION) {
+            let res = null;
+            try {
+              res = await client.request('list', {});
+            } catch {}
+            if (agentdListHasNoLiveAgents(res)) {
+              client.close();
+              await stopAgentd(root);
+              continue;
+            }
+            if (!quiet && !warnedOldAgentd) {
+              warnedOldAgentd = true;
+              console.error(
+                `yam web: 检测到旧版 agentd（apiVersion=${client.apiVersion || 'unknown'}），无法确认没有运行中 agent 或仍有存活 agent，保留旧进程不重启`,
+              );
+            }
+          }
           await client.subscribe();
           await client.request('set_idle', { idleMs: nextIdleMs }).catch(() => {});
           return;
@@ -637,7 +662,10 @@ export async function serve({
   function dropCachedSessions(pred) {
     for (const key of [...sessionCache.keys()]) if (pred(key)) sessionCache.delete(key);
     for (const key of [...messageIndexCache.keys()]) if (pred(key)) messageIndexCache.delete(key);
-    for (const key of [...transcriptCache.keys()]) if (pred(key)) dropTranscript(key);
+    for (const key of [...transcriptCache.keys()]) {
+      const file = key.includes('\u0000') ? key.slice(0, key.indexOf('\u0000')) : key;
+      if (pred(file)) dropTranscript(key);
+    }
     for (const key of [...planMetricsCache.keys()]) if (pred(key)) planMetricsCache.delete(key);
     for (const key of [...sessionTreeCache.keys()]) if (pred(key)) deleteSessionTree(key);
   }
@@ -892,58 +920,6 @@ export async function serve({
   async function visibleAgents(id) {
     const agents = await hub.wsAgents(id);
     return agents.filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
-  }
-
-  const sessionStatsCache = new Map();
-  const SESSION_STATS_TTL_MS = 1500;
-
-  async function agentStatsOf(agents = []) {
-    const now = Date.now();
-    const out = new Map();
-    await Promise.all(
-      agents
-        .filter((a) => a?.key)
-        .map(async (a) => {
-          const cached = sessionStatsCache.get(a.key);
-          if (cached && cached.at + SESSION_STATS_TTL_MS > now) {
-            out.set(a.key, cached.stats);
-            return;
-          }
-          let stats = null;
-          try {
-            const data = await hub.stats(a.key, { timeoutMs: 1500 });
-            const t = data?.tokens && typeof data.tokens === 'object' ? data.tokens : {};
-            const num = (value) => {
-              const n = Number(value);
-              return Number.isFinite(n) ? n : 0;
-            };
-            const input = num(t.input);
-            const output = num(t.output);
-            const cacheRead = num(t.cacheRead);
-            const cacheWrite = num(t.cacheWrite);
-            const total = Number.isFinite(Number(t.total)) ? Number(t.total) : input + output + cacheRead + cacheWrite;
-            const usage = { input, output, cacheRead, cacheWrite, total };
-            const c = data?.contextUsage && typeof data.contextUsage === 'object' ? data.contextUsage : null;
-            const numOrNull = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
-            const contextUsage = c
-              ? {
-                  tokens: numOrNull(c.tokens),
-                  contextWindow: numOrNull(c.contextWindow),
-                  percent: numOrNull(c.percent),
-                }
-              : null;
-            stats = { usage, contextUsage };
-          } catch {}
-          if (stats) sessionStatsCache.set(a.key, { at: Date.now(), stats });
-          else sessionStatsCache.delete(a.key);
-          out.set(a.key, stats);
-        }),
-    );
-    if (sessionStatsCache.size > 128) {
-      const cutoff = Date.now() - 60_000;
-      for (const [key, entry] of sessionStatsCache) if (entry.at < cutoff) sessionStatsCache.delete(key);
-    }
-    return out;
   }
 
   async function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true, includeArchived = false } = {}) {
@@ -1389,7 +1365,11 @@ export async function serve({
     return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : null;
   }
 
-  async function startAgent(id, { session, fresh = false, snapshot = true, model = null } = {}) {
+  function parseRequestId(raw) {
+    return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 120) : null;
+  }
+
+  async function startAgent(id, { session, fresh = false, snapshot = true, model = null, dedupeFresh = true, requestId = null } = {}) {
     if (session) {
       try {
         sessionPathOf(wsDir(id), session);
@@ -1414,7 +1394,19 @@ export async function serve({
 
     const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
     const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot, env: process.env, model });
+    return hub.start({
+      ws: id,
+      dir: real,
+      session: target,
+      fresh: startFresh,
+      roleAgents,
+      role: meta?.role || null,
+      snapshot,
+      env: process.env,
+      model,
+      dedupeFresh,
+      requestId,
+    });
   }
 
   async function agentKey(id, session) {
@@ -1901,7 +1893,28 @@ export async function serve({
     return rec;
   }
 
-  function transcriptOfReal(real, { v = '' } = {}) {
+  function recentTextMessages(messages, limit) {
+    const out = [];
+    const list = Array.isArray(messages) ? messages : [];
+    for (let i = list.length - 1; i >= 0 && out.length < limit; i--) {
+      const m = list[i];
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const content = typeof m.content === 'string'
+        ? m.content.trim()
+          ? [{ type: 'text', text: m.content }]
+          : []
+        : Array.isArray(m.content)
+          ? m.content
+              .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim())
+              .map((b) => ({ type: 'text', text: b.text }))
+          : [];
+      if (!content.length) continue;
+      out.push({ role: m.role, content });
+    }
+    return out.reverse();
+  }
+
+  function transcriptOfReal(real, { v = '', recent = 0 } = {}) {
     const started = onMetric ? performance.now() : 0;
     let st;
     try {
@@ -1910,7 +1923,9 @@ export async function serve({
       throw new Error('读不了会话文件');
     }
     const version = `${st.ino}:${st.size}:${st.mtimeMs}`;
-    const hit = transcriptCache.get(real);
+    const limit = Number.isFinite(recent) && recent > 0 ? Math.min(100, Math.trunc(recent)) : 0;
+    const cacheKey = limit ? `${real}\u0000recent:${limit}` : real;
+    const hit = transcriptCache.get(cacheKey);
     if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtime === st.mtimeMs) {
 
       if (v && v === hit.version) {
@@ -1928,8 +1943,8 @@ export async function serve({
         return { file: real, version, unchanged: true };
       }
 
-      transcriptCache.delete(real);
-      transcriptCache.set(real, hit);
+      transcriptCache.delete(cacheKey);
+      transcriptCache.set(cacheKey, hit);
       metric?.('transcript', {
         cacheHit: true,
         unchanged: false,
@@ -1960,11 +1975,12 @@ export async function serve({
 
     putMessageIndex(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, offset: consumedLineBytes(buf), map: indexMap });
 
-    const messages = slimTranscript(withoutImageData(foldEntries(entries)));
+    const folded = foldEntries(entries);
+    const messages = limit ? recentTextMessages(folded, limit) : slimTranscript(withoutImageData(folded));
     const payload = { file: real, messages, total: entries.length, version };
     const json = JSON.stringify(payload);
-    dropTranscript(real);
-    transcriptCache.set(real, { ino: st.ino, size: st.size, mtime: st.mtimeMs, version, json, bytes: json.length });
+    dropTranscript(cacheKey);
+    transcriptCache.set(cacheKey, { ino: st.ino, size: st.size, mtime: st.mtimeMs, version, json, bytes: json.length });
     transcriptCacheBytes += json.length;
     pruneTranscriptCache();
     metric?.('transcript', {
@@ -2107,26 +2123,6 @@ export async function serve({
 
       if (req.method === 'GET' && parts[1] === 'health') {
         return json(200, { ok: true, instance: instanceId, version, runtimeId: process.env.YAM_RUNTIME_ID || null });
-      }
-
-      if (req.method === 'GET' && parts[1] === 'launcher') {
-        let rows = [];
-        try {
-          rows = list({ home: root });
-        } catch {}
-        const stats = {};
-        await Promise.all(
-          rows.map(async (row) => {
-            const agents = await visibleAgents(row.instance);
-            const statsByKey = await agentStatsOf(agents);
-            for (const a of agents) {
-              if (!a?.sessionFile) continue;
-              const st = statsByKey.get(a.key);
-              if (st) stats[`${row.instance}\n${a.sessionFile}`] = st;
-            }
-          }),
-        );
-        return json(200, { stats });
       }
 
       if (req.method === 'GET' && parts[1] === 'state') {
@@ -2498,7 +2494,9 @@ export async function serve({
           }
           const file = url.searchParams.get('session');
           if (!file) return json(400, { error: '缺少 session 参数' });
-          return json(200, transcriptOf(wsDir(id), file, { v: url.searchParams.get('v') || '' }));
+          const recentRaw = url.searchParams.get('recent');
+          const recent = recentRaw ? Math.max(1, Math.min(100, Math.trunc(Number(recentRaw)) || 0)) : 0;
+          return json(200, transcriptOf(wsDir(id), file, { v: url.searchParams.get('v') || '', recent }));
         }
 
         if (req.method === 'GET' && action === 'session-text') {
@@ -2532,7 +2530,13 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), model: parseRequestedModel(body.model) });
+          const snap = await startAgent(id, {
+            session: body.session,
+            fresh: Boolean(body.fresh),
+            model: parseRequestedModel(body.model),
+            dedupeFresh: false,
+            requestId: parseRequestId(body.requestId),
+          });
 
           if (body.v && snap?.version && snap.version === body.v) {
             const { messages: _messages, ...rest } = snap;
@@ -2578,7 +2582,7 @@ export async function serve({
           const key = url.searchParams.get('key') || '';
           const session = url.searchParams.get('session') || null;
           const byKey = key ? await hub.status(key) : null;
-          const a = (byKey && !byKey.stopping ? byKey : null) || (session ? await hub.findFor(id, session) : null);
+          const a = byKey && !byKey.stopping ? byKey : key ? null : session ? await hub.findFor(id, session) : null;
           if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
           try {
             return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
@@ -2636,6 +2640,12 @@ export async function serve({
           const existing0 = body.key ? await hub.status(body.key) : null;
           if (existing0 && existing0.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
           const existing = existing0 && !existing0.stopping ? existing0 : null;
+          if (body.key && !existing) {
+            const hasSession = typeof body.session === 'string' && body.session.trim();
+            if (!hasSession && !body.fresh) {
+              return json(409, { error: '这个 agent 已断开，请重试', code: 'EAGENT_GONE' });
+            }
+          }
 
           const agent =
             existing ||
@@ -2644,6 +2654,8 @@ export async function serve({
               fresh: Boolean(body.fresh),
               snapshot: false,
               model: parseRequestedModel(body.model),
+              dedupeFresh: false,
+              requestId: parseRequestId(body.requestId),
             }));
 
           let key = agent.key;
@@ -2675,8 +2687,16 @@ export async function serve({
         if (req.method === 'POST' && action === 'compact') {
           const body = await readRequestBody(req).catch(() => ({}));
 
-          const byKey = body.key ? await hub.status(body.key) : null;
+          let byKey = body.key ? await hub.status(body.key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          if (body.key && (!byKey || byKey.stopping)) {
+            const session = typeof body.session === 'string' ? body.session.trim() : '';
+            const fallback = session ? await hub.findFor(id, session) : null;
+            if (!fallback || fallback.stopping) {
+              return json(409, { error: '这个 agent 已断开，请重试', code: 'EAGENT_GONE' });
+            }
+            byKey = fallback;
+          }
           const a = (byKey && !byKey.stopping ? byKey : null) || (await hub.findFor(id, body.session || null));
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
@@ -2692,9 +2712,8 @@ export async function serve({
           if (key) {
             const byKey = await hub.status(key);
             if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-            if (!byKey || byKey.stopping) key = null;
-          }
-          if (!key) {
+            if (!byKey || byKey.stopping) return json(200, { steering: [], followUp: [], interrupted: false });
+          } else {
             const a = await hub.findFor(id, body.session || null);
             if (!a) return json(200, { steering: [], followUp: [], interrupted: false });
             key = a.key;

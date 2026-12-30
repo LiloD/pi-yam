@@ -70,6 +70,7 @@ test('settings：默认值、环境变量回退、落盘覆盖与校验', () => 
     assert.equal(defaults.subagentManagerIdleMinutes, 10);
     assert.equal(defaults.planReminderInterval, 40);
     assert.equal(defaults.launcherShortcut, 'Mod+K');
+    assert.equal(defaults.launcherWidth, 86);
     assert.equal(defaults.deepseekApiKey, '');
 
     const env = {
@@ -108,6 +109,7 @@ test('settings：默认值、环境变量回退、落盘覆盖与校验', () => 
         subagentManagerIdleMinutes: 3,
         planReminderInterval: 7,
         launcherShortcut: 'alt+shift+l',
+        launcherWidth: 72,
         deepseekApiKey: '  sk-settings  ',
       },
       env,
@@ -118,6 +120,7 @@ test('settings：默认值、环境变量回退、落盘覆盖与校验', () => 
     assert.equal(stored.deepseekApiKey, 'sk-settings');
     assert.equal(stored.agentIdleMinutes, 15);
     assert.equal(stored.launcherShortcut, 'Alt+Shift+L');
+    assert.equal(stored.launcherWidth, 72);
     if (process.platform !== 'win32') assert.equal(fs.statSync(settingsPath(home)).mode & 0o777, 0o600);
 
     assert.equal(resolveAgentIdleMs(home, env), 15 * 60_000, '设置覆盖环境变量');
@@ -145,14 +148,18 @@ test('settings：默认值、环境变量回退、落盘覆盖与校验', () => 
     assert.throws(() => saveSettings(home, { agentWake: 'yes' }, env), /必须是 true \/ false/);
     assert.throws(() => saveSettings(home, { launcherShortcut: 'K' }, env), /需要至少一个修饰键/);
     assert.throws(() => saveSettings(home, { launcherShortcut: 'Mod+Ctrl+K' }, env), /需要至少一个修饰键/);
+    assert.throws(() => saveSettings(home, { launcherWidth: 39 }, env), /不能小于/);
+    assert.throws(() => saveSettings(home, { launcherWidth: 101 }, env), /不能大于/);
+    assert.throws(() => saveSettings(home, { launcherWidth: 70.5 }, env), /必须是整数/);
 
-    saveSettings(home, { agentIdleMinutes: null, launcherShortcut: null, deepseekApiKey: null }, env);
+    saveSettings(home, { agentIdleMinutes: null, launcherShortcut: null, launcherWidth: null, deepseekApiKey: null }, env);
     assert.equal(settingWithSource(home, 'agentIdleMinutes', env).source, 'env', 'null 清除覆盖，回退到环境变量');
     assert.equal(resolveAgentIdleMs(home, env), 120_000);
     assert.equal(resolveApiKeyInfo({ ...env, YAM_HOME: home }).key, 'sk-env');
     assert.deepEqual(readStoredSettings(home).deepseekApiKey, undefined);
     assert.deepEqual(readStoredSettings(home).agentIdleMinutes, undefined);
     assert.deepEqual(readStoredSettings(home).launcherShortcut, undefined);
+    assert.deepEqual(readStoredSettings(home).launcherWidth, undefined);
   } finally {
     removeDirSync(base);
   }
@@ -228,13 +235,17 @@ test('settings：Web API 读写、校验、secret 脱敏并写入 home', async (
         assert.equal(fields.find((f) => f.key === 'agentIdleMinutes').overridden, true, '显式 --idle 覆盖时 API 要标注');
         assert.equal(fields.find((f) => f.key === 'deepseekApiKey').configured, false);
         assert.equal(fields.find((f) => f.key === 'launcherShortcut').value, 'Mod+K');
+        assert.equal(fields.find((f) => f.key === 'launcherWidth').value, 86);
+        assert.equal(fields.find((f) => f.key === 'launcherWidth').unit, '%');
 
-        const saved = await patch({ subagentMaxDepth: 2, launcherShortcut: 'meta+shift+k', deepseekApiKey: 'sk-secret' });
+        const saved = await patch({ subagentMaxDepth: 2, launcherShortcut: 'meta+shift+k', launcherWidth: 70, deepseekApiKey: 'sk-secret' });
         assert.equal(saved.status, 200);
         const next = saved.body.sections.flatMap((s) => s.fields);
         assert.equal(next.find((f) => f.key === 'subagentMaxDepth').value, 2);
         assert.equal(next.find((f) => f.key === 'subagentMaxDepth').source, 'settings');
         assert.equal(next.find((f) => f.key === 'launcherShortcut').value, 'Meta+Shift+K');
+        assert.equal(next.find((f) => f.key === 'launcherWidth').value, 70);
+        assert.equal(next.find((f) => f.key === 'launcherWidth').source, 'settings');
         const secret = next.find((f) => f.key === 'deepseekApiKey');
         assert.equal(secret.configured, true);
         assert.equal(secret.source, 'settings');
@@ -248,6 +259,10 @@ test('settings：Web API 读写、校验、secret 脱敏并写入 home', async (
         const badShortcut = await patch({ launcherShortcut: 'K' });
         assert.equal(badShortcut.status, 400);
         assert.match(badShortcut.body.error, /需要至少一个修饰键/);
+
+        const badWidth = await patch({ launcherWidth: 120 });
+        assert.equal(badWidth.status, 400);
+        assert.match(badWidth.body.error, /不能大于/);
 
         const unknown = await patch({ nope: 1 });
         assert.equal(unknown.status, 400);
@@ -304,7 +319,7 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
     sessionRoot: path.join(base, 'sessions'),
     handleSignals: false,
     quiet: true,
-    idleMs: 120,
+    idleMs: 2500,
   });
   try {
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
@@ -313,7 +328,11 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
       const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
       return res.json();
     };
-    const get = async (p) => (await fetch(url + p, { headers: H })).json();
+    const get = async (p) => {
+      const res = await fetch(url + p, { headers: H });
+      if (!res.ok) throw new Error(`GET ${p} 失败：HTTP ${res.status}`);
+      return res.json();
+    };
     await post('/api/workspaces', { role: 'dev', id: 'w1' });
     const started = await post('/api/ws/w1/start', {});
     assert.ok(started.key);
@@ -331,10 +350,15 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
       saved.sections.flatMap((s) => s.fields).find((f) => f.key === 'agentIdleMinutes').overridden,
       true,
     );
+    const beforeReap = await get('/api/ws/w1');
+    assert.ok(
+      (beforeReap.agents || []).some((a) => a.key === started.key),
+      'PATCH 后 agent 仍在运行，才有“按 CLI --idle 被回收”的转移可验证',
+    );
     await waitFor(async () => {
       const detail = await get('/api/ws/w1');
       return (detail.agents || []).length === 0;
-    }, { timeoutMs: 8000, label: 'CLI --idle 覆盖后 agent 应按 120ms 被回收' });
+    }, { timeoutMs: 12000, label: 'CLI --idle 覆盖后 agent 应按 CLI 给的 idle 被回收' });
     assert.equal(JSON.parse(fs.readFileSync(settingsPath(home), 'utf8')).agentIdleMinutes, 60);
   } finally {
     await srv.disconnect().catch(() => {});
