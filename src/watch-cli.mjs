@@ -382,6 +382,8 @@ async function watchAdd(args, { cwd, env, out }) {
     }
     if (stdout?.text) printText(out, 'stdout', stdout.text);
     if (stderr?.text) printText(out, 'stderr', stderr.text);
+  } else if (state.phase === 'expired') {
+    out('  首轮检查  未执行：watch 已过期，未建基线');
   }
   if (state.phase === 'active') out(`  daemon   running (pid ${daemon.pid})`);
   else out(`  daemon   ${daemon.running ? `running (pid ${daemon.pid})` : `未启动（watch 是 ${state.phase}，不需要后台）`}`);
