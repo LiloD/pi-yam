@@ -629,6 +629,10 @@ function markSessionSeen(file) {
 const S = {
   seen: readSeen(),
 
+  envId: typeof window.__YAM_ENV_ID__ === 'string' ? window.__YAM_ENV_ID__ : 'local',
+  envEpoch: 0,
+  apiAbort: new AbortController(),
+
   watched: {},
   token: sessionStorage.getItem('yam-token') || null,
   state: null,
@@ -703,7 +707,7 @@ const S = {
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
-  hub: { activeId: 'local', environments: [], localVersion: null, sshHosts: [], open: false, busy: '', error: null, logs: {}, addOpen: false },
+  hub: { activeId: typeof window.__YAM_ENV_ID__ === 'string' ? window.__YAM_ENV_ID__ : 'local', environments: [], localVersion: null, sshHosts: [], open: false, busy: '', switching: '', menuOpen: false, error: null, logs: {}, addOpen: false },
   models: null,
   modelsDefault: null,
   modelsDefaultWs: null,
@@ -799,11 +803,39 @@ const S = {
   },
 };
 
+function combineAbortSignals(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([a, b]);
+  const ctrl = new AbortController();
+  const abort = (signal) => {
+    if (!ctrl.signal.aborted) ctrl.abort(signal.reason);
+  };
+  if (a.aborted) abort(a);
+  else a.addEventListener('abort', () => abort(a), { once: true });
+  if (b.aborted) abort(b);
+  else b.addEventListener('abort', () => abort(b), { once: true });
+  return ctrl.signal;
+}
+
+const staleApiResult = () => new Promise(() => {});
+
 async function api(path, opts = {}) {
+  const epoch = S.envEpoch;
   const headers = { 'x-yam-token': S.token || '' };
   if (opts.body) headers['content-type'] = 'application/json';
-  const res = await fetch(path, { ...opts, headers });
+  const { signal: userSignal, ...rest } = opts;
+  const signal = combineAbortSignals(userSignal, S.apiAbort?.signal);
+  let res;
+  try {
+    res = await fetch(path, { ...rest, headers, signal });
+  } catch (err) {
+    if (epoch !== S.envEpoch) return staleApiResult();
+    throw err;
+  }
+  if (epoch !== S.envEpoch) return staleApiResult();
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (epoch !== S.envEpoch) return staleApiResult();
   if (!res.ok) {
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.code = data.code;
@@ -1095,20 +1127,44 @@ function activeHubEnv() {
   return S.hub.environments.find((e) => e.id === S.hub.activeId) || null;
 }
 
+function envMenuLabel(env) {
+  if (!env || env.id === 'local' || env.kind === 'local') return '本机';
+  return env.host || env.name || env.id;
+}
+
+function envIsConnected(env) {
+  if (!env) return false;
+  if (env.id === 'local' || env.kind === 'local') return true;
+  return env.status === 'ready';
+}
+
 function applyEnvChip() {
   const chipName = document.getElementById('env-chip-name');
   const dot = document.getElementById('env-chip-dot');
   const btn = document.getElementById('btn-env-switch');
   const notice = document.getElementById('env-notice');
   const env = activeHubEnv();
-  const name = env?.name || (S.hub.activeId === 'local' ? '本机' : S.hub.activeId);
-  if (chipName) chipName.textContent = name;
-  if (dot) dot.className = `env-chip-dot ${env?.status === 'error' ? 'err' : env?.status === 'connecting' ? 'wait' : env?.kind === 'ssh' ? (env.status === 'ready' ? 'ok' : '') : 'local'}`;
+  const label = env ? envMenuLabel(env) : S.hub.activeId === 'local' ? '本机' : S.hub.activeId;
+  if (chipName) chipName.textContent = label;
+  const connecting = Boolean(S.hub.switching) || env?.status === 'connecting';
+  if (dot) {
+    dot.className = `env-chip-dot ${
+      env?.status === 'error'
+        ? 'err'
+        : connecting
+          ? 'wait'
+          : env?.kind === 'ssh'
+            ? envIsConnected(env)
+              ? 'ok'
+              : ''
+            : 'local'
+    }`;
+  }
   if (btn) {
-    btn.title = env?.kind === 'ssh'
-      ? `${env.name} · ${env.host}${env.version ? ` · 远程 v${env.version}` : ''}${env.localVersion ? ` · 本机 v${env.localVersion}` : ''}`
-      : '切换/管理环境';
-    btn.onclick = () => void openEnvironmentsModal();
+    const state = connecting ? '连接中…' : env?.kind === 'ssh' && !envIsConnected(env) ? '未连接' : '';
+    btn.title = env?.kind === 'ssh' ? `${label} · ${env.host || ''}${state ? ` · ${state}` : ''}` : '切换环境';
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', S.hub.menuOpen ? 'true' : 'false');
   }
   if (!notice) return;
   if (env?.kind === 'ssh' && env.versionMismatch) {
@@ -1117,7 +1173,7 @@ function applyEnvChip() {
     notice.onclick = () => void openEnvironmentsModal();
   } else if (env?.kind === 'ssh' && env.status === 'error') {
     notice.hidden = false;
-    notice.textContent = `环境 ${env.name} 不可用：${String(env.lastError || '连接失败').split('\n')[0]}`;
+    notice.textContent = `环境 ${label} 不可用：${String(env.lastError || '连接失败').split('\n')[0]}`;
     notice.onclick = () => void openEnvironmentsModal();
   } else {
     notice.hidden = true;
@@ -1126,26 +1182,131 @@ function applyEnvChip() {
   }
 }
 
+function renderEnvMenu() {
+  let menu = document.getElementById('env-menu');
+  if (!S.hub.menuOpen) {
+    menu?.remove();
+    document.getElementById('btn-env-switch')?.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  const btn = document.getElementById('btn-env-switch');
+  if (!btn) return;
+  if (!menu) {
+    menu = document.createElement('div');
+    menu.id = 'env-menu';
+    menu.className = 'env-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '切换环境');
+    document.body.appendChild(menu);
+  }
+  const switching = S.hub.switching;
+  const envs = S.hub.environments.length
+    ? S.hub.environments
+    : [{ id: 'local', name: '本机', kind: 'local', status: 'ready' }];
+  const rows = envs
+    .map((env) => {
+      const active = env.id === S.hub.activeId;
+      const connected = envIsConnected(env);
+      const connecting = switching === env.id || env.status === 'connecting';
+      const status = connecting ? '连接中…' : connected ? '已连接' : '未连接';
+      const dotClass = connecting ? 'wait' : connected ? 'ok' : env.status === 'error' ? 'err' : '';
+      const title = env.status === 'error' && env.lastError ? String(env.lastError).split('\n')[0] : status;
+      return `<button type="button" class="env-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" data-env-pick="${esc(env.id)}"${switching ? ' disabled' : ''} title="${esc(title)}">
+        <span class="env-menu-dot ${dotClass}"></span>
+        <span class="env-menu-name">${esc(envMenuLabel(env))}</span>
+        <span class="env-menu-status${connected ? ' ok' : env.status === 'error' ? ' err' : ''}">${esc(status)}</span>
+      </button>`;
+    })
+    .join('');
+  menu.innerHTML = `${rows}
+    ${S.hub.error ? `<div class="env-menu-error">${esc(String(S.hub.error).split('\n')[0])}</div>` : ''}
+    <div class="env-menu-sep"></div>
+    <button type="button" class="env-menu-manage" data-env-manage>管理环境…</button>`;
+  menu.onclick = (e) => {
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('[data-env-manage]')) {
+      closeEnvMenu();
+      void openEnvironmentsModal();
+      return;
+    }
+    const pick = e.target.closest('[data-env-pick]');
+    if (pick) void switchEnvironment(pick.dataset.envPick);
+  };
+  const rect = btn.getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - mr.width - 8));
+  let top = rect.bottom + 6;
+  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, rect.top - mr.height - 6);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function openEnvMenu() {
+  closeSideMore();
+  S.hub.menuOpen = true;
+  S.hub.error = null;
+  applyEnvChip();
+  renderEnvMenu();
+  void loadHubEnvironments();
+}
+
+function closeEnvMenu() {
+  if (!S.hub.menuOpen) {
+    document.getElementById('env-menu')?.remove();
+    return;
+  }
+  S.hub.menuOpen = false;
+  document.getElementById('env-menu')?.remove();
+  applyEnvChip();
+}
+
+function toggleEnvMenu() {
+  if (S.hub.menuOpen) closeEnvMenu();
+  else openEnvMenu();
+}
+
 async function loadHubEnvironments() {
+  const epoch = S.envEpoch;
   try {
     const data = await hubRequest('/hub/api/environments');
+    if (epoch !== S.envEpoch) return null;
     S.hub.activeId = data.activeId || 'local';
     S.hub.environments = data.environments || [];
     S.hub.localVersion = data.localVersion || null;
     S.hub.sshHosts = Array.isArray(data.sshHosts) ? data.sshHosts : [];
     applyEnvChip();
     if (S.hub.open) renderEnvironmentsModal();
+    if (S.hub.menuOpen) renderEnvMenu();
     return data;
   } catch {
-    applyEnvChip();
+    if (epoch === S.envEpoch) applyEnvChip();
     return null;
   }
 }
 
 function wireEnv() {
   const btn = document.getElementById('btn-env-switch');
-  if (btn) btn.onclick = () => void openEnvironmentsModal();
+  if (btn) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      toggleEnvMenu();
+    };
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (!S.hub.menuOpen) return;
+    if (e.target instanceof Element && e.target.closest('#env-menu, #btn-env-switch')) return;
+    closeEnvMenu();
+  });
+  window.addEventListener('resize', () => {
+    if (S.hub.menuOpen) renderEnvMenu();
+  });
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && S.hub.menuOpen) {
+      e.preventDefault();
+      closeEnvMenu();
+      document.getElementById('btn-env-switch')?.focus();
+      return;
+    }
     if (e.key !== 'Escape' || !S.hub.open) return;
     e.preventDefault();
     closeEnvironmentsModal();
@@ -1163,9 +1324,10 @@ function envRowHtml(env) {
   const active = env.id === S.hub.activeId;
   const isLocal = env.kind === 'local';
   const busy = S.hub.busy;
+  const selectBusy = busy === `select:${env.id}`;
   const statusText = isLocal
-    ? `本机${env.version ? ` · v${env.version}` : ''}`
-    : `${env.host}${env.remoteHome ? ` · home ${env.remoteHome}` : ''} · ${env.status || 'disconnected'}`;
+    ? `本机${env.version ? ` · v${env.version}` : ''}${selectBusy ? ' · 切换中…' : ''}`
+    : `${env.host}${env.remoteHome ? ` · home ${env.remoteHome}` : ''} · ${selectBusy ? '连接中…' : env.status || 'disconnected'}`;
   const versionBits = !isLocal && env.localVersion
     ? `远程 v${env.version || '未知'} / 本机 v${env.localVersion}${env.versionMismatch ? ' · 版本不一致' : ''}`
     : '';
@@ -1254,14 +1416,7 @@ function renderEnvironmentsModal() {
     }
     const selectBtn = e.target.closest('[data-env-select]');
     if (selectBtn) {
-      const id = selectBtn.dataset.envSelect;
-      try {
-        await hubRequest('/hub/api/select', { method: 'POST', body: JSON.stringify({ id }) });
-        location.reload();
-      } catch (err) {
-        S.hub.error = err.message;
-        renderEnvironmentsModal();
-      }
+      await switchEnvironment(selectBtn.dataset.envSelect);
       return;
     }
     const actionBtn = e.target.closest('[data-env-check],[data-env-connect],[data-env-update],[data-env-stop],[data-env-logs],[data-env-remove]');
@@ -1373,6 +1528,7 @@ async function runEnvAction(action, id) {
 
 async function openEnvironmentsModal() {
   closeSideMore();
+  closeEnvMenu();
   S.hub.open = true;
   S.hub.error = null;
   await loadHubEnvironments();
@@ -1384,6 +1540,333 @@ function closeEnvironmentsModal() {
   S.hub.error = null;
   renderEnvironmentsModal();
   document.getElementById('btn-env-switch')?.focus();
+}
+
+function pruneCurrentEnvDrafts() {
+  for (const { key, paths } of pruneDrafts()) {
+    const wsId = key.split('\n')[0];
+    for (const p of paths) {
+      api(`/api/ws/${encodeURIComponent(wsId)}/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+}
+
+function resetEnvironmentClient(targetId) {
+  closeSettings();
+  closeLauncher({ restoreFocus: false });
+  closeLightbox();
+  closeQuoteView();
+  closeEnvironmentsModal();
+  closeEnvMenu();
+  closeSideMore();
+  closeRowMenu();
+  closeColorPicker();
+  closeNewSessionMenu();
+  closeInboxNewMenu();
+  if (S.extUi.active) closeExtensionDialog(S.extUi.active);
+  hideQuoteMenu?.();
+  cancelSettledAutoCollapse();
+  for (const sel of [
+    '#settings-overlay',
+    '#launcher-overlay',
+    '#env-overlay',
+    '#env-menu',
+    '#row-menu',
+    '#color-pop',
+    '#new-session-menu',
+    '#new-session-model-menu',
+    '#inbox-drag-tip',
+    '.modal',
+    '.ext-ui-modal',
+  ]) {
+    document.querySelectorAll(sel).forEach((el) => el.remove());
+  }
+  document.body.classList.remove('dragging', 'inbox-dragging');
+  if (inboxScrollFadeRaf) cancelAnimationFrame(inboxScrollFadeRaf);
+  inboxScrollFadeRaf = 0;
+  sideMoveContext = null;
+  scrollMemo.clear();
+  paneScroll.clear();
+  pinnedTop = null;
+
+  clearTimeout(draftTimer);
+  clearTimeout(subagentLoadTimer);
+  clearTimeout(noticeTimer);
+  clearTimeout(S.statsTimer);
+  clearTimeout(planMetricsTimer);
+  clearTimeout(sessionTreeTimer);
+  draftTimer = 0;
+  subagentLoadTimer = 0;
+  noticeTimer = 0;
+  S.statsTimer = 0;
+  planMetricsTimer = null;
+  sessionTreeTimer = null;
+
+  S.envEpoch += 1;
+  try {
+    S.apiAbort.abort();
+  } catch {}
+  S.apiAbort = new AbortController();
+  const oldEs = S.es;
+  if (oldEs) {
+    oldEs.onopen = null;
+    oldEs.onmessage = null;
+    oldEs.onerror = null;
+    try {
+      oldEs.close();
+    } catch {}
+  }
+  S.es = null;
+  lastEventAt = Date.now();
+  hadError = false;
+  resyncing = null;
+
+  if (typeof window.__yamSetEnvStorage === 'function') window.__yamSetEnvStorage(targetId);
+  S.envId = targetId;
+
+  S.state = null;
+  S.view = { kind: 'empty' };
+  S.detail = null;
+  S.messages = [];
+  S.messageSeq = 0;
+  S.messageAdds = [];
+  S.transcriptVersion = null;
+  S.transcriptCache = new Map();
+  S.snapshotCache = new Map();
+  S.windowFrom = null;
+  S.pendingPrepend = null;
+  S.live = null;
+  S.liveBlock = null;
+  S.rendered = { count: 0, last: '', lastChildren: null };
+  S.sideHtml = { ws: '', roles: '' };
+  S.overview = false;
+  S.streaming = false;
+  S.cost = 0;
+  S.maxAttachmentBytes = 0;
+  S.banner = null;
+  S.roleYaml = '';
+  S.rolePreview = '';
+  S.roleError = null;
+  S.roleAffected = null;
+  S.expanded = new Set();
+  S.allFolded = false;
+  S.attachedOnly = new Set();
+  S.expandedReady = false;
+  S.sideMode = readSideMode();
+  S.prevSideMode = S.sideMode === 'marked' ? 'workspaces' : S.sideMode;
+  S.inboxReturn = 'workspaces';
+  S.inboxShelves = readInboxShelves();
+  S.inboxActiveExpanded = false;
+  S.inboxSettledLimit = INBOX_SETTLED_INITIAL_COUNT;
+  S.inboxKbdKey = null;
+  S.inboxOrders = readInboxOrders();
+  S.inboxManual = readInboxManual();
+  S.inboxScope = readInboxScope();
+  S.sideQuery = '';
+  S.inboxPointerArea = null;
+  S.inboxFilterOpen = false;
+  S.inboxDragging = false;
+  S.inboxDragEndAt = 0;
+  S.pins = readPins();
+  S.seen = readSeen();
+  S.watched = {};
+  S.moreOpen = false;
+  S.launcherShortcut = DEFAULT_LAUNCHER_SHORTCUT;
+  S.launcherWidth = 86;
+  S.launcher = {
+    open: false,
+    query: '',
+    rows: [],
+    filtered: [],
+    index: 0,
+    selectedKey: null,
+    returnFocus: null,
+    transcripts: {},
+    transcriptLoading: new Set(),
+    transcriptTimer: 0,
+    transcriptAbort: null,
+    transcriptPendingKey: null,
+    detailKey: null,
+    scrollDetail: false,
+  };
+  S.settings = { open: false, data: null, active: '', status: null, pending: 0 };
+  S.hub.logs = {};
+  S.hub.addOpen = false;
+  S.hub.open = false;
+  S.hub.busy = '';
+  S.hub.switching = '';
+  S.hub.menuOpen = false;
+  S.hub.error = null;
+  S.hub.activeId = targetId;
+  S.models = null;
+  S.modelsDefault = null;
+  S.modelsDefaultWs = null;
+  S.selectedModel = null;
+  S.selectedModelExplicit = false;
+  S.rolesOpen = false;
+  S.wsDragging = false;
+  S.wsDragEndAt = 0;
+  S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
+  S.follow = true;
+  S.draft = [];
+  S.quotes = [];
+  S.quoteSeq = 0;
+  S.marks = [];
+  S.markSeq = 0;
+  S.atts = [];
+  S.attSeq = 0;
+  S.draftKey = newDraftKey();
+  S.uploading = 0;
+  S.editorSel = null;
+  S.editorComposing = false;
+  S.stats = null;
+  S.commands = { id: null, loading: false, items: [], error: null, connected: false };
+  S.slash = { open: false, hit: null, index: -1, items: [], dismissed: null };
+  S.extUi = { dialogs: [], active: null, modalEl: null, known: new Set(), status: new Map(), widgets: new Map(), widgetSeq: 0 };
+  S.agentStarts = new Map();
+  S.sessionStarts = new Map();
+  S.openDetails = new Set();
+  S.planCache = null;
+  S.planHistoryCache = null;
+  S.planViewKey = '';
+  S.planSig = '';
+  S.planOpen = false;
+  S.planTab = 'plan';
+  S.runtimeSig = '';
+  S.agentKey = null;
+  S.pendingConnect = false;
+  S.subagents = { ws: null, rows: [], seq: 0, loading: false, error: null };
+  S.subagentRunningOnly = false;
+  S.subTranscriptVersion = null;
+  S.subTranscriptSeq = 0;
+  S.subTranscriptPending = false;
+  S.pendingEditorText = null;
+  S.treeGoto = null;
+  S.sendSeq = 0;
+  S.connectSeq = 0;
+  S.compactSeq = 0;
+  S.sending = false;
+  S.sendQueued = false;
+  S.echoed = null;
+  S.pendingPeers = null;
+  S.pendingAgentKey = null;
+  S.pendingRequestId = null;
+  S.compacting = false;
+  S.lightboxFrom = null;
+  S.queue = { steering: [], followUp: [] };
+  S.queueSeq = 0;
+  S.edit = null;
+  S.pane = {
+    tab: 'chat',
+    subagent: null,
+    files: makeBrowser(),
+    role: makeBrowser(),
+    watchData: null,
+    watchLoading: false,
+    watchError: null,
+    planMetrics: null,
+    planMetricsLoading: false,
+    planMetricsError: null,
+    treeData: null,
+    treeLoading: false,
+    treeError: null,
+    treeCollapsed: new Set(),
+  };
+
+  stateRequestSeq = 0;
+  fullStateSeq = 0;
+  rowStateSeq.clear();
+  workspaceDetailSeq += 1;
+  updateBusy = false;
+  updateModalOpen = false;
+  updateStale = false;
+  updatePullable = false;
+  updateBehind = 0;
+  updateInstance = null;
+  updateCheckedAt = 0;
+  updateChecking = null;
+  tabsKey = '';
+  paneGen += 1;
+  paintedPaneKey = '';
+  modelsLoading = null;
+  lastWatchPollAt = 0;
+  lastPlanMetricsPollAt = 0;
+  lastTreePollAt = 0;
+  subagentPollAt = 0;
+  suggestSeq += 1;
+  previewSeq += 1;
+  roleEditor = null;
+  newWs = { role: null, id: '', name: '', auto: true, busy: false };
+  markWarned = false;
+  marksWritable = true;
+  draftWarnings.clear();
+  rowMenuCleanup = null;
+  colorPopCleanup = null;
+  newSessMenuCleanup = null;
+  newSessModelCleanup = null;
+  settledHoldTimer = 0;
+  settledFoldAnim = null;
+  paintQueued = false;
+  paintOnlyLive = false;
+
+  restoreSideWidth();
+  applyLauncherWidth(86);
+  paintLauncherShortcut();
+  paintTab();
+  applyEnvChip();
+  renderEnvMenu();
+
+  const wsList = document.getElementById('ws-list');
+  if (wsList) wsList.innerHTML = '<div class="item"><span class="sub">正在切换环境…</span></div>';
+  const roleList = document.getElementById('role-list');
+  if (roleList) roleList.innerHTML = '';
+  const main = document.getElementById('main');
+  if (main) main.innerHTML = '<div class="empty">正在切换环境…</div>';
+}
+
+async function switchEnvironment(targetId) {
+  if (!targetId || S.hub.switching) return false;
+  const target = S.hub.environments.find((env) => env.id === targetId);
+  if (targetId === S.hub.activeId && (targetId === 'local' || envIsConnected(target))) {
+    closeEnvMenu();
+    return true;
+  }
+  if (!target && targetId !== 'local') return false;
+  S.hub.switching = targetId;
+  S.hub.busy = `select:${targetId}`;
+  S.hub.error = null;
+  applyEnvChip();
+  renderEnvMenu();
+  if (S.hub.open) renderEnvironmentsModal();
+  let selected = null;
+  try {
+    selected = await hubRequest('/hub/api/select', { method: 'POST', body: JSON.stringify({ id: targetId }) });
+  } catch (err) {
+    S.hub.switching = '';
+    S.hub.busy = '';
+    S.hub.error = err.message || String(err);
+    await loadHubEnvironments();
+    renderEnvMenu();
+    if (S.hub.open) renderEnvironmentsModal();
+    return false;
+  }
+
+  if (selected?.environment) {
+    S.hub.environments = S.hub.environments.map((env) =>
+      env.id === targetId ? { ...env, ...selected.environment, status: envIsConnected(selected.environment) ? 'ready' : selected.environment.status || env.status } : env,
+    );
+  }
+  saveDraftNow();
+  rememberView();
+  resetEnvironmentClient(targetId);
+  void loadHubEnvironments();
+  connect();
+  void refresh();
+  void loadModels();
+  void loadUiSettings();
+  void refreshUpdateBadge();
+  pruneCurrentEnvDrafts();
+  return true;
 }
 
 function init() {
@@ -1472,13 +1955,7 @@ function init() {
   wireSidebarKeys();
   wireInboxScrollFade();
   S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
-
-  for (const { key, paths } of pruneDrafts()) {
-    const wsId = key.split('\n')[0];
-    for (const p of paths) {
-      api(`/api/ws/${encodeURIComponent(wsId)}/attachment?path=${encodeURIComponent(p)}`, { method: 'DELETE' }).catch(() => {});
-    }
-  }
+  pruneCurrentEnvDrafts();
 
   window.addEventListener('storage', (e) => {
     if (e.storageArea && e.storageArea !== localStorage) return;
@@ -1705,7 +2182,7 @@ function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button type="button" class="env-chip" id="btn-env-switch" title="切换/管理环境"><span class="env-chip-dot" id="env-chip-dot"></span><span id="env-chip-name">本机</span></button><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button type="button" class="env-chip" id="btn-env-switch" title="切换环境" aria-haspopup="menu" aria-expanded="false"><span class="env-chip-dot" id="env-chip-dot"></span><span id="env-chip-name">本机</span><span class="env-chip-caret" aria-hidden="true">▾</span></button><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
         <div class="env-notice" id="env-notice" hidden></div>
         <div class="side-section side-shell" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
@@ -1897,7 +2374,14 @@ async function refresh() {
     if (S.view.kind === 'empty') await restoreLastView();
   } catch (err) {
     const msg = err.message || String(err);
-    app.innerHTML = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
+    const wsList = document.getElementById('ws-list');
+    if (wsList) wsList.innerHTML = '';
+    const roleList = document.getElementById('role-list');
+    if (roleList) roleList.innerHTML = '';
+    const main = document.getElementById('main');
+    const errorHtml = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
+    if (main) main.innerHTML = errorHtml;
+    else app.innerHTML = errorHtml;
     document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
     void loadHubEnvironments();
   }
@@ -2045,6 +2529,7 @@ function restoreSideWidth() {
 
   const max = Math.max(180, window.innerWidth - 420);
   if (w >= 180) document.documentElement.style.setProperty('--side-w', `${Math.min(w, max)}px`);
+  else document.documentElement.style.removeProperty('--side-w');
 }
 
 function wireResizer() {
@@ -7354,22 +7839,39 @@ function insertAttachment(a, selection = null) {
   insertRefText(attPlaceholder(a), selection);
 }
 
+const staleEnvError = () => {
+  const err = new Error('环境已切换');
+  err.code = 'ENV_STALE';
+  return err;
+};
+
 async function uploadAttachment(where, file) {
+  const epoch = S.envEpoch;
   const q = new URLSearchParams({ name: file.name || 'file' });
   if (where.session) q.set('session', where.session);
   else q.set('draft', where.draftKey);
-  const res = await fetch(`/api/ws/${encodeURIComponent(where.wsId)}/attachment?${q}`, {
-    method: 'POST',
-    headers: { 'x-yam-token': S.token || '' },
-    body: file,
-  });
+  let res;
+  try {
+    res = await fetch(`/api/ws/${encodeURIComponent(where.wsId)}/attachment?${q}`, {
+      method: 'POST',
+      headers: { 'x-yam-token': S.token || '' },
+      body: file,
+      signal: S.apiAbort?.signal,
+    });
+  } catch (err) {
+    if (epoch !== S.envEpoch) throw staleEnvError();
+    throw err;
+  }
+  if (epoch !== S.envEpoch) throw staleEnvError();
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (epoch !== S.envEpoch) throw staleEnvError();
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return { ...data, id: ++S.attSeq };
 }
 
 async function addAttachments(files, range) {
   const list = [...files];
+  const epoch = S.envEpoch;
   const max = attMax();
   const tooBig = list.filter((f) => f.size > max);
   const ok = list.filter((f) => f.size <= max);
@@ -7383,8 +7885,10 @@ async function addAttachments(files, range) {
   const where = { wsId: S.view.id, session: S.view.session, draftKey: S.draftKey };
   let r = range;
   for (const file of ok) {
+    if (epoch !== S.envEpoch) return;
     try {
       const a = await uploadAttachment(where, file);
+      if (epoch !== S.envEpoch) return;
 
       if (S.view.id !== where.wsId || S.view.session !== where.session) {
         stashAttachment(draftKeyOf(where.wsId, where.session), a, where.draftKey);
@@ -7395,10 +7899,11 @@ async function addAttachments(files, range) {
       r = null;
       renderAtts();
     } catch (err) {
+      if (epoch !== S.envEpoch || err?.code === 'ENV_STALE') return;
       S.banner = `附件没传上去：${err.message}`;
       paintHead();
     } finally {
-      S.uploading--;
+      if (epoch === S.envEpoch) S.uploading = Math.max(0, S.uploading - 1);
     }
   }
 }
