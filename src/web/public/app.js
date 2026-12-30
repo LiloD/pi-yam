@@ -740,6 +740,7 @@ const S = {
 
   extUi: { dialogs: [], active: null, modalEl: null, known: new Set(), status: new Map(), widgets: new Map(), widgetSeq: 0 },
   agentStarts: new Map(),
+  sessionStarts: new Map(),
 
   openDetails: new Set(),
   planCache: null,
@@ -767,6 +768,9 @@ const S = {
   sendQueued: false,
 
   echoed: null,
+  pendingPeers: null,
+  pendingAgentKey: null,
+  pendingRequestId: null,
 
   compacting: false,
   lightboxFrom: null,
@@ -849,7 +853,9 @@ function syncCachedSessionEvent(ev) {
   if (!msg || msg.role === 'system') return;
   if (msg.role === 'custom' && !isVisibleCustomMessage(msg)) return;
   const current = S.view.kind === 'ws' && sameLoose(S.view.session, file) && entry.messages === S.messages;
-  if (!current && Array.isArray(entry.messages)) entry.messages.push(msg);
+  if (!current && Array.isArray(entry.messages) && !entry.messages.some((m) => sameMergeMessage(m, msg))) {
+    entry.messages.push(msg);
+  }
   if (ev.version && entry.key === ev.key) entry.version = ev.version;
   cacheTouch(S.snapshotCache, key);
 }
@@ -1698,6 +1704,9 @@ function resetViewFlags({ preserveMain = false } = {}) {
     S.pendingConnect = false;
     S.compacting = false;
     S.echoed = null;
+    S.pendingPeers = null;
+    S.pendingAgentKey = null;
+    S.pendingRequestId = null;
     clearQueued();
     resetCommands();
     resetSlashMenu();
@@ -4081,7 +4090,7 @@ async function attachSnapshot(file) {
   S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
   S.live = pickLive(S.live, snap.live || null);
   S.agentKey = snap.key;
-  rememberAgentStart(snap.key, snap.startedAt);
+  rememberAgentStart(snap.key, snap.startedAt, snap.sessionFile || file);
   S.streaming = Boolean(snap.streaming);
   if (S.queueSeq === queueSeq) S.queue = snap.queue || { steering: [], followUp: [] };
   S.cost = sumCost(S.messages);
@@ -4120,9 +4129,12 @@ async function selectSession(file) {
   S.subagentRunningOnly = false;
   resetViewFlags();
   S.agentKey = null;
+  S.messages = [];
+  S.cost = 0;
   S.windowFrom = null;
   S.pendingPrepend = null;
   S.live = null;
+  S.liveBlock = null;
   S.streaming = false;
   S.banner = null;
   S.stats = null;
@@ -4561,6 +4573,9 @@ function tickSubagents() {
 async function connectAgent() {
   if (S.pendingConnect) return;
   const connId = ++S.connectSeq;
+  const requestId = newRequestId();
+  S.pendingRequestId = requestId;
+  S.pendingPeers = snapshotPeers();
   S.pendingConnect = true;
   resetCommands();
   const ws = S.view.id;
@@ -4576,11 +4591,12 @@ async function connectAgent() {
       body: JSON.stringify({
         session: session || undefined,
         fresh: S.view.fresh && !session ? true : undefined,
+        requestId,
         ...(pendingModel ? { model: pendingModel } : {}),
       }),
     });
     if (!sameTarget()) return;
-    rememberAgentStart(a.key, a.startedAt);
+    rememberAgentStart(a.key, a.startedAt, a.sessionFile || session);
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
       refreshSidebarOnly(ws);
@@ -4609,7 +4625,12 @@ async function connectAgent() {
     showError(err);
     paintHead();
   } finally {
-    if (S.connectSeq === connId) S.pendingConnect = false;
+    if (S.connectSeq === connId) {
+      S.pendingConnect = false;
+      S.pendingPeers = null;
+      S.pendingAgentKey = null;
+      S.pendingRequestId = null;
+    }
   }
   if (!sameTarget() || S.view.subagent) return;
   refreshSidebarOnly(ws);
@@ -5615,24 +5636,35 @@ function paintExtWidgets() {
   }
 }
 
-function rememberAgentStart(key, startedAt) {
+function rememberAgentStart(key, startedAt, sessionFile = null) {
   if (!key || !startedAt) return;
   S.agentStarts.set(key, startedAt);
+  if (!sessionFile) return;
+  const file = String(sessionFile).toLowerCase();
+  const prev = S.sessionStarts.get(file) || 0;
+  if (startedAt >= prev) {
+    S.sessionStarts.delete(file);
+    S.sessionStarts.set(file, startedAt);
+    while (S.sessionStarts.size > 200) S.sessionStarts.delete(S.sessionStarts.keys().next().value);
+  }
 }
 
 function isStaleAgentEvent(ev) {
   if (!ev?.key || !ev.startedAt) return false;
   const known = S.agentStarts.get(ev.key);
-  if (known && known !== ev.startedAt) return true;
+  if (known && ev.startedAt < known) return true;
+  const file = ev.sessionFile ? String(ev.sessionFile).toLowerCase() : '';
+  const latest = file ? S.sessionStarts.get(file) || 0 : 0;
+  if (latest && ev.startedAt < latest) return true;
   const cur = S.view.kind === 'ws' && ev.ws === S.view.id ? (S.detail?.agents || []).find((a) => a.key === ev.key) : null;
-  return Boolean(cur?.startedAt && cur.startedAt !== ev.startedAt);
+  return Boolean(cur?.startedAt && ev.startedAt < cur.startedAt);
 }
 
 function applyExtensionEditorText(ev) {
   if (S.view.kind !== 'ws' || ev.ws !== S.view.id) return false;
   const keyMatch = Boolean(ev.key && S.agentKey && ev.key === S.agentKey);
   const sessionMatch = Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
-  const pendingNew = !S.agentKey && !S.view.session && S.pendingConnect;
+  const pendingNew = !S.agentKey && !S.view.session && S.pendingConnect && isOwnPendingEvent(ev);
   const goto = S.treeGoto;
   const gotoSessionMatch = Boolean(
     goto &&
@@ -5642,6 +5674,7 @@ function applyExtensionEditorText(ev) {
   );
   const gotoMatch = Boolean(goto && goto.ws === ev.ws && goto.session === S.view.session && gotoSessionMatch);
   if (!keyMatch && !sessionMatch && !pendingNew && !gotoMatch) return false;
+  if (pendingNew && ev.key && (!S.pendingAgentKey || S.pendingRequestId)) S.pendingAgentKey = ev.key;
   if (S.view.subagent) {
     S.pendingEditorText = { ws: ev.ws, sessionFile: ev.sessionFile || null, key: ev.key || '', text: String(ev.text ?? '') };
     return true;
@@ -9816,6 +9849,15 @@ function notifySettled(ev) {
 }
 
 function onEvent(ev) {
+  const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
+  if (isStaleAgentEvent(ev)) {
+    if (statusEvent) refreshSidebarOnly(ev.ws);
+    return;
+  }
+  if (ev.key && ev.startedAt && (ev.type === 'agent_start' || !S.agentStarts.has(ev.key) || ev.startedAt > (S.agentStarts.get(ev.key) || 0))) {
+    rememberAgentStart(ev.key, ev.startedAt, ev.sessionFile || null);
+  }
 
   syncCachedSessionEvent(ev);
   if (
@@ -9846,23 +9888,13 @@ function onEvent(ev) {
   ) {
     scheduleSessionTree();
   }
-  const terminal = ['agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
-  const stale = isStaleAgentEvent(ev);
-  if (!stale && ev.key && ev.startedAt && (ev.type === 'agent_start' || !S.agentStarts.has(ev.key))) {
-    rememberAgentStart(ev.key, ev.startedAt);
-  }
   if (ev.type === 'extension_ui_request') {
-    if (!stale) handleExtensionUiEvent(ev);
+    handleExtensionUiEvent(ev);
   }
   if (ev.type === 'extension_ui_resolved') {
-    if (!stale) resolveExtensionDialog(ev.ws, ev.key, ev.id);
+    resolveExtensionDialog(ev.ws, ev.key, ev.id);
   }
-  const statusEvent = ['agent_start', 'agent_settled', 'agent_exit', 'agent_stopped', 'agent_idle_stop'].includes(ev.type);
   if (terminal) {
-    if (stale) {
-      if (statusEvent) refreshSidebarOnly(ev.ws);
-      return;
-    }
     clearAgentUi(ev.ws, ev.key);
     S.agentStarts.delete(ev.key);
   }
@@ -9873,14 +9905,25 @@ function onEvent(ev) {
     return;
   }
   if (S.view.subagent) {
-    if (ev.type === 'compaction_start') S.compacting = true;
-    else if (ev.type === 'compaction_end') S.compacting = false;
-    else if (ev.type === 'queue_update') {
-      S.queueSeq += 1;
-      S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+    const mainSessionMatch = Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
+    if (mainSessionMatch) {
+      if (ev.type === 'compaction_start') S.compacting = true;
+      else if (ev.type === 'compaction_end') S.compacting = false;
+      else if (ev.type === 'queue_update') {
+        S.queueSeq += 1;
+        S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+      }
     }
     if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
+  }
+
+  if (!S.agentKey && !S.view.session && S.pendingConnect) {
+    if (!isOwnPendingEvent(ev)) {
+      if (statusEvent) refreshSidebarOnly(ev.ws);
+      return;
+    }
+    if (ev.key && !S.pendingAgentKey) S.pendingAgentKey = ev.key;
   }
 
   if (!S.agentKey && !S.pendingConnect && !terminal && ev.key && ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session)) {
@@ -9910,10 +9953,15 @@ function onEvent(ev) {
       return;
     }
     S.agentKey = ev.key;
-  } else if (!S.agentKey && !S.pendingConnect) {
-
-    if (statusEvent) refreshSidebarOnly(ev.ws);
-    return;
+  } else if (!S.agentKey) {
+    const mine =
+      (S.pendingAgentKey && ev.key === S.pendingAgentKey) ||
+      Boolean(ev.sessionFile && S.view.session && sameLoose(ev.sessionFile, S.view.session));
+    if (!mine) {
+      if (statusEvent) refreshSidebarOnly(ev.ws);
+      return;
+    }
+    if (ev.key && !terminal && !S.pendingConnect) S.agentKey = ev.key;
   }
 
   switch (ev.type) {
@@ -9927,6 +9975,8 @@ function onEvent(ev) {
       break;
     case 'agent_settled':
       S.streaming = false;
+      S.live = null;
+      S.liveBlock = null;
       paintCompactBtn();
       paintHead();
       paintStatus();
@@ -9948,18 +9998,28 @@ function onEvent(ev) {
       const msg = ev.message;
       if (!msg || msg.role === 'system') break;
 
-      if (msg.role === 'user' && S.echoed) {
-        const idx = S.messages.indexOf(S.echoed);
-        if (idx >= 0) {
-          const echoed = S.echoed;
-          S.messages[idx] = msg;
-          S.echoed = null;
-          noteMessageAdd(msg, echoed);
-          schedulePaint();
-          break;
+      if (msg.role === 'user') {
+        if (S.echoed) {
+          const idx = S.messages.indexOf(S.echoed);
+          if (idx >= 0) {
+            const echoed = S.echoed;
+            S.messages[idx] = msg;
+            S.echoed = null;
+            noteMessageAdd(msg, echoed);
+            schedulePaint();
+            break;
+          }
         }
+        S.echoed = null;
       }
-      S.echoed = null;
+      if (S.messages.some((m) => sameMergeMessage(m, msg))) {
+        if (msg.role === 'assistant') {
+          S.live = null;
+          S.liveBlock = null;
+          schedulePaint();
+        }
+        break;
+      }
       if (S.live && msg.role === 'assistant') {
         S.messages.push(msg);
         S.live = null;
@@ -10011,11 +10071,14 @@ function onEvent(ev) {
 
       if (cur?.startedAt && ev.startedAt && cur.startedAt !== ev.startedAt) break;
       if (idx >= 0) agents.splice(idx, 1);
-      if (S.agentKey === ev.key) {
+      if (S.agentKey === ev.key || (!S.agentKey && S.pendingAgentKey && ev.key === S.pendingAgentKey)) {
         S.agentKey = null;
+        S.pendingAgentKey = null;
         resetCommands();
         S.streaming = false;
         S.compacting = false;
+        S.live = null;
+        S.liveBlock = null;
         S.stats = null;
         clearQueued();
 
@@ -10033,10 +10096,13 @@ function onEvent(ev) {
     }
     case 'agent_idle_stop':
       S.detail.agents = (S.detail?.agents || []).filter((a) => a.key !== ev.key);
-      if (S.agentKey === ev.key) {
+      if (S.agentKey === ev.key || (!S.agentKey && S.pendingAgentKey && ev.key === S.pendingAgentKey)) {
         S.agentKey = null;
+        S.pendingAgentKey = null;
         S.streaming = false;
         S.compacting = false;
+        S.live = null;
+        S.liveBlock = null;
         S.stats = null;
         clearQueued();
         S.banner = '空闲太久，agent 已经自动停下来了。会话还在，点一下就能接回来。';
@@ -10061,6 +10127,47 @@ function echoPrompt(message) {
   S.echoed = msg;
   schedulePaint();
   return msg;
+}
+
+function newRequestId() {
+  return `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function snapshotPeers() {
+  const keys = new Set();
+  const files = new Set();
+  for (const a of S.detail?.agents || []) if (a?.key) keys.add(a.key);
+  for (const s of S.detail?.sessionsList || []) if (s?.file) files.add(s.file);
+  for (const w of S.state?.workspaces || []) {
+    if (w.id !== S.view.id) continue;
+    for (const s of w.sessions?.items || []) if (s?.file) files.add(s.file);
+  }
+  return { keys, files };
+}
+
+function isOwnPendingEvent(ev) {
+  if (!ev) return false;
+  if (S.pendingRequestId && ev.requestId) return ev.requestId === S.pendingRequestId;
+  if (!ev.key) return false;
+  if (S.pendingAgentKey && ev.key === S.pendingAgentKey) return true;
+  const peers = S.pendingPeers;
+  if (peers?.keys?.has(ev.key)) return false;
+  if (!ev.sessionFile) return false;
+  if (peers?.files && [...peers.files].some((f) => sameLoose(f, ev.sessionFile))) return false;
+  return true;
+}
+
+function dropStaleAgent(err) {
+  if (err?.code !== 'EAGENT_GONE') return;
+  S.agentKey = null;
+  resetCommands();
+  S.stats = null;
+  S.streaming = false;
+  S.live = null;
+  S.liveBlock = null;
+  clearQueued();
+  paintHead();
+  paintStatus();
 }
 
 function dropEcho(msg) {
@@ -10134,6 +10241,9 @@ async function send() {
   updatePlaceholder();
 
   const echoed = S.streaming ? null : echoPrompt(message);
+  const requestId = newRequestId();
+  S.pendingRequestId = requestId;
+  S.pendingPeers = snapshotPeers();
   S.pendingConnect = true;
   S.sending = true;
   try {
@@ -10157,6 +10267,7 @@ async function send() {
         session: S.view.session || undefined,
         fresh: S.view.fresh && !S.agentKey ? true : undefined,
         key: S.agentKey || undefined,
+        requestId,
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
@@ -10196,6 +10307,7 @@ async function send() {
       refreshSidebarOnly(ws);
       return;
     }
+    dropStaleAgent(err);
     showError(err);
     if (echoed) dropEcho(echoed);
     // 发送失败后不自动把排队的再发一次（重试交回用户）；草稿在下面写回去让用户自己确认
@@ -10215,6 +10327,9 @@ async function send() {
     if (S.sendSeq === sendId) {
       S.pendingConnect = false;
       S.sending = false;
+      S.pendingPeers = null;
+      S.pendingAgentKey = null;
+      S.pendingRequestId = null;
       // pendingConnect 也参与 timelineRunning()：prompt 请求返回前回合可能已经 settled，
       // 清掉 pendingConnect 后补一次重绘，避免最后一轮一直停在运行态（缺动作行）
       schedulePaint();
@@ -10587,7 +10702,7 @@ async function restartAgent() {
       body: JSON.stringify({ session: session || undefined }),
     });
     if (!sameTarget()) return;
-    rememberAgentStart(a.key, a.startedAt);
+    rememberAgentStart(a.key, a.startedAt, a.sessionFile || session);
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail?.agents || []).filter((x) => x.key !== a.key)];
       S.pane.role.loaded = false;
@@ -10633,10 +10748,11 @@ async function compactContext() {
   try {
     await api(`/api/ws/${encodeURIComponent(ws)}/compact`, {
       method: 'POST',
-      body: JSON.stringify({ key }),
+      body: JSON.stringify({ key, session: S.view.session || undefined }),
     });
   } catch (err) {
     if (sameTarget()) {
+      dropStaleAgent(err);
       S.banner = err.message;
     }
   } finally {

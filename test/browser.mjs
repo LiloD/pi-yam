@@ -3563,6 +3563,14 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(sendText, /修复后请再复核/);
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子代理 tab 要能看到它的会话');
+    srv.hub.onEvent({ ws: 'w1', key: 'w1::other', sessionFile: secondFile, startedAt: 999, type: 'queue_update', steering: ['串台排队'], followUp: [] });
+    srv.hub.onEvent({ ws: 'w1', key: 'w1::other', sessionFile: secondFile, startedAt: 999, type: 'compaction_start' });
+    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '切回主会话');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('串台排队')`), false, '其他会话的排队消息不能串进当前视图');
+    assert.notEqual(await page.evaluate(`document.getElementById('btn-compact')?.innerText`), '压缩中…', '其他会话的压缩状态不能串过来');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '回到子代理视图');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`), 'subagents', '进入子代理 tab 要高亮它');
     assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), false, '子代理 tab 要显示 bar');
     assert.match(await page.evaluate(`document.getElementById('subagent-bar').innerText`), /worker/);
@@ -4612,6 +4620,283 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
     await new Promise((r) => srv.server.close(r));
     if (prevArgvLog === undefined) delete process.env.FAKE_PI_ARGV_FILE;
     else process.env.FAKE_PI_ARGV_FILE = prevArgvLog;
+    removeDirSync(base);
+  }
+});
+
+test('web：新建会话发送时不串入同 workspace 其他 agent 的事件（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const prevDelay = process.env.FAKE_PI_GET_STATE_DELAY_MS;
+  process.env.FAKE_PI_GET_STATE_DELAY_MS = '450';
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) });
+
+    page = await openBrowser({ tag: 'new-session-event-leak', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-sess-ws="w1"]')`), '侧栏要有 workspace 行内新建入口');
+
+    const sendInComposer = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && !!document.getElementById('input')`), '进入独立新会话页');
+    await sendInComposer('pulse:15:300:LEAKED-A');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('LEAKED-A') || false`), '会话 A 要持续产出事件');
+
+    await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('input')?.value === ''`), '再开一个新会话页');
+    await sendInComposer('thinkfirst:150');
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('想好了') || false`),
+      '新会话 B 要收到自己的回复',
+    );
+
+    const snap = await page.evaluate(`(() => ({
+      users: document.querySelectorAll('#timeline .msg.user').length,
+      userText: [...document.querySelectorAll('#timeline .msg.user')].map((x) => x.innerText).join(String.fromCharCode(10)),
+      turns: document.querySelectorAll('#timeline .msg.assistant.turn').length,
+      groups: document.querySelectorAll('#timeline details.fold.actions').length,
+      text: document.getElementById('timeline').innerText,
+    }))()`);
+    assert.equal(snap.users, 1, '只发了一条消息，不能显示两个用户气泡');
+    assert.match(snap.userText, /thinkfirst:150/);
+    assert.ok(!snap.text.includes('LEAKED-A'), '同 workspace 其他 agent 的消息不能串进新会话');
+    assert.equal(snap.turns, 1, '新会话只有自己这一轮');
+    assert.equal(snap.groups, 1, '新会话只有一个动作组');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    if (prevDelay === undefined) delete process.env.FAKE_PI_GET_STATE_DELAY_MS;
+    else process.env.FAKE_PI_GET_STATE_DELAY_MS = prevDelay;
+    removeDirSync(base);
+  }
+});
+
+test('web：旧 agent 实例和重复 message_end 不污染时间线，agent 退出清掉残留 live（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [], 'stale-live');
+
+    page = await openBrowser({ tag: 'stale-live', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '会话里要有输入框');
+    const send = async (text) => {
+      await page.evaluate(
+        `(() => { const el = document.getElementById('input'); el.focus(); el.value = ${JSON.stringify(text)};
+                  el.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btn-send').click(); })()`,
+      );
+    };
+    await send('第一句');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`), '先建立正常连接');
+
+    const agent = (await srv.hub.listByWs('w1'))[0];
+    assert.ok(agent?.key && agent?.startedAt, '服务端要有运行中的 agent');
+    const event = (patch) => ({ ws: 'w1', key: agent.key, sessionFile, startedAt: agent.startedAt, ...patch });
+
+    const dup = { role: 'assistant', content: [{ type: 'text', text: '重复只应出现一次' }], stopReason: 'stop', timestamp: Date.now(), durationMs: 1 };
+    srv.hub.onEvent(event({ type: 'message_end', message: dup }));
+    srv.hub.onEvent(event({ type: 'message_end', message: { ...dup, content: [{ type: 'text', text: '重复只应出现一次' }] } }));
+    await sleep(80);
+    assert.equal(
+      await page.evaluate(`document.getElementById('timeline').innerText.split('重复只应出现一次').length - 1`),
+      1,
+      '相同 message_end 只出现一次',
+    );
+
+    srv.hub.onEvent(
+      event({
+        type: 'message_end',
+        startedAt: agent.startedAt - 500,
+        message: { role: 'assistant', content: [{ type: 'text', text: '旧实例消息' }], stopReason: 'stop', timestamp: Date.now() + 1 },
+      }),
+    );
+    await sleep(80);
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('旧实例消息')`), false, '旧 startedAt 的实例事件要丢掉');
+
+    const newKey = 'w1::new-later';
+    const newStart = agent.startedAt + 1000;
+    srv.hub.onEvent({ ws: 'w1', key: newKey, sessionFile, startedAt: newStart, type: 'agent_start' });
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '新实例接管同一个会话');
+    srv.hub.onEvent(
+      event({
+        type: 'message_end',
+        message: { role: 'assistant', content: [{ type: 'text', text: '旧 key 消息' }], stopReason: 'stop', timestamp: Date.now() + 2 },
+      }),
+    );
+    await sleep(80);
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('旧 key 消息')`), false, '旧实例的 key 不能抢回当前会话');
+    assert.equal(await page.evaluate(`document.getElementById('btn-connect')?.innerText`), '断开', '仍然连着新实例');
+
+    const next = (patch) => ({ ws: 'w1', key: newKey, sessionFile, startedAt: newStart, ...patch });
+    srv.hub.onEvent(next({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: Date.now() } }));
+    srv.hub.onEvent(next({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: '残留草稿' } }));
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('残留草稿') || false`), 'live 内容先显示出来');
+    srv.hub.onEvent(next({ type: 'agent_exit' }));
+    assert.ok(await page.waitFor(`!document.getElementById('timeline').innerText.includes('残留草稿')`), 'agent 退出要清掉残留 live 草稿');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：新会话等待发送时，其他会话的事件和扩展预填不串进来（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const otherFile = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: '另一个会话的问题' }], timestamp: 1000 },
+        { role: 'assistant', content: [{ type: 'text', text: '另一个会话的回答' }], timestamp: 2000 },
+      ],
+      'other',
+      's2',
+    );
+
+    page = await openBrowser({ tag: 'pending-peer-ext', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入 workspace 概览');
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__releasePrompt = null;
+      window.__promptRequestId = null;
+      window.fetch = (u, o) => {
+        const p = orig(u, o);
+        if (!String(u).includes('/prompt')) return p;
+        try { window.__promptRequestId = JSON.parse(o.body).requestId || null; } catch {}
+        return p.then((r) => new Promise((resolve) => { window.__releasePrompt = () => resolve(r); }));
+      };
+      return true;
+    })()`);
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '你好';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+    })()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('你好') || false`), '乐观回显先出来');
+    assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应扣在测试手里');
+    const reqId = await page.evaluate(`window.__promptRequestId`);
+    assert.ok(typeof reqId === 'string' && reqId.length > 0, '新会话 prompt 请求要带 requestId');
+    let agent = null;
+    for (let i = 0; i < 60 && !agent; i++) {
+      agent = (await srv.hub.listByWs('w1')).find((a) => String(a.key).startsWith('w1::new-'));
+      if (!agent) await sleep(25);
+    }
+    assert.ok(agent, '新会话 agent 已启动');
+
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: agent.key,
+      sessionFile: null,
+      startedAt: agent.startedAt,
+      requestId: reqId,
+      type: 'extension_ui_request',
+      id: 'ui-own',
+      method: 'set_editor_text',
+      text: '自己的预填',
+    });
+    assert.ok(
+      await page.waitFor(`document.getElementById('input')?.value === '自己的预填'`),
+      '自己的早到事件即使还没 sessionFile，也要按 requestId 接收',
+    );
+
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: 'w1::other',
+      sessionFile: otherFile,
+      startedAt: 555,
+      requestId: 'other-req',
+      type: 'extension_ui_request',
+      id: 'ui-other',
+      method: 'set_editor_text',
+      text: '串台预填',
+    });
+    srv.hub.onEvent({
+      ws: 'w1',
+      key: 'w1::new-other',
+      sessionFile: '/tmp/other-new-session.jsonl',
+      startedAt: 556,
+      requestId: 'other-req',
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: '别的会话回复' }], stopReason: 'stop', timestamp: Date.now() },
+    });
+    await sleep(120);
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '自己的预填', '其他会话的预填不能覆盖新会话输入框');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('别的会话回复')`), false, '其他新会话的消息不能串进来');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .msg.user').length`), 1, '仍然只有一个用户气泡');
+
+    await page.evaluate(`window.__releasePrompt()`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 你好') || false`), '新会话收到自己的回复');
+    assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('别的会话回复')`), false, '回复后也没有别的会话内容');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .msg.user').length`), 1, '回复后仍然只有一个用户气泡');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }
 });

@@ -14,7 +14,14 @@ import { sharedPromptDirOf } from '../runtime.mjs';
 import { loadProfile, normalizeProfile } from '../profile.mjs';
 import { renderRolePrompt, renderWorkspaceRules } from '../render.mjs';
 import { parseYaml } from '../yaml.mjs';
-import { AgentdClient, ensureAgentd, stopAgentd, daemonStatus as agentdStatus } from '../agentd-client.mjs';
+import {
+  AgentdClient,
+  ensureAgentd,
+  stopAgentd,
+  daemonStatus as agentdStatus,
+  AGENTD_API_VERSION,
+  agentdListHasNoLiveAgents,
+} from '../agentd-client.mjs';
 import { updateYam, checkYamUpdate, readYamHead } from '../self-update.mjs';
 import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeOf, previewTypeOf, isImage, isHtml, isViewable } from './attachments.mjs';
 
@@ -233,6 +240,7 @@ export async function serve({
 
   let shuttingDown = false;
   let connectPromise = null;
+  let warnedOldAgentd = false;
   let reconnectTimer = null;
   let updating = false;
   let updateCheckPromise = null;
@@ -348,6 +356,23 @@ export async function serve({
           const nextIdleMs = effectiveIdleMs();
           await ensureAgentd(root, { pi: exe, idleMs: nextIdleMs });
           await client.connect();
+          if (client.apiVersion !== AGENTD_API_VERSION) {
+            let res = null;
+            try {
+              res = await client.request('list', {});
+            } catch {}
+            if (agentdListHasNoLiveAgents(res)) {
+              client.close();
+              await stopAgentd(root);
+              continue;
+            }
+            if (!quiet && !warnedOldAgentd) {
+              warnedOldAgentd = true;
+              console.error(
+                `yam web: 检测到旧版 agentd（apiVersion=${client.apiVersion || 'unknown'}），无法确认没有运行中 agent 或仍有存活 agent，保留旧进程不重启`,
+              );
+            }
+          }
           await client.subscribe();
           await client.request('set_idle', { idleMs: nextIdleMs }).catch(() => {});
           return;
@@ -1292,7 +1317,11 @@ export async function serve({
     return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : null;
   }
 
-  async function startAgent(id, { session, fresh = false, snapshot = true, model = null } = {}) {
+  function parseRequestId(raw) {
+    return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 120) : null;
+  }
+
+  async function startAgent(id, { session, fresh = false, snapshot = true, model = null, dedupeFresh = true, requestId = null } = {}) {
     if (session) {
       try {
         sessionPathOf(wsDir(id), session);
@@ -1317,7 +1346,19 @@ export async function serve({
 
     const target = session || (fresh ? null : listSessions(id, 1).items[0]?.file) || null;
     const startFresh = fresh || (!target && Boolean(archived.get(id)?.size));
-    return hub.start({ ws: id, dir: real, session: target, fresh: startFresh, roleAgents, role: meta?.role || null, snapshot, env: process.env, model });
+    return hub.start({
+      ws: id,
+      dir: real,
+      session: target,
+      fresh: startFresh,
+      roleAgents,
+      role: meta?.role || null,
+      snapshot,
+      env: process.env,
+      model,
+      dedupeFresh,
+      requestId,
+    });
   }
 
   async function agentKey(id, session) {
@@ -2432,7 +2473,13 @@ export async function serve({
         }
         if (req.method === 'POST' && action === 'start') {
           const body = await readRequestBody(req).catch(() => ({}));
-          const snap = await startAgent(id, { session: body.session, fresh: Boolean(body.fresh), model: parseRequestedModel(body.model) });
+          const snap = await startAgent(id, {
+            session: body.session,
+            fresh: Boolean(body.fresh),
+            model: parseRequestedModel(body.model),
+            dedupeFresh: false,
+            requestId: parseRequestId(body.requestId),
+          });
 
           if (body.v && snap?.version && snap.version === body.v) {
             const { messages: _messages, ...rest } = snap;
@@ -2478,7 +2525,7 @@ export async function serve({
           const key = url.searchParams.get('key') || '';
           const session = url.searchParams.get('session') || null;
           const byKey = key ? await hub.status(key) : null;
-          const a = (byKey && !byKey.stopping ? byKey : null) || (session ? await hub.findFor(id, session) : null);
+          const a = byKey && !byKey.stopping ? byKey : key ? null : session ? await hub.findFor(id, session) : null;
           if (!a || a.ws !== id) return json(200, { connected: false, commands: [] });
           try {
             return json(200, { connected: true, key: a.key, commands: projectCommands(await hub.commands(a.key)) });
@@ -2536,6 +2583,12 @@ export async function serve({
           const existing0 = body.key ? await hub.status(body.key) : null;
           if (existing0 && existing0.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
           const existing = existing0 && !existing0.stopping ? existing0 : null;
+          if (body.key && !existing) {
+            const hasSession = typeof body.session === 'string' && body.session.trim();
+            if (!hasSession && !body.fresh) {
+              return json(409, { error: '这个 agent 已断开，请重试', code: 'EAGENT_GONE' });
+            }
+          }
 
           const agent =
             existing ||
@@ -2544,6 +2597,8 @@ export async function serve({
               fresh: Boolean(body.fresh),
               snapshot: false,
               model: parseRequestedModel(body.model),
+              dedupeFresh: false,
+              requestId: parseRequestId(body.requestId),
             }));
 
           let key = agent.key;
@@ -2575,8 +2630,16 @@ export async function serve({
         if (req.method === 'POST' && action === 'compact') {
           const body = await readRequestBody(req).catch(() => ({}));
 
-          const byKey = body.key ? await hub.status(body.key) : null;
+          let byKey = body.key ? await hub.status(body.key) : null;
           if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
+          if (body.key && (!byKey || byKey.stopping)) {
+            const session = typeof body.session === 'string' ? body.session.trim() : '';
+            const fallback = session ? await hub.findFor(id, session) : null;
+            if (!fallback || fallback.stopping) {
+              return json(409, { error: '这个 agent 已断开，请重试', code: 'EAGENT_GONE' });
+            }
+            byKey = fallback;
+          }
           const a = (byKey && !byKey.stopping ? byKey : null) || (await hub.findFor(id, body.session || null));
           if (!a) return json(409, { error: '这个会话还没连上 agent' });
           try {
@@ -2592,9 +2655,8 @@ export async function serve({
           if (key) {
             const byKey = await hub.status(key);
             if (byKey && byKey.ws !== id) return json(404, { error: '这个会话不属于当前 workspace' });
-            if (!byKey || byKey.stopping) key = null;
-          }
-          if (!key) {
+            if (!byKey || byKey.stopping) return json(200, { steering: [], followUp: [], interrupted: false });
+          } else {
             const a = await hub.findFor(id, body.session || null);
             if (!a) return json(200, { steering: [], followUp: [], interrupted: false });
             key = a.key;

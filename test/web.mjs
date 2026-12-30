@@ -429,6 +429,80 @@ test('agents：并发 fresh 启动去重，先后两次仍然各自新建', asyn
   }
 });
 
+test('agents：不同请求的 fresh 启动不共用进行中的作业，第二个被 workspace 锁拒绝', async () => {
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const [a, b] = await Promise.allSettled([
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, dedupeFresh: false }),
+      hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, dedupeFresh: false }),
+    ]);
+    const ok = [a, b].filter((r) => r.status === 'fulfilled');
+    const failed = [a, b].filter((r) => r.status === 'rejected');
+    assert.equal(ok.length, 1, '只能有一个新会话启动成功');
+    assert.equal(failed.length, 1, '并发第二个新会话不能复用第一个的 agent');
+    assert.match(String(failed[0].reason?.message), /已有新会话正在启动/);
+    assert.equal(hub.listByWs('w').length, 1, '只起一个 pi');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
+test('agents：同一会话已有运行中实例时 fresh 启动不会开出双写 agent', async () => {
+  const dir = tmp('yam-fresh-conflict-');
+  const sessionFile = path.join(dir, 'sess.jsonl');
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const first = await hub.start({ ws: 'w', dir: HERE, session: sessionFile, snapshot: false });
+    await assert.rejects(
+      () => hub.start({ ws: 'w', dir: HERE, session: sessionFile, fresh: true, dedupeFresh: false, snapshot: false }),
+      /这个会话已经有 agent 在运行/,
+    );
+    assert.equal(hub.listByWs('w').length, 1, '同一会话只能有一个 agent');
+    assert.equal(hub.agents.get(first.key)?.stopping, false);
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+    removeDirSync(dir);
+  }
+});
+
+test('agents：快照缓存已建立后迟到的同一 message_end 不会追加出重复消息', async () => {
+  const dir = tmp('yam-snap-dedupe-');
+  const prev = process.env.FAKE_PI_REPLAY_USER_END_MS;
+  process.env.FAKE_PI_REPLAY_USER_END_MS = '300';
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: () => {} });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null });
+    await hub.prompt(a.key, '你好');
+    const snap = await hub.snapshotOf(a.key);
+    assert.deepEqual(snap.messages.map((m) => m.role), ['user', 'assistant'], '先拿到包含这次问答的快照');
+    await sleep(450);
+    const again = await hub.snapshotOf(a.key);
+    assert.deepEqual(again.messages.map((m) => m.role), ['user', 'assistant'], '迟到的重复 message_end 不能再追加一份');
+  } finally {
+    if (prev === undefined) delete process.env.FAKE_PI_REPLAY_USER_END_MS;
+    else process.env.FAKE_PI_REPLAY_USER_END_MS = prev;
+    await hub.stopAll();
+    hub.dispose();
+    removeDirSync(dir);
+  }
+});
+
+test('agents：启动请求带 requestId 时该 agent 的每条事件都带回同一个 requestId', async () => {
+  const events = [];
+  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: (e) => events.push(e) });
+  try {
+    const a = await hub.start({ ws: 'w', dir: HERE, session: null, fresh: true, requestId: 'req-123' });
+    await hub.prompt(a.key, '你好');
+    await waitFor(() => events.length > 0, { label: '等待请求事件' });
+    assert.ok(events.every((e) => e.requestId === 'req-123'), '该 agent 的所有事件都要带 requestId，前端才能和发起请求对齐');
+  } finally {
+    await hub.stopAll();
+    hub.dispose();
+  }
+});
+
 test('agents：stop 进行中同一会话再 start 要等旧进程停完', async () => {
   const dir = tmp('yam-stop-race-');
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
@@ -712,6 +786,74 @@ test('web：/commands 从 pi 读命令，去掉本机路径，按 workspace 校�
 
   const crossWs = await (await get(`/api/ws/w2/commands?key=${encodeURIComponent(started.key)}`)).json();
   assert.deepEqual(crossWs, { connected: false, commands: [] }, '别的 workspace 的 key 不能用');
+});
+
+test('web：带 key 的 prompt / compact / abort 遇到失效 agent 时 fail-closed，不落到别的会话', async (t) => {
+  const { base: dir, home } = makeHome();
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: path.join(dir, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const otherFile = writeSession(
+    sessionsRoot,
+    created.workspace,
+    [
+      { type: 'session', version: 3, id: 's-other', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '另一个会话' }], timestamp: 1000 } },
+    ],
+    'other',
+  );
+  const startFile = writeSession(
+    sessionsRoot,
+    created.workspace,
+    [
+      { type: 'session', version: 3, id: 's-start', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+      { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '待恢复会话' }], timestamp: 1000 } },
+    ],
+    'start',
+  );
+  const started = await (await post('/api/ws/w1/start', { session: startFile })).json();
+  const latest = await (await post('/api/ws/w1/start', { session: otherFile })).json();
+  assert.notEqual(latest.key, started.key, '再起一个同 workspace 的另一个会话 agent');
+  await srv.hub.stop(started.key);
+
+  const prompt = await post('/api/ws/w1/prompt', { key: started.key, message: '串台？' });
+  assert.equal(prompt.status, 409, '失效 key 的 prompt 不能回退到同 workspace 的 latest/新会话');
+  const compact = await post('/api/ws/w1/compact', { key: started.key });
+  assert.equal(compact.status, 409, '失效 key 的 compact 不能压到别的 agent');
+  const abort = await (await post('/api/ws/w1/abort', { key: started.key })).json();
+  assert.deepEqual(abort, { steering: [], followUp: [], interrupted: false }, '失效 key 的 abort 不能中止别的 agent');
+  const commands = await (await get(`/api/ws/w1/commands?key=${encodeURIComponent(started.key)}&session=${encodeURIComponent(started.sessionFile)}`)).json();
+  assert.deepEqual(commands, { connected: false, commands: [] }, '失效 key 的 commands 不能落回别的 agent');
+  const still = await (await get(`/api/ws/w1/commands?key=${encodeURIComponent(latest.key)}`)).json();
+  assert.equal(still.connected, true, '另一个 agent 没被误伤');
+
+  const recovered = await post('/api/ws/w1/prompt', {
+    key: started.key,
+    session: startFile,
+    message: '同一会话恢复',
+    requestId: 'req-recover',
+  });
+  assert.equal(recovered.status, 200, '失效 key 但明确带了 session 时要能接回同一条会话');
+  const rj = await recovered.json();
+  assert.equal(rj.sessionFile, startFile, '不能落回别的会话');
+  const compact2 = await post('/api/ws/w1/compact', { key: started.key, session: startFile });
+  assert.equal(compact2.status, 200, 'compact 带失效 key + session 时按同一条会话找回 agent');
 });
 
 test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发给 pi', async (t) => {
