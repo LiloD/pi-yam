@@ -2530,6 +2530,8 @@ test('web：折叠组里的图是展开时才去会话文件里抠的（真浏�
 test('web：原地改一条自己发过的消息，发送那一刻才分叉（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
+  const savedPersist = process.env.FAKE_PI_PERSIST_USERS;
+  process.env.FAKE_PI_PERSIST_USERS = '1';
   const { base, home } = makeHome();
   const sessionsRoot = path.join(base, 'pi-sessions');
   const srv = await serve({
@@ -2553,7 +2555,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
       { role: 'user', content: [{ type: 'text', text: '旧问' }], timestamp: 1000 },
       { role: 'assistant', content: [{ type: 'text', text: '旧答' }], timestamp: 2000 },
     ]);
-    const before = fs.readFileSync(sessionFile, 'utf8');
+    let beforeEdit = fs.readFileSync(sessionFile, 'utf8');
 
     page = await openBrowser({ tag: 'fork-edit', width: 1000, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
@@ -2579,6 +2581,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
       '这一轮要跑完并收尾',
     );
     assert.ok(await wait(page, `document.querySelectorAll('[data-act="fork"]').length === 2`), '刚发的那句也要有入口');
+    beforeEdit = fs.readFileSync(sessionFile, 'utf8');
 
     const row = await page.evaluate(`(() => {
       const bubbles = [...document.querySelectorAll('.msg.user')];
@@ -2633,7 +2636,7 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '取消后编辑器要收起来');
     assert.equal(await count(page, '.msg.user'), 2, '取消后消息都回来');
     assert.equal(await count(page, '[data-sess-file]'), 1, '取消不该建会话');
-    assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '取消不该动旧会话');
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), beforeEdit, '取消不该动旧会话');
 
     await clickFork(1);
     assert.ok(await wait(page, `!!document.querySelector('.msg.user.editing')`));
@@ -2654,6 +2657,10 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
 
     await page.evaluate(`document.querySelector('.edit-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true })), true`);
     assert.ok(await wait(page, `document.querySelectorAll('[data-sess-file]').length === 2`), '发送后才多出一条会话');
+    assert.ok(
+      await wait(page, `[...document.querySelectorAll('[data-sess-file]')].some((x) => (x.textContent || '').includes('新问（改过）'))`),
+      '编辑重发 fork 出来的会话用改后的新输入做名字（不含附件路径）',
+    );
     assert.ok(await wait(page, `!document.querySelector('.msg.user.editing')`), '发完就该退出编辑态');
     assert.ok(
       await wait(
@@ -2683,7 +2690,192 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     assert.equal(texts[0], '旧问');
     assert.match(texts[1], /^新问（改过）/, '发出去的是改过的那句');
     assert.equal(sentShot, true, '图片路径跟着发出去了（渲染成图片卡片或文本路径）');
-    assert.equal(fs.readFileSync(sessionFile, 'utf8'), before, '旧会话一个字都不动');
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), beforeEdit, '旧会话一个字都不动');
+  } finally {
+    if (savedPersist === undefined) delete process.env.FAKE_PI_PERSIST_USERS;
+    else process.env.FAKE_PI_PERSIST_USERS = savedPersist;
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：/fork 命令 —— 统一命令菜单、默认最近一条、/fork: 选历史用户消息、运行中也不中断原会话（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const sourceFile = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: '第一问' }], timestamp: 1001 },
+        { role: 'assistant', content: [{ type: 'text', text: '第一答' }], stopReason: 'stop', timestamp: 1002 },
+        { role: 'user', content: [{ type: 'text', text: '第二问' }], timestamp: 1003 },
+        { role: 'assistant', content: [{ type: 'text', text: '第二答' }], stopReason: 'stop', timestamp: 1004 },
+      ],
+      'src',
+    );
+    const original = fs.readFileSync(sourceFile, 'utf8');
+
+    page = await openBrowser({ tag: 'fork-cmd', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-act="fork"]').length === 2`), '历史消息载入');
+
+    const type = async (value) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(value)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+    };
+    const press = async (key) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }));
+      })()`);
+    };
+    const clickSend = async () => {
+      await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    };
+    const sessionFiles = () => page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].map((x) => x.dataset.sessFile)`);
+    const clickSession = async (needle) => {
+      await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile.includes(${JSON.stringify(needle)})).click(), true`);
+    };
+
+    // 没连 agent 时 yam 命令也列得出来，/fo 只过滤到 fork
+    await type('/fo');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), '斜杠菜单弹出');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
+      ['/fork'],
+      '/fo 过滤到 yam 的 fork 命令',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-src')?.textContent`), 'yam');
+    assert.ok(
+      await page.waitFor(`document.getElementById('slash-menu').innerText.includes('连接 agent')`),
+      '没连 agent 时仍说明 pi 命令需要连接',
+    );
+    await press('Enter');
+    assert.ok(await page.waitFor(`document.getElementById('slash-menu').hidden`), '选中后菜单收起');
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '/fork ', '只补全命令，不自动发送');
+
+    await clickSend();
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), 'fork 后侧栏多一条会话');
+    const files1 = await sessionFiles();
+    assert.ok(files1.some((f) => f.includes('_src')), '源会话还在');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '第二问'`), '新会话输入框预填被 fork 的那条消息原文');
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline').innerText.includes('第一问') && document.getElementById('timeline').innerText.includes('第一答') && !document.getElementById('timeline').innerText.includes('第二答')`,
+      ),
+      '新会话只带 fork 点之前的对话',
+    );
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((x) => (x.textContent || '').includes('fork from - 第一问'))`),
+      '新会话名字是 fork from - 源标题',
+    );
+    assert.equal(fs.readFileSync(sourceFile, 'utf8'), original, 'fork 不动源会话文件');
+
+    // 回到源会话，用 /fork: 选历史里的第一条用户消息
+    await clickSession('_src');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('第二答')`), '回到源会话');
+    await type('/fork:');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 2`), '参数阶段列出两条历史用户消息');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
+      ['/fork:1', '/fork:2'],
+      '候选带序号',
+    );
+    const menuText = await page.evaluate(`document.getElementById('slash-menu').innerText`);
+    assert.ok(menuText.includes('#1') && menuText.includes('第一问') && menuText.includes('第二问'), '候选带时间和预览');
+    await press('Enter');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '/fork:1 '`), '选中第一条候选后补全');
+    await clickSend();
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 3`), '再 fork 又多一条会话');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '第一问'`), '输入框预填第一条用户消息');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .msg.user').length === 0`), '从第一条用户消息前 fork，新会话没有历史消息');
+    assert.equal(fs.readFileSync(sourceFile, 'utf8'), original, '再 fork 也不动源会话文件');
+
+    // 源会话运行中 fork：不中断它
+    await clickSession('_src');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('第二答')`), '再回到源会话');
+    const started = await (
+      await fetch(`${url}/api/ws/w1/prompt`, {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({ session: sourceFile, message: 'hold:900' }),
+      })
+    ).json();
+    assert.ok(started.key);
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('hold:900')`), '源会话进入运行态');
+    await type('/fork');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), '运行中也能打开命令菜单');
+    await press('Enter');
+    await clickSend();
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 4`), '运行中也能 fork 出新会话');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '第二问'`), '预填的是磁盘上最近一条用户消息');
+    await clickSession('_src');
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: hold:900')`),
+      '运行中的源会话继续跑完，没有被 fork 中断',
+    );
+    assert.equal(fs.readFileSync(sourceFile, 'utf8'), original, '运行中 fork 也不动源会话文件');
+
+    // /fork <new prompt>：在原会话里一次输入，fork 并直接在新会话发送
+    await type('/fork 换个思路再问');
+    assert.equal(await page.evaluate(`document.getElementById('slash-menu').hidden`), true, '带空格的参数后菜单收起，整条消息按命令解析');
+    await clickSend();
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 5`), '/fork + 新消息直接 fork 并开新会话');
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((x) => (x.textContent || '').includes('换个思路再问'))`),
+      '带新消息的 fork 用新输入作为会话名',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline').innerText.includes('echo: 换个思路再问') && document.getElementById('timeline').innerText.includes('第一问') && !document.getElementById('timeline').innerText.includes('第二答')`,
+      ),
+      '新会话只带 fork 点之前的对话，并直接把新消息发出去',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('input').value`), '', '新消息已经发出，不再预填输入框');
+    assert.equal(fs.readFileSync(sourceFile, 'utf8'), original, '/fork + 新消息也不动源会话文件');
+
+    // /fork:<n> <new prompt>：选第 1 条用户消息之前 fork 并直接发送
+    await clickSession('_src');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('第二答')`), '回到源会话');
+    await type('/fork:1 从第一条重新开始');
+    await clickSend();
+    assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 6`), '/fork:<n> + 新消息也能直接 fork 并发送');
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((x) => (x.textContent || '').includes('从第一条重新开始'))`),
+      '/fork:<n> + 新消息也用新输入作为会话名',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('timeline').innerText.includes('echo: 从第一条重新开始') && !document.getElementById('timeline').innerText.includes('第一问') && !document.getElementById('timeline').innerText.includes('第一答')`,
+      ),
+      '从第一条用户消息之前 fork，新会话只有刚发的新消息',
+    );
+    assert.equal(fs.readFileSync(sourceFile, 'utf8'), original, '/fork:<n> + 新消息也不动源会话文件');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll();
@@ -2973,19 +3165,20 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
     assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应确实还扣在测试手里');
     await page.evaluate(`window.__releasePrompt()`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 3`), '连上后要列出三条命令');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 4`), '连上后要列出 yam 命令 + 三条 pi 命令');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
-      ['/skill:review', '/review', '/deploy'],
-      '命令来自 pi 的 get_commands',
+      ['/fork', '/skill:review', '/review', '/deploy'],
+      'yam 命令排在最前，后面是 pi 的 get_commands',
     );
+    assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-item .slash-src')?.textContent`), 'yam', 'yam 命令带 yam 徽章');
     assert.equal(await page.evaluate(`document.getElementById('input').getAttribute('aria-expanded')`), 'true');
     assert.equal(await page.evaluate(`document.getElementById('input').getAttribute('aria-activedescendant')`), 'slash-opt-0');
 
     await press('ArrowDown');
     assert.equal(
       await page.evaluate(`document.querySelector('#slash-menu .slash-item.active .slash-name').textContent`),
-      '/review',
+      '/skill:review',
       '下箭头移动高亮',
     );
 
