@@ -757,6 +757,7 @@ const S = {
   runtimeSig: '',
   agentKey: null,
   pendingConnect: false,
+  autoConnecting: 0,
   subagents: { ws: null, rows: [], seq: 0, loading: false, error: null },
   subagentRunningOnly: false,
   subTranscriptVersion: null,
@@ -1735,6 +1736,7 @@ function resetEnvironmentClient(targetId) {
   S.runtimeSig = '';
   S.agentKey = null;
   S.pendingConnect = false;
+  S.autoConnecting = 0;
   S.subagents = { ws: null, rows: [], seq: 0, loading: false, error: null };
   S.subagentRunningOnly = false;
   S.subTranscriptVersion = null;
@@ -2011,7 +2013,7 @@ function checkLive() {
   if (Date.now() - lastEventAt < STALE_MS) return;
   const gap = ensureLive();
 
-  if (S.streaming || S.live || S.pendingConnect || gap >= RESYNC_MS) resyncFromServer();
+  if (S.streaming || S.live || S.pendingConnect || S.autoConnecting || gap >= RESYNC_MS) resyncFromServer();
 }
 
 function tickLive() {
@@ -2459,7 +2461,7 @@ async function refreshTranscriptIfIdle() {
     } catch {}
     return;
   }
-  if (S.agentKey || S.live) return;
+  if (S.agentKey || S.live || S.autoConnecting) return;
   try {
 
     const res = await loadTranscript(S.view.session, { ifChanged: true });
@@ -2470,7 +2472,7 @@ async function refreshTranscriptIfIdle() {
 }
 
 async function catchUpAttach() {
-  if (S.view.kind !== 'ws' || S.agentKey || S.view.subagent || S.pendingConnect || S.streaming || S.live) return;
+  if (S.view.kind !== 'ws' || S.agentKey || S.view.subagent || S.pendingConnect || S.autoConnecting || S.streaming || S.live) return;
   const ws = S.view.id;
   const session = S.view.session;
   const sig = currentViewSig();
@@ -2512,6 +2514,7 @@ function resetViewFlags({ preserveMain = false } = {}) {
     S.sending = false;
     S.sendQueued = false;
     S.pendingConnect = false;
+    S.autoConnecting = 0;
     S.compacting = false;
     S.echoed = null;
     S.pendingPeers = null;
@@ -4716,6 +4719,7 @@ let workspaceDetailSeq = 0;
 
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
   const detailSeq = ++workspaceDetailSeq;
+  let autoConnectTarget = null;
   endEditQuietly();
   if (opts.skipSaveDraft) clearTimeout(draftTimer);
   else saveDraftNow();
@@ -4776,7 +4780,10 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     if (!S.agentKey && attached) S.agentKey = attached.key;
     if (target) {
       if (attached) await attachSnapshot(target, { sinceSeq: viewStartSeq });
-      else await loadTranscript(target, { sinceSeq: viewStartSeq });
+      else {
+        await loadTranscript(target, { sinceSeq: viewStartSeq });
+        if (opts.autoConnect && !sessionRecordOf(id, target)?.archived) autoConnectTarget = target;
+      }
     }
     if (stale()) return;
     S.cost = sumCost(S.messages);
@@ -4806,6 +4813,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     return;
   }
   ensurePaneLoaded();
+  if (autoConnectTarget && !subagent) void connectAgent({ auto: true });
 }
 
 function liveWeight(m) {
@@ -4874,6 +4882,8 @@ function incomingMessagesSince(seq) {
   return S.messageAdds.filter((x) => x.seq > seq).map((x) => x.msg);
 }
 
+let messagesGen = 0;
+
 async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
   const cacheKey = cacheKeyFor(S.snapshotCache, file);
   const cached = S.snapshotCache.get(cacheKey);
@@ -4892,6 +4902,7 @@ async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
   const unchanged = Boolean(snap.unchanged && cached?.messages);
   const base = unchanged ? cached.messages : snap.messages || [];
   S.messages = mergeIncomingMessages(base, incomingMessagesSince(startSeq));
+  messagesGen += 1;
   if (snap.version && snap.key) {
     cachePut(S.snapshotCache, file, { version: snap.version, key: snap.key, messages: S.messages });
   }
@@ -4911,12 +4922,13 @@ async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
   refreshStats();
 }
 
-async function openSession(wsId, file) {
-  if (S.view.kind === 'ws' && S.view.id === wsId) return selectSession(file);
-  return selectWorkspace(wsId, file);
+async function openSession(wsId, file, opts = {}) {
+  const next = { autoConnect: true, ...opts };
+  if (S.view.kind === 'ws' && S.view.id === wsId) return selectSession(file, next);
+  return selectWorkspace(wsId, file, null, next);
 }
 
-async function selectSession(file) {
+async function selectSession(file, opts = {}) {
   endEditQuietly();
   saveDraftNow();
 
@@ -4961,9 +4973,13 @@ async function selectSession(file) {
   if (currentViewSig() !== sig) return;
   const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file)) || null;
   if (!S.agentKey && attached) S.agentKey = attached.key;
+  let autoConnectTarget = null;
   try {
     if (attached) await attachSnapshot(file, { sinceSeq: viewStartSeq });
-    else await loadTranscript(file, { sinceSeq: viewStartSeq });
+    else {
+      await loadTranscript(file, { sinceSeq: viewStartSeq });
+      if (opts.autoConnect && !sessionRecordOf(wsId, file)?.archived) autoConnectTarget = file;
+    }
   } catch (err) {
     if (currentViewSig() !== sig) return;
     showError(err);
@@ -4985,6 +5001,7 @@ async function selectSession(file) {
   renderSidebar();
   renderWorkspaceShell(false);
   ensurePaneLoaded();
+  if (autoConnectTarget) void connectAgent({ auto: true });
 }
 
 async function viewHistory(file) {
@@ -5023,6 +5040,7 @@ async function loadTranscript(file, { ifChanged = false, sinceSeq = S.messageSeq
   if (r?.unchanged) {
     if (cached?.messages) {
       S.messages = mergeIncomingMessages(cached.messages, incomingMessagesSince(sinceSeq));
+      messagesGen += 1;
       S.transcriptVersion = cached.version || v;
       S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
       S.cost = sumCost(S.messages);
@@ -5032,6 +5050,7 @@ async function loadTranscript(file, { ifChanged = false, sinceSeq = S.messageSeq
     return { changed: false };
   }
   S.messages = mergeIncomingMessages(r.messages || [], incomingMessagesSince(sinceSeq));
+  messagesGen += 1;
   S.transcriptVersion = r.version || null;
 
   S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
@@ -5381,17 +5400,23 @@ function tickSubagents() {
   loadSubagents({ quiet: true }).catch(() => {});
 }
 
-async function connectAgent() {
-  if (S.pendingConnect) return;
+async function connectAgent({ auto = false } = {}) {
+  if (S.pendingConnect || S.autoConnecting) return;
   const connId = ++S.connectSeq;
-  const requestId = newRequestId();
-  S.pendingRequestId = requestId;
-  S.pendingPeers = snapshotPeers();
-  S.pendingConnect = true;
-  resetCommands();
+  const requestId = auto ? null : newRequestId();
+  if (auto) {
+    S.autoConnecting = connId;
+  } else {
+    S.pendingRequestId = requestId;
+    S.pendingPeers = snapshotPeers();
+    S.pendingConnect = true;
+    resetCommands();
+  }
   const ws = S.view.id;
   const session = S.view.session || null;
   const startSeq = S.messageSeq;
+  const startGen = messagesGen;
+  let timelineChanged = false;
   const sameTarget = () =>
     S.view.kind === 'ws' && S.view.id === ws && (session ? sameLoose(S.view.session, session) : !S.view.session);
   try {
@@ -5402,7 +5427,7 @@ async function connectAgent() {
       body: JSON.stringify({
         session: session || undefined,
         fresh: S.view.fresh && !session ? true : undefined,
-        requestId,
+        ...(requestId ? { requestId } : {}),
         ...(pendingModel ? { model: pendingModel } : {}),
       }),
     });
@@ -5411,7 +5436,14 @@ async function connectAgent() {
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
       refreshSidebarOnly(ws);
-      renderWorkspaceShell(false);
+      if (auto) {
+        if (updateWorkspaceChromeInPlace()) {
+          paintHead();
+          paintStatus();
+        } else {
+          renderWorkspaceShell(false);
+        }
+      } else renderWorkspaceShell(false);
       return;
     }
     S.agentKey = a.key;
@@ -5420,13 +5452,25 @@ async function connectAgent() {
       S.view.fresh = false;
       rememberView();
     }
-    S.messages = mergeIncomingMessages(a.messages || S.messages, incomingMessagesSince(startSeq));
-    if (a.version && S.view.session && a.key) {
-      cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
+    const concurrentSend = auto && (S.pendingConnect || S.sending);
+    if (messagesGen === startGen) {
+      const next = mergeIncomingMessages(a.messages || S.messages, incomingMessagesSince(startSeq));
+      timelineChanged =
+        next.length !== S.messages.length ||
+        next.some((m, i) => m !== S.messages[i] && !sameMergeMessage(m, S.messages[i]));
+      S.messages = next;
+      if (a.version && S.view.session && a.key) {
+        cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
+      }
     }
-    S.echoed = null;
-    S.live = a.live || null;
-    S.streaming = Boolean(a.streaming);
+    if (!concurrentSend) {
+      const nextLive = a.live || null;
+      const nextStreaming = Boolean(a.streaming);
+      if ((S.live || null) !== nextLive || S.streaming !== nextStreaming) timelineChanged = true;
+      S.echoed = null;
+      S.live = nextLive;
+      S.streaming = nextStreaming;
+    }
     S.cost = sumCost(S.messages);
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
     ingestPendingUi(a);
@@ -5437,15 +5481,24 @@ async function connectAgent() {
     paintHead();
   } finally {
     if (S.connectSeq === connId) {
-      S.pendingConnect = false;
-      S.pendingPeers = null;
-      S.pendingAgentKey = null;
-      S.pendingRequestId = null;
+      if (auto) {
+        S.autoConnecting = 0;
+      } else {
+        S.pendingConnect = false;
+        S.pendingPeers = null;
+        S.pendingAgentKey = null;
+        S.pendingRequestId = null;
+      }
     }
   }
   if (!sameTarget() || S.view.subagent) return;
   refreshSidebarOnly(ws);
-  renderWorkspaceShell(false);
+  if (auto) {
+    if (updateWorkspaceChromeInPlace()) {
+      if (timelineChanged) paintTimeline();
+      paintStatus();
+    } else renderWorkspaceShell(false);
+  } else renderWorkspaceShell(false);
 }
 
 async function disconnectAgent() {
@@ -10357,7 +10410,7 @@ function paintOverview(box) {
   S.rendered = { count: 0, last: '', lastChildren: null };
   box.innerHTML = overviewHtml(overviewSessions());
   for (const el of box.querySelectorAll('[data-ov-file]')) {
-    el.onclick = () => selectSession(el.dataset.ovFile);
+    el.onclick = () => selectSession(el.dataset.ovFile, { autoConnect: true });
   }
   if (S.follow) pinToBottom(box);
   else restoreScroll(box);

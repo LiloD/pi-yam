@@ -1068,7 +1068,7 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     );
 
     const compact = await page.evaluate(`(() => { const b = document.getElementById('btn-compact'); return b ? { disabled: b.disabled, title: b.title } : null; })()`);
-    assert.deepEqual(compact, { disabled: true, title: '先连接 agent 才能压缩' });
+    assert.deepEqual(compact, { disabled: false, title: '把老消息摘要掉腾出上下文（有损，写进会话文件）' });
 
     assert.deepEqual(
       await page.evaluate(`(() => { const n = document.getElementById('tabs-nav'); return { h: n.scrollHeight - n.clientHeight, w: n.scrollWidth - n.clientWidth }; })()`),
@@ -3637,6 +3637,9 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
 
     await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话要渲染出来');
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击未连接的会话自动连上 agent');
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '断开自动连接，下面单独验证子代理 tab 里的连接按钮');
     assert.ok(await page.waitFor(`!!document.querySelector('#tab-subagents')`), '有 subagent 时要出现子代理 tab');
     assert.equal(await page.evaluate(`document.getElementById('tab-subagents').innerText`), '子代理', 'tab 标题只写子代理，不带对不上的数字');
     assert.equal(await page.evaluate(`document.getElementById('subagent-bar').hidden`), true, '对话 tab 不再展示 subagent bar');
@@ -8034,6 +8037,106 @@ ${w1b}`)}]`),
   }
 });
 
+test('web：点击未连接会话自动连接 agent，归档会话不自动连接（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) =>
+      writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const activeFile = write('auto-active', 's-auto-active', '自动连接测试');
+    const archivedFile = write('auto-archived', 's-auto-archived', '归档不自动连接');
+    assert.equal((await post('/api/ws/w1/archive', { session: archivedFile })).status, 200);
+
+    page = await openBrowser({ tag: 'auto-connect', width: 1000, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    const rowCall = (file, fn) => `(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)}); return row ? (${fn}) : null; })()`;
+    const agentsOn = async (file) => {
+      const want = fs.realpathSync.native(file);
+      const list = await srv.hub.listByWs('w1');
+      return list.filter((a) => a.sessionFile && fs.realpathSync.native(a.sessionFile) === want);
+    };
+    const waitAgents = async (file, pred) => {
+      for (let i = 0; i < 100; i += 1) {
+        if (pred(await agentsOn(file))) return true;
+        await sleep(50);
+      }
+      return false;
+    };
+
+    assert.ok(await page.waitFor(`(${rowCall(activeFile, `!!row`)})`), '侧栏列出未归档会话');
+    await page.evaluate(`(${rowCall(activeFile, `row.click(), 1`)})`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('自动连接测试') && document.getElementById('btn-connect')?.innerText === '断开'`),
+      '点击未连接会话会自动渲染并连上 agent',
+    );
+    assert.ok(await waitAgents(activeFile, (list) => list.length === 1), '自动连接后 hub 里有这个会话的 agent');
+
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '手动断开');
+    assert.ok(await waitAgents(activeFile, (list) => list.length === 0), '断开后 hub 里没有 agent');
+
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-shelf-archived')`), 'inbox 视图有 Archived 架');
+    await page.evaluate(`document.getElementById('inbox-shelf-archived').click(), true`);
+    assert.ok(await page.waitFor(`(${rowCall(archivedFile, `!!row`)})`), '展开后看到归档会话');
+
+    await page.evaluate(`(() => {
+      window.__startCalls = [];
+      const orig = window.fetch;
+      window.fetch = (u, o) => {
+        if (String(u).endsWith('/start')) {
+          try { window.__startCalls.push(JSON.parse(o?.body || '{}').session || null); } catch {}
+        }
+        return orig(u, o);
+      };
+      return true;
+    })()`);
+
+    await page.evaluate(`(${rowCall(archivedFile, `row.click(), 1`)})`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('归档不自动连接')`), '归档会话仍能打开看历史');
+    assert.equal(await page.evaluate(`document.getElementById('btn-connect')?.innerText`), '连接 agent', '归档会话不自动连接');
+
+    await page.evaluate(`(${rowCall(activeFile, `row.click(), 1`)})`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('自动连接测试') && document.getElementById('btn-connect')?.innerText === '断开'`),
+      '再次点击未连接会话仍会自动连接',
+    );
+    assert.ok(await waitAgents(activeFile, (list) => list.length === 1), 'hub 里重新出现该会话的 agent');
+    const startCalls = await page.evaluate(`window.__startCalls`);
+    assert.equal(
+      startCalls.some((f) => f && fs.realpathSync.native(f) === fs.realpathSync.native(archivedFile)),
+      false,
+      '归档会话不能发 /start',
+    );
+    assert.equal(
+      startCalls.some((f) => f && fs.realpathSync.native(f) === fs.realpathSync.native(activeFile)),
+      true,
+      '未连接会话会发 /start 自动连接',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -8089,12 +8192,10 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
 
     assert.ok(await page.waitFor(`!!document.getElementById('inbox-shelf-settled')`), '有旧的自动沉淀会话，Settled 架头存在');
 
-    // 1) 连接空闲会话 idleA：进入会话页点「连接 agent」
+    // 1) 点击空闲未连接会话 idleA：自动连上 agent
     await page.evaluate(`(${rowCall(idleA, `row.click(), 1`)})`);
-    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`));
-    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '已连接 agent');
-    assert.ok(await waitAgents(idleA, (list) => list.length === 1, '连接后 hub 里应有 agent'));
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击未连接会话自动连接 agent');
+    assert.ok(await waitAgents(idleA, (list) => list.length === 1, '自动连接后 hub 里应有 agent'));
 
     // 2) 空闲已连接的行拖到 Settled：落位 + 自动断开
     const rowRect = await page.evaluate(`(() => { for (const x of document.querySelectorAll('[data-sess-file]')) for (const a of x.getAnimations()) a.cancel(); const r = ${rowSel(idleA)}.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
