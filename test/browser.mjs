@@ -9542,3 +9542,61 @@ test('web：Tree tab 长会话点很早的节点切分支后时间线整体重�
     removeDirSync(base);
   }
 });
+
+test('web：刷新后运行中会话的已插入气泡还在（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', content: [{ type: 'text', text: '开场' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '在' }] },
+    ]);
+
+    page = await openBrowser({ tag: 'queued-reload', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`));
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`));
+
+    const send = async (text) => {
+      await page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('btn-send').click();
+      })()`);
+    };
+
+    await send('slow');
+    assert.ok(await page.waitFor(`!!document.querySelector('#live-summary')`), '进入运行中');
+    await send('插一句');
+    assert.ok(await page.waitFor(`!!document.querySelector('.msg.user.queued')`), '先显示已插入气泡');
+
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#live-summary')`), '刷新后仍在运行中');
+    assert.ok(await page.waitFor(`!!document.querySelector('.msg.user.queued')`), '刷新后已插入气泡还在');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});

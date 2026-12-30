@@ -115,6 +115,11 @@ function snapshotMessageKey(m) {
   return `${m?.role || ''}\u0000${m?.timestamp ?? ''}\u0000${m?.toolCallId || ''}\u0000${m?.customType || ''}\u0000${blocks}\u0000${m?.id || ''}\u0000${contentDigest(m?.content)}`;
 }
 
+function queueOf(rec) {
+  const pick = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()) : []);
+  return { steering: pick(rec?.steering), followUp: pick(rec?.followUp) };
+}
+
 function mergeQueuedSnapshotMessages(messages, queued) {
   const out = messages.slice();
   const seen = new Set(out.map(snapshotMessageKey));
@@ -246,6 +251,7 @@ export class AgentHub {
       lastAt: a.lastAt ?? null,
       pid: a.rpc?.pid ?? null,
       live: Boolean(a.live),
+      queue: { steering: [...a.queue.steering], followUp: [...a.queue.followUp] },
       pendingUi: a.pendingUi.size ? [...a.pendingUi.values()] : [],
     };
   }
@@ -364,6 +370,7 @@ export class AgentHub {
       messageCount: 0,
       cost: 0,
       model: null,
+      queue: { steering: [], followUp: [] },
       startedAt: Date.now(),
       lastAt: Date.now(),
       busy: 1,
@@ -436,6 +443,8 @@ export class AgentHub {
       } else if (rec.type === 'compaction_end') {
 
         invalidateSnapshot(agent);
+      } else if (rec.type === 'queue_update') {
+        agent.queue = queueOf(rec);
       }
 
       const meta = {
@@ -654,6 +663,7 @@ export class AgentHub {
     a.live = null;
     a.streaming = false;
     a.cost = 0;
+    a.queue = { steering: [], followUp: [] };
     a.userEntryIds = new Map();
     invalidateSnapshot(a);
 

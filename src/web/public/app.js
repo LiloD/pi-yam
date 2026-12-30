@@ -757,6 +757,7 @@ const S = {
   lightboxFrom: null,
 
   queue: { steering: [], followUp: [] },
+  queueSeq: 0,
 
   edit: null,
 
@@ -4045,6 +4046,7 @@ async function attachSnapshot(file) {
   const ws = S.view.id;
   const sig = currentViewSig();
   const startSeq = S.messageSeq;
+  const queueSeq = S.queueSeq;
   const body = { session: file };
 
   if (cached?.version) body.v = cached.version;
@@ -4066,6 +4068,7 @@ async function attachSnapshot(file) {
   S.agentKey = snap.key;
   rememberAgentStart(snap.key, snap.startedAt);
   S.streaming = Boolean(snap.streaming);
+  if (S.queueSeq === queueSeq) S.queue = snap.queue || { steering: [], followUp: [] };
   S.cost = sumCost(S.messages);
   ingestPendingUi(snap);
   if (S.detail) {
@@ -5927,6 +5930,7 @@ function sumCost(messages) {
 }
 
 function clearQueued() {
+  S.queueSeq += 1;
   S.queue = { steering: [], followUp: [] };
 }
 
@@ -9757,7 +9761,10 @@ function onEvent(ev) {
   if (S.view.subagent) {
     if (ev.type === 'compaction_start') S.compacting = true;
     else if (ev.type === 'compaction_end') S.compacting = false;
-    else if (ev.type === 'queue_update') S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+    else if (ev.type === 'queue_update') {
+      S.queueSeq += 1;
+      S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
+    }
     if (statusEvent) refreshSidebarOnly(ev.ws);
     return;
   }
@@ -9855,6 +9862,7 @@ function onEvent(ev) {
     }
     case 'queue_update':
 
+      S.queueSeq += 1;
       S.queue = { steering: ev.steering || [], followUp: ev.followUp || [] };
       schedulePaint();
       break;
