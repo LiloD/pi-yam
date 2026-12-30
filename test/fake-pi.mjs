@@ -182,6 +182,38 @@ function loadHistory(file) {
 
 messages = loadHistory(sessionFile);
 
+// 可选：把用户消息真的追加进会话文件（模拟 Pi 的 message_end 落盘），供 fork 按文件前缀快照的用例使用。
+const persistUsers = Boolean(process.env.FAKE_PI_PERSIST_USERS);
+function appendUserEntry(message) {
+  if (!persistUsers || !sessionFile) return;
+  try {
+    const raw = fs.readFileSync(sessionFile, 'utf8').trim().split('\n').filter((l) => l.trim());
+    let lastId = null;
+    const ids = new Set();
+    for (const line of raw) {
+      try {
+        const e = JSON.parse(line);
+        if (e?.id) {
+          ids.add(e.id);
+          lastId = e.id;
+        }
+      } catch {}
+    }
+    let id;
+    do {
+      id = `u${Math.random().toString(16).slice(2, 10)}`;
+    } while (ids.has(id));
+    const entry = {
+      type: 'message',
+      id,
+      parentId: lastId,
+      timestamp: new Date(message.timestamp || Date.now()).toISOString(),
+      message,
+    };
+    fs.appendFileSync(sessionFile, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch {}
+}
+
 const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 const countFile = process.env.FAKE_PI_COUNT_FILE;
@@ -630,6 +662,7 @@ function handle(cmd) {
       const replayUserMs = Number(process.env.FAKE_PI_REPLAY_USER_END_MS || 0);
       if (replayUserMs > 0) setTimeout(() => out({ type: 'message_end', message: user }), replayUserMs);
       messages = messages.concat(user);
+      appendUserEntry(user);
 
       if (task === 'image') {
         const call = {

@@ -29,6 +29,7 @@ import { sessionPreviewOf, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
 import { applySessionTreeBuffer, consumedLineBytes, createSessionTree, sessionTreeSnapshot } from './session-tree.mjs';
+import { forkSessionFile, forkSessionNameFromMessage } from './session-fork.mjs';
 import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
 import { planMetrics } from '../plan-metrics.mjs';
 import { daemonStatus, listWatchesCached, stopDaemon, ensureDaemon } from '../watchd.mjs';
@@ -324,9 +325,6 @@ export async function serve({
     },
     async compact(key, instructions) {
       return call('compact', { key, instructions }, { timeoutMs: 10 * 60_000 });
-    },
-    async fork(key, timestamp) {
-      return call('fork', { key, timestamp });
     },
     async abort(key) {
       return call('abort', { key });
@@ -2433,6 +2431,82 @@ export async function serve({
           return json(200, { file: real, version: out.version, pending: false, ...out.snapshot });
         }
 
+        if (req.method === 'POST' && action === 'fork') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const session = typeof body.session === 'string' ? body.session.trim() : '';
+          if (!session) return json(400, { error: '缺少 session 参数' });
+          let real;
+          try {
+            real = sessionPathOf(wsDir(id), session);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          const entryId = body.entryId == null || body.entryId === '' ? null : String(body.entryId);
+          if (entryId != null && !/^[A-Za-z0-9._-]{1,128}$/.test(entryId)) return json(400, { error: '非法节点 id' });
+          let forkAt = null;
+          if (body.forkAt != null && body.forkAt !== '') {
+            forkAt = Number(body.forkAt);
+            if (!Number.isFinite(forkAt)) return json(400, { error: '非法 forkAt' });
+          }
+          let userIndex = null;
+          if (body.userIndex != null && body.userIndex !== '') {
+            userIndex = Number(body.userIndex);
+            if (!Number.isInteger(userIndex) || userIndex < 1) return json(400, { error: '非法 userIndex' });
+          }
+          const message = typeof body.message === 'string' ? body.message.trim() : '';
+          let fork;
+          try {
+            fork = forkSessionFile(real, {
+              entryId,
+              forkAt,
+              userIndex,
+              title: sessionTitle(real),
+              name: message ? forkSessionNameFromMessage(message) : null,
+              dir: sessionDir(wsDir(id)),
+            });
+          } catch (err) {
+            return json(err.status || 400, { error: err.message });
+          }
+          setCachedName(fork.sessionFile, fork.name);
+          const out = {
+            sessionFile: fork.sessionFile,
+            sessionId: fork.sessionId,
+            name: fork.name,
+            text: fork.text,
+            entryId: fork.entryId,
+            parentId: fork.parentId,
+            parentSession: fork.parentSession,
+            forkedFrom: real,
+          };
+          if (!message) return json(200, out);
+          let forkedAgent;
+          try {
+            forkedAgent = await startAgent(id, {
+              session: fork.sessionFile,
+              snapshot: false,
+              model: parseRequestedModel(body.model),
+              dedupeFresh: false,
+              requestId: parseRequestId(body.requestId),
+            });
+          } catch (err) {
+            return json(err.status || 500, { error: err.message, sessionFile: fork.sessionFile });
+          }
+          let d;
+          try {
+            d = await hub.prompt(forkedAgent.key, message);
+          } catch (err) {
+            const a = (await hub.status(forkedAgent.key).catch(() => null)) || forkedAgent;
+            return json(500, { error: err.message, key: forkedAgent.key, sessionFile: a?.sessionFile || fork.sessionFile });
+          }
+          const a = (await hub.status(forkedAgent.key).catch(() => null)) || forkedAgent;
+          return json(200, {
+            ...out,
+            sessionFile: a?.sessionFile || fork.sessionFile,
+            key: forkedAgent.key,
+            disposition: d?.disposition || 'handled',
+          });
+        }
+
         if (req.method === 'POST' && action === 'session-tree-goto') {
           const body = await readRequestBody(req).catch(() => ({}));
           const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
@@ -2647,6 +2721,71 @@ export async function serve({
             }
           }
 
+          const hasForkAt = body.forkAt != null && body.forkAt !== '';
+          const hasUserIndex = body.userIndex != null && body.userIndex !== '';
+          if (hasForkAt || hasUserIndex) {
+            // forkAt/userIndex：按源会话该条用户消息之前的前缀快照新建会话，冷启动新 agent 再发消息；旧会话/旧 agent 不动。
+            let forkAt = null;
+            if (hasForkAt) {
+              forkAt = Number(body.forkAt);
+              if (!Number.isFinite(forkAt)) return json(400, { error: '非法 forkAt' });
+            }
+            let userIndex = null;
+            if (hasUserIndex) {
+              userIndex = Number(body.userIndex);
+              if (!Number.isInteger(userIndex) || userIndex < 1) return json(400, { error: '非法 userIndex' });
+            }
+            const sourceRaw =
+              (typeof body.session === 'string' && body.session.trim()) || existing?.sessionFile || existing0?.sessionFile || '';
+            if (!sourceRaw) return json(400, { error: '还没有会话可以 fork' });
+            let sourceReal;
+            try {
+              sourceReal = sessionPathOf(wsDir(id), sourceRaw);
+            } catch (err) {
+              return json(400, { error: err.message });
+            }
+            let fork;
+            try {
+              fork = forkSessionFile(sourceReal, {
+                forkAt,
+                userIndex,
+                title: sessionTitle(sourceReal),
+                name: forkSessionNameFromMessage(String(body.message)),
+                dir: sessionDir(wsDir(id)),
+              });
+            } catch (err) {
+              return json(err.status || 400, { error: err.message });
+            }
+            setCachedName(fork.sessionFile, fork.name);
+            let forkedAgent;
+            try {
+              forkedAgent = await startAgent(id, {
+                session: fork.sessionFile,
+                snapshot: false,
+                model: parseRequestedModel(body.model),
+                dedupeFresh: false,
+                requestId: parseRequestId(body.requestId),
+              });
+            } catch (err) {
+              return json(err.status || 500, { error: err.message, sessionFile: fork.sessionFile });
+            }
+            let d;
+            try {
+              d = await hub.prompt(forkedAgent.key, String(body.message));
+            } catch (err) {
+              const a = (await hub.status(forkedAgent.key).catch(() => null)) || forkedAgent;
+              return json(500, { error: err.message, key: forkedAgent.key, sessionFile: a?.sessionFile || fork.sessionFile });
+            }
+            const a = (await hub.status(forkedAgent.key).catch(() => null)) || forkedAgent;
+            return json(200, {
+              key: forkedAgent.key,
+              sessionFile: a?.sessionFile || fork.sessionFile,
+              disposition: d?.disposition || 'handled',
+              forkedFrom: sourceReal,
+              name: fork.name,
+            });
+          }
+
           const agent =
             existing ||
             (await startAgent(id, {
@@ -2659,19 +2798,6 @@ export async function serve({
             }));
 
           let key = agent.key;
-          if (body.forkAt) {
-
-            const parentTitle = sessionTitle(agent.sessionFile);
-            try {
-              key = (await hub.fork(key, body.forkAt)).key;
-            } catch (err) {
-              return json(400, { error: err.message });
-            }
-            if (parentTitle) {
-              const forked = await hub.status(key).catch(() => null);
-              await nameSession(forked || agent, `fork - ${parentTitle}`);
-            }
-          }
           let d;
           try {
             d = await hub.prompt(key, String(body.message));

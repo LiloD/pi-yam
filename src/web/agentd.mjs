@@ -195,8 +195,6 @@ export async function runAgentd({
         return hub.prompt(msg.key, msg.message);
       case 'compact':
         return hub.compact(msg.key, msg.instructions);
-      case 'fork':
-        return hub.fork(msg.key, msg.timestamp);
       case 'abort':
         return hub.abort(msg.key);
       case 'ui_respond':

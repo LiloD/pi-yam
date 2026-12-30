@@ -358,53 +358,7 @@ test('agents：prompt 起步拿快照时不拉 get_entries', async () => {
   }
 });
 
-test('agents：fork 后事件和退出都用新 key，进程退出会从 hub 移除', async () => {
-  const dir = tmp('yam-fork-key-');
-  const events = [];
-  const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: (e) => events.push(e) });
-  try {
-    const sessionFile = path.join(dir, 'session.jsonl');
-    fs.writeFileSync(
-      sessionFile,
-      [
-        { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: dir },
-        {
-          type: 'message',
-          id: 'm1',
-          parentId: null,
-          timestamp: new Date().toISOString(),
-          message: { role: 'user', content: [{ type: 'text', text: '第一问' }], timestamp: 1001 },
-        },
-      ]
-        .map((l) => JSON.stringify(l))
-        .join('\n') + '\n',
-      'utf8',
-    );
-    const a = await hub.start({ ws: 'w', dir: HERE, session: sessionFile });
-    const forked = await hub.fork(a.key, 1001);
-    assert.notEqual(forked.key, a.key);
-    assert.equal(hub.agents.has(a.key), false, 'fork 后旧 key 要从 hub 移除');
-    assert.equal(hub.agents.has(forked.key), true);
-
-    events.length = 0;
-    await hub.prompt(forked.key, 'after fork');
-    await waitFor(() => events.some((e) => e.type === 'message_end' && e.message?.role === 'assistant'));
-    assert.ok(events.every((e) => e.key === forked.key), 'fork 后的事件必须带新 key');
-
-    events.length = 0;
-    hub.agents.get(forked.key).rpc.child.kill();
-    await waitFor(() => !hub.agents.has(forked.key));
-    const exitEvent = events.find((e) => e.type === 'agent_exit' || e.type === 'agent_stopped');
-    assert.ok(exitEvent, '进程退出要有退出事件');
-    assert.equal(exitEvent.key, forked.key, '退出事件也带新 key');
-  } finally {
-    await hub.stopAll().catch(() => {});
-    hub.dispose();
-    removeDirSync(dir);
-  }
-});
-
-test('agents：并发 fresh 启动去重，先后两次仍然各自新建', async () => {
+test('agents：并发的 fresh 启动去重，先后两次仍然各自新建', async () => {
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, onEvent: () => {} });
   try {
     const [a, b] = await Promise.all([
@@ -2085,6 +2039,211 @@ test('web：POST /api/ws/:id/session-tree-goto 切换当前分支并落盘 leaf 
   assert.match((await cross.json()).error, /不是这个 workspace 的会话文件/);
 });
 
+test('web：POST /api/ws/:id/fork 按用户消息前缀快照生成新会话，源会话与运行中的 agent 都不受影响', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body, headers = H) => fetch(baseUrl + p, { method: 'POST', headers, body: JSON.stringify(body) });
+  const get = (p, headers = H) => fetch(baseUrl + p, { headers });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const userLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'user', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const assistantLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop', timestamp: ts },
+  });
+  const file = writeSession(
+    sessionsRoot,
+    w1,
+    [
+      { type: 'session', version: 3, id: 's-fork', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      userLine('m1', null, '第一问', 1000),
+      assistantLine('m2', 'm1', '第一答', 2000),
+      userLine('m3', 'm2', '第二问', 3000),
+      assistantLine('m4', 'm3', '第二答', 4000),
+    ],
+    'fork',
+  );
+  const original = fs.readFileSync(file, 'utf8');
+  const linesOf = (f) => fs.readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const real = (p) => fs.realpathSync.native(p);
+
+  assert.equal((await post('/api/ws/w1/fork', { session: file }, {})).status, 401, '没 token 不能 fork');
+  assert.equal((await post('/api/ws/w1/fork', {})).status, 400, '缺 session 要拒绝');
+  assert.equal((await post('/api/ws/w1/fork', { session: file, entryId: 'bad id' })).status, 400, '非法节点 id 要拒绝');
+  const notUser = await post('/api/ws/w1/fork', { session: file, entryId: 'm2' });
+  assert.equal(notUser.status, 400, '非用户消息不能当 fork 点');
+  assert.match((await notUser.json()).error, /fork 点必须是用户消息/);
+  const noTarget = await post('/api/ws/w1/fork', { session: file, forkAt: 123 });
+  assert.equal(noTarget.status, 400, '找不到目标用户消息');
+  const filesBeforeFork = fs.readdirSync(path.dirname(file)).sort();
+  const badPromptFork = await post('/api/ws/w1/prompt', { session: file, message: '不该发出去', forkAt: 'abc' });
+  assert.equal(badPromptFork.status, 400, '/prompt 的非法 forkAt 要拒绝');
+  assert.match((await badPromptFork.json()).error, /非法 forkAt/);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), filesBeforeFork, '非法 forkAt 不留下新会话文件');
+
+  // 默认：从最近一条用户消息 m3 fork，新会话截到 m3 的父节点 m2 那一行
+  const r1 = await (await post('/api/ws/w1/fork', { session: file })).json();
+  assert.ok(r1.sessionFile && r1.sessionFile !== file, '产生独立的新会话文件');
+  assert.equal(fs.existsSync(r1.sessionFile), true);
+  assert.equal(r1.text, '第二问');
+  assert.equal(r1.entryId, 'm3');
+  assert.equal(r1.parentId, 'm2');
+  assert.equal(r1.name, 'fork from - 第一问', '名字取源会话名/预览，加 fork from - 前缀');
+  const e1 = linesOf(r1.sessionFile);
+  assert.equal(e1[0].type, 'session');
+  assert.notEqual(e1[0].id, 's-fork', '新会话有自己的 session id');
+  assert.equal(e1[0].parentSession, real(file));
+  assert.equal(e1[0].cwd, w1);
+  assert.deepEqual(e1.slice(1, -1).map((e) => e.id), ['m1', 'm2'], '新会话内容 = 源文件前缀（不含目标消息及之后）');
+  assert.equal(e1.at(-1).type, 'session_info');
+  assert.equal(e1.at(-1).name, 'fork from - 第一问');
+  assert.equal(e1.at(-1).parentId, 'm2');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'fork 一个字节都不动源会话文件');
+  const list1 = await (await get('/api/ws/w1')).json();
+  assert.ok(
+    (list1.sessionsList || []).some((s) => fs.realpathSync.native(s.file) === fs.realpathSync.native(r1.sessionFile)),
+    '新会话能出现在 workspace 会话列表里',
+  );
+
+  // 指定 forkAt（第一条用户消息）→ 只有 header + session_info
+  const r2 = await (await post('/api/ws/w1/fork', { session: file, forkAt: 1000 })).json();
+  assert.equal(r2.text, '第一问');
+  assert.equal(r2.entryId, 'm1');
+  assert.equal(r2.parentId, null);
+  const e2 = linesOf(r2.sessionFile);
+  assert.equal(e2.length, 2);
+  assert.equal(e2[1].type, 'session_info');
+  assert.equal(e2[1].parentId, null);
+
+  // userIndex 定位：选第 1 条用户消息之前 fork；非法 userIndex 拒绝
+  const rIdx = await (await post('/api/ws/w1/fork', { session: file, userIndex: 1 })).json();
+  assert.equal(rIdx.text, '第一问');
+  assert.equal(rIdx.entryId, 'm1');
+  assert.equal(rIdx.parentId, null);
+  assert.equal(rIdx.name, 'fork from - 第一问', '不带新消息时仍用 fork from - 源标题');
+  assert.equal((await post('/api/ws/w1/fork', { session: file, userIndex: 0 })).status, 400, '非法 userIndex 要拒绝');
+
+  // 别人的会话文件不能 fork；没有用户消息不能 fork
+  const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
+  writeSession(sessionsRoot, w2, [
+    { type: 'session', version: 3, id: 's-w2', timestamp: '2026-01-01T00:00:00.000Z', cwd: w2 },
+    assistantLine('a1', null, '只有回答', 1000),
+  ], 'w2');
+  const cross = await post('/api/ws/w2/fork', { session: file });
+  assert.equal(cross.status, 400, '别的 workspace 的会话文件不能 fork');
+  assert.match((await cross.json()).error, /不是这个 workspace 的会话文件/);
+  const onlyAssistant = writeSession(sessionsRoot, w2, [
+    { type: 'session', version: 3, id: 's-w2b', timestamp: '2026-01-01T00:00:00.000Z', cwd: w2 },
+    assistantLine('a2', null, '只有回答', 1000),
+  ], 'w2b');
+  const none = await post('/api/ws/w2/fork', { session: onlyAssistant });
+  assert.equal(none.status, 400, '没有用户消息不能 fork');
+  assert.match((await none.json()).error, /还没有用户消息/);
+
+  // 运行中的源会话：fork 不中断它，也不把它切到新文件
+  const started = await (await post('/api/ws/w1/prompt', { session: file, message: 'hold:800' })).json();
+  assert.ok(started.key);
+  await waitFor(async () => Boolean((await srv.hub.status(started.key))?.streaming), { label: '源会话进入 running' });
+  const r3 = await (await post('/api/ws/w1/fork', { session: file })).json();
+  assert.ok(r3.sessionFile && r3.sessionFile !== file);
+  assert.equal(fs.readFileSync(file, 'utf8'), original, '运行中 fork 也不动源文件');
+  const stillRunning = await srv.hub.status(started.key);
+  assert.equal(stillRunning?.streaming, true, 'fork 不会中断正在跑的源会话');
+  assert.equal(fs.realpathSync.native(stillRunning.sessionFile), real(file), '源 agent 仍留在旧会话上');
+  await waitFor(async () => Boolean((await srv.hub.status(started.key)) && !(await srv.hub.status(started.key)).streaming), {
+    label: '源会话回合结束',
+  });
+  const snap = await srv.hub.snapshotOf(started.key);
+  assert.ok(
+    (snap?.messages || []).some((m) => m.role === 'assistant' && String((m.content || []).map((b) => b.text || '').join('')).includes('echo: hold:800')),
+    '源会话正常跑完，没被打断',
+  );
+
+  // 编辑重发（prompt + forkAt）走同一套快照：新会话 + 新 agent，旧 agent 不被换走
+  const edited = await (await post('/api/ws/w1/prompt', { session: file, message: '改过的第二问', forkAt: 3000, key: started.key })).json();
+  assert.ok(edited.key && edited.sessionFile && edited.sessionFile !== file);
+  const e3 = linesOf(edited.sessionFile);
+  assert.deepEqual(e3.slice(1, -1).map((e) => e.id), ['m1', 'm2'], '编辑重发也截到目标消息之前');
+  assert.equal(e3.at(-1).name, '改过的第二问', 'fork 带新消息时用新输入作为 session name');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, '编辑重发不动源会话文件');
+  const oldAgent = await srv.hub.status(started.key);
+  assert.equal(fs.realpathSync.native(oldAgent?.sessionFile), real(file), '旧 agent 仍留在旧会话，没有被 Pi fork 换走');
+  const newAgent = await srv.hub.status(edited.key);
+  assert.equal(fs.realpathSync.native(newAgent?.sessionFile), real(edited.sessionFile), '新会话有自己的 agent');
+
+  // /fork 带新消息：fork 后直接在新会话里发送，名字用新输入
+  const withMsg = await (await post('/api/ws/w1/fork', { session: file, forkAt: 3000, message: '换个问题' })).json();
+  assert.ok(withMsg.key && withMsg.sessionFile && withMsg.sessionFile !== file, '带 message 的 fork 直接在新会话上起 agent');
+  assert.equal(withMsg.disposition, 'started');
+  assert.equal(withMsg.name, '换个问题', '带新消息的 fork 用新输入做名字');
+  const e4 = linesOf(withMsg.sessionFile);
+  assert.deepEqual(e4.slice(1, -1).map((e) => e.id), ['m1', 'm2'], '前缀仍只到目标消息之前');
+  assert.equal(e4.at(-1).name, '换个问题');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, '带 message 的 fork 也不动源会话文件');
+  await waitFor(
+    async () => {
+      const snap = await srv.hub.snapshotOf(withMsg.key);
+      return (snap?.messages || []).some(
+        (m) => m.role === 'assistant' && String((m.content || []).map((b) => b.text || '').join('')).includes('echo: 换个问题'),
+      );
+    },
+    { label: '新会话收到新消息的回复' },
+  );
+  const withMsgAgent = await srv.hub.status(withMsg.key);
+  assert.equal(fs.realpathSync.native(withMsgAgent?.sessionFile), real(withMsg.sessionFile));
+  const oldAgentAfterMsg = await srv.hub.status(started.key);
+  assert.equal(fs.realpathSync.native(oldAgentAfterMsg?.sessionFile), real(file), '旧 agent 仍在旧会话上');
+
+  // fork 成功但新消息发送失败：把已分出去的新会话跟错误一起带回
+  const realPrompt = srv.hub.prompt;
+  srv.hub.prompt = async () => {
+    throw new Error('pi 挂了');
+  };
+  const failedMsg = await post('/api/ws/w1/fork', { session: file, message: '发不出去' });
+  srv.hub.prompt = realPrompt;
+  assert.equal(failedMsg.status, 500);
+  const failedBody = await failedMsg.json();
+  assert.match(failedBody.error, /pi 挂了/);
+  assert.ok(failedBody.sessionFile && failedBody.sessionFile !== file && fs.existsSync(failedBody.sessionFile), '失败也带回已 fork 的新会话');
+  assert.ok(failedBody.key);
+  assert.equal(linesOf(failedBody.sessionFile).at(-1).name, '发不出去', '失败的新会话也用新输入起名');
+
+  // /prompt + userIndex：按序号定位并起名
+  const byIndex = await (
+    await post('/api/ws/w1/prompt', { session: file, message: '按序号改', userIndex: 2, key: started.key })
+  ).json();
+  assert.ok(byIndex.sessionFile && byIndex.sessionFile !== file);
+  const e5 = linesOf(byIndex.sessionFile);
+  assert.deepEqual(e5.slice(1, -1).map((e) => e.id), ['m1', 'm2'], 'userIndex=2 截到第二条用户消息 m3 之前');
+  assert.equal(e5.at(-1).name, '按序号改');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, 'userIndex 分叉也不动源会话文件');
+});
+
 test('web：会话按「最后一次用户提问的时间」排序，改名和 agent 输出都不动顺序', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'sessions');
@@ -3326,21 +3485,17 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
   const wsDir = created.workspace;
   const sessionFile = writeSession(sessionsRoot, wsDir, [
     { type: 'session', version: 3, id: 's1', timestamp: new Date().toISOString(), cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: new Date(1001).toISOString(), message: { role: 'user', content: [{ type: 'text', text: '第一句' }], timestamp: 1001 } },
+    { type: 'message', id: 'm2', parentId: 'm1', timestamp: new Date(1002).toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: '答复一' }], stopReason: 'stop', timestamp: 1002 } },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: new Date(1003).toISOString(), message: { role: 'user', content: [{ type: 'text', text: '第二句' }], timestamp: 1003 } },
+    { type: 'message', id: 'm4', parentId: 'm3', timestamp: new Date(1004).toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: '答复二' }], stopReason: 'stop', timestamp: 1004 } },
+    { type: 'session_info', id: 'n1', parentId: 'm4', timestamp: new Date(1005).toISOString(), name: '老会话' },
   ]);
   const sdir = path.dirname(sessionFile);
   const filesNow = () => fs.readdirSync(sdir).sort();
 
   const started = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
-  await post('/api/ws/w1/prompt', { message: '第一句', key: started.key });
-  await post('/api/ws/w1/prompt', { message: '第二句', key: started.key });
-
-  const snap = await (await post('/api/ws/w1/start', { session: sessionFile })).json();
-  const users = snap.messages.filter((m) => m.role === 'user');
-  assert.deepEqual(
-    users.map((m) => m.content[0].text),
-    ['第一句', '第二句'],
-    '刚发出去的两句也要在快照里',
-  );
+  assert.ok(started.key);
 
   const beforeFiles = filesNow();
   assert.equal(
@@ -3349,19 +3504,24 @@ test('web：从自己发过的消息分叉 —— 发送那一刻才建新会话
   );
   assert.deepEqual(filesNow(), beforeFiles, '定位失败不该留下任何新会话文件');
 
-  await post('/api/ws/w1/rename', { session: sessionFile, name: '老会话' });
-
   const before = fs.readFileSync(sessionFile, 'utf8');
-  const r = await (await post('/api/ws/w1/prompt', { message: '改过的第一句', session: sessionFile, forkAt: users[0].timestamp, key: started.key })).json();
-  assert.equal(r.sessionFile, sessionFile.replace(/\.jsonl$/, '-fork.jsonl'), 'fork 和发送是一个请求做完的');
+  const r = await (await post('/api/ws/w1/prompt', { message: '改过的第二句', session: sessionFile, forkAt: 1003, key: started.key })).json();
+  assert.ok(r.sessionFile && r.sessionFile !== sessionFile, 'fork 和发送是一个请求做完的，新会话有独立文件');
   assert.equal(fs.existsSync(r.sessionFile), true, '分叉出来的会话要真落盘');
-
-  const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
-  assert.equal(named?.name, 'fork - 老会话', '父会话的名字优先于第一条消息');
+  const forkedLines = fs.readFileSync(r.sessionFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(forkedLines.slice(1, -1).map((e) => e.id), ['m1', 'm2'], '新会话只带分叉点之前的对话');
+  assert.equal(forkedLines.at(-1).type, 'session_info');
+  assert.equal(forkedLines.at(-1).name, '改过的第二句', '用改后的新输入做 session name');
 
   const detail = await (await get('/api/ws/w1')).json();
-  assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
-  assert.equal(detail.agents[0].key, `w1::${r.sessionFile}`);
+  assert.ok(
+    detail.agents.some((a) => fs.realpathSync.native(a.sessionFile) === fs.realpathSync.native(r.sessionFile) && a.key === `w1::${r.sessionFile}`),
+    '新会话有自己的 agent',
+  );
+  assert.ok(
+    detail.agents.some((a) => fs.realpathSync.native(a.sessionFile) === fs.realpathSync.native(sessionFile)),
+    '旧会话的 agent 仍留在旧会话上，不被换走',
+  );
 
   assert.equal(fs.readFileSync(sessionFile, 'utf8'), before);
 
@@ -3410,7 +3570,7 @@ test('web：只是看历史也能分叉，新会话只留分叉点之前的对�
   assert.deepEqual(detail.agents.map((a) => a.sessionFile), [r.sessionFile]);
 
   const named = (await (await get('/api/ws/w1')).json()).sessionsList.find((x) => x.file === r.sessionFile);
-  assert.equal(named?.name, 'fork - 早的一问', '父标题拼在 fork - 后面');
+  assert.equal(named?.name, '改过的后来的一问', '用新输入做 session name');
 
   const forkTr = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(r.sessionFile)}`)).json();
   assert.deepEqual(forkTr.messages.map((m) => m.content[0].text), ['早的一问', '早的一答']);
@@ -3451,7 +3611,7 @@ test('web：分叉成功但发送失败时，新会话要跟着错误一起回',
   assert.equal(res.status, 500);
   const body = await res.json();
   assert.match(body.error, /pi 挂了/);
-  assert.equal(body.sessionFile, sessionFile.replace(/\.jsonl$/, '-fork.jsonl'), '要把已经分出去的新会话带回来');
+  assert.ok(body.sessionFile && body.sessionFile !== sessionFile, '要把已经分出去的新会话带回来');
   assert.equal(fs.existsSync(body.sessionFile), true);
   assert.ok(body.key, '新会话的 agent key 也要带上');
 });

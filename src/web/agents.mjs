@@ -664,66 +664,6 @@ export class AgentHub {
     });
   }
 
-  fork(key, timestamp) {
-    const a = this.agents.get(key);
-    if (!a) throw new Error('这个会话还没连上 agent');
-    return this._active(a, () => this._fork(a, timestamp));
-  }
-
-  async _fork(a, timestamp) {
-    const entryId = await this._userEntryId(a, timestamp);
-    const res = await a.rpc.request('fork', { entryId });
-    if (!res.success) throw new Error(res.error || 'fork 失败');
-    if (res.data?.cancelled) throw new Error('fork 被扩展取消了');
-
-    const state = await a.rpc.request('get_state').catch((err) => ({ success: false, error: err.message }));
-    if (!state.success) {
-
-      await this.stop(a.key).catch(() => {});
-      throw new Error(`fork 之后读不到新会话：${state.error || 'get_state 失败'}`);
-    }
-    const nextSessionFile = state.data.sessionFile || a.sessionFile;
-    if (a.sessionLock && path.resolve(a.sessionLock) !== path.resolve(nextSessionFile)) {
-      releaseSessionLock(this.home, { sessionFile: a.sessionLock });
-      a.sessionLock = null;
-    }
-    a.sessionFile = nextSessionFile;
-    a.sessionId = state.data.sessionId || a.sessionId;
-    if (!a.sessionLock && a.sessionFile) {
-      const lock = acquireSessionLock(this.home, { sessionFile: a.sessionFile, sessionId: a.sessionId, owner: 'agentd' });
-      if (lock.acquired) a.sessionLock = path.resolve(a.sessionFile);
-    }
-    a.messageCount = state.data.messageCount || 0;
-    a.live = null;
-    a.streaming = false;
-    a.cost = 0;
-    a.queue = { steering: [], followUp: [] };
-    a.userEntryIds = new Map();
-    invalidateSnapshot(a);
-
-    const newKey = `${a.ws}::${a.sessionFile}`;
-    if (newKey !== a.key && !this.agents.has(newKey)) {
-      this.agents.delete(a.key);
-      a.key = newKey;
-      this.agents.set(newKey, a);
-    }
-    return { key: a.key, sessionFile: a.sessionFile, text: res.data?.text || '' };
-  }
-
-  async _userEntryId(a, timestamp) {
-    const ts = Number(timestamp);
-    const cached = a.userEntryIds?.get(ts);
-    if (cached) return cached;
-    const res = await a.rpc.request('get_entries').catch((err) => ({ success: false, error: err.message }));
-    if (!res.success) throw new Error(res.error || 'get_entries 失败');
-    const ids = userEntryIdsOf(res.data.entries);
-    a.userEntryIds = ids;
-    const hitId = ids.get(ts);
-
-    if (!hitId) throw new Error('找不到这条消息（可能还没写进会话文件，或者它不是你自己发的），等这一轮开始后再试');
-    return hitId;
-  }
-
   async abort(key) {
     const a = this.agents.get(key);
     if (!a) throw new Error('这个会话还没连上 agent');

@@ -8,7 +8,7 @@ import { readJson, sleep, writeJsonAtomic } from './fsutil.mjs';
 import { resolveAgentWake } from './settings.mjs';
 
 export const AGENTD_IDLE_EXIT_ENV = 'YAM_AGENTD_IDLE_EXIT_MS';
-export const AGENTD_API_VERSION = 2;
+export const AGENTD_API_VERSION = 3;
 
 export function agentdListHasNoLiveAgents(res) {
   return Boolean(res && Array.isArray(res.agents) && res.agents.every((a) => a?.stopping));
