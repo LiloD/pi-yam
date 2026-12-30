@@ -14,6 +14,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 
 - **role + workspace**：role 是模板（身份、资源地图、读取路由），workspace 是实例（一块具体干活的目录）。一个 role 可以开多个 workspace 并行。
 - **Web 控制台**：最常用的入口。看 workspace 和会话、继续对话、编辑 role、看文件与 watch 状态都在浏览器里。
+- **会话 fork**：Web 输入框的 `/` 菜单统一列 yam 命令和 Pi 的 skills / 模板 / 扩展命令；`/fork [新消息]` 或 `/fork:<n> [新消息]` 从一条用户消息分叉出新会话（只读快照，不动原会话，运行中也能 fork），带着新消息时直接在新会话里发送，并用这条新输入作为新会话名（规则同全新会话标题；不带消息时用 `fork from - <源会话名>`）；编辑用户消息重发也走同一套快照。
 - **agentd**：`yam web` 背后的常驻进程，托管运行的 pi。web 重启或浏览器关掉都不影响正在跑的 agent；它同时接收 watch 的唤醒去冷启动会话。
 - **CLI**：`yam init / up / ls / rename / rm / agent ls|stop`，网页和终端共享同一份 Pi 会话（同一会话有锁，避免两边同时写）。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。

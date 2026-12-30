@@ -4,6 +4,7 @@ import {
   esc,
   textOf,
   ago,
+  msgTime,
   formatDuration,
   elapsedSeconds,
   buildTurns,
@@ -105,7 +106,8 @@ import { countUnread, paintTabBadge } from './tab-badge.mjs';
 import { langOf, isImage } from './file-kind.mjs';
 import { applyDeltaToMessage, isVisibleCustomMessage } from './messages.mjs';
 import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
-import { detectSlashTrigger, filterCommands, moveHighlight } from './input-trigger.mjs';
+import { detectSlashTrigger, moveHighlight } from './input-trigger.mjs';
+import { parseYamCommand, suggestSlashItems } from './commands.mjs';
 import { SESSION_COLORS, COLOR_BY_ID } from './session-colors.mjs';
 import {
   DEFAULT_LAUNCHER_SHORTCUT,
@@ -771,6 +773,8 @@ const S = {
   sending: false,
   // 上一条消息还在收尾时又点了发送：记下来，等这次 send 收尾后自动接着发，不丢用户已经敲进去的内容
   sendQueued: false,
+  // 按 workspace 记本地 yam 命令是否正在处理
+  cmdBusy: new Set(),
 
   echoed: null,
   pendingPeers: null,
@@ -1747,6 +1751,7 @@ function resetEnvironmentClient(targetId) {
   S.compactSeq = 0;
   S.sending = false;
   S.sendQueued = false;
+  S.cmdBusy = new Set();
   S.echoed = null;
   S.pendingPeers = null;
   S.pendingAgentKey = null;
@@ -8718,7 +8723,7 @@ function placeholder() {
   return mainAgentKey() ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
 }
 
-const SOURCE_LABELS = { skill: 'skill', prompt: '模板', extension: '命令' };
+const SOURCE_LABELS = { yam: 'yam', skill: 'skill', prompt: '模板', extension: '命令' };
 
 function commandsId() {
   if (S.view.kind !== 'ws' || !S.view.id) return '';
@@ -8788,27 +8793,40 @@ function paintSlashMenu() {
     return;
   }
   const c = S.commands;
-  let items = [];
+  const query = S.slash.hit?.query || '';
+  const sug = suggestSlashItems(query, {
+    piCommands: c.connected ? c.items : [],
+    userMessages: slashUserMessages(),
+  });
+  const items = sug.items;
   let html = '';
-  if (c.loading && !c.items.length) {
-    html = '<div class="slash-empty" role="status">正在读取 skills 和 prompts…</div>';
+  if (items.length) {
+    S.slash.index = Math.min(Math.max(0, S.slash.index), items.length - 1);
+    html = items
+      .map(
+        (cmd, i) =>
+          `<button type="button" role="option" id="slash-opt-${i}" class="slash-item${i === S.slash.index ? ' active' : ''}" aria-selected="${i === S.slash.index}" data-slash-index="${i}"><span class="slash-name">/${esc(cmd.name)}</span><span class="slash-src">${esc(SOURCE_LABELS[cmd.source] || cmd.source || '')}</span><span class="slash-desc">${esc(cmd.description || '')}</span></button>`,
+      )
+      .join('');
+    if (sug.kind === 'command') {
+      if (c.error) {
+        html += `<div class="slash-empty err" role="alert">读取命令失败：${esc(c.error)}</div>`;
+      } else if (c.loading) {
+        html += '<div class="slash-empty" role="status">正在读取 skills 和 prompts…</div>';
+      } else if (!c.connected) {
+        html += '<div class="slash-empty">连接 agent 后才能列出 skills 和 prompts</div>';
+      }
+    }
+  } else if (sug.kind === 'arg') {
+    html = '<div class="slash-empty">没有匹配的历史消息</div>';
   } else if (c.error) {
     html = `<div class="slash-empty err" role="alert">读取命令失败：${esc(c.error)}</div>`;
+  } else if (c.loading && !c.items.length) {
+    html = '<div class="slash-empty" role="status">正在读取 skills 和 prompts…</div>';
   } else if (!c.connected) {
-    html = '<div class="slash-empty">连接 agent 后才能列出 skills 和 prompts</div>';
+    html = '<div class="slash-empty">没有匹配的命令 · 连接 agent 后才能列出 skills 和 prompts</div>';
   } else {
-    items = filterCommands(c.items, S.slash.hit?.query || '');
-    if (!items.length) {
-      html = '<div class="slash-empty">没有匹配的 skills 或 prompts</div>';
-    } else {
-      S.slash.index = Math.min(Math.max(0, S.slash.index), items.length - 1);
-      html = items
-        .map(
-          (cmd, i) =>
-            `<button type="button" role="option" id="slash-opt-${i}" class="slash-item${i === S.slash.index ? ' active' : ''}" aria-selected="${i === S.slash.index}" data-slash-index="${i}"><span class="slash-name">/${esc(cmd.name)}</span><span class="slash-src">${esc(SOURCE_LABELS[cmd.source] || cmd.source || '')}</span><span class="slash-desc">${esc(cmd.description || '')}</span></button>`,
-        )
-        .join('');
-    }
+    html = '<div class="slash-empty">没有匹配的命令</div>';
   }
   S.slash.items = items;
   menu.innerHTML = html;
@@ -8930,24 +8948,24 @@ function wireEditor(ta) {
         return;
       }
       if (e.key === 'Tab' && !e.shiftKey) {
-        if (S.commands.loading) {
-          e.preventDefault();
-          return;
-        }
         if (S.slash.items.length) {
           e.preventDefault();
           pickSlashIndex(S.slash.index);
+          return;
+        }
+        if (S.commands.loading) {
+          e.preventDefault();
           return;
         }
       }
       if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
-        if (S.commands.loading) {
-          e.preventDefault();
-          return;
-        }
         if (S.slash.items.length) {
           e.preventDefault();
           pickSlashIndex(S.slash.index);
+          return;
+        }
+        if (S.commands.loading) {
+          e.preventDefault();
           return;
         }
       }
@@ -11018,6 +11036,151 @@ function dropEcho(msg) {
   schedulePaint();
 }
 
+function slashUserMessages() {
+  const out = [];
+  if (S.view.kind !== 'ws' || S.view.subagent) return out;
+  for (const m of S.messages || []) {
+    if (!m || m.role !== 'user') continue;
+    const text = String(textOf(m.content) || '').replace(/\s+/g, ' ').trim();
+    const preview = text.length > 36 ? `${text.slice(0, 36)}…` : text || '（无文本）';
+    const at = msgTime(m.timestamp);
+    out.push({
+      timestamp: Number(m.timestamp),
+      description: `#${out.length + 1}${at ? ` · ${at}` : ''} · ${preview}`,
+    });
+  }
+  return out;
+}
+
+function clearComposerForCommand() {
+  const ta = document.getElementById('input');
+  const ws = S.view.id;
+  const draftKey = draftKeyOf(ws, S.view.session);
+  const draft = readEditor();
+  const atts = S.atts;
+  if (ta) ta.value = '';
+  S.editorSel = null;
+  resetSlashMenu();
+  paintRefs();
+  if (ta) growEditor(ta);
+  const attsUsed = new Set(draft.filter((s) => s.kind === 'att').map((s) => String(s.id)));
+  S.draft = [];
+  S.quotes = [];
+  S.atts = atts.filter((a) => !attsUsed.has(String(a.id)));
+  removeDraft(draftKey);
+  renderAtts();
+  renderQuotes();
+  updatePlaceholder();
+}
+
+async function runYamCommand(hit) {
+  if (S.view.kind !== 'ws' || !S.view.id) return;
+  const ws = S.view.id;
+  if (S.view.subagent) {
+    showExtensionNotice('子代理只读视图里不能执行这个命令', 'warning');
+    return;
+  }
+  if (hit.error) {
+    showExtensionNotice(hit.error, 'warning');
+    return;
+  }
+  if (hit.command.name !== 'fork') {
+    showExtensionNotice(`未知命令：/${hit.command.name}`, 'warning');
+    return;
+  }
+  if (!S.view.session) {
+    showExtensionNotice('这个 workspace 还没选中会话，无法 fork', 'warning');
+    return;
+  }
+  const prompt = String(hit.prompt || '').trim();
+  let userIndex = null;
+  if (hit.arg != null) {
+    const users = slashUserMessages();
+    const n = Number(hit.arg);
+    if (!Number.isInteger(n) || n < 1 || n > users.length) {
+      showExtensionNotice(`找不到第 ${hit.arg} 条用户消息（当前分支共 ${users.length} 条）`, 'warning');
+      return;
+    }
+    userIndex = n;
+  }
+  if (S.cmdBusy.has(ws)) {
+    showExtensionNotice('上一个命令还在处理，请稍候', 'warning');
+    return;
+  }
+  S.cmdBusy.add(ws);
+  const sig = currentViewSig();
+  const session = S.view.session;
+  const draft = readEditor();
+  const quotes = S.quotes;
+  const atts = S.atts;
+  const draftKeyBefore = draftKeyOf(ws, session);
+  const draftKeyIdBefore = S.draftKey;
+  clearComposerForCommand();
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify({ session, ...(userIndex != null ? { userIndex } : {}), ...(prompt ? { message: prompt } : {}) }),
+    });
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      return;
+    }
+    await selectSession(r.sessionFile);
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent || !sameLoose(S.view.session, r.sessionFile)) return;
+    if (prompt) {
+      await refreshSidebarOnly(ws);
+      showExtensionNotice(`已 fork 到新会话并发送：${r.name}`, 'info');
+    } else {
+      S.draft = r.text ? [{ kind: 'text', text: r.text }] : [];
+      renderEditor();
+      saveDraftNow();
+      await refreshSidebarOnly(ws);
+      showExtensionNotice(`已 fork 到新会话：${r.name}（原会话不受影响）`, 'info');
+    }
+  } catch (err) {
+    const sameView = currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent;
+    if (!sameView) {
+      if (draft.length || quotes.length || atts.length) {
+        writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
+      }
+      refreshSidebarOnly(ws);
+      return;
+    }
+    if (err?.sessionFile) {
+      try {
+        await selectSession(err.sessionFile);
+        await refreshSidebarOnly(ws);
+        if (
+          prompt &&
+          S.view.kind === 'ws' &&
+          S.view.id === ws &&
+          !S.view.subagent &&
+          sameLoose(S.view.session, err.sessionFile)
+        ) {
+          S.draft = [{ kind: 'text', text: prompt }];
+          renderEditor();
+          saveDraftNow();
+        }
+      } catch {}
+      if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || 'fork 失败', 'error');
+      return;
+    }
+    if (!readEditor().length) {
+      S.draft = draft;
+      S.quotes = quotes;
+      S.atts = atts;
+      writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
+      renderEditor();
+      renderAtts();
+      renderQuotes();
+      saveDraftNow();
+    }
+    showExtensionNotice(err.message || 'fork 失败', 'error');
+  } finally {
+    S.cmdBusy.delete(ws);
+  }
+}
+
 async function send() {
 
   // 上一条消息还在收尾（prompt 响应还没回，或新会话那次 detail 还在拉）：不能把用户刚敲好的这条静默丢掉，
@@ -11034,7 +11197,13 @@ async function send() {
     paintHead();
     return;
   }
-  if (!composeMessage(readEditor(), S.quotes, S.atts)) return;
+  const initialMessage = composeMessage(readEditor(), S.quotes, S.atts);
+  if (!initialMessage) return;
+  const yamCommand = parseYamCommand(initialMessage);
+  if (yamCommand) {
+    await runYamCommand(yamCommand);
+    return;
+  }
 
   if (S.view.subagent) {
     const ws0 = S.view.id;
@@ -11114,6 +11283,12 @@ async function send() {
       refreshSidebarOnly(ws);
       scheduleSubagents();
       return;
+    }
+    if (r?.disposition === 'handled') {
+      if (echoed && S.echoed === echoed) dropEcho(echoed);
+      S.banner = null;
+      paintHead();
+      paintStatus();
     }
     if (r.key) S.agentKey = r.key;
     if (fromOverview) S.draftKey = newDraftKey();
@@ -11463,13 +11638,14 @@ async function sendEdit() {
   const sig = currentViewSig();
   const sendBtn = document.querySelector('.edit-send');
   if (sendBtn) sendBtn.disabled = true;
+  const userIndex = (S.messages || []).slice(0, e.mi + 1).filter((m) => m && m.role === 'user').length;
   try {
     const r = await api(`/api/ws/${encodeURIComponent(ws)}/prompt`, {
       method: 'POST',
       body: JSON.stringify({
         message: text,
         session: session || undefined,
-        forkAt: e.ts,
+        ...(userIndex >= 1 ? { userIndex } : { forkAt: e.ts }),
         key: S.agentKey || undefined,
       }),
     });
