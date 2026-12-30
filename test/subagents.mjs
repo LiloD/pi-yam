@@ -2561,6 +2561,7 @@ const PRESET_REVIEW = `name: code-review
 description: 只读 code review
 role: review
 cwd: focus
+model: fake/fake-2
 tools: [read, grep]
 web_search: true
 mcp: false
@@ -2617,6 +2618,8 @@ test('subagent：agent_type 固定 role/cwd/工具并渲染模板，列表展示
       assert.equal(entry.webSearch, true);
       assert.equal(entry.mcp, false);
       assert.deepEqual(entry.excludeTools, ['write', 'edit']);
+      assert.equal(entry.modelOverride, 'fake/fake-2');
+      assert.equal(entry.model, 'fake/fake-2', '实际模型来自子进程 get_state');
       assert.equal(entry.description, '只读 code review', '未显式 description 时取 agent_type 的 description');
 
       const prompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
@@ -2644,6 +2647,9 @@ test('subagent：agent_type 固定 role/cwd/工具并渲染模板，列表展示
         ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES],
         '--tools 保留 agent_type 白名单并自动补上 subagent 协议工具；web_search=true 才补 web 工具',
       );
+      const mi = argv.indexOf('--model');
+      assert.ok(mi >= 0, 'agent_type model 要传 --model');
+      assert.equal(argv[mi + 1], 'fake/fake-2');
 
       const childEnv = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
       const real = (p) => fs.realpathSync.native(p).toLowerCase();
@@ -2751,6 +2757,11 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
       const tl = argvs[1].indexOf('--tools');
       assert.ok(tl >= 0, '冷恢复仍保留 preset 的 tools 白名单');
       assert.deepEqual(argvs[1][tl + 1].split(','), ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES]);
+      for (const argv of argvs) {
+        const mi = argv.indexOf('--model');
+        assert.ok(mi >= 0, '首次启动和冷恢复都要传 --model');
+        assert.equal(argv[mi + 1], 'fake/fake-2');
+      }
 
       const extra = await tools
         .get('subagent_send')
@@ -3268,17 +3279,36 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     write('bad-tools-plus', 'name: bad-tools-plus\ntools: ["+codemode"]\nprompt: x\n');
     write('bad-web', 'name: bad-web\nweb_search: "yes"\nprompt: x\n');
     write('bad-mcp', 'name: bad-mcp\nmcp: "yes"\nprompt: x\n');
+    write('bad-model-type', 'name: bad-model-type\nmodel: [fake/fake-2]\nprompt: x\n');
+    write('bad-model-empty', 'name: bad-model-empty\nmodel: "  "\nprompt: x\n');
+    write('bad-model-space', 'name: bad-model-space\nmodel: "fake/fake 2"\nprompt: x\n');
+    write('bad-model-provider', 'name: bad-model-provider\nmodel: fake-2\nprompt: x\n');
+    write('bad-model-slash', 'name: bad-model-slash\nmodel: fake/\nprompt: x\n');
+    write('with-model', 'name: with-model\nmodel: fake/fake-2\nprompt: x\n');
     assert.deepEqual(listSubagentPresets(home, 'dev'), [
       {
         name: 'good',
         description: 'ok',
         role: null,
         cwd: null,
+        model: null,
         tools: [],
         webSearch: null,
         mcp: null,
         excludeTools: [],
         args: { a: { required: false, default: 'hi' } },
+      },
+      {
+        name: 'with-model',
+        description: '',
+        role: null,
+        cwd: null,
+        model: 'fake/fake-2',
+        tools: [],
+        webSearch: null,
+        mcp: null,
+        excludeTools: [],
+        args: {},
       },
     ]);
     write('bad-message-arg', 'name: bad-message-arg\nargs:\n  message:\n    default: x\nprompt: x {{message}}\n');
@@ -3293,6 +3323,12 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-plus', {}), /tools 不支持 \+name \/ -name 写法/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-web', {}), /web_search 必须是 true \/ false/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-mcp', {}), /mcp 必须是 true \/ false/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-model-type', {}), /model 必须是字符串/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-model-empty', {}), /model 不能为空/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-model-space', {}), /model 不能含空白字符/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-model-provider', {}), /model 必须写成 provider\/model/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-model-slash', {}), /model 必须写成 provider\/model/);
+    assert.equal(resolveCallerAgentType(home, 'w1', {}, 'with-model', {}).model, 'fake/fake-2');
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-message-arg', {}), /args\.message 是保留名/);

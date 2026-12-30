@@ -1952,6 +1952,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     agentTypeRole: 'dev',
     agentTypeSource: 'role',
     cwd: 'C:/tmp/focus',
+    modelOverride: 'ark-bridge/gpt6.2-astra',
     tools: ['read', 'grep'],
     webSearch: false,
     mcp: false,
@@ -1994,6 +1995,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(detail, /code-review/);
   assert.match(detail, /C:\/tmp\/focus/);
   assert.doesNotMatch(detail, />fork</, '详细信息不再展示已移除的 subagent fork');
+  assert.match(detail, /配置模型<\/span><span class="v">ark-bridge\/gpt6\.2-astra/);
   assert.match(detail, /sub-1/);
   assert.match(detail, /sess-1/);
   assert.match(detail, /runs/);
@@ -2018,6 +2020,9 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(noSessionDetail, /未限制（默认工具集）/);
   assert.match(noSessionDetail, /web_search[\s\S]*?未设置/);
   assert.match(noSessionDetail, /mcp[\s\S]*?未设置（跟随 role）/);
+  assert.equal(noSessionDetail.includes('配置模型'), false, '没有 preset 指定模型时不显示配置模型');
+  const escapedModelDetail = subagentDetailHtml({ id: 'sub-4', path: 'm', status: 'done', modelOverride: '<bad>&model' });
+  assert.match(escapedModelDetail, /配置模型<\/span><span class="v">&lt;bad&gt;&amp;model/, '配置模型要走 esc() 转义');
 });
 
 const progressResult = (toolCallId, plan, timestamp = 3000, extra = {}) => ({

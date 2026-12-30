@@ -171,6 +171,7 @@ function sanitizeEntry(raw) {
           .map((x) => x.trim())
           .slice(0, 50)
       : [],
+    modelOverride: typeof raw.modelOverride === 'string' && raw.modelOverride ? raw.modelOverride : null,
     name: raw.name,
     parentId: typeof raw.parentId === 'string' && raw.parentId ? raw.parentId : null,
     parentAgent: typeof raw.parentAgent === 'string' ? raw.parentAgent : null,
@@ -372,6 +373,7 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     webSearch: typeof entry.webSearch === 'boolean' ? entry.webSearch : null,
     mcp: typeof entry.mcp === 'boolean' ? entry.mcp : null,
     excludeTools: [...(entry.excludeTools || [])],
+    modelOverride: entry.modelOverride || null,
     depth: entry.depth,
     description: String(entry.description || '').slice(0, 2000),
     status: entry.status,
@@ -495,6 +497,7 @@ export function createSubagent({
   webSearch = null,
   mcp = null,
   excludeTools = [],
+  modelOverride = null,
   limits = null,
 }) {
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt 不能为空');
@@ -571,6 +574,8 @@ export function createSubagent({
       excludeTools: Array.isArray(excludeTools)
         ? [...new Set(excludeTools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],
+      modelOverride:
+        typeof modelOverride === 'string' && modelOverride.trim() ? modelOverride.trim() : null,
       depth,
       description: String(description || '').trim() || summarizePrompt(prompt) || finalName,
       status: 'starting',

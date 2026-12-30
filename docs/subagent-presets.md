@@ -26,6 +26,7 @@ name: code-review              # 必填，必须等于文件名
 description: 只读 code review    # 可选，列表/Web 展示用
 role: reviewer                 # 可选，省略继承调用方 role
 cwd: focus                     # 可选，相对调用方 cwd 解析，必须是已存在目录
+model: ark-bridge/gpt6.2-astra # 可选，映射到 Pi --model（provider/model，可带 :thinking）
 tools: [read, bash, grep]      # 可选，映射到 Pi --tools（整体替换默认工具集）
 web_search: true               # 可选 true/false，单独控制 web_search + web_fetch
 mcp: false                     # 可选 true/false，控制是否加载 MCP（false 映射到 Pi --no-mcp）
@@ -42,7 +43,7 @@ prompt: |                      # 必填，模板正文
   审查重点：{{focus}}
 ```
 
-顶层只允许上面 10 个字段（`name`、`description`、`role`、`cwd`、`tools`、`web_search`、`mcp`、`exclude_tools`、`args`、`prompt`），出现未知字段会直接报错。
+顶层只允许上面 11 个字段（`name`、`description`、`role`、`cwd`、`model`、`tools`、`web_search`、`mcp`、`exclude_tools`、`args`、`prompt`），出现未知字段会直接报错。
 
 ## 字段详解
 
@@ -109,6 +110,13 @@ prompt: |                      # 必填，模板正文
 - 与 `tools` / `exclude_tools` 的分工：`mcp: false` 是根本不连接 MCP；`exclude_tools: ['mcp__*']` 只是把 MCP 工具从模型可见范围拿掉，server 仍会连接。
 - 创建时固定：写进 entry 的 `mcp`（`true` / `false` / `null` 表示跟随 role），`subagent_send` 沿用创建时的值。
 
+### `model`
+
+- 可选字符串，映射到 Pi 的 `--model`：写成 `provider/model`（如 `ark-bridge/gpt6.2-astra`），可带 `:<thinking>` 后缀（如 `ark-bridge/gpt6.2-astra:high`）。
+- 校验：必须是字符串；去掉首尾空白后不能为空、不能含空白字符、必须包含 `provider/model` 的 `/`（`model 必须是字符串` / `model 不能为空` / `model 不能含空白字符` / `model 必须写成 provider/model`）。
+- 省略：不传 `--model`，子 agent 用 Pi 的默认模型（`~/.pi/agent/settings.json` 的 `defaultProvider` / `defaultModel`）。
+- 创建时固定：写进 entry 的 `modelOverride`，首次启动和 `--session` 冷恢复都传 `--model <model>`，`subagent_send` 沿用创建时的值。Web 详细信息里「配置模型」显示 preset 指定的值，实际运行的模型仍显示在「model」。
+
 ### `exclude_tools`
 
 - 可选字符串数组，映射到 Pi 的 `--exclude-tools`：在允许列表（`tools` 或默认集）之后做排除，支持 `*` 通配，MCP 工具也受其控制。
@@ -167,6 +175,7 @@ prompt: |
 | `description` | 只进 yam 侧：`entry.description`、`subagent_list` / Web 展示 |
 | `role` | `entry.role`；Pi 的 `--append-system-prompt <role>/AGENTS.md`、`--prompt-template <role>/prompts`、`--skill <role>/skills`；后代默认 role |
 | `cwd` | `entry.cwd`；Pi 子进程 spawn cwd（系统提示 `<cwd>` + 从 cwd 向上加载的 `<project_context>`） |
+| `model` | `entry.modelOverride`；`--model <provider/model>`（首次启动和冷恢复都传） |
 | `tools` | `entry.tools`；`--tools <白名单 + 自动补的 3 个通信/查询协议工具 + plan_upsert>` |
 | `web_search` | `entry.webSearch`；`true` 往 `--tools` 补 web 工具，`false` 往 `--exclude-tools` 加 `web_search,web_fetch` |
 | `mcp` | `entry.mcp`；`false` 往 Pi 参数加 `--no-mcp`，`true` 强制不加，省略跟随 role 的 `mcp` 设置 |
@@ -183,6 +192,7 @@ pi --mode rpc
    [--no-mcp]
    [--exclude-tools <...>]
    [--tools <...>]
+   [--model <provider/model>]
    [--prompt-template <role>/prompts]
    [--prompt-template ~/.yam/presets/prompts]
    [--skill <role>/skills]
@@ -192,11 +202,11 @@ pi --mode rpc
 
 ## 运行时语义
 
-- **创建时固定**：`subagent_create({ agent_type, args })` 解析 `agent_type` 对应 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`agentType`、`agentTypeRole`、`agentTypeSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。`general` 条目写 `agentType: "general"`：内置 general 继承调用方 role，使用默认工具集，没有 preset 来源；自定义 `general.yaml` 与普通 preset 一样记录 role、工具限制和 `agentTypeRole` / `agentTypeSource`。
+- **创建时固定**：`subagent_create({ agent_type, args })` 解析 `agent_type` 对应 preset 后，把 `role`、`cwd`、`modelOverride`、`tools`、`webSearch`、`mcp`、`excludeTools`、`agentType`、`agentTypeRole`、`agentTypeSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。`general` 条目写 `agentType: "general"`：内置 general 继承调用方 role，使用默认工具集，没有 preset 来源；自定义 `general.yaml` 与普通 preset 一样记录 role、工具限制和 `agentTypeRole` / `agentTypeSource`。
 - **续发**：`subagent_send({ id, agent_type?, args })` 用 `id`（`subagent_create` 返回的 `sub-...`）寻址。不传 `agent_type` 时 `args` 只能传非空 `message`（普通续发，不重新渲染模板）；传 `agent_type` 时要求目标条目的 `agentType` 与传入值相同（否则报错），按创建来源重新读取 preset 并用本次 `args` 重新渲染本轮消息；`role` / `cwd` / 工具限制沿用创建时记录。按 role/shared 来源创建的自定义 `general.yaml` 条目续发时若对应文件被删除会直接报错，不会静默退回内置 general。
-- **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
+- **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--model` / `--prompt-template` / `--skill` / `--append-system-prompt`。
 - **参数模型**：`agent_type` 与 `args` 是正交参数，没有互斥组合；`agent_type` 省略为 `general`（有 `general.yaml` 时走该 preset，否则使用内置 general），未知 `agent_type` 直接报错并列出可用项（不静默回退）；`cwd` 可显式覆盖 `agent_type` 的默认 cwd；preset 的 `args` 里不能声明 `message`（它是内置参数）。
-- **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 agent_type 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
+- **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` / `model` 只作用于当前 agent_type 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
 
 ## 列表与展示
 
@@ -212,14 +222,14 @@ pi --mode rpc
 
   必填参数标 `*`，`default` 用 JSON 字符串显示，`description` 放括号里。
 - `details.subagents[]` 只带精简字段 `{ id, name, status, agent_type, description, resident }`；存储里的 `role` / `cwd` / `tools` / `usage` / `error` 等字段可通过 Web/CLI/store 查看。文本行示例：`- sub-abc123 review-one [done] agent_type=code-review — 只读 code review`（error 行尾附单行摘要）。
-- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `agent_type`、`agent_type_role`、`agent_type_source`、`role`、`tools`、`web_search`、`mcp`、`exclude_tools`、cwd、id、session、runs、模型、token/费用/context 和失败原因。
+- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `agent_type`、`agent_type_role`、`agent_type_source`、`role`、`tools`、`web_search`、`mcp`、`exclude_tools`、cwd、配置模型、id、session、runs、模型、token/费用/context 和失败原因。
 - 文件或字段非法的 preset 在列表里会被静默跳过（不展示）；真正用 `subagent_create({ agent_type: "这个名字", args })` 调用时才抛出带文件路径和具体原因的报错，未知 agent_type 的报错会列出当前可用 agent_type（含 `general`）。
 
 ## 常见报错
 
 | 报错片段 | 原因 |
 |---|---|
-| `未知字段: xxx` | 顶层写了不在 10 个字段里的键 |
+| `未知字段: xxx` | 顶层写了不在 11 个字段里的键 |
 | `name 必须与文件名一致` | `name` 和 `<文件名>.yaml` 不一致 |
 | `role 名不合法` / `找不到 role` | role 名非法或 `~/.yam/roles/<role>/profile.yaml` 不存在 |
 | `cwd 不存在` / `cwd 不是目录` | preset cwd 或显式 cwd 解析后不存在/不是目录 |
@@ -228,6 +238,7 @@ pi --mode rpc
 | `tools 含空白或逗号` | 一个工具名里带了空白或 `,` |
 | `web_search 必须是 true / false` | `web_search` 不是 YAML 布尔值（注意给字符串加引号的问题） |
 | `mcp 必须是 true / false` | `mcp` 不是 YAML 布尔值（注意给字符串加引号的问题） |
+| `model 必须是字符串` / `model 不能为空` / `model 不能含空白字符` / `model 必须写成 provider/model` | `model` 类型不对、为空、带空白或缺少 `provider/model` 的 `/` |
 | `args.xxx 必须是键值映射` / `不能同时设置 required 和 default` | `args` 声明不合法 |
 | `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配（`{{message}}` 是内置占位符，不需要声明） |
 | `args.message 是保留名` | preset 在 `args` 里声明了内置占位符 `message` |
