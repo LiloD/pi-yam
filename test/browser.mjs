@@ -9083,6 +9083,139 @@ test('web：Tree tab 首次点用户节点（未附加 agent）也能回填输�
   }
 });
 
+test('web：运行中点击 Tree 节点直接提示，不发切分支请求（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const file = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '第一问' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'text', text: '第一答' }] },
+        { role: 'user', timestamp: 3000, content: [{ type: 'text', text: '第二问' }] },
+      ],
+      'tree-running',
+    );
+    const beforeSize = fs.statSync(file).size;
+    page = await openBrowser({ tag: 'tree-running', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-running')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '进入对话');
+    await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = 'toolstream:5000'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline details.actions summary#live-summary')`), '进入运行中');
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m2"]')`), '运行中也能打开 Tree tab');
+    await page.evaluate(`(() => {
+      window.__treeGotoRequests = 0;
+      const orig = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]).includes('/session-tree-goto')) window.__treeGotoRequests += 1;
+        return orig(...args);
+      };
+    })()`);
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('当前正在运行或压缩，等这一轮结束再切换分支'))`),
+      '运行中点击节点直接弹 warning',
+    );
+    assert.equal(await page.evaluate(`window.__treeGotoRequests`), 0, '运行中不能发 session-tree-goto 请求');
+    assert.equal(fs.statSync(file).size, beforeSize, '运行中点击不改会话文件');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`),
+      'tree',
+      '保持 Tree tab，不触发切换或树刷新',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：发送后等待响应窗口点 Tree 节点也直接提示，不发请求（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const savedDelay = process.env.FAKE_PI_PROMPT_DELAY_MS;
+  process.env.FAKE_PI_PROMPT_DELAY_MS = '4000';
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '第一问' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'text', text: '第一答' }] },
+      ],
+      'tree-pending',
+    );
+    page = await openBrowser({ tag: 'tree-pending', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-pending')).click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-send')`), '进入对话');
+    await page.evaluate(`(() => { const el = document.getElementById('input'); el.value = '慢回复'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.evaluate(`document.getElementById('btn-send').click(), true`);
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m2"]')`), '等待响应期间可打开 Tree tab');
+    await page.evaluate(`(() => {
+      window.__treeGotoRequests = 0;
+      const orig = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]).includes('/session-tree-goto')) window.__treeGotoRequests += 1;
+        return orig(...args);
+      };
+    })()`);
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m2"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('当前正在运行或压缩，等这一轮结束再切换分支'))`),
+      '等待响应期间点击节点直接弹 warning',
+    );
+    assert.equal(await page.evaluate(`window.__treeGotoRequests`), 0, '等待响应期间不能发 session-tree-goto 请求');
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_PI_PROMPT_DELAY_MS;
+    else process.env.FAKE_PI_PROMPT_DELAY_MS = savedDelay;
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：Tree tab 长会话点很早的节点切分支后时间线整体重绘（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 

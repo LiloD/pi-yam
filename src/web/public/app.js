@@ -8333,6 +8333,10 @@ function toggleTreeFold(id) {
 
 async function gotoTreeNode(entryId) {
   if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent || S.pane.tab !== 'tree') return;
+  if (timelineRunning() || S.compacting) {
+    showExtensionNotice('当前正在运行或压缩，等这一轮结束再切换分支', 'warning');
+    return;
+  }
   const ws = S.view.id;
   const session = S.view.session;
   const goto = { ws, session, sessionFile: session, key: null };
@@ -8377,7 +8381,7 @@ async function gotoTreeNode(entryId) {
       await loadSessionTree();
       return;
     }
-    if (!S.streaming && !S.compacting) {
+    if (!timelineRunning() && !S.compacting) {
       S.follow = true;
       setPaneTab('chat');
       paintTimeline();
