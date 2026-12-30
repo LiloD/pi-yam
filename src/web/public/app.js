@@ -5458,23 +5458,23 @@ async function connectAgent({ auto = false } = {}) {
       rememberView();
     }
     const concurrentSend = auto && (S.pendingConnect || S.sending);
-    if (messagesGen === startGen) {
+    if (messagesGen === startGen && !concurrentSend) {
       const next = mergeIncomingMessages(a.messages || S.messages, incomingMessagesSince(startSeq));
-      timelineChanged =
-        next.length !== S.messages.length ||
-        next.some((m, i) => m !== S.messages[i] && !sameMergeMessage(m, S.messages[i]));
+      timelineChanged = next.length !== S.messages.length;
       S.messages = next;
       if (a.version && S.view.session && a.key) {
         cachePut(S.snapshotCache, S.view.session, { version: a.version, key: a.key, messages: S.messages });
       }
     }
     if (!concurrentSend) {
-      const nextLive = a.live || null;
-      const nextStreaming = Boolean(a.streaming);
-      if ((S.live || null) !== nextLive || S.streaming !== nextStreaming) timelineChanged = true;
-      S.echoed = null;
-      S.live = nextLive;
-      S.streaming = nextStreaming;
+      const nextLive = pickLive(S.live, a.live || null);
+      const nextStreaming = auto ? S.streaming || Boolean(a.streaming) : Boolean(a.streaming);
+      if ((S.live || null) !== nextLive || S.streaming !== nextStreaming) {
+        timelineChanged = true;
+        S.live = nextLive;
+        S.streaming = nextStreaming;
+      }
+      if (!auto) S.echoed = null;
     }
     S.cost = sumCost(S.messages);
     S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];

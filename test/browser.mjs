@@ -7011,6 +7011,9 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       await page.waitFor(`document.getElementById('session-color').classList.contains('color-blue')`),
       '标题栏圆点显示当前颜色',
     );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击未连接会话自动连上 agent');
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '先断开，下面验证未连接时的圆点样式');
     assert.equal(
       await page.evaluate(`getComputedStyle(document.getElementById('session-color')).backgroundColor`),
       'rgb(74, 74, 74)',
