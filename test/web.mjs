@@ -230,12 +230,17 @@ test('agents：跑着的时候发消息是插入（steer），中止把队列一
     const update = events.find((e) => e.type === 'queue_update' && e.steering.length === 1);
     assert.ok(update, '排队后要有 queue_update，前端靠它摆“已插入”的气泡');
 
+    const queuedSnap = await hub.snapshotOf(a.key);
+    assert.deepEqual(queuedSnap.queue.steering, ['插一句'], '快照要带当前排队消息，刷新后还能摆出“已插入”气泡');
+    assert.deepEqual(queuedSnap.queue.followUp, []);
+
     const cleared = await hub.abort(a.key);
     assert.deepEqual(cleared.steering, ['插一句']);
     assert.equal(hub.agents.get(a.key)?.streaming, false);
 
     const snap = await hub.snapshotOf(a.key);
     assert.equal(snap.messages.at(-1).stopReason, 'aborted');
+    assert.deepEqual(snap.queue.steering, [], '中止清空队列后快照里的排队消息也要清掉');
   } finally {
     await hub.stopAll();
     hub.dispose();
