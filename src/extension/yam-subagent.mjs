@@ -140,14 +140,14 @@ export default function yamSubagentExtension(pi) {
       description:
         '派一个动态 subagent 执行独立任务；默认 fresh 上下文（看不到当前对话），完成后结果作为 yam msg 自动送回。' +
         '成功只返回 subagent id（sub-...），后续用这个 id 调用 subagent_send / subagent_read / subagent_interrupt。' +
-        '用 agent_type 选择类型（先 subagent_list 查看可用类型与 args 声明，省略为内置 general）；args 放模板参数（general 需要 args.message 作为任务正文；preset 按声明填写，args.message 为可选补充消息）；' +
+        '用 agent_type 选择类型（先 subagent_list 查看可用类型与 args 声明，省略为 general）；args 放模板参数（未定义 general.yaml 时内置 general 需要 args.message 作为任务正文；preset（含自定义 general.yaml）按声明填写，args.message 为可选补充消息）；' +
         `cwd 可指定工作目录；调用立刻返回，不等待完成。${limitLine}`,
       promptSnippet: '派一个动态子 agent 独立完成子任务，结果会自动送回',
       prepareArguments: prepareCreateArgs,
       promptGuidelines: [
         '需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create；subagent 有独立上下文。',
-        '创建 subagent 时，任务要求必须写完整（general 放在 args.message；preset 按其 args 声明填写，需要补充时用 args.message），包含目标、约束、文件路径、验收与输出要求。',
-        '创建 subagent 时，优先使用定义明确的 agent_type（可带 args）；省略 agent_type 使用 general（继承当前 role）；并行创建多个时给稳定 name 和简短 description，便于展示和复用。',
+        '创建 subagent 时，任务要求必须写完整（内置 general 放在 args.message；preset（含自定义 general.yaml）按其 args 声明填写，需要补充时用 args.message），包含目标、约束、文件路径、验收与输出要求。',
+        '创建 subagent 时，优先使用定义明确的 agent_type（可带 args）；省略 agent_type 使用 general（未定义 general.yaml 时为内置类型，继承当前 role）；并行创建多个时给稳定 name 和简短 description，便于展示和复用。',
         '创建 subagent 时注意：子代理与父 agent 共享同一 workspace 文件系统，cwd 只决定默认工作目录（相对调用方 cwd 或绝对路径，必须存在），不隔离文件；并发写文件前划清范围，整合方检查最终 diff 并运行相关测试。',
       ],
       parameters: {
@@ -155,12 +155,14 @@ export default function yamSubagentExtension(pi) {
         properties: {
           agent_type: {
             type: 'string',
-            description: '可选：agent_type 名称（当前 role 的 subagents/ 或共享 ~/.yam/presets/subagents/）；省略或留空为内置 general',
+            description:
+              '可选：agent_type 名称（当前 role 的 subagents/ 或共享 ~/.yam/presets/subagents/）；省略或留空为 general（存在 general.yaml 时用该 preset，否则为内置 general）',
           },
           args: {
             type: 'object',
             additionalProperties: { type: 'string' },
-            description: '参数键值对象，值为字符串；general 需要 message（任务正文）；其他 agent_type 按其 args 声明填写，message 为通用可选补充消息',
+            description:
+              '参数键值对象，值为字符串；内置 general 需要 message（任务正文）；其他 agent_type（含自定义 general.yaml）按其 args 声明填写，message 为通用可选补充消息',
           },
           description: { type: 'string', description: '3-8 个字的简短说明，用于 subagent_list 和 Web 展示；省略时取 agent_type 描述或 args.message 摘要' },
           name: {

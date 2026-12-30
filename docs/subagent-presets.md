@@ -1,6 +1,6 @@
 # Subagent preset 配置参考
 
-subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 通过 `agent_type` 选择 preset 并传模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。`agent_type` 省略或为 `general` 时使用内置通用类型（不需要 preset 文件，继承调用方 role，使用默认工具集；`general` 是保留名，目录里若有 `general.yaml` 会在调用 `general` 时报错并提示重命名或删除）。
+subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 通过 `agent_type` 选择 preset 并传模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。`agent_type` 省略或为 `general` 时，若当前 role 或共享目录存在 `general.yaml`，就按普通 preset 解析并覆盖内置类型；都没有时使用内置通用类型（不需要 preset 文件，继承调用方 role，使用默认工具集，只支持 `args.message`）。
 
 完整示例见 [`examples/roles/yam/subagents/code-review.yaml`](../examples/roles/yam/subagents/code-review.yaml)（带逐字段注释）。运行时的生命周期、工具协议与 manager 行为见 [`docs/subagents.md`](subagents.md)。
 
@@ -14,7 +14,7 @@ preset 文件可以放在两个地方，文件名去掉 `.yaml` 就是 preset �
 | `~/.yam/presets/subagents/<name>.yaml` | 所有 role 共享 | Role tab 的 `global-subagents` 根 |
 
 - 只读取目录下的 `.yaml` 直接子文件（不递归、不读子目录），文件名必须是安全路径名（字母数字开头，只含字母数字 `.` `_` `-`，不含 `..`，不以 `.` 结尾，不能是 Windows 保留名）。
-- 查找顺序：先找**调用方当前 role** 的 `subagents/`，找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。
+- 查找顺序：先找**调用方当前 role** 的 `subagents/`，找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。`general` 同样按此顺序查找：role 的 `general.yaml` 优先于共享的 `general.yaml`，找到就覆盖内置 general；都没有时使用内置 general 兜底。
 - **调用方 role** 的确定方式：根 agent 是 workspace `.yam.json` 里的 `role`；子 agent 是自己 entry 的 `role`。preset 自己写的 `role` 不参与 preset 查找，只决定启动后的子 agent 身份。
 - preset 文件里的 `name` 必须与文件名一致（防止复制粘贴改名后错乱）。
 - 创建子条目时会把 `agentType`、`agentTypeRole`、`agentTypeSource`（`role` 或 `shared`）写进 store：之后用 `subagent_send` 传同一个 `agent_type` 续发时，按创建来源解析同名文件（共享来源固定读共享目录，role 来源固定读创建时的 role 目录，不回退共享），不会因为之后调用方 role 变化或出现同名覆盖而渲染错模板。
@@ -54,7 +54,7 @@ prompt: |                      # 必填，模板正文
 ### `description`
 
 - 可选字符串，用于 `subagent_list` / `yam subagent ls` / Web 展示。
-- 描述优先级：调用工具时显式传的 `description` > agent_type 的 `description` > `args.message`（general 渲染后的 prompt）折叠空白后的前 80 字（超出加 `…`）> 子 agent 名字。
+- 描述优先级：调用工具时显式传的 `description` > agent_type 的 `description` > 渲染后的 prompt（内置 general 即 `args.message`）折叠空白后的前 80 字（超出加 `…`）> 子 agent 名字。
 - 不进入 Pi 的上下文（模型只在 `subagent_list` 的 Agent types 文本里看到它）。
 
 ### `role`
@@ -66,7 +66,7 @@ prompt: |                      # 必填，模板正文
   2. `--prompt-template <role>/prompts`（和共享 `~/.yam/presets/prompts`）——只注册斜杠命令模板，不主动进上下文；
   3. `--skill <role>/skills`（若目录存在）——技能说明会进 Pi 的系统提示 `<skills>` 段；
   4. 后代 subagent 的默认 role（写进 entry，再往下继承）。
-- 工具没有顶层 `role` 参数：用 preset 创建时 role 由 preset 固定；用 `general` 时继承调用方 role。
+- 工具没有顶层 `role` 参数：用 preset 创建时 role 由 preset 固定；用内置 `general` 或未写 `role` 的自定义 preset（含 `general.yaml`）时继承调用方 role。
 
 ### `cwd`
 
@@ -132,12 +132,12 @@ prompt: |
 
 - `args` 是键值映射，参数名必须匹配 `/^[A-Za-z][A-Za-z0-9_-]*$/`，每个参数只允许 `required`（布尔）、`default`（字符串）、`description`（字符串）三个字段；不能同时写 `required: true` 和 `default`。`message` 是保留名，不能在 `args` 里声明。
 - 模板里用 `{{name}}` 引用 `args` 参数（`{{ name }}` 的空格会被忽略）；不能引用未声明的参数；不能出现未闭合的 `{{`；模板里不能写字面量 `{{`。
-- `{{message}}` 是内置占位符，指代调用方传入的 `args.message`（`subagent_create` 和 `subagent_send` 都通过 `args.message` 传递；模板里没写占位符且 message 非空时，会自动追加在渲染结果末尾（空行分隔）；`message` 内容不会被再当作模板解析。preset 的 `args.message` 可选；`general` 必须有非空 `args.message`。
+- `{{message}}` 是内置占位符，指代调用方传入的 `args.message`（`subagent_create` 和 `subagent_send` 都通过 `args.message` 传递；模板里没写占位符且 message 非空时，会自动追加在渲染结果末尾（空行分隔）；`message` 内容不会被再当作模板解析。preset 的 `args.message` 可选；内置 `general` 必须有非空 `args.message`，自定义 `general.yaml` 按普通 preset 规则，`args.message` 可选。
 - 调用时传的 `args` 必须是键值对象，值必须是字符串（工具 schema 里也约束为字符串）；未知参数、缺必填参数（或只有空白）、非字符串值都会报错。
 - 单个参数值上限 8000 字符；渲染后的 prompt 不能为空，且 UTF-8 字节数不能超过 64KB（`MESSAGE_TEXT_MAX`）。
 - `default` 等字符串值里的 `true` / `false` / `null` / 数字在 YAML 子集里会被解析成非字符串，需要加引号（例如 `default: "无"`、`default: "true"`）。
 - **`args` 只用于渲染 `prompt`**：不会持久化进 entry（entry 只存渲染后的任务文本），不能模板化 `role` / `cwd` / `tools` / `exclude_tools`，也不会改变运行时权限。校验只保证「参数格式/必填正确、能渲染出非空 prompt」，模板里写的「只读」「只看某个目录」仍然是给模型的要求，不是运行时强制。
-- 用 `general`（或省略 `agent_type`）时 `args` 只能包含非空 `message`，其他参数会被拒绝。
+- 用内置 `general`（或省略 `agent_type` 且没有 `general.yaml`）时 `args` 只能包含非空 `message`，其他参数会被拒绝；存在 `general.yaml` 时按该 preset 的 `args` 声明校验。
 
 ### `prompt`
 
@@ -192,17 +192,17 @@ pi --mode rpc
 
 ## 运行时语义
 
-- **创建时固定**：`subagent_create({ agent_type, args })` 解析 `agent_type` 对应 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`agentType`、`agentTypeRole`、`agentTypeSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。`general` 条目写 `agentType: "general"`，继承调用方 role，使用默认工具集，没有 preset 来源。
-- **续发**：`subagent_send({ id, agent_type?, args })` 用 `id`（`subagent_create` 返回的 `sub-...`）寻址。不传 `agent_type` 时 `args` 只能传非空 `message`（普通续发，不重新渲染模板）；传 `agent_type` 时要求目标条目的 `agentType` 与传入值相同（否则报错），按创建来源重新读取 preset 并用本次 `args` 重新渲染本轮消息；`role` / `cwd` / 工具限制沿用创建时记录。
+- **创建时固定**：`subagent_create({ agent_type, args })` 解析 `agent_type` 对应 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`agentType`、`agentTypeRole`、`agentTypeSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。`general` 条目写 `agentType: "general"`：内置 general 继承调用方 role，使用默认工具集，没有 preset 来源；自定义 `general.yaml` 与普通 preset 一样记录 role、工具限制和 `agentTypeRole` / `agentTypeSource`。
+- **续发**：`subagent_send({ id, agent_type?, args })` 用 `id`（`subagent_create` 返回的 `sub-...`）寻址。不传 `agent_type` 时 `args` 只能传非空 `message`（普通续发，不重新渲染模板）；传 `agent_type` 时要求目标条目的 `agentType` 与传入值相同（否则报错），按创建来源重新读取 preset 并用本次 `args` 重新渲染本轮消息；`role` / `cwd` / 工具限制沿用创建时记录。按 role/shared 来源创建的自定义 `general.yaml` 条目续发时若对应文件被删除会直接报错，不会静默退回内置 general。
 - **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
-- **参数模型**：`agent_type` 与 `args` 是正交参数，没有互斥组合；`agent_type` 省略为 `general`，未知 `agent_type` 直接报错并列出可用项（不静默回退）；`cwd` 可显式覆盖 `agent_type` 的默认 cwd；preset 的 `args` 里不能声明 `message`（它是内置参数）。
+- **参数模型**：`agent_type` 与 `args` 是正交参数，没有互斥组合；`agent_type` 省略为 `general`（有 `general.yaml` 时走该 preset，否则使用内置 general），未知 `agent_type` 直接报错并列出可用项（不静默回退）；`cwd` 可显式覆盖 `agent_type` 的默认 cwd；preset 的 `args` 里不能声明 `message`（它是内置参数）。
 - **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 agent_type 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
 
 ## 列表与展示
 
-`subagent_list` 返回当前调用方 role 可用的 agent_type（含内置 `general`）和当前树的 subagents：
+`subagent_list` 返回当前调用方 role 可用的 agent_type（含 `general`）和当前树的 subagents：
 
-- `details.agent_types[]`：`{ name, description, args }`；`general` 第一个，`args.message` 必填；preset 的 `args` 包含声明的参数（`required` / `default` / `description`）和可选的 `message`。
+- `details.agent_types[]`：`{ name, description, args }`；`general` 第一个：没有 `general.yaml` 时是内置 general（`args.message` 必填），存在 `general.yaml` 时展示该 preset 的描述与 `args`（`description` 省略时为空，`args.message` 为可选补充消息）；`general.yaml` 非法时与其他非法 preset 一样从列表跳过，不会回退展示内置 general 定义；其他 preset 的 `args` 包含声明的参数（`required` / `default` / `description`）和可选的 `message`。
 - 文本 `Agent types:` 行示例：
 
   ```
@@ -231,7 +231,7 @@ pi --mode rpc
 | `args.xxx 必须是键值映射` / `不能同时设置 required 和 default` | `args` 声明不合法 |
 | `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配（`{{message}}` 是内置占位符，不需要声明） |
 | `args.message 是保留名` | preset 在 `args` 里声明了内置占位符 `message` |
-| `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对（`general` 只支持 `args.message`） |
+| `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对（内置 `general` 只支持 `args.message`） |
 | `agent_type "x" 渲染后的 prompt 为空` / `太长` | 模板渲染结果为空或超过 64KB |
 | `不传 agent_type 时 args 只支持 message` / `必须提供非空 args.message` | `subagent_send` 普通续发参数不对 |
 | `subagent "x" 的 agent_type 是 "y"，不能用 "z" 发送` | `subagent_send` 传的 agent_type 与目标条目创建时的不一致 |

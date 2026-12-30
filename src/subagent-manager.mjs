@@ -1371,7 +1371,7 @@ export class SubagentManager {
       }
       const resolved =
         entry.agentTypeSource === 'shared'
-          ? resolveSharedAgentType(this.home, agentType, args)
+          ? resolveSharedAgentType(this.home, agentType, args, { allowBuiltinGeneral: false })
           : entry.agentTypeRole
             ? resolveAgentTypeForRole(this.home, entry.agentTypeRole, agentType, args, { sharedFallback: false })
             : resolveCallerAgentType(this.home, ws, payload.parent || {}, agentType, args);

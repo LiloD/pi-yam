@@ -26,7 +26,7 @@ import {
   isAlive,
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension, { sendResultText } from '../src/extension/yam-subagent.mjs';
-import { listSubagentPresets, listCallerAgentTypes, renderPresetPrompt, resolveCallerAgentType, resolveAgentTypeForRole } from '../src/subagent-presets.mjs';
+import { listSubagentPresets, listCallerAgentTypes, renderPresetPrompt, resolveCallerAgentType, resolveAgentTypeForRole, resolveSharedAgentType } from '../src/subagent-presets.mjs';
 import { YAM_BASE_TOOL_NAMES, YAM_PROTOCOL_TOOL_NAMES, YAM_WEB_TOOL_NAMES, subagentToolArgs } from '../src/extensions.mjs';
 
 import { removeDirSync, sleep, waitFor } from './helpers.mjs';
@@ -1752,7 +1752,7 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     const spawnGuidelines = createTool.promptGuidelines.join('\n');
     assert.match(spawnGuidelines, /需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create/);
     assert.match(spawnGuidelines, /subagent 有独立上下文/);
-    assert.match(spawnGuidelines, /创建 subagent 时，任务要求必须写完整（general 放在 args\.message/);
+    assert.match(spawnGuidelines, /创建 subagent 时，任务要求必须写完整（内置 general 放在 args\.message/);
     assert.match(spawnGuidelines, /共享同一 workspace 文件系统/);
     assert.match(spawnGuidelines, /不隔离文件/);
     assert.match(spawnGuidelines, /检查最终 diff 并运行相关测试/);
@@ -2827,6 +2827,69 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
 });
 
 
+test('subagent：自定义 general.yaml 覆盖内置 general，创建/续发按来源渲染', async () => {
+  const { root, home } = makeHome();
+  try {
+    writePreset(
+      home,
+      'dev',
+      'general',
+      'name: general\ndescription: 自定义 general\nargs:\n  scope:\n    required: true\n    description: 范围\nprompt: |\n  CUSTOM_GENERAL scope={{scope}}\n  MSG={{message}}\n',
+    );
+    const tools = makeTools();
+    const sid = 'sess-custom-general';
+    const tree = `session:${sid}`;
+    const promptFile = path.join(root, 'prompts.jsonl');
+    const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, YAM_SUBAGENT_IDLE_MS: '0' });
+    await withEnv(env, async () => {
+      const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
+      assert.match(list.content[0].text, /- general — 自定义 general · args: scope\*（范围）, message（额外补充消息）/);
+      assert.deepEqual(list.details.agent_types[0], {
+        name: 'general',
+        description: '自定义 general',
+        args: {
+          scope: { required: true, description: '范围' },
+          message: { required: false, description: '额外补充消息' },
+        },
+      });
+      await assert.rejects(
+        () => tools.get('subagent_create').execute('c-missing', { args: { message: 'no scope' } }, null, () => {}, parentCtx(sid)),
+        /缺少必填参数: scope/,
+      );
+      const created = await tools
+        .get('subagent_create')
+        .execute('c1', { args: { scope: 'src/a.js' }, name: 'custom-general' }, null, () => {}, parentCtx(sid));
+      assert.match(created.content[0].text, /^sub-/);
+      await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+      const [entry] = listSubagents(home, 'w1', { tree });
+      assert.equal(entry.agentType, 'general');
+      assert.equal(entry.agentTypeSource, 'role');
+      assert.equal(entry.agentTypeRole, 'dev');
+      assert.equal(entry.description, '自定义 general');
+      assert.match(entry.result, /CUSTOM_GENERAL scope=src\/a\.js/);
+      const sent = await tools
+        .get('subagent_send')
+        .execute('s1', { id: created.details.id, agent_type: 'general', args: { scope: 'src/b.js', message: '加上并发' } }, null, () => {}, parentCtx(sid));
+      assert.equal(sent.details.id, created.details.id);
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 2;
+      });
+      const prompts = fs
+        .readFileSync(promptFile, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[0], /CUSTOM_GENERAL scope=src\/a\.js/);
+      assert.match(prompts[1], /CUSTOM_GENERAL scope=src\/b\.js/);
+      assert.match(prompts[1], /MSG=加上并发/);
+    });
+  } finally {
+    await cleanup(root, home);
+  }
+});
+
 test('subagent：preset mcp 控制 --no-mcp，省略时继承 role 设置，preset 可覆盖', async () => {
   const { root, home } = makeHome();
   try {
@@ -2982,8 +3045,123 @@ test('subagent：共享 preset 对所有 role 生效，同名 role preset 覆盖
       () => resolveCallerAgentType(home, 'w1', {}, 'missing', {}),
       /找不到 subagent agent_type "missing".*可用 agent_type: general, both, shared-only/,
     );
+
+    writeSharedPreset(
+      home,
+      'general',
+      'name: general\ndescription: 共享 general\nargs:\n  mode:\n    default: shared\nprompt: |\n  SHARED_GENERAL={{mode}}\n',
+    );
+    const sharedGeneral = resolveCallerAgentType(home, 'w1', {}, undefined, {});
+    assert.equal(sharedGeneral.prompt.trim(), 'SHARED_GENERAL=shared');
+    assert.equal(sharedGeneral.source, 'shared');
+    assert.equal(resolveAgentTypeForRole(home, 'review', 'general', {}).sourceRole, null);
+    const sharedGeneralType = listCallerAgentTypes(home, 'w1')[0];
+    assert.equal(sharedGeneralType.name, 'general');
+    assert.equal(sharedGeneralType.description, '共享 general');
+    assert.deepEqual(sharedGeneralType.args, {
+      mode: { required: false, default: 'shared' },
+      message: { required: false, description: '额外补充消息' },
+    });
+
+    writePreset(
+      home,
+      'dev',
+      'general',
+      'name: general\ndescription: role general\nargs:\n  mode:\n    required: true\nprompt: |\n  ROLE_GENERAL={{mode}}\n  MSG={{message}}\n',
+    );
+    const roleGeneral = resolveCallerAgentType(home, 'w1', {}, 'general', { mode: 'm', message: '补充' });
+    assert.match(roleGeneral.prompt, /ROLE_GENERAL=m\nMSG=补充/);
+    assert.equal(roleGeneral.source, 'role');
+    assert.equal(roleGeneral.sourceRole, 'dev');
+    const roleGeneralType = listCallerAgentTypes(home, 'w1')[0];
+    assert.equal(roleGeneralType.description, 'role general');
+    assert.deepEqual(roleGeneralType.args, {
+      mode: { required: true },
+      message: { required: false, description: '额外补充消息' },
+    });
+    assert.equal(
+      resolveCallerAgentType(home, 'w1', {}, undefined, { mode: 'm' }).prompt.startsWith('ROLE_GENERAL=m'),
+      true,
+      'role 的 general.yaml 覆盖共享 general 与内置 general',
+    );
+    assert.equal(resolveAgentTypeForRole(home, 'review', 'general', { mode: 'x' }).source, 'shared');
+    const devGeneralFile = path.join(home, 'roles', 'dev', 'subagents', 'general.yaml');
+    writePreset(home, 'dev', 'general', 'name: wrong\nprompt: x\n');
+    assert.equal(
+      listCallerAgentTypes(home, 'w1').some((t) => t.name === 'general'),
+      false,
+      'role general.yaml 非法时列表跳过，不回退内置或共享定义',
+    );
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'general', {}), /name 必须与文件名一致/);
+    fs.rmSync(devGeneralFile);
+    assert.throws(
+      () => resolveAgentTypeForRole(home, 'dev', 'general', {}, { sharedFallback: false }),
+      (err) => {
+        assert.match(err.message, /找不到 subagent agent_type "general"/);
+        assert.match(err.message, /可用 agent_type: both, broken$/);
+        assert.doesNotMatch(err.message, /可用 agent_type:.*general/);
+        return true;
+      },
+      '按 role 来源续发且 general.yaml 被删时，可用列表不能再列 general',
+    );
+    const sharedGeneralFile = path.join(home, 'presets', 'subagents', 'general.yaml');
+    fs.rmSync(sharedGeneralFile);
+    assert.throws(
+      () => resolveSharedAgentType(home, 'general', { message: 'x' }, { allowBuiltinGeneral: false }),
+      (err) => {
+        assert.match(err.message, /找不到共享 subagent agent_type "general"/);
+        assert.match(err.message, /可用共享 agent_type: both, broken, shared-only$/);
+        assert.doesNotMatch(err.message, /可用共享 agent_type:.*general/);
+        return true;
+      },
+      '按共享来源续发时 general.yaml 被删不能静默退回内置 general',
+    );
+    assert.equal(resolveSharedAgentType(home, 'general', { message: 'x' }).prompt, 'x');
+    assert.equal(
+      listCallerAgentTypes(home, 'w1')[0].description,
+      '通用任务，继承当前 role，使用默认工具集',
+      '没有 general.yaml 时恢复内置 general',
+    );
   } finally {
     removeDirSync(root);
+  }
+});
+
+test('subagent：共享 general.yaml 删除后按共享来源续发不会静默退回内置 general', async () => {
+  const { root, home } = makeHome();
+  try {
+    writeSharedPreset(
+      home,
+      'general',
+      'name: general\nargs:\n  a:\n    required: true\nprompt: |\n  SHARED_GENERAL={{a}}\n',
+    );
+    const tools = makeTools();
+    const sid = 'sess-shared-general';
+    const tree = `session:${sid}`;
+    const env = baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_IDLE_MS: '60000' });
+    await withEnv(env, async () => {
+      const created = await tools
+        .get('subagent_create')
+        .execute('c1', { agent_type: 'general', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
+      const [entry] = listSubagents(home, 'w1', { tree });
+      assert.equal(entry.agentTypeSource, 'shared');
+      assert.equal(entry.agentTypeRole, null);
+      fs.rmSync(path.join(home, 'presets', 'subagents', 'general.yaml'));
+      await assert.rejects(
+        () =>
+          tools
+            .get('subagent_send')
+            .execute('s1', { id: created.details.id, agent_type: 'general', args: { message: 'fallback?' } }, null, () => {}, parentCtx(sid)),
+        (err) => {
+          assert.match(err.message, /找不到共享 subagent agent_type "general"/);
+          assert.doesNotMatch(err.message, /可用共享 agent_type:.*general/);
+          return true;
+        },
+      );
+    });
+  } finally {
+    await cleanup(root, home);
   }
 });
 
@@ -3122,6 +3300,26 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-empty', {}), /prompt 必填且不能为空/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-unclosed', {}), /模板里有未闭合的占位符/);
     assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'nope', {}), /找不到 subagent agent_type "nope".*可用 agent_type: general, good/);
+    write('general', 'name: general\nargs:\n  mode:\n    required: true\nprompt: |\n  CUSTOM={{mode}}\n  MSG={{message}}\n');
+    const customGeneral = resolveCallerAgentType(home, 'w1', {}, undefined, { mode: 'm', message: '补充' });
+    assert.match(customGeneral.prompt, /CUSTOM=m\nMSG=补充/);
+    assert.equal(customGeneral.source, 'role');
+    assert.equal(customGeneral.sourceRole, 'dev');
+    const customTypes = listCallerAgentTypes(home, 'w1');
+    assert.equal(customTypes[0].name, 'general');
+    assert.equal(customTypes[0].description, '', '自定义 general 未写 description 时不冒用内置说明');
+    assert.deepEqual(customTypes[0].args, {
+      mode: { required: true },
+      message: { required: false, description: '额外补充消息' },
+    });
+    assert.equal(customTypes.filter((t) => t.name === 'general').length, 1);
+    write('general', 'name: general\nunknown: 1\nprompt: x\n');
+    assert.equal(
+      listCallerAgentTypes(home, 'w1').some((t) => t.name === 'general'),
+      false,
+      '非法 general.yaml 在列表里跳过，不回退显示内置 general',
+    );
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'general', {}), /未知字段: unknown/);
     const good = resolveCallerAgentType(home, 'w1', {}, 'good', {});
     assert.match(good.prompt, /val=hi/);
     assert.match(good.prompt, /\n$/);
@@ -3140,19 +3338,6 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     const appendedBlank = resolveCallerAgentType(home, 'w1', {}, 'msg-append', { message: '   ' });
     assert.equal(appendedBlank.prompt, 'BODY\n');
     assert.throws(() => renderPresetPrompt(appended, { message: 1 }), /args\.message 必须是字符串/);
-
-    write('general', 'name: general\nprompt: custom\n');
-    assert.throws(
-      () => resolveCallerAgentType(home, 'w1', {}, undefined, { message: 'hi' }),
-      /general 是内置 agent_type 名，不能自定义.*重命名或删除/,
-      '目录里的 general.yaml 不能静默覆盖内置 general',
-    );
-    assert.throws(
-      () => resolveCallerAgentType(home, 'w1', {}, 'general', { message: 'hi' }),
-      /general 是内置 agent_type 名，不能自定义.*重命名或删除/,
-    );
-    removeDirSync(path.join(home, 'roles', 'dev', 'subagents', 'general.yaml'));
-    assert.equal(resolveCallerAgentType(home, 'w1', {}, undefined, { message: 'hi' }).prompt, 'hi');
   } finally {
     removeDirSync(root);
   }

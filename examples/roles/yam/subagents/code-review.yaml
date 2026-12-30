@@ -50,7 +50,7 @@ mcp: false
 # exclude_tools: [write, edit]
 
 # 可选：模板参数声明。每个参数只能有 required（布尔，与 default 互斥）、default（字符串）、
-# description（字符串）；用 general 时 args 只能包含 message。
+# description（字符串）；用内置 general 时 args 只能包含 message（自定义 general.yaml 按普通 preset 规则）。
 # 另外 args.message 是所有 agent_type 通用的可选补充消息，不需要也不能在 args 里声明。
 args:
   # 必填参数：调用时缺少或只有空白会在启动子进程前报错。
