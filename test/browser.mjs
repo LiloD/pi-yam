@@ -2738,6 +2738,9 @@ test('web：/fork 命令 —— 统一命令菜单、默认最近一条、/fork:
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-act="fork"]').length === 2`), '历史消息载入');
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击未连接会话自动连上 agent');
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '先断开，下面验证没连 agent 时的命令菜单');
 
     const type = async (value) => {
       await page.evaluate(`(() => {
