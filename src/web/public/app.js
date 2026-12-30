@@ -3928,6 +3928,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   rememberView(subagent);
   S.detail = null;
   S.messages = [];
+  const viewStartSeq = S.messageSeq;
   S.transcriptVersion = null;
   S.subTranscriptVersion = null;
   S.subTranscriptSeq++;
@@ -3962,13 +3963,12 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     const target = session || null;
     S.view.session = target;
     const attached = (S.detail.agents || []).find((a) => sameLoose(a.sessionFile, target)) || null;
-    S.agentKey = attached?.key || null;
+    if (!S.agentKey && attached) S.agentKey = attached.key;
     if (target) {
-      if (attached) await attachSnapshot(target);
-      else await loadTranscript(target);
+      if (attached) await attachSnapshot(target, { sinceSeq: viewStartSeq });
+      else await loadTranscript(target, { sinceSeq: viewStartSeq });
     }
     if (stale()) return;
-    S.streaming = Boolean(attached?.streaming);
     S.cost = sumCost(S.messages);
     await loadSubagents({ quiet: true });
     if (stale()) return;
@@ -4064,12 +4064,12 @@ function incomingMessagesSince(seq) {
   return S.messageAdds.filter((x) => x.seq > seq).map((x) => x.msg);
 }
 
-async function attachSnapshot(file) {
+async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
   const cacheKey = cacheKeyFor(S.snapshotCache, file);
   const cached = S.snapshotCache.get(cacheKey);
   const ws = S.view.id;
   const sig = currentViewSig();
-  const startSeq = S.messageSeq;
+  const startSeq = sinceSeq;
   const queueSeq = S.queueSeq;
   const body = { session: file };
 
@@ -4130,6 +4130,7 @@ async function selectSession(file) {
   resetViewFlags();
   S.agentKey = null;
   S.messages = [];
+  const viewStartSeq = S.messageSeq;
   S.cost = 0;
   S.windowFrom = null;
   S.pendingPrepend = null;
@@ -4149,10 +4150,10 @@ async function selectSession(file) {
   } catch {}
   if (currentViewSig() !== sig) return;
   const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file)) || null;
-  S.agentKey = attached?.key || null;
+  if (!S.agentKey && attached) S.agentKey = attached.key;
   try {
-    if (attached) await attachSnapshot(file);
-    else await loadTranscript(file);
+    if (attached) await attachSnapshot(file, { sinceSeq: viewStartSeq });
+    else await loadTranscript(file, { sinceSeq: viewStartSeq });
   } catch (err) {
     if (currentViewSig() !== sig) return;
     showError(err);
@@ -4190,7 +4191,7 @@ async function viewHistory(file) {
   }
 }
 
-async function loadTranscript(file, { ifChanged = false } = {}) {
+async function loadTranscript(file, { ifChanged = false, sinceSeq = S.messageSeq } = {}) {
   if (!file) {
     S.messages = [];
     S.transcriptVersion = null;
@@ -4211,19 +4212,19 @@ async function loadTranscript(file, { ifChanged = false } = {}) {
   }
   if (r?.unchanged) {
     if (cached?.messages) {
-      S.messages = cached.messages;
+      S.messages = mergeIncomingMessages(cached.messages, incomingMessagesSince(sinceSeq));
       S.transcriptVersion = cached.version || v;
-      S.echoed = null;
+      S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
       S.cost = sumCost(S.messages);
       cacheTouch(S.transcriptCache, cacheKey);
       return { changed: prev !== cached.messages };
     }
     return { changed: false };
   }
-  S.messages = r.messages || [];
+  S.messages = mergeIncomingMessages(r.messages || [], incomingMessagesSince(sinceSeq));
   S.transcriptVersion = r.version || null;
 
-  S.echoed = null;
+  S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
   S.cost = sumCost(S.messages);
   if (S.transcriptVersion) cachePut(S.transcriptCache, file, { version: S.transcriptVersion, messages: S.messages });
   return { changed: true };

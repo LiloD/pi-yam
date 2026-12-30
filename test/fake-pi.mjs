@@ -603,7 +603,7 @@ function handle(cmd) {
           return;
         }
         if (extKind === 'timed') {
-          askUi({ id: 'tm1', method: 'confirm', title: '会超时的确认', message: '等待超时', timeout: 80 }, () => {});
+          askUi({ id: 'tm1', method: 'confirm', title: '会超时的确认', message: '等待超时', timeout: 1200 }, () => {});
           setTimeout(() => {
             if (!uiPending.has('tm1')) return;
             uiPending.delete('tm1');

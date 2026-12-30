@@ -845,7 +845,15 @@ test('render：运行中还没收到任何内容块时先显示等待首 Token �
   const t0 = Date.now() - 2000;
   const user = userMsg('等一下', t0);
 
-  const justStarted = buildTurns([userMsg('刚发', Date.now())], null, true, md);
+  const now = Date.now();
+  const realNow = Date.now;
+  Date.now = () => now;
+  let justStarted;
+  try {
+    justStarted = buildTurns([userMsg('刚发', now)], null, true, md);
+  } finally {
+    Date.now = realNow;
+  }
   assert.match(justStarted[1].html, /等待首 Token，已用时 1 秒/, '刚开始等待也至少显示 1 秒');
 
   const beforeMessage = buildTurns([user], null, true, md);
@@ -926,16 +934,25 @@ test('render：跑着的组才有转圈点，相位从时钟来（整块重建�
     assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'ls' } }], { timestamp: t0 + 500, durationMs: 200 }),
   ];
 
-  const running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  const now = Date.now();
+  const realNow = Date.now;
+  Date.now = () => now;
+  let running;
+  let again;
+  try {
+    running = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+    again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
+  } finally {
+    Date.now = realNow;
+  }
   const m = /<span class="dot running" style="animation-delay:-([\d.]+)s"><\/span>/.exec(running);
   assert.ok(m, '跑着的组标题前面应该有个在转的小环');
 
   const phase = Number(m[1]);
   assert.ok(phase >= 0 && phase < 0.9, `相位越界：${phase}`);
 
-  const again = buildTurns(msgs, null, true, md).find((t) => t.children).children[0];
   const m2 = /animation-delay:-([\d.]+)s/.exec(again);
-  assert.ok(Math.abs(Number(m2[1]) - phase) < 0.05, '相位应该只跟时钟有关');
+  assert.equal(Number(m2[1]), phase, '同一时刻相位应该只跟时钟有关');
 
   const done = buildTurns(msgs, null, false, md).find((t) => t.children).children[0];
   assert.ok(!done.includes('running'), '跑完了就别再转了');

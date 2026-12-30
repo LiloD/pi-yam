@@ -494,7 +494,7 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
     const tools = makeTools();
     const sid = 'sess-parent-4';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:500', name: 'steer-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { prompt: 'hold:1500', name: 'steer-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       const steered = await tools
         .get('subagent_send')
@@ -598,7 +598,7 @@ test('subagent：默认结算后立即回收子进程，subagent_send 冷恢复�
             .filter((l) => l.trim() === cmd).length
         : 0;
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:200', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { prompt: 'hold:1200', name: 'worker' }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.childPid;
@@ -612,7 +612,7 @@ test('subagent：默认结算后立即回收子进程，subagent_send 冷恢复�
       });
       const [afterFirst] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(afterFirst.childPid, null, '结算后立刻回收子进程');
-      assert.equal(afterFirst.result, 'echo: hold:200');
+      assert.equal(afterFirst.result, 'echo: hold:1200');
       assert.equal(countOf('get_state'), 1);
       const idleStop = await tools
         .get('subagent_interrupt')
@@ -857,7 +857,7 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
       assert.equal(first.details.answer, 'echo: first answer');
       assert.equal(first.details.busy, false);
 
-      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'hold:400' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'hold:1200' }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.runs === 2;
@@ -872,7 +872,7 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
       });
       const after = await tools.get('subagent_read').execute('a3', { agent: 'worker' }, null, () => {}, parentCtx(sid));
       assert.match(after.details.answer, /Agent main sent a message/);
-      assert.match(after.details.answer, /hold:400/);
+      assert.match(after.details.answer, /hold:1200/);
       assert.equal(after.details.busy, false);
 
       const worker = listSubagents(home, 'w1', { tree: `session:${sid}` })[0];
@@ -946,7 +946,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
     });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:800', name: 'recover-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { prompt: 'hold:2000', name: 'recover-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       const old = managerStatus(home);
       assert.equal(old.running, true);
@@ -959,7 +959,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
       await waitFor(() => {
         const rows = listSubagents(home, 'w1', { tree: `session:${sid}` });
         const one = rows.find((r) => r.name === 'recover-one');
-        return one?.status === 'done' && /echo: hold:800/.test(one.result || '');
+        return one?.status === 'done' && /echo: hold:2000/.test(one.result || '');
       }, { timeout: 40000 });
       assert.equal(managerStatus(home).running, true);
       assert.notEqual(managerStatus(home).pid, old.pid);
@@ -983,7 +983,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
       FAKE_PI_PROMPT_READY_FILE: readyFile,
     });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:600', name: 'crash-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { prompt: 'hold:2000', name: 'crash-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim().split('\n').length === 1);
       await waitFor(() =>
@@ -996,7 +996,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
       } catch {}
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
-        return e?.status === 'done' && /echo: hold:600/.test(e.result || '');
+        return e?.status === 'done' && /echo: hold:2000/.test(e.result || '');
       }, { timeout: 40000 });
       const pids = fs.readFileSync(pidFile, 'utf8').trim().split('\n');
       assert.equal(pids.length, 2, '崩溃后应拉起新的子进程');
@@ -2001,7 +2001,7 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
       workspace: 'w1',
       parent: { agent: 'main', sessionId: sid, sessionFile: null },
       tree,
-      prompt: 'hold:100',
+      prompt: 'hold:1500',
       name: 'race-one',
       role: 'dev',
       pi: FAKE,
@@ -2026,7 +2026,7 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
         delayId = created.entry.id;
         await waitFor(() => runtime && !runtime.runActive && delayId !== created.entry.id);
 
-        const sent = await manager.send({ workspace: 'w1', tree, targetRef: 'race-one', message: 'hold:500', limits });
+        const sent = await manager.send({ workspace: 'w1', tree, targetRef: 'race-one', message: 'hold:2000', limits });
         assert.equal(sent.disposition, 'started');
         await sleep(260);
         const mid = listSubagents(home, 'w1', { tree })[0];
@@ -2038,12 +2038,12 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
           return e?.status === 'done' && e?.runs === 2;
         });
         const final = listSubagents(home, 'w1', { tree })[0];
-        assert.match(final.result, /hold:500/);
+        assert.match(final.result, /hold:2000/);
         const dir = final.sessionDir;
         assert.equal(fs.existsSync(path.join(dir, 'result-1.md')), true, '第一轮 artifact 不能丢');
         assert.equal(fs.existsSync(path.join(dir, 'result-2.md')), true);
-        assert.match(fs.readFileSync(path.join(dir, 'result-1.md'), 'utf8'), /hold:100/);
-        assert.match(fs.readFileSync(path.join(dir, 'result-2.md'), 'utf8'), /hold:500/);
+        assert.match(fs.readFileSync(path.join(dir, 'result-1.md'), 'utf8'), /hold:1500/);
+        assert.match(fs.readFileSync(path.join(dir, 'result-2.md'), 'utf8'), /hold:2000/);
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 2);
         const notices = readUnread(home, agentMailboxId('w1', sid)).events;
         assert.ok(notices.some((e) => String(e.data?.answerPath || '').endsWith('result-1.md')));
@@ -2054,7 +2054,7 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
           workspace: 'w1',
           parent: { agent: 'main', sessionId: sid, sessionFile: null },
           tree,
-          prompt: 'hold:100',
+          prompt: 'hold:1500',
           name: 'stop-race',
           role: 'dev',
           pi: FAKE,
@@ -2268,7 +2268,7 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_IDLE_MS: '60000', YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
       const started = await tools
         .get('subagent_create')
-        .execute('c1', { prompt: 'hold:600', name: 'run-one' }, null, () => {}, parentCtx(sid));
+        .execute('c1', { prompt: 'hold:1500', name: 'run-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'running');
       const steered = await tools
         .get('subagent_send')
@@ -2282,7 +2282,7 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
       const first = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(first.data.failure, undefined, '成功结算不带 failure');
       assert.deepEqual(first.data.inputs, [
-        { id: started.details.messageId, mode: 'start', preview: 'hold:600' },
+        { id: started.details.messageId, mode: 'start', preview: 'hold:1500' },
         { id: steered.details.messageId, mode: 'steer', preview: 'hurry up' },
       ]);
 
