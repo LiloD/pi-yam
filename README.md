@@ -19,6 +19,7 @@ yam 不碰 agent loop、不藏状态，零依赖，装好 Node 就能跑。
 - **动态 subagent**：主 agent 可以按需派子 agent 做并行、隔离或独立复核；完成结果自动回到父会话，Web 里能只读查看它们的会话、token、context 占比和费用。
 - **长任务计划（Plan）**：agent 用 `plan_upsert` 维护整表替换的计划清单（目标 + 可验证步骤 + 验证结果）；列表久不更新或准备提前结束时提醒/收尾对账；Web 会话顶部有常驻 Plan strip（含派生等待态与 root 子任务聚合），折叠摘要带完成/验证计数，状态随 Pi 会话日志走；主区域还有「计划」tab 实时展示这个会话的 plan 过程指标。
 - **watch**：等 MR 评论、CI、部署这类外部状态变化，不占着会话；变了自动叫醒对应会话。
+- **远程环境（SSH）**：在能 SSH 登录的远程主机上跑独立常驻的 yam 服务，本机控制台统一切换/代理访问；支持预检、版本检查与远程更新，见 [`docs/remote-env.md`](docs/remote-env.md)。
 
 ## 安装
 
@@ -86,6 +87,22 @@ yam up issue-42          # 启动 pi，接着这个 workspace 上次的会话
 ```
 
 修复后复审时，先让主 agent 用 `subagent_list` 查已有成员，再用 `subagent_send` 给原来的 reviewer 发复审任务（恢复原会话、保留上一轮上下文），不要重复新建同职责的 subagent。可以把这个流程写进 prompt template（yam 级 `~/.yam/presets/prompts/` 或 role 级 `<role>/prompts/`），例如 `/review-workflow`（见 [`examples/presets/prompts/review-workflow.md`](examples/presets/prompts/review-workflow.md)）或 `/review-round`（见 [`examples/roles/yam/prompts/review-round.md`](examples/roles/yam/prompts/review-round.md)）。Web 主会话上方的 subagents 条会显示每个子 agent 的名称、状态和 preset 标签；点开后 banner 精简显示描述、context 使用百分比和错误，点「详细信息」弹只读 modal 看工具限制、模型、token 明细、费用和 context，下面只读展示它的会话。
+
+## 远程环境（SSH）
+
+在能 `ssh <host>` 直接登录的远程主机（Node >= 22、已安装并登录 Pi）上，可以运行一个独立的 yam 环境：
+
+```bash
+yam env add prod --ssh prod-box
+yam web          # 在控制台左上角切到 prod
+```
+
+- 远程 yam 服务独立常驻，断开本地控制台或隧道不会停掉远程 agentd/watch/会话；`yam env stop` 才会停止控制台管理的远程服务。
+- 本机控制台通过 SSH 隧道代理远程 API/SSE，切换环境后 roles、workspace、会话等都来自远程 home（不做双向同步；role 的 `resources[].root` 按远程路径填写）。
+- 支持 `yam --env prod ls/up/watch ...` 在远程执行 yam 命令；远程版本与本机不一致时在环境面板提示并可更新，`yam env update prod` 也可手动更新。
+- 不处理 SSH 密码：只复用 `~/.ssh/config`、key、agent 或已有 ControlMaster；host key 不自动信任，连不上直接报错。
+
+详细说明见 [`docs/remote-env.md`](docs/remote-env.md)。
 
 ## role 与 workspace
 
