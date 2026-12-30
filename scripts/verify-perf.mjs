@@ -358,14 +358,30 @@ function addCheck(checks, name, ok, detail = '') {
   checks.push({ name, ok: Boolean(ok), detail: String(detail) });
 }
 
+async function waitSessionAttached(page, file, timeout = 20000) {
+  await waitPage(
+    page,
+    `(() => {
+      const row = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(file)});
+      return !!row?.querySelector('.sess-dot.on');
+    })()`,
+    timeout,
+  );
+  await settle(page);
+}
+
 async function ensureOpen(page, file, marker) {
   const open = await page.evaluate(`(() => {
     const row = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(file)});
     return Boolean(row?.classList.contains('on') && document.getElementById('timeline')?.textContent.includes(${JSON.stringify(marker)}));
   })()`);
-  if (open) return;
+  if (open) {
+    await waitSessionAttached(page, file);
+    return;
+  }
   await page.evaluate(clickSessionJs(file));
   await waitPage(page, `document.getElementById('timeline')?.textContent.includes(${JSON.stringify(marker)})`, 20000);
+  await waitSessionAttached(page, file);
   await settle(page);
 }
 
@@ -388,6 +404,7 @@ async function scenarioColdOpen(ctx) {
     `document.getElementById('timeline')?.textContent.includes(${JSON.stringify('A-FINAL-OK')})`,
     20000,
   );
+  await waitSessionAttached(page, fixture.files.A);
   await settle(page);
   const browser = await browserPerf(page, origin);
   const server = summarizeServer(collector.take());
@@ -467,11 +484,13 @@ async function scenarioSessionSwitch(ctx) {
     `document.getElementById('timeline')?.textContent.includes(${JSON.stringify('B-FINAL-OK')})`,
     20000,
   );
+  await waitSessionAttached(page, fixture.files.B);
   await settle(page);
   const coldBrowser = await browserPerf(page, origin);
   const coldServer = summarizeServer(collector.take());
   const coldRefs = await refsState();
   const coldTranscriptResp = coldBrowser.byPath['/api/ws/:id/transcript'] || { count: 0, bytes: 0 };
+  const coldStart = coldBrowser.byPath['/api/ws/:id/start'] || { count: 0, bytes: 0 };
   const coldTranscript = coldServer.transcripts.find((event) => event.cacheHit === false) || coldServer.transcripts.at(-1);
   const coldOldInDom = await page.evaluate(`!!document.querySelector('#timeline [data-hl="0:u"]')`);
   addCheck(checks, '切到 B 保留主壳与侧栏节点', Object.values(coldRefs).every(Boolean), JSON.stringify(coldRefs));
@@ -488,7 +507,9 @@ async function scenarioSessionSwitch(ctx) {
     coldTranscriptResp.bytes < fixture.sizes.B * 0.7,
     `bytes=${coldTranscriptResp.bytes} file=${fixture.sizes.B}`,
   );
+  addCheck(checks, '冷切 B 自动连接 agent', coldStart.count === 1 && coldStart.bytes > 0, `count=${coldStart.count} bytes=${coldStart.bytes}`);
 
+  const agentsBeforeWarm = (await ctx.srv.hub.listByWs(fixture.wsId)).length;
   await resetPerf(page);
   await startTimelineObserver(page);
   const warmMs = await timedAction(
@@ -502,22 +523,27 @@ async function scenarioSessionSwitch(ctx) {
   const warmServer = summarizeServer(collector.take());
   const warmRefs = await refsState();
   const warmTranscriptResp = warmBrowser.byPath['/api/ws/:id/transcript'] || { count: 0, bytes: 0 };
-  const warmTranscript = warmServer.transcripts.at(-1);
-  const warmStart = warmBrowser.byPath['/api/ws/:id/start']?.count || 0;
+  const warmStart = warmBrowser.byPath['/api/ws/:id/start'] || { count: 0, bytes: 0 };
+  const agentsAfterWarm = (await ctx.srv.hub.listByWs(fixture.wsId)).length;
   addCheck(checks, '切回 A 保留主壳与侧栏节点', Object.values(warmRefs).every(Boolean), JSON.stringify(warmRefs));
   addCheck(
     checks,
     '切回 A 只问版本不重传',
-    warmTranscriptResp.count === 1 && warmTranscriptResp.bytes > 0 && warmTranscriptResp.bytes <= 1024,
-    `count=${warmTranscriptResp.count} bytes=${warmTranscriptResp.bytes}`,
+    warmTranscriptResp.count === 0 && warmStart.count === 1 && warmStart.bytes > 0 && warmStart.bytes <= 1024,
+    `transcript=${warmTranscriptResp.count} start=${warmStart.count} bytes=${warmStart.bytes}`,
   );
   addCheck(
     checks,
-    '切回 A 服务端命中缓存',
-    warmTranscript && warmTranscript.cacheHit === true && warmTranscript.unchanged === true && warmTranscript.readBytes === 0,
-    `cacheHit=${warmTranscript?.cacheHit} unchanged=${warmTranscript?.unchanged} readBytes=${warmTranscript?.readBytes}`,
+    '切回 A 服务端不重读会话',
+    warmServer.transcripts.length === 0,
+    `transcripts=${warmServer.transcripts.length}`,
   );
-  addCheck(checks, '切回只读会话不启动 agent', warmStart === 0, `start=${warmStart}`);
+  addCheck(
+    checks,
+    '切回已连接会话不新起 agent',
+    agentsBeforeWarm === 2 && agentsAfterWarm === agentsBeforeWarm,
+    `agents=${agentsBeforeWarm}->${agentsAfterWarm}`,
+  );
 
   return {
     metrics: {
@@ -525,11 +551,12 @@ async function scenarioSessionSwitch(ctx) {
       warm_switch_ms: Math.round(warmMs),
       cold_transcript_bytes: coldTranscriptResp.bytes,
       warm_transcript_bytes: warmTranscriptResp.bytes,
+      warm_start_bytes: warmStart.bytes,
       cold_api_requests: coldBrowser.apiRequests,
       cold_api_bytes: coldBrowser.apiBytes,
       warm_api_requests: warmBrowser.apiRequests,
       warm_api_bytes: warmBrowser.apiBytes,
-      warm_start_requests: warmStart,
+      warm_start_requests: warmStart.count,
       cold_timeline_nodes: coldBrowser.dom.timelineNodes,
       warm_timeline_nodes: warmBrowser.dom.timelineNodes,
       cold_long_task_ms: Math.round(coldBrowser.longTaskMs),
