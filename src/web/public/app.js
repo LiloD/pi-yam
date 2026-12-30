@@ -2481,7 +2481,6 @@ function classicSessHtml(wsId, s, { current, busy, flat = false }) {
     title="${esc(time(s.mtime))} · 双击改名">
     ${dotHtml}
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
-    ${s.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}
     <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
 }
@@ -2508,7 +2507,7 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
     ${dotHtml}
     <div class="sess-body">
       <div class="sess-line1">
-        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}${s.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}
+        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}
         <span class="sess-right">
           <span class="sess-when">${when}</span>
           <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
@@ -5181,7 +5180,7 @@ function launcherRowHtml(row, index, selected) {
     <span class="dot sess-dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dotTitle)}"></span>
     <div class="launcher-row-main">
       <div class="launcher-row-title">
-        <span class="t launcher-row-name">${esc(row.title)}</span>${row.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}${tags.join('')}
+        <span class="t launcher-row-name">${esc(row.title)}</span>${tags.join('')}
       </div>
       <div class="launcher-row-sub">${esc(bits.join(' · '))}</div>
     </div>
