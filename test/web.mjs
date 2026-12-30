@@ -1245,13 +1245,7 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.equal(attachedItem.lastPreview, '收到', 'launcher 用最新消息预览');
   assert.equal(attachedItem.lastRole, 'assistant');
   assert.equal('usage' in attachedItem, false, 'state 请求不阻塞查 get_session_stats');
-  const statKey = `w1\n${sessionFile}`;
-  const launcherStats = await (await get('/api/launcher')).json();
-  assert.equal(launcherStats.stats[statKey].usage.total, 15, '/api/launcher 带 token 总数');
-  assert.equal(launcherStats.stats[statKey].contextUsage.percent, 1.5, '/api/launcher 带 context 百分比');
   await post('/api/ws/w1/stop', { key: attachedAgent.key });
-  const afterStopStats = await (await get('/api/launcher')).json();
-  assert.equal(statKey in afterStopStats.stats, false, '断开 agent 后不再返回统计');
 
   const transcript = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.deepEqual(transcript.messages.map((m) => m.role), ['user', 'assistant']);
@@ -2817,6 +2811,93 @@ test('web：transcript 有缓存和版本，长正文懒取，没变就不重传
   assert.equal(after.messages.at(-1).content[0].text, '追加的回复');
   const sameAfter = await (await get(`${urlPath}&v=${encodeURIComponent(after.version)}`)).json();
   assert.equal(sameAfter.unchanged, true);
+});
+
+test('web：transcript recent 模式只返回最近几条用户/助手文本消息', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const get = (p) => fetch(base + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+  });
+
+  const created = await (
+    await fetch(`${base}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })
+  ).json();
+  const wsDir = created.workspace;
+  const huge = 'H'.repeat(2000);
+  const file = writeSession(sessionsRoot, wsDir, [
+    { type: 'session', version: 3, id: 's1', timestamp: '2026-01-01T00:00:00.000Z', cwd: wsDir },
+    { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '第一问' }] } },
+    {
+      type: 'message',
+      id: 'm2',
+      parentId: 'm1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: { role: 'assistant', content: [{ type: 'thinking', thinking: '内部思考' }, { type: 'text', text: '第一答' }] },
+    },
+    { type: 'message', id: 'm3', parentId: 'm2', timestamp: '2026-01-01T00:00:03.000Z', message: { role: 'user', content: [{ type: 'text', text: '第二问' }] } },
+    {
+      type: 'message',
+      id: 'm4',
+      parentId: 'm3',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'cat big' } }] },
+    },
+    { type: 'message', id: 'm5', parentId: 'm4', timestamp: '2026-01-01T00:00:05.000Z', message: { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: huge }] } },
+    { type: 'message', id: 'm6', parentId: 'm5', timestamp: '2026-01-01T00:00:06.000Z', message: { role: 'user', content: [{ type: 'text', text: '第二问' }] } },
+    {
+      type: 'message',
+      id: 'm7',
+      parentId: 'm6',
+      timestamp: '2026-01-01T00:00:07.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '第三答' }] },
+    },
+  ]);
+
+  const urlPath = `/api/ws/w1/transcript?session=${encodeURIComponent(file)}`;
+  const raw = await (await get(`${urlPath}&recent=2`)).text();
+  const recent = JSON.parse(raw);
+  assert.deepEqual(
+    recent.messages.map((m) => [m.role, m.content.map((b) => b.text).join('')]),
+    [
+      ['user', '第二问'],
+      ['assistant', '第三答'],
+    ],
+    'recent 只返回最近 N 条用户/助手文本消息',
+  );
+  assert.equal(raw.includes(huge), false, '不返回旧工具结果');
+  assert.equal(raw.includes('第一问'), false, '不返回更早的消息');
+  assert.equal(JSON.stringify(recent).includes('thinking'), false, '不返回 thinking 块');
+
+  fs.appendFileSync(
+    file,
+    JSON.stringify({
+      type: 'message',
+      id: 'm8',
+      parentId: 'm7',
+      timestamp: '2026-01-01T00:00:08.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: '第三问' }] },
+    }) + '\n',
+    'utf8',
+  );
+  const after = await (await get(`${urlPath}&recent=2`)).json();
+  assert.deepEqual(
+    after.messages.map((m) => m.content[0].text),
+    ['第三答', '第三问'],
+    '会话追加后 recent 缓存按版本失效',
+  );
 });
 
 test('web：onMetric 能收集请求、会话扫描、transcript 缓存和正文定位数据', async (t) => {

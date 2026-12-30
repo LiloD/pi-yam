@@ -11,12 +11,10 @@ import {
   shortcutMatches,
 } from '../src/shortcut.mjs';
 import {
-  compactTokenCount,
   filterLauncherRows,
-  launcherContextSummary,
+  launcherRecentMessages,
   launcherRowsFromState,
   launcherStatusOf,
-  launcherUsageSummary,
   resolveLauncherIndex,
 } from '../src/web/public/launcher.mjs';
 
@@ -153,8 +151,6 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
   assert.equal(rows[1].color, 'blue');
   assert.equal(rows[1].lastPreview, '最后的回复');
   assert.equal(rows[1].lastRole, 'assistant');
-  assert.equal(rows[1].usage.total, 150);
-  assert.equal(rows[1].contextUsage.percent, 15);
   assert.equal(rows[0].current, false);
 
   assert.deepEqual(
@@ -178,17 +174,6 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
   assert.equal(filterLauncherRows(rows, 'missing').length, 0);
   assert.equal(filterLauncherRows(rows, '  ').length, 2);
 
-  const withStats = launcherRowsFromState(workspaces, {
-    stats: {
-      'w1\n/a/old.jsonl': {
-        usage: { total: 999 },
-        contextUsage: { tokens: 12, contextWindow: 100, percent: 12 },
-      },
-    },
-  });
-  assert.equal(withStats[1].usage.total, 999, '外部 stats 覆盖会话行上的统计');
-  assert.equal(withStats[1].contextUsage.percent, 12);
-
   assert.equal(resolveLauncherIndex(rows, 'w1\n/a/old.jsonl', 0), 1);
   assert.equal(resolveLauncherIndex(rows, 'gone', 5), 1, '选中项消失时把旧下标夹到范围内');
   assert.equal(resolveLauncherIndex([], 'gone', 3), 0);
@@ -198,36 +183,30 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
   assert.match(launcherStatusOf({ streaming: false, subagentRunning: 1 }).label, /等子代理/);
   assert.equal(launcherStatusOf(rows[1]).cls, 'on');
 
-  assert.equal(compactTokenCount(15), '15');
-  assert.equal(compactTokenCount(1500), '1.5k');
-  assert.equal(compactTokenCount(11_074_434), '11.07M');
-  assert.equal(compactTokenCount(0), '0');
-  const usage = launcherUsageSummary(rows[1]);
-  assert.equal(usage.text, '150');
-  assert.match(usage.title, /150 tokens/);
-  const ctx = launcherContextSummary(rows[1]);
-  assert.equal(ctx.text, '15.0%（150 / 1.0k）');
-  assert.match(ctx.title, /150 \/ 1,000 tokens/);
-  assert.equal(launcherContextSummary({ contextUsage: { tokens: 50, contextWindow: 200 } }).text, '25.0%（50 / 200）');
-  assert.equal(launcherUsageSummary({}), null);
-  assert.equal(launcherUsageSummary({ usage: { total: null } }), null, 'total 缺失不当作 0');
-  assert.equal(launcherContextSummary({}), null);
-  assert.equal(
-    launcherContextSummary({ contextUsage: { tokens: null, contextWindow: 1000, percent: null } }),
-    null,
-    'compaction 后 Pi 返回 null 时不能显示成 0%',
+  const recent = launcherRecentMessages(
+    [
+      { role: 'system', content: [{ type: 'text', text: '脚本' }] },
+      { role: 'user', content: [{ type: 'text', text: '问题一' }] },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: '思考' }, { type: 'text', text: '回答一' }] },
+      { role: 'toolResult', content: [{ type: 'text', text: '工具结果' }] },
+      { role: 'assistant', content: [{ type: 'toolCall', name: 'read' }] },
+      { role: 'user', content: '问题二' },
+      { role: 'assistant', content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] },
+    ],
+    3,
   );
-  assert.equal(
-    launcherContextSummary({ contextUsage: { tokens: null, contextWindow: 1000, percent: 37.5 } }).text,
-    '37.5%',
-    '只有 percent 有效时不硬拼 token 明细',
-  );
-  assert.equal(
-    launcherContextSummary({ contextUsage: { tokens: 25, contextWindow: 100, percent: null } }).text,
-    '25.0%（25 / 100）',
-    'percent 为 null 时才用 tokens/contextWindow 兜底',
+  assert.deepEqual(
+    recent.map((m) => [m.role, m.label, m.text]),
+    [
+      ['assistant', '助手', '回答一'],
+      ['user', '用户', '问题二'],
+      ['assistant', '助手', '第一段\n\n第二段'],
+    ],
+    '只保留最近 N 条用户/助手文本，跳过工具与空消息',
   );
   const unreadRows = launcherRowsFromState(workspaces, { unreadOf: (s) => s.file === '/a/old.jsonl' });
-  assert.equal(unreadRows[1].unread, true, '由客户端 seen 状态计算未读');
-  assert.equal(unreadRows[0].unread, false);
+  assert.equal(unreadRows[0].file, '/a/old.jsonl', '未读会话优先排在前面，即使活动时间更早');
+  assert.equal(unreadRows[0].unread, true, '由客户端 seen 状态计算未读');
+  assert.equal(unreadRows[1].file, '/b/b.jsonl');
+  assert.equal(unreadRows[1].unread, false);
 });
