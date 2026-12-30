@@ -1,6 +1,6 @@
 # Subagent preset 配置参考
 
-subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 只需要传 preset 名和模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。
+subagent preset 把一类重复委派的固定标准沉淀成 yaml 文件：父 agent 通过 `agent_type` 选择 preset 并传模板参数（`args`），`role` / `cwd` / 工具集 / 联网能力 / MCP 开关 / 任务模板由 yam 在启动子 agent 前固定并渲染，不再靠父 agent 每次手写规则。`agent_type` 省略或为 `general` 时使用内置通用类型（不需要 preset 文件，继承调用方 role，使用默认工具集；`general` 是保留名，目录里若有 `general.yaml` 会在调用 `general` 时报错并提示重命名或删除）。
 
 完整示例见 [`examples/roles/yam/subagents/code-review.yaml`](../examples/roles/yam/subagents/code-review.yaml)（带逐字段注释）。运行时的生命周期、工具协议与 manager 行为见 [`docs/subagents.md`](subagents.md)。
 
@@ -17,7 +17,7 @@ preset 文件可以放在两个地方，文件名去掉 `.yaml` 就是 preset �
 - 查找顺序：先找**调用方当前 role** 的 `subagents/`，找不到再找共享 `~/.yam/presets/subagents/`；同名时 role preset 覆盖共享 preset。
 - **调用方 role** 的确定方式：根 agent 是 workspace `.yam.json` 里的 `role`；子 agent 是自己 entry 的 `role`。preset 自己写的 `role` 不参与 preset 查找，只决定启动后的子 agent 身份。
 - preset 文件里的 `name` 必须与文件名一致（防止复制粘贴改名后错乱）。
-- 创建子条目时会把 `preset`、`presetRole`、`presetSource`（`role` 或 `shared`）写进 store：之后用 `subagent_send` 传同一个 preset 续发时，按创建来源解析同名文件（共享来源固定读共享目录，role 来源固定读创建时的 role 目录，不回退共享），不会因为之后调用方 role 变化或出现同名覆盖而渲染错模板。
+- 创建子条目时会把 `agentType`、`agentTypeRole`、`agentTypeSource`（`role` 或 `shared`）写进 store：之后用 `subagent_send` 传同一个 `agent_type` 续发时，按创建来源解析同名文件（共享来源固定读共享目录，role 来源固定读创建时的 role 目录，不回退共享），不会因为之后调用方 role 变化或出现同名覆盖而渲染错模板。
 
 ## 字段总览
 
@@ -54,8 +54,8 @@ prompt: |                      # 必填，模板正文
 ### `description`
 
 - 可选字符串，用于 `subagent_list` / `yam subagent ls` / Web 展示。
-- 描述优先级：调用工具时显式传的 `description` > preset 的 `description` > prompt 折叠空白后的前 80 字（超出加 `…`）> 子 agent 名字。
-- 不进入 Pi 的上下文（模型只在 `subagent_list` 的 Presets 文本里看到它）。
+- 描述优先级：调用工具时显式传的 `description` > agent_type 的 `description` > `args.message`（general 渲染后的 prompt）折叠空白后的前 80 字（超出加 `…`）> 子 agent 名字。
+- 不进入 Pi 的上下文（模型只在 `subagent_list` 的 Agent types 文本里看到它）。
 
 ### `role`
 
@@ -66,7 +66,7 @@ prompt: |                      # 必填，模板正文
   2. `--prompt-template <role>/prompts`（和共享 `~/.yam/presets/prompts`）——只注册斜杠命令模板，不主动进上下文；
   3. `--skill <role>/skills`（若目录存在）——技能说明会进 Pi 的系统提示 `<skills>` 段；
   4. 后代 subagent 的默认 role（写进 entry，再往下继承）。
-- 用 preset 创建时不能再通过工具参数传 `role`（会被拒绝：`使用 preset 时不能同时传 role`）。
+- 工具没有顶层 `role` 参数：用 preset 创建时 role 由 preset 固定；用 `general` 时继承调用方 role。
 
 ### `cwd`
 
@@ -132,12 +132,12 @@ prompt: |
 
 - `args` 是键值映射，参数名必须匹配 `/^[A-Za-z][A-Za-z0-9_-]*$/`，每个参数只允许 `required`（布尔）、`default`（字符串）、`description`（字符串）三个字段；不能同时写 `required: true` 和 `default`。`message` 是保留名，不能在 `args` 里声明。
 - 模板里用 `{{name}}` 引用 `args` 参数（`{{ name }}` 的空格会被忽略）；不能引用未声明的参数；不能出现未闭合的 `{{`；模板里不能写字面量 `{{`。
-- `{{message}}` 是内置占位符，指代 `subagent_send` 同时传入的 `message`（`subagent_create` 没有该参数，渲染为空串）；模板里没写 `{{message}}` 且 `message` 非空时，会自动追加在渲染结果末尾（空行分隔）；`message` 内容不会被再当作模板解析。
+- `{{message}}` 是内置占位符，指代调用方传入的 `args.message`（`subagent_create` 和 `subagent_send` 都通过 `args.message` 传递；模板里没写占位符且 message 非空时，会自动追加在渲染结果末尾（空行分隔）；`message` 内容不会被再当作模板解析。preset 的 `args.message` 可选；`general` 必须有非空 `args.message`。
 - 调用时传的 `args` 必须是键值对象，值必须是字符串（工具 schema 里也约束为字符串）；未知参数、缺必填参数（或只有空白）、非字符串值都会报错。
 - 单个参数值上限 8000 字符；渲染后的 prompt 不能为空，且 UTF-8 字节数不能超过 64KB（`MESSAGE_TEXT_MAX`）。
 - `default` 等字符串值里的 `true` / `false` / `null` / 数字在 YAML 子集里会被解析成非字符串，需要加引号（例如 `default: "无"`、`default: "true"`）。
 - **`args` 只用于渲染 `prompt`**：不会持久化进 entry（entry 只存渲染后的任务文本），不能模板化 `role` / `cwd` / `tools` / `exclude_tools`，也不会改变运行时权限。校验只保证「参数格式/必填正确、能渲染出非空 prompt」，模板里写的「只读」「只看某个目录」仍然是给模型的要求，不是运行时强制。
-- 不传 preset 时不能传 `args`（传非空 `args` 会报错：`使用 args 需要同时传 preset`）。
+- 用 `general`（或省略 `agent_type`）时 `args` 只能包含非空 `message`，其他参数会被拒绝。
 
 ### `prompt`
 
@@ -163,7 +163,7 @@ prompt: |
 
 | preset 字段 | 落到哪里 |
 |---|---|
-| `name` | 只进 yam 侧：`entry.preset`、预设查找键、列表/Web 展示 |
+| `name` | 只进 yam 侧：`entry.agentType`、预设查找键、列表/Web 展示 |
 | `description` | 只进 yam 侧：`entry.description`、`subagent_list` / Web 展示 |
 | `role` | `entry.role`；Pi 的 `--append-system-prompt <role>/AGENTS.md`、`--prompt-template <role>/prompts`、`--skill <role>/skills`；后代默认 role |
 | `cwd` | `entry.cwd`；Pi 子进程 spawn cwd（系统提示 `<cwd>` + 从 cwd 向上加载的 `<project_context>`） |
@@ -172,7 +172,7 @@ prompt: |
 | `mcp` | `entry.mcp`；`false` 往 Pi 参数加 `--no-mcp`，`true` 强制不加，省略跟随 role 的 `mcp` 设置 |
 | `exclude_tools` | `entry.excludeTools`；`--exclude-tools <...>` |
 | `args` | 不落盘；只参与本次渲染，结果成为首条 user 消息的任务正文 |
-| `prompt`（含内置 `{{message}}`） | 渲染后的文本（`subagent_send` 附带的非空 `message` 可原位替换或自动追加）→ 首条 user 消息（runtime 信封之后） |
+| `prompt`（含内置 `{{message}}`） | 渲染后的文本（`subagent_create` 和 `subagent_send` 传入的非空 `args.message` 可原位替换或自动追加）→ 首条 user 消息（runtime 信封之后） |
 
 子进程完整启动参数（`src/subagent-manager.mjs`）：
 
@@ -192,27 +192,28 @@ pi --mode rpc
 
 ## 运行时语义
 
-- **创建时固定**：`subagent_create({ preset, args })` 解析 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`preset`、`presetRole`、`presetSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。
-- **续发**：`subagent_send({ agent, preset, args, message? })` 要求目标条目的 `preset` 与传入值相同（否则报错），按创建来源重新读取 preset 并用新 `args`（和可选的 `message` 补充信息）重新渲染本轮 message；`role` / `cwd` / 工具限制沿用创建时记录。`subagent_send` 不传 preset 仍可给 preset 子代理发自由消息（此时 `message` 必填）。
+- **创建时固定**：`subagent_create({ agent_type, args })` 解析 `agent_type` 对应 preset 后，把 `role`、`cwd`、`tools`、`webSearch`、`mcp`、`excludeTools`、`agentType`、`agentTypeRole`、`agentTypeSource` 写进 store entry；之后修改 preset 文件只影响之后的新条目或新消息，不改已创建条目的这些字段。`general` 条目写 `agentType: "general"`，继承调用方 role，使用默认工具集，没有 preset 来源。
+- **续发**：`subagent_send({ id, agent_type?, args })` 用 `id`（`subagent_create` 返回的 `sub-...`）寻址。不传 `agent_type` 时 `args` 只能传非空 `message`（普通续发，不重新渲染模板）；传 `agent_type` 时要求目标条目的 `agentType` 与传入值相同（否则报错），按创建来源重新读取 preset 并用本次 `args` 重新渲染本轮消息；`role` / `cwd` / 工具限制沿用创建时记录。
 - **spawn 与冷恢复**：首次启动、每轮结算后回收再 `--session` 冷恢复都会重新计算并传入 `--no-mcp` / `--tools` / `--exclude-tools` / `--prompt-template` / `--skill` / `--append-system-prompt`。
-- **互斥参数**：`subagent_create` 的 `prompt` 与 `preset` 二选一（schema 与运行时都校验）；用 preset 时不能同时传 `role`，`args` 只能配合 `preset` 使用；`cwd` 可以显式覆盖 preset 的 cwd。`subagent_send` 没有 `message` 与 `preset` 的互斥：没有 `preset` 时 `message` 必填，传 `preset` 时 `message` 可选并作为额外补充信息渲染。
-- **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 preset 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
+- **参数模型**：`agent_type` 与 `args` 是正交参数，没有互斥组合；`agent_type` 省略为 `general`，未知 `agent_type` 直接报错并列出可用项（不静默回退）；`cwd` 可显式覆盖 `agent_type` 的默认 cwd；preset 的 `args` 里不能声明 `message`（它是内置参数）。
+- **不继承**：`tools` / `web_search` / `mcp` / `exclude_tools` 只作用于当前 agent_type 子 agent，不继承给后代（role 级 `profile.yaml` 的 `mcp: false` 作用于使用该 role 的进程，包括继承该 role 的后代）。默认 `maxDepth=1` 子 agent 本来就不能再委派；调大 `YAM_SUBAGENT_MAX_DEPTH` 且 preset 的 `tools` 显式包含 `subagent_create` 时，子 agent 才可能再派后代，而后代不会自动带上同样的工具限制。
 
 ## 列表与展示
 
-`subagent_list` 会返回当前调用方 role 可用的 preset：
+`subagent_list` 返回当前调用方 role 可用的 agent_type（含内置 `general`）和当前树的 subagents：
 
-- `details.presets[]`：`{ name, description, role, cwd, tools, webSearch, mcp, excludeTools, args }`（`role` / `cwd` 未设置时为 `null`，`webSearch` / `mcp` 未设置时为 `null`，`tools` / `excludeTools` 为数组）。
-- 文本 `Presets:` 行示例：
+- `details.agent_types[]`：`{ name, description, args }`；`general` 第一个，`args.message` 必填；preset 的 `args` 包含声明的参数（`required` / `default` / `description`）和可选的 `message`。
+- 文本 `Agent types:` 行示例：
 
   ```
-  Presets: code-review — 只读 code review · role=review cwd=focus tools=read,grep web_search=true mcp=false exclude=write,edit · args: scope*（审查范围）, focus default="", prior default="无"
+  - general — 通用任务，继承当前 role，使用默认工具集 · args: message*（任务正文）
+  - code-review — 只读 code review · args: scope*（审查范围）, focus default="", prior default="无", message（额外补充消息）
   ```
 
   必填参数标 `*`，`default` 用 JSON 字符串显示，`description` 放括号里。
-- `details.agents[]` 只带精简字段 `{ id, name, status, description, role, depth, cwd, preset }`；存储里的 `tools` / `usage` / `error` 等字段可通过 Web/CLI/store 查看。
-- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `role`、`preset`、`tools`、`web_search`、`mcp`、`exclude_tools`、presetRole/presetSource、cwd、id、session、runs、模型、token/费用/context 和失败原因。
-- 文件或字段非法的 preset 在列表里会被静默跳过（不展示）；真正用 `subagent_create({ preset: "这个名字" })` 调用时才抛出带文件路径和具体原因的报错，未知 preset 的报错会列出当前可用 preset。
+- `details.subagents[]` 只带精简字段 `{ id, name, status, agent_type, description, resident }`；存储里的 `role` / `cwd` / `tools` / `usage` / `error` 等字段可通过 Web/CLI/store 查看。文本行示例：`- sub-abc123 review-one [done] agent_type=code-review — 只读 code review`（error 行尾附单行摘要）。
+- Web 只读 banner 精简显示描述、context 使用百分比（悬停看 tokens/window）和错误；点「详细信息」弹 modal，里面有 `agent_type`、`agent_type_role`、`agent_type_source`、`role`、`tools`、`web_search`、`mcp`、`exclude_tools`、cwd、id、session、runs、模型、token/费用/context 和失败原因。
+- 文件或字段非法的 preset 在列表里会被静默跳过（不展示）；真正用 `subagent_create({ agent_type: "这个名字", args })` 调用时才抛出带文件路径和具体原因的报错，未知 agent_type 的报错会列出当前可用 agent_type（含 `general`）。
 
 ## 常见报错
 
@@ -230,11 +231,11 @@ pi --mode rpc
 | `args.xxx 必须是键值映射` / `不能同时设置 required 和 default` | `args` 声明不合法 |
 | `模板使用了未声明参数: {{x}}` / `模板里有未闭合的占位符` | 模板和 `args` 不匹配（`{{message}}` 是内置占位符，不需要声明） |
 | `args.message 是保留名` | preset 在 `args` 里声明了内置占位符 `message` |
-| `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对 |
-| `preset "x" 渲染后的 prompt 为空` / `太长` | 模板渲染结果为空或超过 64KB |
-| `使用 preset 时不能同时传 prompt/role` / `使用 args 需要同时传 preset` | 混用了互斥参数（schema 会先拦截，直接调用 manager 时也会校验） |
-| `subagent "x" 不是用 preset "y" 创建的` | `subagent_send` 传的 preset 与目标条目创建时的不一致 |
-| `找不到 subagent preset "x"...可用 preset: ...` | preset 不存在（会列出可用项） |
+| `缺少必填参数: x` / `不支持参数: x` / `args.x 必须是字符串` | 调用时传参不对（`general` 只支持 `args.message`） |
+| `agent_type "x" 渲染后的 prompt 为空` / `太长` | 模板渲染结果为空或超过 64KB |
+| `不传 agent_type 时 args 只支持 message` / `必须提供非空 args.message` | `subagent_send` 普通续发参数不对 |
+| `subagent "x" 的 agent_type 是 "y"，不能用 "z" 发送` | `subagent_send` 传的 agent_type 与目标条目创建时的不一致 |
+| `找不到 subagent agent_type "x"...可用 agent_type: ...` / `找不到共享 subagent agent_type "x"` | agent_type 不存在（会列出可用项，含内置 `general`） |
 
 ## YAML 语法限制（yam 内置解析器）
 
@@ -260,5 +261,5 @@ yam 零依赖，自带一个 YAML 子集解析器（`src/yaml.mjs`），写 pres
 3. 需要固定工作目录就写 `cwd`（相对调用方 cwd，目录必须存在）。
 4. 需要限制工具就用 `tools` 白名单（只写业务工具，通信/查询协议工具和 `plan_upsert` 会自动补；需要再委派/管理时显式写 `subagent_create` / `subagent_interrupt`）；不需要联网就不写 `web_search` 或明确 `web_search: false`；不需要 MCP 就写 `mcp: false`（或者把所属 role 的 `profile.yaml` 设为 `mcp: false`）。
 5. 变化的部分写成 `args`（必填 + 默认值），固定规则写进 `prompt`，模板里只引用已声明参数。
-6. 用 `subagent_list` 确认 preset 出现在 `Presets:` 里、参数描述清晰；首次调用后用 `subagent_list` / `yam subagent ls` / Web 的「详细信息」modal 核对 role、tools、web_search、mcp、exclude 是否符合预期。
-7. 续发用 `subagent_send({ agent, preset, args })` 复用同一会话；改 preset 文件后只影响新消息，旧条目限制不变。
+6. 用 `subagent_list` 确认 preset 出现在 `Agent types:` 里、参数描述清晰；首次调用后用 `subagent_list` / `yam subagent ls` / Web 的「详细信息」modal 核对 role、tools、web_search、mcp、exclude 是否符合预期。
+7. 续发用 `subagent_send({ id, agent_type, args })` 复用同一会话；改 preset 文件后只影响新消息，旧条目限制不变。

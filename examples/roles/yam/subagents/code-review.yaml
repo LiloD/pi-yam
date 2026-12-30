@@ -5,8 +5,8 @@
 #   - 共享级：~/.yam/presets/subagents/code-review.yaml（对所有 role 可用，同名时 role 级覆盖共享）
 #
 # 父 agent 用法：
-#   首次：subagent_create({ preset: "code-review", args: { scope: "git diff main...HEAD" }, name: "review-one" })
-#   复审：subagent_send({ agent: "review-one", preset: "code-review", args: { scope: "...", prior: "上一轮 findings" } })
+#   首次：const id = subagent_create({ agent_type: "code-review", args: { scope: "git diff main...HEAD" }, name: "review-one" })
+#   复审：subagent_send({ id, agent_type: "code-review", args: { scope: "...", prior: "上一轮 findings", message: "可选补充说明" } })
 #
 # 字段参考：docs/subagent-presets.md
 # 注意：yam 的 YAML 子集只支持整行注释（# 开头），不要写行尾注释；prompt: | 块内缩进的 # 行会保留为正文。
@@ -50,7 +50,8 @@ mcp: false
 # exclude_tools: [write, edit]
 
 # 可选：模板参数声明。每个参数只能有 required（布尔，与 default 互斥）、default（字符串）、
-# description（字符串）；不传 preset 时调用方不能传 args。
+# description（字符串）；用 general 时 args 只能包含 message。
+# 另外 args.message 是所有 agent_type 通用的可选补充消息，不需要也不能在 args 里声明。
 args:
   # 必填参数：调用时缺少或只有空白会在启动子进程前报错。
   scope:
@@ -71,7 +72,7 @@ args:
     description: 复审时上一轮 findings；首轮省略
 
 # 必填：任务模板正文，渲染后拼在 yam runtime 信封之后，作为子 agent 的第一条 user 消息。
-# 用 {{参数名}} 引用上面声明的 args（只能引用已声明参数）；还可用内置 {{message}} 引用 subagent_send 附带的 message（未写占位符时非空 message 自动追加到末尾）；不能写字面量 {{。
+# 用 {{参数名}} 引用上面声明的 args（只能引用已声明参数）；还可用内置 {{message}} 引用 args.message（未写占位符时非空 message 自动追加到末尾）；不能写字面量 {{。
 # 单个参数值上限 8000 字符，渲染结果不能为空且不能超过 64KB。
 # prompt 是 user 级任务说明，不是系统提示；真正强制限制靠 role / tools / web_search / mcp / exclude_tools。
 prompt: |

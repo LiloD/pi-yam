@@ -561,7 +561,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
           type: 'toolCall',
           id: 's1',
           name: 'subagent_create',
-          arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
+          arguments: { agent_type: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
         },
       ],
       { timestamp: t0 + 100 },
@@ -571,7 +571,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
       role: 'toolResult',
       toolCallId: 's1',
       toolName: 'subagent_create',
-      content: [{ type: 'text', text: 'started subagent review-cache' }],
+      content: [{ type: 'text', text: 'sub-abc123' }],
       timestamp: t0 + 300,
     },
     assistantMsg([{ type: 'text', text: '已派发 review' }], { timestamp: t0 + 400, durationMs: 10 }),
@@ -584,15 +584,15 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
   assert.equal(/^<details[^>]*\sopen/.test(spawn), false, 'creator 卡片默认收起，只显示一行摘要');
   assert.match(spawn, /<summary><span class="fold-badge">SUBAGENT<\/span>/);
   assert.match(spawn, /class="fold-title">创建 subagent · review-cache<\/span>/);
-  assert.match(spawn, /class="fold-note">preset=code-review · scope=src\/cache\.js · focus=并发<\/span>/);
+  assert.match(spawn, /class="fold-note">agent_type=code-review · scope=src\/cache\.js · focus=并发<\/span>/);
   assert.match(spawn, /class="subagent-spawn-body"/);
-  assert.match(spawn, /preset<\/span>=code-review/);
+  assert.match(spawn, /agent_type<\/span>=code-review/);
   assert.match(spawn, /scope<\/span>=src\/cache\.js/);
   assert.match(spawn, /focus<\/span>=并发/);
-  assert.match(spawn, /started subagent review-cache/);
+  assert.match(spawn, /sub-abc123/);
   assert.match(spawn, /class="fold fold-raw" data-k="spawn-args:s1"/);
   assert.match(spawn, /<summary>参数 JSON<\/summary>/);
-  assert.match(spawn, /&quot;preset&quot;: &quot;code-review&quot;/);
+  assert.match(spawn, /&quot;agent_type&quot;: &quot;code-review&quot;/);
   assert.match(spawn, /data-hl="\d+:r"/);
   assert.equal(spawn.includes('class="fold actions"'), false, '创建块里不包动作组');
 
@@ -614,7 +614,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
             type: 'toolCall',
             id: 's2',
             name: 'subagent_create',
-            arguments: { prompt: '帮我看看并发问题', name: 'review-pending' },
+            arguments: { args: { message: '帮我看看并发问题' }, name: 'review-pending' },
           },
         ],
         { timestamp: t0 + 100, durationMs: 0 },
@@ -629,7 +629,7 @@ test('render：subagent 创建在时间线里单独显示，参数可见，其�
   assert.match(pendingSpawn, /review-pending/);
   assert.match(pendingSpawn, /class="fold-body subagent-spawn-prompt"/);
   assert.match(pendingSpawn, /帮我看看并发问题/);
-  assert.match(pendingSpawn, /&quot;prompt&quot;: &quot;帮我看看并发问题&quot;/);
+  assert.match(pendingSpawn, /&quot;message&quot;: &quot;帮我看看并发问题&quot;/);
   assert.equal(pending.children.some((c) => c.includes('class="fold actions"')), false, '只有创建调用时不额外造折叠组');
 });
 
@@ -646,7 +646,7 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
           type: 'toolCall',
           id: 'send1',
           name: 'subagent_send',
-          arguments: { agent: 'reviewer-s2', message: '修复已完成，请复核 src/cache.js', intent: 'question', mode: 'followUp' },
+          arguments: { id: 'sub-reviewer-s2', args: { message: '修复已完成，请复核 src/cache.js' }, intent: 'question', mode: 'followUp' },
         },
       ],
       { timestamp: t0 + 100 },
@@ -656,8 +656,8 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
       role: 'toolResult',
       toolCallId: 'send1',
       toolName: 'subagent_send',
-      details: { agent: 'review-cache', intent: 'question' },
-      content: [{ type: 'text', text: 'message delivered to agent review-cache' }],
+      details: { id: 'sub-review-cache', intent: 'question' },
+      content: [{ type: 'text', text: 'message delivered to agent sub-review-cache' }],
       timestamp: t0 + 300,
     },
     assistantMsg([{ type: 'text', text: '已发给 reviewer' }], { timestamp: t0 + 400, durationMs: 10 }),
@@ -667,7 +667,7 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
   assert.ok(card, 'subagent_send 是独立的 MSG 卡片，不在折叠组里');
   assert.equal(topLevelCount(card), 1, '单独块也是一个顶层元素');
   assert.match(card, /class="fold-badge">MSG TO</);
-  assert.match(card, /发给 review-cache · subagent question（需要回复）/);
+  assert.match(card, /发给 sub-review-cache · subagent question（需要回复）/);
   assert.match(card, /mode=followUp/);
   assert.match(card, /修复已完成，请复核 src\/cache\.js/);
   assert.match(card, /data-hl="\d+:r"/);
@@ -691,7 +691,7 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
             type: 'toolCall',
             id: 'send2',
             name: 'subagent_send',
-            arguments: { agent: 'builder', message: '先别提交', intent: 'note' },
+            arguments: { id: 'sub-builder', args: { message: '先别提交' }, intent: 'note' },
           },
         ],
         { timestamp: t0 + 100, durationMs: 0 },
@@ -703,7 +703,7 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
   ).find((t) => t.children);
   const pendingCard = pending.children.find((c) => c.startsWith('<details class="fold event-card agent-msg sent tone-ok"'));
   assert.ok(pendingCard, '没有结果时也显示发消息卡片');
-  assert.match(pendingCard, /发给 builder · subagent note（无需回复）/);
+  assert.match(pendingCard, /发给 sub-builder · subagent note（无需回复）/);
   assert.match(pendingCard, /先别提交/);
   assert.equal(pending.children.some((c) => c.includes('class="fold actions"')), false, '只有发消息调用时不额外造折叠组');
 
@@ -711,15 +711,15 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
     [
       userMsg('复审', t0),
       assistantMsg(
-        [{ type: 'toolCall', id: 'send3', name: 'subagent_send', arguments: { agent: 'reviewer', preset: 'code-review', args: { scope: 'src/a.js' } } }],
+        [{ type: 'toolCall', id: 'send3', name: 'subagent_send', arguments: { id: 'sub-reviewer', agent_type: 'code-review', args: { scope: 'src/a.js' } } }],
         { timestamp: t0 + 100 },
       ),
       {
         role: 'toolResult',
         toolCallId: 'send3',
         toolName: 'subagent_send',
-        details: { agent: 'reviewer', preset: 'code-review' },
-        content: [{ type: 'text', text: 'message delivered to agent reviewer' }],
+        details: { id: 'sub-reviewer' },
+        content: [{ type: 'text', text: 'message delivered to agent sub-reviewer' }],
         timestamp: t0 + 200,
       },
     ],
@@ -730,16 +730,16 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
     .find((t) => t.children)
     .children.find((c) => c.startsWith('<details class="fold event-card agent-msg sent tone-ok"'));
   assert.ok(presetCard, 'preset 发消息也显示卡片');
-  assert.match(presetCard, /发给 reviewer · subagent 消息/);
-  assert.match(presetCard, /preset=code-review · scope=src\/a\.js/);
-  assert.match(presetCard, /&quot;preset&quot;: &quot;code-review&quot;/);
+  assert.match(presetCard, /发给 sub-reviewer · subagent 消息/);
+  assert.match(presetCard, /agent_type=code-review · scope=src\/a\.js/);
+  assert.match(presetCard, /&quot;agent_type&quot;: &quot;code-review&quot;/);
   assert.match(presetCard, /&quot;scope&quot;: &quot;src\/a\.js&quot;/);
 
   const droppedCard = buildTurns(
     [
       userMsg('发消息', t0),
       assistantMsg(
-        [{ type: 'toolCall', id: 'send4', name: 'subagent_send', arguments: { agent: 'worker', message: '继续' } }],
+        [{ type: 'toolCall', id: 'send4', name: 'subagent_send', arguments: { id: 'sub-worker', args: { message: '继续' } } }],
         { timestamp: t0 + 100 },
       ),
       {
@@ -747,7 +747,7 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
         toolCallId: 'send4',
         toolName: 'subagent_send',
         isError: true,
-        details: { agent: 'worker', disposition: 'dropped' },
+        details: { id: 'sub-worker', disposition: 'dropped' },
         content: [{ type: 'text', text: 'message dropped for agent worker（subagent 被中断，消息未投递）' }],
         timestamp: t0 + 200,
       },
@@ -761,6 +761,55 @@ test('render：subagent_send 作为发给 agent 的 MSG 卡片单独显示，不
   assert.ok(droppedCard, '未投递的发消息卡片要标失败样式');
   assert.match(droppedCard, /message dropped for agent worker（subagent 被中断，消息未投递）/);
   assert.match(droppedCard, /继续/);
+});
+
+test('render：历史会话里的旧 subagent preset/message 参数仍能展示', () => {
+  clearToolBodies();
+  const t0 = 1733234401000;
+  const msgs = [
+    userMsg('看下旧会话', t0),
+    assistantMsg(
+      [
+        {
+          type: 'toolCall',
+          id: 'old-spawn',
+          name: 'subagent_create',
+          arguments: { preset: 'code-review', args: { scope: 'src/x.js' }, name: 'legacy-review', prompt: '检查旧会话' },
+        },
+        {
+          type: 'toolCall',
+          id: 'old-send',
+          name: 'subagent_send',
+          arguments: { agent: 'legacy-review', message: '再复核一遍', preset: 'code-review', intent: 'question' },
+        },
+      ],
+      { timestamp: t0 + 100 },
+    ),
+    {
+      role: 'toolResult',
+      toolCallId: 'old-spawn',
+      toolName: 'subagent_create',
+      content: [{ type: 'text', text: 'started subagent legacy-review' }],
+      timestamp: t0 + 200,
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'old-send',
+      toolName: 'subagent_send',
+      content: [{ type: 'text', text: 'message delivered to agent legacy-review' }],
+      timestamp: t0 + 300,
+    },
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const spawn = turn.children.find((c) => c.startsWith('<details class="fold event-card subagent-spawn'));
+  assert.ok(spawn, '旧格式创建卡片仍显示');
+  assert.match(spawn, /preset<\/span>=code-review/);
+  assert.match(spawn, /class="fold-body subagent-spawn-prompt">检查旧会话/);
+  const card = turn.children.find((c) => c.startsWith('<details class="fold event-card agent-msg sent'));
+  assert.ok(card, '旧格式发消息卡片仍显示');
+  assert.match(card, /发给 legacy-review · subagent question（需要回复）/);
+  assert.match(card, /preset=code-review/);
+  assert.match(card, /再复核一遍/);
 });
 
 test('render：普通工具折叠组的起点仍取工具结果时间，不受 subagent 时间线影响', () => {
@@ -1822,7 +1871,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     {
       id: 'sub-1',
       path: 'worker',
-      preset: 'code-review',
+      agentType: 'code-review',
       status: 'running',
       description: '做点事 <script>',
       model: 'fake/fake-1',
@@ -1837,8 +1886,8 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.equal(html.includes('subagent-bar-label'), false, 'tab 已经是子代理，不再重复 SUBAGENTS 标题');
   assert.match(html, /data-subagent-id="sub-1"/);
   assert.match(html, /<span class="dot running"><\/span>/);
-  assert.match(html, /<span class="subagent-chip-preset">code-review<\/span>/, 'chip 显示 preset');
-  assert.match(html, /title="worker · preset=code-review · 做点事/, 'chip tooltip 带 preset');
+  assert.match(html, /<span class="subagent-chip-preset">code-review<\/span>/, 'chip 显示 agent_type');
+  assert.match(html, /title="worker · agent_type=code-review · 做点事/, 'chip tooltip 带 agent_type');
   assert.match(html, /class="subagent-chip on" data-subagent-id="sub-2"/, '当前选中的子 agent 要有选中态');
   assert.equal(html.includes('<span class="dot on">'), false, '已完成的 subagent 不再展示绿点');
   assert.match(html, /<span class="dot err"><\/span>/);
@@ -1899,9 +1948,9 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
     path: 'worker/checker',
     status: 'error',
     role: 'dev',
-    preset: 'code-review',
-    presetRole: 'dev',
-    presetSource: 'role',
+    agentType: 'code-review',
+    agentTypeRole: 'dev',
+    agentTypeSource: 'role',
     cwd: 'C:/tmp/focus',
     tools: ['read', 'grep'],
     webSearch: false,
@@ -1929,7 +1978,7 @@ test('render：subagent 条列出路径/状态，banner 显示只读和会话信
   assert.match(banner, /class="subagent-banner-main">[\s\S]*?class="subagent-banner-desc">检查 &lt;b&gt;改动&lt;\/b&gt;/, '描述和元信息放在同一行');
   assert.equal(banner.includes('</div>\n    检查'), false, '描述不再单独另起一行');
   assert.match(banner, /boom &lt;tag&gt;/, '错误仍直接显示在 banner');
-  for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'mcp=', 'exclude=', 'id=sub-1', 'session=sess-1', 'runs=', 'model ', 'tokens ', 'cost ', 'fork']) {
+  for (const hidden of ['role=', 'agent_type=', 'tools=', 'web_search=', 'mcp=', 'exclude=', 'id=sub-1', 'session=sess-1', 'runs=', 'model ', 'tokens ', 'cost ', 'fork']) {
     assert.equal(banner.includes(hidden), false, `精简 banner 不应展示 ${hidden}`);
   }
   assert.equal(banner.includes('subagent-banner-stats'), false, '统计信息移到详细信息 modal');

@@ -12,7 +12,7 @@ import { yamExtensionArgs, subagentToolArgs } from './extensions.mjs';
 import { isSafePathName } from './ids.mjs';
 import { readUnread } from './inbox.mjs';
 import { agentMailboxId } from './message.mjs';
-import { resolveCallerPreset, resolvePresetForRole, resolveSharedPreset } from './subagent-presets.mjs';
+import { resolveCallerAgentType, resolveAgentTypeForRole, resolveSharedAgentType } from './subagent-presets.mjs';
 import {
   subagentsRoot,
   readSubagentStore,
@@ -1302,30 +1302,12 @@ export class SubagentManager {
     const ws = payload.workspace;
     if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
     const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
-    const { preset: presetName } = validateCreateParams(payload);
-    let prompt = payload.prompt;
-    let role = payload.role ?? null;
-    let cwd = payload.cwd ?? null;
-    let presetDescription = '';
-    let tools = [];
-    let webSearch = null;
-    let mcp = null;
-    let excludeTools = [];
-    let presetRole = null;
-    let presetSource = null;
-    if (presetName) {
-      const resolved = resolveCallerPreset(this.home, payload.workspace, payload.parent || {}, presetName, payload.args);
-      prompt = resolved.prompt;
-      role = resolved.role;
-      cwd = payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim() ? payload.cwd : resolved.cwd;
-      tools = resolved.tools;
-      webSearch = resolved.webSearch;
-      mcp = resolved.mcp;
-      excludeTools = resolved.excludeTools;
-      presetDescription = resolved.description;
-      presetRole = resolved.sourceRole || null;
-      presetSource = resolved.source || null;
-    }
+    const { agentType, args } = validateCreateParams(payload);
+    const resolved = resolveCallerAgentType(this.home, payload.workspace, payload.parent || {}, agentType, args);
+    const prompt = resolved.prompt;
+    const role = resolved.role ?? null;
+    const cwd =
+      payload.cwd !== undefined && payload.cwd !== null && String(payload.cwd).trim() ? payload.cwd : resolved.cwd;
     const created = createSubagent({
       home: this.home,
       workspace: payload.workspace,
@@ -1334,16 +1316,16 @@ export class SubagentManager {
       prompt,
       name: payload.name ?? null,
       role,
-      description: payload.description || presetDescription || '',
+      description: payload.description || resolved.description || '',
       pi: payload.pi || 'pi',
       cwd,
-      preset: presetName,
-      presetRole,
-      presetSource,
-      tools,
-      webSearch,
-      mcp,
-      excludeTools,
+      agentType,
+      agentTypeRole: resolved.sourceRole || null,
+      agentTypeSource: resolved.source || null,
+      tools: resolved.tools,
+      webSearch: resolved.webSearch,
+      mcp: resolved.mcp,
+      excludeTools: resolved.excludeTools,
       limits,
     });
     const pendingInput = {
@@ -1365,9 +1347,9 @@ export class SubagentManager {
     this.touch();
     const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
     const ws = payload.workspace;
-    const { preset: presetName } = validateSendParams(payload);
-    let rawMessage = presetName ? '' : payload.message;
-    let entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
+    const { id, agentType, args } = validateSendParams(payload);
+    let rawMessage = agentType ? '' : args.message;
+    let entry = resolveSubagent(this.home, ws, payload.tree || null, id).entry;
     let key = this.key(ws, entry.id);
     let runtime = this.runtimes.get(key);
     let waits = 0;
@@ -1376,31 +1358,29 @@ export class SubagentManager {
       await (runtime.stopPromise || Promise.resolve()).catch(() => {});
       if (this.closing) throw new Error('subagent manager 已停止');
       if (this.stoppingWorkspaces.has(ws)) throw new Error('workspace 正在停止');
-      entry = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef).entry;
+      entry = resolveSubagent(this.home, ws, payload.tree || null, id).entry;
       key = this.key(ws, entry.id);
       runtime = this.runtimes.get(key);
     }
     if (runtime) runtime.limits = { ...(runtime.limits || {}), ...limits };
-    if (presetName) {
-      if (entry.preset !== presetName) {
+    if (agentType) {
+      if (entry.agentType !== agentType) {
         throw new Error(
-          `subagent "${entry.path || entry.name}" 不是用 preset "${presetName}" 创建的（当前 preset: ${entry.preset || '无'}）`,
+          `subagent "${entry.id}" 的 agent_type 是 "${entry.agentType}"，不能用 "${agentType}" 发送`,
         );
       }
-      const presetOptions = { message: payload.message };
       const resolved =
-        entry.presetSource === 'shared'
-          ? resolveSharedPreset(this.home, presetName, payload.args, presetOptions)
-          : entry.presetRole
-            ? resolvePresetForRole(this.home, entry.presetRole, presetName, payload.args, {
-                sharedFallback: false,
-                ...presetOptions,
-              })
-            : resolveCallerPreset(this.home, ws, payload.parent || {}, presetName, payload.args, presetOptions);
+        entry.agentTypeSource === 'shared'
+          ? resolveSharedAgentType(this.home, agentType, args)
+          : entry.agentTypeRole
+            ? resolveAgentTypeForRole(this.home, entry.agentTypeRole, agentType, args, { sharedFallback: false })
+            : resolveCallerAgentType(this.home, ws, payload.parent || {}, agentType, args);
       rawMessage = resolved.prompt;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
-    const sender = payload.from ? formatAgentSenderMessage(payload.from, intent, rawMessage) : rawMessage;
+    const sender = payload.from
+      ? formatAgentSenderMessage(payload.from, intent, rawMessage, { replyTo: payload.fromId || null })
+      : rawMessage;
     const baseMessage = sender;
     const mode = payload.mode === 'followUp' ? 'followUp' : 'steer';
     const message =
@@ -1411,7 +1391,7 @@ export class SubagentManager {
         ? wrapSubagentPrompt(entry, rawMessage, {
             workspace: ws,
             limits,
-            sender: payload.from ? { from: payload.from, intent } : null,
+            sender: payload.from ? { from: payload.from, replyTo: payload.fromId || null, intent } : null,
           })
         : baseMessage;
     const item = {
@@ -1537,7 +1517,8 @@ export class SubagentManager {
   async interrupt(payload) {
     this.touch();
     const ws = payload.workspace;
-    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
+    if (typeof payload?.id !== 'string' || !payload.id.trim()) throw new Error('id 不能为空');
+    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.id.trim());
     const entry = resolved.entry;
     const callerId = payload.parent?.subagentId || null;
     if (callerId && !isSubagentDescendant(this.home, ws, callerId, entry.id)) {
@@ -1624,7 +1605,8 @@ export class SubagentManager {
   answer(payload) {
     this.touch();
     const ws = payload.workspace;
-    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.targetRef);
+    if (typeof payload?.id !== 'string' || !payload.id.trim()) throw new Error('id 不能为空');
+    const resolved = resolveSubagent(this.home, ws, payload.tree || null, payload.id.trim());
     const entry = resolved.entry;
     const runtime = this.runtimes.get(this.key(ws, entry.id));
     const busy =
@@ -1639,6 +1621,7 @@ export class SubagentManager {
       name: entry.name,
       path: entry.path,
       status: entry.status,
+      agentType: entry.agentType || 'general',
       role: entry.role,
       depth: entry.depth,
       description: String(entry.description || '').slice(0, 2000),

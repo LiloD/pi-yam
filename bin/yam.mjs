@@ -360,8 +360,8 @@ async function main(argv) {
           if (row.queued) tags.push(`queued=${row.queued}`);
           const tail = tags.length ? `  (${tags.join(', ')})` : '';
           const failure = row.status === 'error' && row.error ? `  error: ${subagentErrorSummary(row.error)}` : '';
-          const preset = row.preset ? `  preset=${row.preset}` : '';
-          console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}${preset}  ${row.description || ''}${tail}${failure}`.trimEnd());
+          const agentType = row.agentType ? `  agent_type=${row.agentType}` : '';
+          console.log(`${row.path}  [${row.status}]  role=${row.role}  depth=${row.depth}${agentType}  ${row.description || ''}${tail}${failure}`.trimEnd());
         }
         return;
       }

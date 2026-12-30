@@ -26,7 +26,7 @@ import {
   isAlive,
 } from '../src/subagent-manager.mjs';
 import yamSubagentExtension, { sendResultText } from '../src/extension/yam-subagent.mjs';
-import { listSubagentPresets, renderPresetPrompt, resolveCallerPreset, resolvePresetForRole } from '../src/subagent-presets.mjs';
+import { listSubagentPresets, listCallerAgentTypes, renderPresetPrompt, resolveCallerAgentType, resolveAgentTypeForRole } from '../src/subagent-presets.mjs';
 import { YAM_BASE_TOOL_NAMES, YAM_PROTOCOL_TOOL_NAMES, YAM_WEB_TOOL_NAMES, subagentToolArgs } from '../src/extensions.mjs';
 
 import { removeDirSync, sleep, waitFor } from './helpers.mjs';
@@ -135,6 +135,13 @@ function residentInList(text) {
   return String(text || '').includes('(resident)');
 }
 
+function subagentIdOf(home, name) {
+  const rows = listSubagents(home, 'w1');
+  const row = rows.find((entry) => entry.path === name || entry.name === name);
+  if (!row) throw new Error(`test helper: subagent not found: ${name}`);
+  return row.id;
+}
+
 test('subagent：sendResultText 按 disposition 区分模型可见文本', () => {
   assert.match(sendResultText('started', 'a'), /message delivered to agent a \(new run started\)/);
   assert.match(sendResultText('queued', 'a'), /message queued for agent a/);
@@ -143,25 +150,34 @@ test('subagent：sendResultText 按 disposition 区分模型可见文本', () =>
   assert.match(sendResultText(null, 'a'), /message delivered to agent a$/);
 });
 
-test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非法组合', async () => {
+test('subagent：新工具 schema 保持正交，运行时校验拒绝非法参数', async () => {
   const { root, home } = makeHome();
   try {
     const tools = makeTools();
     const create = tools.get('subagent_create').parameters;
-    assert.deepEqual(create.anyOf, [{ required: ['prompt'] }, { required: ['preset'] }]);
-    assert.deepEqual(create.not, { required: ['prompt', 'preset'] });
-    assert.deepEqual(create.if, { required: ['preset'] });
-    assert.deepEqual(create.then, { not: { required: ['role'] } });
-    assert.deepEqual(create.dependentRequired, { args: ['preset'] });
+    assert.equal(create.anyOf, undefined);
+    assert.equal(create.not, undefined);
+    assert.equal(create.if, undefined);
+    assert.equal(create.then, undefined);
+    assert.equal(create.dependentRequired, undefined);
+    assert.deepEqual(Object.keys(create.properties).sort(), ['agent_type', 'args', 'cwd', 'description', 'name']);
+    assert.equal(create.properties.prompt, undefined);
+    assert.equal(create.properties.role, undefined);
+    assert.equal(create.properties.preset, undefined);
     assert.equal(create.properties.fork, undefined);
     assert.match(create.properties.name.description, /不能叫 main/);
     assert.doesNotMatch(create.properties.name.description, /lead/);
+    assert.match(create.properties.args.description, /general 需要 message/);
+
     const send = tools.get('subagent_send').parameters;
-    assert.deepEqual(send.anyOf, [{ required: ['message'] }, { required: ['preset'] }]);
-    assert.equal(send.not, undefined, 'preset 和 message 可以同时传');
-    assert.deepEqual(send.dependentRequired, { args: ['preset'] });
-    assert.match(send.properties.message.description, /配合 preset 时作为额外补充信息/);
-    assert.match(send.properties.preset.description, /可同时传 message 作为额外补充信息/);
+    assert.deepEqual(send.required, ['id']);
+    assert.deepEqual(Object.keys(send.properties).sort(), ['agent_type', 'args', 'id', 'intent', 'mode']);
+    assert.equal(send.anyOf, undefined);
+    assert.equal(send.dependentRequired, undefined);
+    assert.equal(send.properties.agent, undefined);
+    assert.equal(send.properties.message, undefined);
+    assert.equal(send.properties.preset, undefined);
+    assert.match(send.properties.args.description, /不传 agent_type 时只能传 message/);
 
     const prepareCreate = tools.get('subagent_create').prepareArguments;
     const prepareSend = tools.get('subagent_send').prepareArguments;
@@ -169,53 +185,58 @@ test('subagent：工具 schema 表达二选一约束，运行时校验拒绝非�
     assert.equal(typeof prepareSend, 'function');
     assert.deepEqual(
       prepareCreate({
-        prompt: '',
+        agent_type: '',
         description: 'Review plan 契约改动',
         name: 'review-plan-contract',
-        role: '',
         cwd: '',
-        preset: 'reviewer',
-        args: { scope: 'x' },
+        args: { scope: 'x', focus: null },
       }),
-      { description: 'Review plan 契约改动', name: 'review-plan-contract', preset: 'reviewer', args: { scope: 'x' } },
-      '模型把空 prompt/role/cwd 与 preset 同传时，按未传清理后再做 schema 校验',
+      { description: 'Review plan 契约改动', name: 'review-plan-contract', args: { scope: 'x' } },
+      '空的可选字段和 args 里的 null 在 schema 校验前按未传清理',
     );
-    assert.deepEqual(prepareCreate({ prompt: 'hi', preset: '' }), { prompt: 'hi' });
-    assert.deepEqual(prepareCreate({ prompt: '  ', preset: 'p' }), { preset: 'p' });
-    assert.deepEqual(prepareCreate({ prompt: '', preset: '' }), { prompt: '' }, '没有 preset 时保留空 prompt，让运行时给出明确错误');
-    assert.deepEqual(prepareCreate({ prompt: 'hi', preset: 'p' }), { prompt: 'hi', preset: 'p' }, '非空互斥值仍交给 schema 拒绝');
+    assert.deepEqual(prepareCreate({ agent_type: 'p' }), { agent_type: 'p' });
+    assert.deepEqual(prepareCreate({ args: null }), {});
+    assert.deepEqual(prepareCreate({ args: { message: 'hi' } }), { args: { message: 'hi' } });
     assert.deepEqual(
-      prepareSend({ agent: 'a', message: '', preset: 'p', mode: '', intent: '', args: null }),
-      { agent: 'a', preset: 'p' },
+      prepareSend({ id: 'sub-1', args: { message: '', extra: null }, agent_type: '', mode: '', intent: ' ', args2: null }),
+      { id: 'sub-1', args: { message: '' }, args2: null },
     );
-    assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', preset: '' }), { agent: 'a', message: 'hi' });
-    assert.deepEqual(prepareSend({ agent: 'a', message: 'hi', mode: '', intent: ' ' }), { agent: 'a', message: 'hi' });
-    assert.deepEqual(
-      prepareSend({ agent: 'a', message: 'hi', preset: 'p', args: { scope: 'x' } }),
-      { agent: 'a', message: 'hi', preset: 'p', args: { scope: 'x' } },
-      '非空 message 与 preset 同时保留',
-    );
+    assert.deepEqual(prepareSend({ id: 'sub-1', args: { message: 'hi' }, agent_type: 'p', mode: 'steer' }), {
+      id: 'sub-1',
+      args: { message: 'hi' },
+      agent_type: 'p',
+      mode: 'steer',
+    });
+
     const sid = 'sess-schema';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
       await assert.rejects(
         () => tools.get('subagent_create').execute('c1', {}, null, () => {}, parentCtx(sid)),
-        /prompt 不能为空/,
+        /agent_type "general" 缺少必填参数: message/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c2', { prompt: 'x', preset: 'p' }, null, () => {}, parentCtx(sid)),
-        /不能同时传 prompt/,
+        () => tools.get('subagent_create').execute('c2', { agent_type: 'missing', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
+        /找不到 subagent agent_type "missing".*可用 agent_type: general/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c3', { preset: 'p', role: 'dev' }, null, () => {}, parentCtx(sid)),
-        /不能同时传 role/,
+        () => tools.get('subagent_create').execute('c3', { args: {} }, null, () => {}, parentCtx(sid)),
+        /缺少必填参数: message/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c4', { prompt: 'x', args: {} }, null, () => {}, parentCtx(sid)),
-        /使用 args 需要同时传 preset/,
+        () => tools.get('subagent_create').execute('c4', { args: { message: 123 } }, null, () => {}, parentCtx(sid)),
+        /args.message 必须是字符串/,
       );
       await assert.rejects(
-        () => tools.get('subagent_send').execute('s1', { agent: 'x' }, null, () => {}, parentCtx(sid)),
-        /message 不能为空/,
+        () => tools.get('subagent_send').execute('s1', { id: 'sub-1' }, null, () => {}, parentCtx(sid)),
+        /必须提供非空 args.message/,
+      );
+      await assert.rejects(
+        () => tools.get('subagent_send').execute('s2', { id: 'sub-1', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
+        /不传 agent_type 时 args 只支持 message/,
+      );
+      await assert.rejects(
+        () => tools.get('subagent_send').execute('s3', { id: '', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
+        /id 不能为空/,
       );
     });
   } finally {
@@ -271,17 +292,16 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, FAKE_PI_ENV_FILE: envFile }), async () => {
       const started = await tools
         .get('subagent_create')
-        .execute('c1', { prompt: 'hello child', name: 'reviewer', description: 'review diff' }, null, () => {}, parentCtx(sid));
-      assert.match(started.content[0].text, /started subagent reviewer \(role=dev/);
-      assert.equal(started.details.name, 'reviewer');
-      assert.equal(started.details.role, 'dev', '默认继承父 agent 的 role');
-      assert.equal(started.details.status, 'starting');
-      assert.ok(started.details.messageId, 'spawn 返回本次输入的 messageId');
+        .execute('c1', { name: 'reviewer', description: 'review diff', args: { message: 'hello child' } }, null, () => {}, parentCtx(sid));
+      assert.match(started.content[0].text, /^sub-[a-z0-9]+$/);
+      assert.deepEqual(started.details, { id: started.content[0].text });
       assert.ok(managerStatus(home).running, 'manager daemon 应自动拉起');
 
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       assert.equal(entry.path, 'reviewer');
+      assert.equal(entry.id, started.details.id);
+      assert.equal(entry.role, 'dev', '默认继承父 agent 的 role');
       assert.equal(entry.result, 'echo: hello child');
       assert.equal(entry.model, 'fake/fake-1');
       assert.equal(entry.usage?.total, 15, 'manager 从 Pi 读取 token 用量并落 store');
@@ -327,20 +347,20 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
       assert.equal(notice.data.kind, 'subagent-settled');
       assert.equal(notice.data.path, 'reviewer');
       assert.equal(notice.data.droppedQueued, undefined, '正常完成不带丢弃队列提示');
-      assert.deepEqual(notice.data.inputs, [
-        { id: started.details.messageId, mode: 'start', preview: 'hello child' },
-      ]);
+      assert.equal(notice.data.inputs.length, 1);
+      assert.match(notice.data.inputs[0].id, /^q-/);
+      assert.equal(notice.data.inputs[0].mode, 'start');
+      assert.equal(notice.data.inputs[0].preview, 'hello child');
 
       const list = await tools.get('subagent_list').execute('c2', {}, null, () => {}, parentCtx(sid));
-      assert.match(list.content[0].text, /Subagent capacity: running=0, limit=8/);
-      assert.match(list.content[0].text, /main \[root\]/);
-      assert.match(list.content[0].text, /reviewer \[done\] — review diff/);
+      assert.match(list.content[0].text, /Capacity: running=0, limit=8/);
+      assert.match(list.content[0].text, /reviewer \[done\] agent_type=general — review diff/);
       assert.equal(residentInList(list.content[0].text), true, '子 agent 默认常驻在 manager 里');
 
       const sent = await tools
         .get('subagent_send')
-        .execute('c3', { agent: 'reviewer', message: 'follow up' }, null, () => {}, parentCtx(sid));
-      assert.match(sent.content[0].text, /message delivered to agent reviewer \(new run started\)/);
+        .execute('c3', { id: subagentIdOf(home, 'reviewer'), args: { message: 'follow up' } }, null, () => {}, parentCtx(sid));
+      assert.match(sent.content[0].text, /message delivered to agent sub-[a-z0-9]+ \(new run started\)/);
 
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -363,31 +383,36 @@ test('subagent：名字唯一、role 校验、深度限制、子 agent 可给根
     const sid = 'sess-parent-2';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
       await assert.rejects(
-        () => tools.get('subagent_interrupt').execute('i-main', { agent: 'main' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_interrupt').execute('i-main', { id: 'main' }, null, () => {}, parentCtx(sid)),
         /main 是根 agent，不是 subagent/,
       );
       await assert.rejects(
-        () => tools.get('subagent_read').execute('r-main', { agent: 'main' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_read').execute('r-main', { id: 'main' }, null, () => {}, parentCtx(sid)),
         /main 是根 agent，不是 subagent/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('x', { prompt: 'x', name: 'lead' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('x', { name: 'lead', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
         /subagent 名不合法/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('x', { prompt: 'x', role: 'nope' }, null, () => {}, parentCtx(sid)),
-        /找不到 role/,
+        () => tools.get('subagent_create').execute('x', { agent_type: 'nope', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
+        /找不到 subagent agent_type "nope".*可用 agent_type: general/,
       );
 
-      const first = await tools.get('subagent_create').execute('c1', { prompt: 'one', name: 'worker' }, null, () => {}, parentCtx(sid));
-      assert.equal(first.details.name, 'worker');
+      const first = await tools.get('subagent_create').execute('c1', { name: 'worker', args: { message: 'one' } }, null, () => {}, parentCtx(sid));
+      assert.deepEqual(first.details, { id: first.content[0].text });
+      assert.equal(first.details.id, subagentIdOf(home, 'worker'));
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c2', { prompt: 'two', name: 'worker' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('c2', { name: 'worker', args: { message: 'two' } }, null, () => {}, parentCtx(sid)),
         /subagent 名已存在/,
       );
-      const other = await tools.get('subagent_create').execute('c3', { prompt: 'three' }, null, () => {}, parentCtx(sid));
-      assert.equal(other.details.name, 'agent-1', '省略名字时自动选空闲的 agent-1');
+      const other = await tools.get('subagent_create').execute('c3', { args: { message: 'three' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).every((e) => e.status === 'done'));
+      assert.equal(
+        listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.id === other.details.id)?.name,
+        'agent-1',
+        '省略名字时自动选空闲的 agent-1',
+      );
 
       const [worker] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       const childEnv = baseEnv(home, {
@@ -401,19 +426,19 @@ test('subagent：名字唯一、role 校验、深度限制、子 agent 可给根
       });
       await withEnv(childEnv, async () => {
         await assert.rejects(
-          () => tools.get('subagent_create').execute('g1', { prompt: 'grand' }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
+          () => tools.get('subagent_create').execute('g1', { args: { message: 'grand' } }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
           /深度超过上限/,
         );
         const sent = await tools
           .get('subagent_send')
-          .execute('m1', { agent: 'main', message: 'report to root' }, null, () => {}, parentCtx(`child-session-${worker.id}`));
+          .execute('m1', { id: 'main', args: { message: 'report to root' } }, null, () => {}, parentCtx(`child-session-${worker.id}`));
         assert.match(sent.content[0].text, /message delivered to agent main/);
         await assert.rejects(
-          () => tools.get('subagent_send').execute('m-lead', { agent: 'lead', message: 'x' }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
-          /找不到 subagent "lead"/,
+          () => tools.get('subagent_send').execute('m-lead', { id: 'sub-missing', args: { message: 'x' } }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
+          /找不到 subagent "sub-missing"/,
         );
         await assert.rejects(
-          () => tools.get('subagent_read').execute('r-child-main', { agent: 'main' }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
+          () => tools.get('subagent_read').execute('r-child-main', { id: 'main' }, null, () => {}, parentCtx(`child-session-${worker.id}`)),
           /main 是根 agent，不是 subagent/,
         );
       });
@@ -422,10 +447,9 @@ test('subagent：名字唯一、role 校验、深度限制、子 agent 可给根
       );
 
       await withEnv({ ...childEnv, YAM_SUBAGENT_MAX_DEPTH: '2' }, async () => {
-        const grand = await tools
+        await tools
           .get('subagent_create')
-          .execute('g2', { prompt: 'grand', name: 'checker' }, null, () => {}, parentCtx(`child-session-${worker.id}`));
-        assert.equal(grand.details.name, 'worker/checker', '路径包含父路径');
+          .execute('g2', { name: 'checker', args: { message: 'grand' } }, null, () => {}, parentCtx(`child-session-${worker.id}`));
       });
       await waitFor(() => {
         const rows = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -451,17 +475,18 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
       YAM_SUBAGENT_TIMEOUT_MS: '1000',
     });
     await withEnv(env, async () => {
-      const first = await tools.get('subagent_create').execute('c1', { prompt: 'slow', name: 'slow-one' }, null, () => {}, parentCtx(sid));
-      assert.equal(first.details.name, 'slow-one');
+      const first = await tools.get('subagent_create').execute('c1', { name: 'slow-one', args: { message: 'slow' } }, null, () => {}, parentCtx(sid));
+      assert.deepEqual(first.details, { id: first.content[0].text });
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
+      assert.equal(listSubagents(home, 'w1', { tree: `session:${sid}` })[0].name, 'slow-one');
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c2', { prompt: 'second' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('c2', { args: { message: 'second' } }, null, () => {}, parentCtx(sid)),
         /并发已满/,
       );
       const steered = await tools
         .get('subagent_send')
-        .execute('s1', { agent: 'slow-one', message: 'hi' }, null, () => {}, parentCtx(sid));
-      assert.match(steered.content[0].text, /message queued for agent slow-one/);
+        .execute('s1', { id: subagentIdOf(home, 'slow-one'), args: { message: 'hi' } }, null, () => {}, parentCtx(sid));
+      assert.match(steered.content[0].text, /message queued for agent sub-[a-z0-9]+/);
       assert.equal(steered.details.disposition, 'queued');
       const running = listSubagents(home, 'w1', { tree: `session:${sid}` })[0];
       updateSubagent(home, 'w1', running.id, (e) => ({
@@ -494,12 +519,12 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
     const tools = makeTools();
     const sid = 'sess-parent-4';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:1500', name: 'steer-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'steer-one', args: { message: 'hold:1500' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       const steered = await tools
         .get('subagent_send')
-        .execute('s1', { agent: 'steer-one', message: 'hurry', mode: 'steer' }, null, () => {}, parentCtx(sid));
-      assert.match(steered.content[0].text, /message queued for agent steer-one/);
+        .execute('s1', { id: subagentIdOf(home, 'steer-one'), mode: 'steer', args: { message: 'hurry' } }, null, () => {}, parentCtx(sid));
+      assert.match(steered.content[0].text, /message queued for agent sub-[a-z0-9]+/);
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done';
@@ -508,7 +533,7 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
       assert.match(steeredEntry.result, /steer:/);
       assert.match(steeredEntry.result, /hurry/);
 
-      await tools.get('subagent_create').execute('c2', { prompt: 'hold:5000', name: 'long-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c2', { name: 'long-one', args: { message: 'hold:5000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() =>
         listSubagents(home, 'w1', { tree: `session:${sid}` }).some((e) => e.name === 'long-one' && e.status === 'running'),
       );
@@ -519,7 +544,7 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
       }));
       const interrupted = await tools
         .get('subagent_interrupt')
-        .execute('i1', { agent: 'long-one' }, null, () => {}, parentCtx(sid));
+        .execute('i1', { id: subagentIdOf(home, 'long-one') }, null, () => {}, parentCtx(sid));
       assert.match(interrupted.content[0].text, /interrupted subagent long-one/);
       assert.equal(interrupted.details.interrupted, true);
       await waitFor(() => {
@@ -546,20 +571,20 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
 
       const resumed = await tools
         .get('subagent_send')
-        .execute('s2', { agent: 'long-one', message: 'after interrupt' }, null, () => {}, parentCtx(sid));
-      assert.match(resumed.content[0].text, /message delivered to agent long-one/);
+        .execute('s2', { id: subagentIdOf(home, 'long-one'), args: { message: 'after interrupt' } }, null, () => {}, parentCtx(sid));
+      assert.match(resumed.content[0].text, /message delivered to agent sub-[a-z0-9]+/);
       await waitFor(() => {
         const e = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((r) => r.name === 'long-one');
         return e?.status === 'done' && /after interrupt/.test(e.result || '');
       });
 
-      await tools.get('subagent_create').execute('c3', { prompt: 'hold:5000', name: 'stop-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c3', { name: 'stop-one', args: { message: 'hold:5000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() =>
         listSubagents(home, 'w1', { tree: `session:${sid}` }).some((e) => e.name === 'stop-one' && e.status === 'running'),
       );
       const stopped = await tools
         .get('subagent_interrupt')
-        .execute('i2', { agent: 'stop-one', stop: true }, null, () => {}, parentCtx(sid));
+        .execute('i2', { id: subagentIdOf(home, 'stop-one'), stop: true }, null, () => {}, parentCtx(sid));
       assert.match(stopped.content[0].text, /stopped subagent stop-one/);
       await waitFor(() => {
         const e = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((r) => r.name === 'stop-one');
@@ -598,7 +623,7 @@ test('subagent：默认结算后立即回收子进程，subagent_send 冷恢复�
             .filter((l) => l.trim() === cmd).length
         : 0;
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:1200', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'worker', args: { message: 'hold:1200' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.childPid;
@@ -616,15 +641,15 @@ test('subagent：默认结算后立即回收子进程，subagent_send 冷恢复�
       assert.equal(countOf('get_state'), 1);
       const idleStop = await tools
         .get('subagent_interrupt')
-        .execute('i0', { agent: 'worker', stop: true }, null, () => {}, parentCtx(sid));
+        .execute('i0', { id: subagentIdOf(home, 'worker'), stop: true }, null, () => {}, parentCtx(sid));
       assert.equal(idleStop.details.interrupted, false);
       assert.equal(idleStop.details.stopped, false, '已回收的 agent 没有实际可停的进程');
       assert.match(idleStop.content[0].text, /no active run for worker/);
 
       const sent = await tools
         .get('subagent_send')
-        .execute('s1', { agent: 'worker', message: 'second run' }, null, () => {}, parentCtx(sid));
-      assert.match(sent.content[0].text, /message delivered to agent worker/);
+        .execute('s1', { id: subagentIdOf(home, 'worker'), args: { message: 'second run' } }, null, () => {}, parentCtx(sid));
+      assert.match(sent.content[0].text, /message delivered to agent sub-[a-z0-9]+/);
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.runs === 2 && e.status === 'done';
@@ -661,12 +686,12 @@ test('subagent：默认 error 结算后也立即回收子进程', async () => {
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
     });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:5000', name: 'err-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'err-one', args: { message: 'hold:5000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.childPid;
       });
-      await tools.get('subagent_interrupt').execute('i1', { agent: 'err-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_interrupt').execute('i1', { id: subagentIdOf(home, 'err-one') }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'error' && e.childPid === null;
@@ -717,8 +742,8 @@ test('subagent：回收进行中的 send 等停止完成后冷恢复', async () 
         const res = await manager.send({
           workspace: 'w1',
           tree: `session:${sid}`,
-          targetRef: 'race-one',
-          message: 'second',
+          id: subagentIdOf(home, 'race-one'),
+          args: { message: 'second' },
           limits,
         });
         await stopping;
@@ -765,12 +790,12 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
             .filter((l) => l.trim() === cmd).length
         : 0;
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'first run', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'worker', args: { message: 'first run' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
       assert.equal(countOf('get_state'), 1);
       assert.equal(countOf('prompt'), 1);
 
-      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'second run' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'worker'), args: { message: 'second run' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.runs === 2 && e.status === 'done';
@@ -782,7 +807,7 @@ test('subagent：空闲回收常驻子进程，下次 send 用 --session 恢复�
         const l = await tools.get('subagent_list').execute('l-idle', {}, null, () => {}, parentCtx(sid));
         return !residentInList(l.content[0].text);
       });
-      await tools.get('subagent_send').execute('s2', { agent: 'worker', message: 'third run' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s2', { id: subagentIdOf(home, 'worker'), args: { message: 'third run' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.runs === 3 && e.status === 'done';
@@ -849,20 +874,24 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
     const tools = makeTools();
     const sid = 'sess-parent-8';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'first answer', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'worker', args: { message: 'first answer' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
+      const siblingStart = await tools
+        .get('subagent_create')
+        .execute('c2', { name: 'sibling', args: { message: 'sibling answer' } }, null, () => {}, parentCtx(sid));
+      await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'sibling')?.status === 'done');
 
-      const first = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const first = await tools.get('subagent_read').execute('a1', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
       assert.equal(first.content[0].text, 'echo: first answer');
       assert.equal(first.details.answer, 'echo: first answer');
       assert.equal(first.details.busy, false);
 
-      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'hold:1200' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'worker'), args: { message: 'hold:1200' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'running' && e.runs === 2;
       });
-      const during = await tools.get('subagent_read').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const during = await tools.get('subagent_read').execute('a2', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
       assert.equal(during.details.busy, true);
       assert.equal(during.details.answer, 'echo: first answer', '运行中仍能读到上一次完成的回答');
       assert.match(during.content[0].text, /still working/);
@@ -870,7 +899,7 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done' && e.runs === 2;
       });
-      const after = await tools.get('subagent_read').execute('a3', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const after = await tools.get('subagent_read').execute('a3', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
       assert.match(after.details.answer, /Agent main sent a message/);
       assert.match(after.details.answer, /hold:1200/);
       assert.equal(after.details.busy, false);
@@ -888,11 +917,11 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
       await withEnv(childEnv, async () => {
         const q = await tools
           .get('subagent_send')
-          .execute('m1', { agent: 'main', message: 'need info', intent: 'question' }, null, () => {}, parentCtx(`child-session-${worker.id}`));
+          .execute('m1', { id: 'main', intent: 'question', args: { message: 'need info' } }, null, () => {}, parentCtx(`child-session-${worker.id}`));
         assert.equal(q.details.intent, 'question');
         const n = await tools
           .get('subagent_send')
-          .execute('m2', { agent: 'main', message: 'fyi', intent: 'note' }, null, () => {}, parentCtx(`child-session-${worker.id}`));
+          .execute('m2', { id: 'main', intent: 'note', args: { message: 'fyi' } }, null, () => {}, parentCtx(`child-session-${worker.id}`));
         assert.equal(n.details.intent, 'note');
       });
       await waitFor(() => {
@@ -906,13 +935,32 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
       const qEvent = events.find((e) => e.text === 'need info');
       assert.equal(qEvent.data.intent, 'question');
       assert.equal(qEvent.data.replyWith, 'subagent_send');
+      assert.equal(qEvent.data.from, 'worker');
+      assert.equal(qEvent.data.fromId, worker.id, '根 agent 收到的问题消息带发送方 subagent id');
+      assert.equal(qEvent.data.replyTo, worker.id);
+      assert.equal(qEvent.replyTo, worker.id, 'mailbox 事件的 replyTo 指向发送方 id');
       const nEvent = events.find((e) => e.text === 'fyi');
       assert.equal(nEvent.data.intent, 'note');
       assert.equal(nEvent.data.replyWith, undefined);
 
+      await withEnv(childEnv, async () => {
+        await tools
+          .get('subagent_send')
+          .execute('m3', { id: siblingStart.details.id, intent: 'question', args: { message: 'ask sibling' } }, null, () => {}, parentCtx(`child-session-${worker.id}`));
+      });
+      await waitFor(() => {
+        const sibling = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.id === siblingStart.details.id);
+        return sibling?.status === 'done' && sibling.runs === 2 && /ask sibling/.test(sibling.result || '');
+      });
+      const siblingEntry = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.id === siblingStart.details.id);
+      assert.ok(
+        siblingEntry.result.includes(`Agent worker asks (reply with subagent_send to ${worker.id}):`),
+        '子 agent 互发提问时回复提示用发送方 id 而不是展示名',
+      );
+
       const asked = await tools
         .get('subagent_send')
-        .execute('s2', { agent: 'worker', message: 'please check', intent: 'question' }, null, () => {}, parentCtx(sid));
+        .execute('s2', { id: subagentIdOf(home, 'worker'), intent: 'question', args: { message: 'please check' } }, null, () => {}, parentCtx(sid));
       assert.equal(asked.details.intent, 'question');
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -923,7 +971,7 @@ test('subagent：intent 区分通知和提问，subagent_read 只读查最近完
 
       await tools
         .get('subagent_send')
-        .execute('s3', { agent: 'worker', message: 'just fyi', intent: 'note' }, null, () => {}, parentCtx(sid));
+        .execute('s3', { id: subagentIdOf(home, 'worker'), intent: 'note', args: { message: 'just fyi' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done' && /just fyi/.test(e.result || '');
@@ -946,7 +994,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
       YAM_SUBAGENT_TIMEOUT_MS: '5000',
     });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:2000', name: 'recover-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'recover-one', args: { message: 'hold:2000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       const old = managerStatus(home);
       assert.equal(old.running, true);
@@ -955,7 +1003,7 @@ test('subagent：manager 被杀后下次调用自动拉起并从持久状态恢�
 
       await tools
         .get('subagent_create')
-        .execute('c2', { prompt: 'helper', name: 'helper-one' }, null, () => {}, parentCtx(sid));
+        .execute('c2', { name: 'helper-one', args: { message: 'helper' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const rows = listSubagents(home, 'w1', { tree: `session:${sid}` });
         const one = rows.find((r) => r.name === 'recover-one');
@@ -983,7 +1031,7 @@ test('subagent：子进程崩溃后 manager 自动重启并重试当前 prompt',
       FAKE_PI_PROMPT_READY_FILE: readyFile,
     });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:2000', name: 'crash-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'crash-one', args: { message: 'hold:2000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim().split('\n').length === 1);
       await waitFor(() =>
@@ -1066,7 +1114,7 @@ test('subagent：扩展交互 UI 自动取消，不挂起直到超时', async ()
     const tools = makeTools();
     const sid = 'sess-parent-ui';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '1000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'ext-select', name: 'ui-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'ui-one', args: { message: 'ext-select' } }, null, () => {}, parentCtx(sid));
       await waitFor(
         () => {
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -1088,7 +1136,7 @@ test('subagent：prompt disposition=handled 时立即收尾，不占着 running 
     const tools = makeTools();
     const sid = 'sess-parent-handled';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '1000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'handled', name: 'handled-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'handled-one', args: { message: 'handled' } }, null, () => {}, parentCtx(sid));
       await waitFor(
         () => {
           const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
@@ -1112,7 +1160,7 @@ test('subagent：保留名 main 不能用作子 agent 名；workspace id 有路�
     const sid = 'sess-parent-name';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
       await assert.rejects(
-        () => tools.get('subagent_create').execute('x', { prompt: 'x', name: 'main' }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('x', { name: 'main', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
         /subagent 名不合法/,
       );
     });
@@ -1131,7 +1179,7 @@ test('subagent：停止 workspace 会停掉 manager 子进程，remove 清理 su
     const tools = makeTools();
     const sid = 'sess-parent-rm';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hold:5000', name: 'rm-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'rm-one', args: { message: 'hold:5000' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1')[0]?.status === 'running');
       const before = listSubagents(home, 'w1')[0];
       assert.ok(before.sessionFile && fs.existsSync(before.sessionFile));
@@ -1166,7 +1214,7 @@ test('subagent：idle 回收后 inbox 有新事件会重新拉起子 agent 消�
         YAM_SUBAGENT_IDLE_MS: '80',
       }),
       async () => {
-        await tools.get('subagent_create').execute('c1', { prompt: 'hello', name: 'wake-one' }, null, () => {}, parentCtx(sid));
+        await tools.get('subagent_create').execute('c1', { name: 'wake-one', args: { message: 'hello' } }, null, () => {}, parentCtx(sid));
         await waitFor(() => listSubagents(home, 'w1')[0]?.status === 'done');
         await waitFor(
           async () => {
@@ -1211,7 +1259,7 @@ test('subagent：启动收尾慢于 idleMs 时不会被提前回收，初始 pro
         FAKE_PI_SESSION_STATS_DELAY_MS: '200',
       }),
       async () => {
-        await tools.get('subagent_create').execute('c1', { prompt: 'hello', name: 'slow-setup' }, null, () => {}, parentCtx(sid));
+        await tools.get('subagent_create').execute('c1', { name: 'slow-setup', args: { message: 'hello' } }, null, () => {}, parentCtx(sid));
         await waitFor(
           () => {
             const entry = listSubagents(home, 'w1')[0];
@@ -1233,7 +1281,7 @@ test('subagent：CLI ls 从运行中的 manager 读取 resident 状态', async (
     const tools = makeTools();
     const sid = 'sess-parent-cli';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'hello', name: 'cli-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'cli-one', args: { message: 'hello' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1')[0]?.status === 'done');
       const out = execFileSync(
         process.execPath,
@@ -1346,13 +1394,14 @@ test('subagent：subagent_list details 收敛为稳定字段，错误行附单�
     await withEnv(baseEnv(home, { PI_SESSION_ID: 'sess-list-fields' }), async () => {
       const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx('sess-list-fields'));
       const text = list.content[0].text;
-      assert.match(text, /good-one \[done\] — good task/);
-      assert.match(text, /bad-one \[error\] — bad task — 子进程异常退出 详细原因在这里/);
+      assert.match(text, /good-one \[done\] agent_type=general — good task/);
+      assert.match(text, /bad-one \[error\] agent_type=general — bad task · 子进程异常退出 详细原因在这里/);
+      assert.match(text, /- general — 通用任务，继承当前 role，使用默认工具集 · args: message\*（任务正文）/);
       assert.deepEqual(list.details.capacity, { running: 0, limit: 8 });
-      assert.equal(list.details.root, 'main');
-      const goodAgent = list.details.agents.find((a) => a.name === 'good-one');
-      assert.deepEqual(Object.keys(goodAgent).sort(), ['cwd', 'depth', 'description', 'id', 'name', 'preset', 'role', 'status']);
-      for (const field of ['runs', 'model', 'usage', 'contextUsage', 'finishedAt', 'queued', 'failure', 'error', 'fork', 'resident']) {
+      assert.equal(list.details.root, undefined);
+      const goodAgent = list.details.subagents.find((a) => a.name === 'good-one');
+      assert.deepEqual(Object.keys(goodAgent).sort(), ['agent_type', 'description', 'id', 'name', 'resident', 'status']);
+      for (const field of ['runs', 'model', 'usage', 'contextUsage', 'finishedAt', 'queued', 'failure', 'error', 'fork']) {
         assert.equal(goodAgent[field], undefined, `details 不再带存储字段 ${field}`);
       }
       const storedGood = listSubagents(home, 'w1', { tree: 'session:sess-list-fields' }).find((a) => a.name === 'good-one');
@@ -1361,7 +1410,7 @@ test('subagent：subagent_list details 收敛为稳定字段，错误行附单�
       assert.equal(storedGood.usage.total, 15);
       assert.equal(storedGood.contextUsage.percent, 1.5);
       assert.equal(storedGood.finishedAt, 1700000000000);
-      const badAgent = list.details.agents.find((a) => a.name === 'bad-one');
+      const badAgent = list.details.subagents.find((a) => a.name === 'bad-one');
       assert.equal(badAgent.error, undefined);
       assert.equal(badAgent.failure, undefined);
       assert.equal(badAgent.status, 'error');
@@ -1484,7 +1533,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
     const tools = makeTools();
     const sid = 'sess-parent-artifact';
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
-      await tools.get('subagent_create').execute('c1', { prompt: 'first answer', name: 'worker' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { name: 'worker', args: { message: 'first answer' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
       const [first] = listSubagents(home, 'w1', { tree: `session:${sid}` });
       const firstPath = path.join(first.sessionDir, 'result-1.md');
@@ -1495,7 +1544,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       assert.equal(firstNotice.text, 'echo: first answer', '小回答通知不附文件路径噪音');
       assert.equal(firstNotice.data.answerPath, firstPath);
 
-      await tools.get('subagent_send').execute('s1', { agent: 'worker', message: 'second answer' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'worker'), args: { message: 'second answer' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.runs === 2 && e.status === 'done';
@@ -1506,13 +1555,13 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       assert.equal(fs.readFileSync(firstPath, 'utf8'), 'echo: first answer', '上一轮 artifact 不被覆盖');
       assert.match(fs.readFileSync(secondPath, 'utf8'), /second answer/);
 
-      const small = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const small = await tools.get('subagent_read').execute('a1', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
       assert.equal(small.details.answerTruncated, false);
       assert.equal(small.details.answerPath, secondPath);
       assert.doesNotMatch(small.content[0].text, /result-2\.md/);
 
       const huge = 'A'.repeat(70 * 1024);
-      await tools.get('subagent_create').execute('c2', { prompt: huge, name: 'big-one' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c2', { name: 'big-one', args: { message: huge } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'big-one')?.status === 'done');
       const big = listSubagents(home, 'w1', { tree: `session:${sid}` }).find((e) => e.name === 'big-one');
       const bigPath = path.join(big.sessionDir, 'result-1.md');
@@ -1533,7 +1582,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       assert.ok(Buffer.byteLength(bigNotice.text, 'utf8') <= 64 * 1024);
       assert.ok(bigNotice.text.includes(bigPath), '截断通知要给出完整回答的文件路径');
 
-      const bigAnswer = await tools.get('subagent_read').execute('a2', { agent: 'big-one' }, null, () => {}, parentCtx(sid));
+      const bigAnswer = await tools.get('subagent_read').execute('a2', { id: subagentIdOf(home, 'big-one') }, null, () => {}, parentCtx(sid));
       assert.equal(bigAnswer.details.answerTruncated, true);
       assert.equal(bigAnswer.details.answerPath, bigPath);
       assert.ok(bigAnswer.content[0].text.includes(bigPath), 'subagent_read 截断时也要给出路径');
@@ -1592,11 +1641,11 @@ test('subagent：运行中 subagent_read 返回当前进展并标注不是最终
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
       await tools
         .get('subagent_create')
-        .execute('c1', { prompt: `progress:600:${midText}`, name: 'worker' }, null, () => {}, parentCtx(sid));
+        .execute('c1', { name: 'worker', args: { message: `progress:600:${midText}` } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'running');
       let during = null;
       await waitFor(async () => {
-        during = await tools.get('subagent_read').execute('a1', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+        during = await tools.get('subagent_read').execute('a1', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
         return Boolean(during.details.progress);
       });
       assert.equal(during.details.busy, true);
@@ -1611,7 +1660,7 @@ test('subagent：运行中 subagent_read 返回当前进展并标注不是最终
         const [e] = listSubagents(home, 'w1', { tree: `session:${sid}` });
         return e?.status === 'done';
       });
-      const after = await tools.get('subagent_read').execute('a2', { agent: 'worker' }, null, () => {}, parentCtx(sid));
+      const after = await tools.get('subagent_read').execute('a2', { id: subagentIdOf(home, 'worker') }, null, () => {}, parentCtx(sid));
       assert.equal(after.details.busy, false);
       assert.equal(after.details.progress, null);
       assert.match(after.details.answer, /echo: progress:600:正在检查生命周期/);
@@ -1703,7 +1752,7 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     const spawnGuidelines = createTool.promptGuidelines.join('\n');
     assert.match(spawnGuidelines, /需要独立上下文、全新视角、独立复核或并行范围的任务时，用 subagent_create/);
     assert.match(spawnGuidelines, /subagent 有独立上下文/);
-    assert.match(spawnGuidelines, /创建 subagent 时，prompt 参数必须包含完整的目标、约束、文件路径、验收与输出要求/);
+    assert.match(spawnGuidelines, /创建 subagent 时，任务要求必须写完整（general 放在 args\.message/);
     assert.match(spawnGuidelines, /共享同一 workspace 文件系统/);
     assert.match(spawnGuidelines, /不隔离文件/);
     assert.match(spawnGuidelines, /检查最终 diff 并运行相关测试/);
@@ -1714,14 +1763,14 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(sendGuidelines, /不要轮询或 sleep/);
     assert.match(sendGuidelines, /只剩等结果时结束本轮/);
     assert.match(sendGuidelines, /结果会作为 yam msg 唤醒/);
-    assert.match(sendGuidelines, /用 preset 续发\/复审时，结构化参数传 args，额外补充说明可传 message/);
-    assert.match(sendGuidelines, /preset 模板可用 \{\{message\}\} 引用/);
+    assert.match(sendGuidelines, /用 agent_type 续发\/复审时，args 按该 agent_type 的声明填写/);
+    assert.match(sendGuidelines, /模板可用 \{\{message\}\} 引用/);
     assert.match(sendGuidelines, /没有占位符时自动附在渲染结果末尾/);
     assert.match(mainTools.get('subagent_send').description, /不要发“收到\/谢谢”/);
     assert.match(mainTools.get('subagent_send').description, /不要回复 note/);
     assert.match(
       mainTools.get('subagent_list').promptGuidelines.join('\n'),
-      /创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 preset/,
+      /创建或复用 subagent 前，用 subagent_list 查看当前树已有的 subagent、状态、容量和可用 agent_type 与 args 定义/,
     );
     assert.equal(mainTools.get('subagent_read').promptGuidelines, undefined);
     assert.equal(mainTools.get('subagent_interrupt').promptGuidelines, undefined);
@@ -1849,7 +1898,7 @@ test('subagent：interrupt 只允许根 agent 或祖先中断后代', async () =
     const rootEnv = baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_MAX_DEPTH: '2' });
     const rootTools = makeTools(rootEnv);
     await withEnv(rootEnv, async () => {
-      const res = await rootTools.get('subagent_interrupt').execute('i-root', { agent: 'sibling' }, null, () => {}, parentCtx(sid));
+      const res = await rootTools.get('subagent_interrupt').execute('i-root', { id: subagentIdOf(home, 'sibling') }, null, () => {}, parentCtx(sid));
       assert.match(res.content[0].text, /no active run for sibling/);
     });
 
@@ -1866,14 +1915,14 @@ test('subagent：interrupt 只允许根 agent 或祖先中断后代', async () =
     const childTools = makeTools(childEnv);
     await withEnv(childEnv, async () => {
       await assert.rejects(
-        () => childTools.get('subagent_interrupt').execute('i-sibling', { agent: 'sibling' }, null, () => {}, parentCtx(`child-${parent.id}`)),
+        () => childTools.get('subagent_interrupt').execute('i-sibling', { id: subagentIdOf(home, 'sibling') }, null, () => {}, parentCtx(`child-${parent.id}`)),
         /只能中断自己派生的子 agent/,
       );
       await assert.rejects(
-        () => childTools.get('subagent_interrupt').execute('i-self', { agent: 'parent' }, null, () => {}, parentCtx(`child-${parent.id}`)),
+        () => childTools.get('subagent_interrupt').execute('i-self', { id: subagentIdOf(home, 'parent') }, null, () => {}, parentCtx(`child-${parent.id}`)),
         /只能中断自己派生的子 agent/,
       );
-      const res = await childTools.get('subagent_interrupt').execute('i-child', { agent: 'child' }, null, () => {}, parentCtx(`child-${parent.id}`));
+      const res = await childTools.get('subagent_interrupt').execute('i-child', { id: subagentIdOf(home, 'child') }, null, () => {}, parentCtx(`child-${parent.id}`));
       assert.match(res.content[0].text, /no active run for parent\/child/);
     });
   } finally {
@@ -1964,10 +2013,10 @@ test('subagent：首次续跑（runs=0 的错误条目）注入 yam_agent_messag
         const res = await manager.send({
           workspace: 'w1',
           tree,
-          targetRef: 'retry-one',
+          id: subagentIdOf(home, 'retry-one'),
           from: 'main',
           intent: 'note',
-          message: '请检查 a < b & c',
+          args: { message: '请检查 a < b & c' },
           limits,
         });
         assert.equal(res.disposition, 'started');
@@ -2026,7 +2075,7 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
         delayId = created.entry.id;
         await waitFor(() => runtime && !runtime.runActive && delayId !== created.entry.id);
 
-        const sent = await manager.send({ workspace: 'w1', tree, targetRef: 'race-one', message: 'hold:2000', limits });
+        const sent = await manager.send({ workspace: 'w1', tree, id: subagentIdOf(home, 'race-one'), args: { message: 'hold:2000' }, limits });
         assert.equal(sent.disposition, 'started');
         await sleep(260);
         const mid = listSubagents(home, 'w1', { tree })[0];
@@ -2111,8 +2160,8 @@ test('subagent：interrupt 期间子进程崩溃不重跑 prompt；并行 send �
         });
         await manager.kickStart('w1', crash.entry.id, limits);
         await waitFor(() => listSubagents(home, 'w1', { tree }).find((r) => r.id === crash.entry.id)?.status === 'running');
-        const crashInt = manager.interrupt({ workspace: 'w1', tree, targetRef: 'crash-one' });
-        const crashSend = await manager.send({ workspace: 'w1', tree, targetRef: 'crash-one', message: 'during abort', limits });
+        const crashInt = manager.interrupt({ workspace: 'w1', tree, id: subagentIdOf(home, 'crash-one') });
+        const crashSend = await manager.send({ workspace: 'w1', tree, id: subagentIdOf(home, 'crash-one'), args: { message: 'during abort' }, limits });
         assert.equal(crashSend.disposition, 'dropped');
         const res = await crashInt;
         assert.equal(res.interrupted, true);
@@ -2142,8 +2191,8 @@ test('subagent：interrupt 期间子进程崩溃不重跑 prompt；并行 send �
         });
         await manager.kickStart('w1', keep.entry.id, limits);
         await waitFor(() => listSubagents(home, 'w1', { tree }).find((r) => r.id === keep.entry.id)?.status === 'running');
-        const intP = manager.interrupt({ workspace: 'w1', tree, targetRef: 'keep-one' });
-        const sendRes = await manager.send({ workspace: 'w1', tree, targetRef: 'keep-one', message: 'parallel', limits });
+        const intP = manager.interrupt({ workspace: 'w1', tree, id: subagentIdOf(home, 'keep-one') });
+        const sendRes = await manager.send({ workspace: 'w1', tree, id: subagentIdOf(home, 'keep-one'), args: { message: 'parallel' }, limits });
         assert.equal(sendRes.disposition, 'dropped', 'interrupt 期间的 send 要明确告知未投递');
         await intP;
         await waitFor(() => {
@@ -2235,8 +2284,8 @@ test('subagent：spawn 可指定 cwd，子进程在指定目录运行', async ()
       async () => {
         const started = await tools
           .get('subagent_create')
-          .execute('c1', { prompt: 'focused task', name: 'cwd-one', cwd: 'focus' }, null, () => {}, parentCtx(sid));
-        assert.equal(started.details.cwd, sub);
+          .execute('c1', { name: 'cwd-one', cwd: 'focus', args: { message: 'focused task' } }, null, () => {}, parentCtx(sid));
+        assert.deepEqual(started.details, { id: started.content[0].text });
         await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'cwd-one')?.status === 'done');
         const entry = listSubagents(home, 'w1', { tree }).find((e) => e.name === 'cwd-one');
         assert.equal(entry.cwd, sub);
@@ -2249,9 +2298,9 @@ test('subagent：spawn 可指定 cwd，子进程在指定目录运行', async ()
         const header = JSON.parse(fs.readFileSync(entry.sessionFile, 'utf8').split('\n')[0]);
         assert.equal(real(header.cwd), real(sub));
         const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
-        assert.equal(list.details.agents.find((a) => a.name === 'cwd-one').cwd, sub);
-        assert.match(list.content[0].text, /cwd-one \[done\].*cwd=/);
-        assert.equal(list.details.agents.find((a) => a.name === 'r1').cwd, sub);
+        assert.equal(list.details.subagents.find((a) => a.name === 'cwd-one')?.status, 'done');
+        assert.match(list.content[0].text, /cwd-one \[done\] agent_type=general/);
+        assert.equal(listSubagents(home, 'w1', { tree }).find((a) => a.name === 'r1')?.cwd, sub);
       },
     );
   } finally {
@@ -2268,11 +2317,11 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
     await withEnv(baseEnv(home, { PI_SESSION_ID: sid, YAM_SUBAGENT_IDLE_MS: '60000', YAM_SUBAGENT_TIMEOUT_MS: '5000' }), async () => {
       const started = await tools
         .get('subagent_create')
-        .execute('c1', { prompt: 'hold:1500', name: 'run-one' }, null, () => {}, parentCtx(sid));
+        .execute('c1', { name: 'run-one', args: { message: 'hold:1500' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'running');
       const steered = await tools
         .get('subagent_send')
-        .execute('s1', { agent: 'run-one', message: 'hurry up', mode: 'steer' }, null, () => {}, parentCtx(sid));
+        .execute('s1', { id: subagentIdOf(home, 'run-one'), mode: 'steer', args: { message: 'hurry up' } }, null, () => {}, parentCtx(sid));
       assert.ok(steered.details.messageId, 'send 返回 messageId');
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
@@ -2281,14 +2330,15 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
       await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
       const first = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(first.data.failure, undefined, '成功结算不带 failure');
-      assert.deepEqual(first.data.inputs, [
-        { id: started.details.messageId, mode: 'start', preview: 'hold:1500' },
-        { id: steered.details.messageId, mode: 'steer', preview: 'hurry up' },
-      ]);
+      assert.equal(first.data.inputs.length, 2);
+      assert.match(first.data.inputs[0].id, /^q-/);
+      assert.equal(first.data.inputs[0].mode, 'start');
+      assert.equal(first.data.inputs[0].preview, 'hold:1500');
+      assert.deepEqual(first.data.inputs[1], { id: steered.details.messageId, mode: 'steer', preview: 'hurry up' });
 
       const sent = await tools
         .get('subagent_send')
-        .execute('s2', { agent: 'run-one', message: 'next task' }, null, () => {}, parentCtx(sid));
+        .execute('s2', { id: subagentIdOf(home, 'run-one'), args: { message: 'next task' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
         return e?.runs === 2 && e.status === 'done';
@@ -2396,9 +2446,8 @@ test('subagent：manager 停止时通知 manager_stopped 并带 inputs 与 dropp
           workspace: 'w1',
           tree,
           parent: { agent: 'main', sessionId: sid, sessionFile: null },
-          prompt: 'hold:5000',
+          args: { message: 'hold:5000' },
           name: 'close-one',
-          role: 'dev',
           pi: FAKE,
           limits,
         });
@@ -2487,9 +2536,8 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
           workspace: 'w1',
           tree,
           parent: { agent: 'main', sessionId: sid, sessionFile: null },
-          prompt: 'first task',
+          args: { message: 'first task' },
           name: 'startup-one',
-          role: 'dev',
           pi: 'yam-no-such-pi-for-test',
           limits,
         });
@@ -2533,7 +2581,7 @@ prompt: |
   上一轮：{{prior}}
 `;
 
-test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可用 preset', async () => {
+test('subagent：agent_type 固定 role/cwd/工具并渲染模板，列表展示可用 agent_type', async () => {
   const { root, home, wsDir } = makeHome();
   try {
     const focus = path.join(wsDir, 'focus');
@@ -2554,27 +2602,22 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
     await withEnv(env, async () => {
       const started = await tools
         .get('subagent_create')
-        .execute(
-          'c1',
-          { preset: 'code-review', args: { scope: 'git diff main...HEAD', focus: '并发安全' }, name: 'review-one' },
-          null,
-          () => {},
-          parentCtx(sid),
-        );
-      assert.equal(started.details.preset, 'code-review');
-      assert.equal(started.details.role, 'review');
-      assert.equal(started.details.cwd, focus);
-      assert.ok(started.details.messageId);
+        .execute('c1', { agent_type: 'code-review', args: { scope: 'git diff main...HEAD', focus: '并发安全' }, name: 'review-one' }, null, () => {}, parentCtx(sid));
+      assert.match(started.content[0].text, /^sub-[a-z0-9]+$/);
+      assert.deepEqual(started.details, { id: started.content[0].text });
       await waitFor(() => listSubagents(home, 'w1', { tree: `session:${sid}` })[0]?.status === 'done');
       const [entry] = listSubagents(home, 'w1', { tree: `session:${sid}` });
-      assert.equal(entry.preset, 'code-review');
+      assert.equal(entry.id, started.details.id);
+      assert.equal(entry.agentType, 'code-review');
+      assert.equal(entry.agentTypeRole, 'dev');
+      assert.equal(entry.agentTypeSource, 'role');
       assert.equal(entry.role, 'review');
       assert.equal(entry.cwd, focus);
       assert.deepEqual(entry.tools, ['read', 'grep']);
       assert.equal(entry.webSearch, true);
       assert.equal(entry.mcp, false);
       assert.deepEqual(entry.excludeTools, ['write', 'edit']);
-      assert.equal(entry.description, '只读 code review', '未显式 description 时取 preset 的 description');
+      assert.equal(entry.description, '只读 code review', '未显式 description 时取 agent_type 的 description');
 
       const prompt = JSON.parse(fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean)[0]);
       assert.match(prompt, /^<yam_subagent_runtime /);
@@ -2590,54 +2633,59 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
       assert.match(entry.result, /只读审查，不要修改文件。/);
 
       const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean)[0]);
-      assert.ok(argv.includes('--no-mcp'), 'preset mcp:false 要传 --no-mcp');
+      assert.ok(argv.includes('--no-mcp'), 'agent_type mcp:false 要传 --no-mcp');
       const xt = argv.indexOf('--exclude-tools');
-      assert.ok(xt >= 0, 'preset spawn 要传 --exclude-tools');
+      assert.ok(xt >= 0, 'agent_type spawn 要传 --exclude-tools');
       assert.equal(argv[xt + 1], 'write,edit');
       const tl = argv.indexOf('--tools');
-      assert.ok(tl >= 0, 'preset spawn 要传 --tools');
+      assert.ok(tl >= 0, 'agent_type spawn 要传 --tools');
       assert.deepEqual(
         argv[tl + 1].split(','),
         ['read', 'grep', ...YAM_BASE_TOOL_NAMES, ...YAM_WEB_TOOL_NAMES],
-        '--tools 保留 preset 白名单并自动补上 subagent 协议工具；web_search=true 才补 web 工具',
+        '--tools 保留 agent_type 白名单并自动补上 subagent 协议工具；web_search=true 才补 web 工具',
       );
 
       const childEnv = JSON.parse(fs.readFileSync(envFile, 'utf8').split('\n').filter(Boolean)[0]);
       const real = (p) => fs.realpathSync.native(p).toLowerCase();
-      assert.equal(real(childEnv.cwd), real(focus), '子进程 cwd 来自 preset');
+      assert.equal(real(childEnv.cwd), real(focus), '子进程 cwd 来自 agent_type');
 
       const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
       const text = list.content[0].text;
-      assert.match(text, /Presets: code-review — 只读 code review/);
-      assert.match(text, /tools=read,grep/);
-      assert.match(text, /web_search=true/);
-      assert.match(text, /mcp=false/);
-      assert.match(text, /review-one \[done\] — 只读 code review · preset=code-review · cwd=/);
-      assert.deepEqual(list.details.presets, [
+      assert.match(text, /Agent types:/);
+      assert.match(text, /- general — 通用任务，继承当前 role，使用默认工具集 · args: message\*（任务正文）/);
+      assert.match(
+        text,
+        /- code-review — 只读 code review · args: scope\*（审查范围）, focus default="", prior default="无", message（额外补充消息）/,
+      );
+      assert.match(text, new RegExp(`- ${started.details.id} review-one \\[done\\] agent_type=code-review — 只读 code review`));
+      assert.doesNotMatch(text, /tools=read,grep/);
+      assert.deepEqual(list.details.agent_types, [
+        {
+          name: 'general',
+          description: '通用任务，继承当前 role，使用默认工具集',
+          args: { message: { required: true, description: '任务正文' } },
+        },
         {
           name: 'code-review',
           description: '只读 code review',
-          role: 'review',
-          cwd: 'focus',
-          tools: ['read', 'grep'],
-          webSearch: true,
-          mcp: false,
-          excludeTools: ['write', 'edit'],
           args: {
             scope: { required: true, description: '审查范围' },
             focus: { required: false, default: '' },
             prior: { required: false, default: '无' },
+            message: { required: false, description: '额外补充消息' },
           },
         },
       ]);
-      assert.match(text, /args: scope\*（审查范围）, focus default="", prior default="无"/);
-      const row = list.details.agents.find((a) => a.name === 'review-one');
-      assert.equal(row.preset, 'code-review');
-      assert.equal(entry.presetRole, 'dev');
-      assert.deepEqual(entry.tools, ['read', 'grep']);
-      assert.equal(entry.webSearch, true);
-      assert.deepEqual(entry.excludeTools, ['write', 'edit']);
-      assert.equal(row.presetRole, undefined);
+      const row = list.details.subagents.find((a) => a.name === 'review-one');
+      assert.deepEqual(row, {
+        id: started.details.id,
+        name: 'review-one',
+        status: 'done',
+        agent_type: 'code-review',
+        description: '只读 code review',
+        resident: true,
+      });
+      assert.equal(row.agentTypeRole, undefined);
       assert.equal(row.tools, undefined);
       assert.equal(row.webSearch, undefined);
       assert.equal(row.excludeTools, undefined);
@@ -2647,7 +2695,7 @@ test('subagent：preset 固定 role/cwd/工具并渲染模板，列表展示可�
         [path.join(HERE, '..', 'bin', 'yam.mjs'), '--home', home, 'subagent', 'ls', 'w1'],
         { encoding: 'utf8', env: { ...process.env, ...env, NODE_OPTIONS: '' } },
       );
-      assert.match(cli, /preset=code-review/);
+      assert.match(cli, /agent_type=code-review/);
     });
   } finally {
     await cleanup(root, home);
@@ -2674,25 +2722,14 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
     await withEnv(env, async () => {
       await tools
         .get('subagent_create')
-        .execute('c1', { preset: 'code-review', args: { scope: 'round 1' }, name: 'review-one' }, null, () => {}, parentCtx(sid));
+        .execute('c1', { agent_type: 'code-review', args: { scope: 'round 1' }, name: 'review-one' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
 
       const sent = await tools
         .get('subagent_send')
-        .execute(
-          's1',
-          {
-            agent: 'review-one',
-            preset: 'code-review',
-            args: { scope: 'round 2', focus: '回归', prior: '上一轮 findings' },
-            mode: 'followUp',
-          },
-          null,
-          () => {},
-          parentCtx(sid),
-        );
-      assert.equal(sent.details.preset, 'code-review');
+        .execute('s1', { id: subagentIdOf(home, 'review-one'), agent_type: 'code-review', args: { scope: 'round 2', focus: '回归', prior: '上一轮 findings' }, mode: 'followUp' }, null, () => {}, parentCtx(sid), );
       assert.ok(sent.details.messageId);
+      assert.deepEqual(sent.details, { id: subagentIdOf(home, 'review-one'), disposition: 'started', messageId: sent.details.messageId });
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
         return e?.status === 'done' && e.runs === 2;
@@ -2717,14 +2754,8 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
 
       const extra = await tools
         .get('subagent_send')
-        .execute(
-          's2',
-          { agent: 'review-one', preset: 'code-review', args: { scope: 'round 3' }, message: '额外补充：注意并发' },
-          null,
-          () => {},
-          parentCtx(sid),
-        );
-      assert.equal(extra.details.preset, 'code-review');
+        .execute('s2', { id: subagentIdOf(home, 'review-one'), agent_type: 'code-review', args: { scope: 'round 3', message: '额外补充：注意并发' } }, null, () => {}, parentCtx(sid), );
+      assert.equal(extra.details.id, subagentIdOf(home, 'review-one'));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
         return e?.status === 'done' && e.runs === 3;
@@ -2745,30 +2776,28 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
         () =>
           tools
             .get('subagent_send')
-            .execute('s3', { agent: 'review-one', preset: 'other', args: {} }, null, () => {}, parentCtx(sid)),
-        /不是用 preset "other" 创建的/,
+            .execute('s3', { id: subagentIdOf(home, 'review-one'), agent_type: 'other', args: {} }, null, () => {}, parentCtx(sid)),
+        /agent_type 是 "code-review"，不能用 "other" 发送/,
       );
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c-args', { prompt: 'hi', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
-        /使用 args 需要同时传 preset/,
+        () => tools.get('subagent_create').execute('c-args', { args: { scope: 'x', message: 'hi' } }, null, () => {}, parentCtx(sid)),
+        /agent_type "general" 不支持参数: scope/,
       );
       await assert.rejects(
-        () => tools.get('subagent_send').execute('s-args', { agent: 'review-one', message: 'hi', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
-        /使用 args 需要同时传 preset/,
+        () => tools.get('subagent_send').execute('s-args', { id: subagentIdOf(home, 'review-one'), args: { scope: 'x', message: 'hi' } }, null, () => {}, parentCtx(sid)),
+        /不传 agent_type 时 args 只支持 message（不支持: scope）/,
       );
       await assert.rejects(
         () =>
           tools
             .get('subagent_create')
-            .execute('c2', { preset: 'missing', args: {} }, null, () => {}, parentCtx(sid)),
-        /找不到 subagent preset "missing".*可用 preset: code-review/,
+            .execute('c2', { agent_type: 'missing', args: {} }, null, () => {}, parentCtx(sid)),
+        /找不到 subagent agent_type "missing".*可用 agent_type: general, code-review/,
       );
       for (const [params, pattern] of [
-        [{ preset: 'code-review', args: { scope: 'x' }, prompt: 'hi' }, /不能同时传 prompt/],
-        [{ preset: 'code-review', args: { scope: 'x' }, role: 'dev' }, /不能同时传 role/],
-        [{ preset: 'code-review', args: {} }, /缺少必填参数: scope/],
-        [{ preset: 'code-review', args: { scope: 'x', nope: 'y' } }, /不支持参数: nope/],
-        [{ preset: 'code-review', args: { scope: 123 } }, /args\.scope 必须是字符串/],
+        [{ agent_type: 'code-review', args: {} }, /缺少必填参数: scope/],
+        [{ agent_type: 'code-review', args: { scope: 'x', nope: 'y' } }, /不支持参数: nope/],
+        [{ agent_type: 'code-review', args: { scope: 123 } }, /args\.scope 必须是字符串/],
       ]) {
         await assert.rejects(
           () => tools.get('subagent_create').execute('c-bad', params, null, () => {}, parentCtx(sid)),
@@ -2778,32 +2807,19 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
 
       writePreset(home, 'dev', 'bad-name', 'name: wrong\nprompt: |\n  hi\n');
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c-bad2', { preset: 'bad-name', args: {} }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('c-bad2', { agent_type: 'bad-name', args: {} }, null, () => {}, parentCtx(sid)),
         /name 必须与文件名一致/,
       );
       writePreset(home, 'dev', 'bad-placeholder', 'name: bad-placeholder\nprompt: |\n  hi {{unknown}}\n');
       await assert.rejects(
-        () => tools.get('subagent_create').execute('c-bad3', { preset: 'bad-placeholder', args: {} }, null, () => {}, parentCtx(sid)),
+        () => tools.get('subagent_create').execute('c-bad3', { agent_type: 'bad-placeholder', args: {} }, null, () => {}, parentCtx(sid)),
         /模板使用了未声明参数: \{\{unknown\}\}/,
       );
       const list = await tools.get('subagent_list').execute('l1', {}, null, () => {}, parentCtx(sid));
-      assert.deepEqual(list.details.presets, [
-        {
-          name: 'code-review',
-          description: '只读 code review',
-          role: 'review',
-          cwd: 'focus',
-          tools: ['read', 'grep'],
-          webSearch: true,
-          mcp: false,
-          excludeTools: ['write', 'edit'],
-          args: {
-            scope: { required: true, description: '审查范围' },
-            focus: { required: false, default: '' },
-            prior: { required: false, default: '无' },
-          },
-        },
-      ]);
+      assert.deepEqual(
+        list.details.agent_types.map((t) => t.name),
+        ['general', 'code-review'],
+      );
     });
   } finally {
     await cleanup(root, home);
@@ -2830,7 +2846,7 @@ test('subagent：preset mcp 控制 --no-mcp，省略时继承 role 设置，pres
         ['force-on', 'm2'],
         ['turn-off', 'm3'],
       ]) {
-        await tools.get('subagent_create').execute('c-' + name, { preset, args: {}, name }, null, () => {}, parentCtx(sid));
+        await tools.get('subagent_create').execute('c-' + name, { agent_type: preset, args: {}, name: name }, null, () => {}, parentCtx(sid));
         await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === name)?.status === 'done');
       }
       const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
@@ -2874,7 +2890,7 @@ test('subagent：web_search 字段单独控制联网能力，false 优先于 too
         ['tools-false', 's3'],
         ['tools-true', 's4'],
       ]) {
-        await tools.get('subagent_create').execute('c-' + name, { preset, args: {}, name }, null, () => {}, parentCtx(sid));
+        await tools.get('subagent_create').execute('c-' + name, { agent_type: preset, args: {}, name: name }, null, () => {}, parentCtx(sid));
         await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === name)?.status === 'done');
       }
       const argvs = fs.readFileSync(argvFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
@@ -2933,28 +2949,38 @@ test('subagent：共享 preset 对所有 role 生效，同名 role preset 覆盖
       ],
     );
 
-    const shared = resolveCallerPreset(home, 'w1', {}, 'shared-only', { a: 'y' });
+    const shared = resolveCallerAgentType(home, 'w1', {}, 'shared-only', { a: 'y' });
     assert.equal(shared.prompt.trim(), 'GLOBAL=y');
     assert.equal(shared.source, 'shared');
     assert.equal(shared.sourceRole, null);
 
-    const role = resolveCallerPreset(home, 'w1', {}, 'both', {});
+    const role = resolveCallerAgentType(home, 'w1', {}, 'both', {});
     assert.equal(role.prompt.trim(), 'ROLE');
     assert.equal(role.source, 'role');
     assert.equal(role.sourceRole, 'dev');
 
-    const inherited = resolvePresetForRole(home, 'review', 'both', {});
+    const inherited = resolveAgentTypeForRole(home, 'review', 'both', {});
     assert.equal(inherited.prompt.trim(), 'SHARED');
     assert.equal(inherited.source, 'shared');
 
+    const general = resolveCallerAgentType(home, 'w1', {}, 'general', { message: 'hello general' });
+    assert.equal(general.prompt, 'hello general');
+    assert.equal(general.source, null);
+    assert.equal(general.role, null);
+    assert.deepEqual(
+      listCallerAgentTypes(home, 'w1').map((t) => t.name),
+      ['general', 'both', 'shared-only'],
+      '内置 general 即使没有 preset 文件也始终存在',
+    );
+
     writePreset(home, 'dev', 'broken', 'name: broken\nunknown: 1\nprompt: x\n');
     writeSharedPreset(home, 'broken', 'name: broken\nprompt: |\n  SHARED\n');
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'broken', {}), /未知字段: unknown/);
-    assert.equal(resolvePresetForRole(home, 'review', 'broken', {}).prompt.trim(), 'SHARED');
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'broken', {}), /未知字段: unknown/);
+    assert.equal(resolveAgentTypeForRole(home, 'review', 'broken', {}).prompt.trim(), 'SHARED');
 
     assert.throws(
-      () => resolveCallerPreset(home, 'w1', {}, 'missing', {}),
-      /找不到 subagent preset "missing".*可用 preset: both, shared-only/,
+      () => resolveCallerAgentType(home, 'w1', {}, 'missing', {}),
+      /找不到 subagent agent_type "missing".*可用 agent_type: general, both, shared-only/,
     );
   } finally {
     removeDirSync(root);
@@ -2976,14 +3002,14 @@ test('subagent：共享 preset 创建后按共享来源续发，不受之后 rol
     const promptFile = path.join(root, 'prompts.jsonl');
     const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, YAM_SUBAGENT_IDLE_MS: '60000' });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { preset: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { agent_type: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
       const [created] = listSubagents(home, 'w1', { tree });
-      assert.equal(created.presetSource, 'shared');
-      assert.equal(created.presetRole, null);
+      assert.equal(created.agentTypeSource, 'shared');
+      assert.equal(created.agentTypeRole, null);
 
       writePreset(home, 'dev', 'code-review', 'name: code-review\nargs:\n  a:\n    required: true\nprompt: |\n  ROLE={{a}}\n');
-      await tools.get('subagent_send').execute('s1', { agent: 'p1', preset: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'p1'), agent_type: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
         return e?.status === 'done' && e.runs === 2;
@@ -2992,18 +3018,18 @@ test('subagent：共享 preset 创建后按共享来源续发，不受之后 rol
       assert.match(prompts[1], /SHARED=two/);
       assert.doesNotMatch(prompts[1], /ROLE=two/);
 
-      await tools.get('subagent_create').execute('c2', { preset: 'code-review', args: { a: 'three' }, name: 'p2' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c2', { agent_type: 'code-review', args: { a: 'three' }, name: 'p2' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p2')?.status === 'done');
       const p2 = listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p2');
-      assert.equal(p2.presetSource, 'role');
-      assert.equal(p2.presetRole, 'dev');
+      assert.equal(p2.agentTypeSource, 'role');
+      assert.equal(p2.agentTypeRole, 'dev');
       prompts = fs.readFileSync(promptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
       assert.match(prompts.at(-1), /ROLE=three/);
 
       fs.rmSync(sharedFile);
       await assert.rejects(
-        () => tools.get('subagent_send').execute('s2', { agent: 'p1', preset: 'code-review', args: { a: 'four' } }, null, () => {}, parentCtx(sid)),
-        /找不到共享 subagent preset "code-review"/,
+        () => tools.get('subagent_send').execute('s2', { id: subagentIdOf(home, 'p1'), agent_type: 'code-review', args: { a: 'four' } }, null, () => {}, parentCtx(sid)),
+        /找不到共享 subagent agent_type "code-review"/,
       );
     });
   } finally {
@@ -3027,11 +3053,11 @@ test('subagent：显式 cwd 覆盖 preset 的默认 cwd，未传时仍用 preset
     await withEnv(env, async () => {
       await tools
         .get('subagent_create')
-        .execute('c1', { preset: 'with-cwd', args: {}, name: 'p-override', cwd: overrideCwd }, null, () => {}, parentCtx(sid));
+        .execute('c1', { agent_type: 'with-cwd', args: {}, name: 'p-override', cwd: overrideCwd }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-override')?.status === 'done');
       assert.equal(listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-override').cwd, overrideCwd);
 
-      await tools.get('subagent_create').execute('c2', { preset: 'with-cwd', args: {}, name: 'p-default' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c2', { agent_type: 'with-cwd', args: {}, name: 'p-default' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-default')?.status === 'done');
       assert.equal(listSubagents(home, 'w1', { tree }).find((e) => e.name === 'p-default').cwd, presetCwd);
 
@@ -3080,40 +3106,53 @@ test('subagent：preset 字段校验、非法文件不列出、渲染大小限�
     write('bad-message-arg', 'name: bad-message-arg\nargs:\n  message:\n    default: x\nprompt: x {{message}}\n');
     write('msg-inline', 'name: msg-inline\nargs:\n  a:\n    default: x\nprompt: |\n  A={{a}}\n  MSG={{message}}\n  END\n');
     write('msg-append', 'name: msg-append\nprompt: |\n  BODY\n');
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-top', {}), /未知字段: unknown/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-type', {}), /tools 必须是字符串数组/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-empty', {}), /tools 不能为空数组/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-name', {}), /tools 含空白或逗号/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-comma', {}), /tools 含空白或逗号/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-minus', {}), /tools 不支持 \+name \/ -name 写法/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-tools-plus', {}), /tools 不支持 \+name \/ -name 写法/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-web', {}), /web_search 必须是 true \/ false/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-mcp', {}), /mcp 必须是 true \/ false/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-message-arg', {}), /args\.message 是保留名/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-empty', {}), /prompt 必填且不能为空/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'bad-unclosed', {}), /模板里有未闭合的占位符/);
-    assert.throws(() => resolveCallerPreset(home, 'w1', {}, 'nope', {}), /找不到 subagent preset "nope".*可用 preset: good/);
-    const good = resolveCallerPreset(home, 'w1', {}, 'good', {});
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-top', {}), /未知字段: unknown/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-type', {}), /tools 必须是字符串数组/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-empty', {}), /tools 不能为空数组/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-name', {}), /tools 含空白或逗号/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-comma', {}), /tools 含空白或逗号/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-minus', {}), /tools 不支持 \+name \/ -name 写法/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-tools-plus', {}), /tools 不支持 \+name \/ -name 写法/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-web', {}), /web_search 必须是 true \/ false/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-mcp', {}), /mcp 必须是 true \/ false/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-role', {}), /role 名不合法/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-arg-name', {}), /arg 名不合法/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-message-arg', {}), /args\.message 是保留名/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-required-default', {}), /不能同时设置 required 和 default/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-empty', {}), /prompt 必填且不能为空/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'bad-unclosed', {}), /模板里有未闭合的占位符/);
+    assert.throws(() => resolveCallerAgentType(home, 'w1', {}, 'nope', {}), /找不到 subagent agent_type "nope".*可用 agent_type: general, good/);
+    const good = resolveCallerAgentType(home, 'w1', {}, 'good', {});
     assert.match(good.prompt, /val=hi/);
     assert.match(good.prompt, /\n$/);
     assert.throws(() => renderPresetPrompt(good, { a: 'x'.repeat(8001) }), /太长/);
     assert.throws(() => renderPresetPrompt(good, { a: 1 }), /必须是字符串/);
 
-    const inline = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {}, { message: '补充说明' });
+    const inline = resolveCallerAgentType(home, 'w1', {}, 'msg-inline', { message: '补充说明' });
     assert.equal(inline.prompt, 'A=x\nMSG=补充说明\nEND\n');
-    const inlineEmpty = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {});
+    const inlineEmpty = resolveCallerAgentType(home, 'w1', {}, 'msg-inline', {});
     assert.equal(inlineEmpty.prompt, 'A=x\nMSG=\nEND\n');
-    const inlineLiteral = resolveCallerPreset(home, 'w1', {}, 'msg-inline', {}, { message: '{{a}}' });
+    const inlineLiteral = resolveCallerAgentType(home, 'w1', {}, 'msg-inline', { message: '{{a}}' });
     assert.equal(inlineLiteral.prompt, 'A=x\nMSG={{a}}\nEND\n', 'message 内容不会被再次当作模板替换');
 
-    const appended = resolveCallerPreset(home, 'w1', {}, 'msg-append', {}, { message: '额外说明' });
+    const appended = resolveCallerAgentType(home, 'w1', {}, 'msg-append', { message: '额外说明' });
     assert.equal(appended.prompt, 'BODY\n\n额外说明');
-    const appendedBlank = resolveCallerPreset(home, 'w1', {}, 'msg-append', {}, { message: '   ' });
+    const appendedBlank = resolveCallerAgentType(home, 'w1', {}, 'msg-append', { message: '   ' });
     assert.equal(appendedBlank.prompt, 'BODY\n');
-    assert.throws(() => renderPresetPrompt(appended, {}, { message: 1 }), /message 必须是字符串/);
+    assert.throws(() => renderPresetPrompt(appended, { message: 1 }), /args\.message 必须是字符串/);
+
+    write('general', 'name: general\nprompt: custom\n');
+    assert.throws(
+      () => resolveCallerAgentType(home, 'w1', {}, undefined, { message: 'hi' }),
+      /general 是内置 agent_type 名，不能自定义.*重命名或删除/,
+      '目录里的 general.yaml 不能静默覆盖内置 general',
+    );
+    assert.throws(
+      () => resolveCallerAgentType(home, 'w1', {}, 'general', { message: 'hi' }),
+      /general 是内置 agent_type 名，不能自定义.*重命名或删除/,
+    );
+    removeDirSync(path.join(home, 'roles', 'dev', 'subagents', 'general.yaml'));
+    assert.equal(resolveCallerAgentType(home, 'w1', {}, undefined, { message: 'hi' }).prompt, 'hi');
   } finally {
     removeDirSync(root);
   }
@@ -3130,7 +3169,15 @@ test('subagent：旧 store 里 archived 的条目读时忽略，下次写盘清�
       JSON.stringify({
         v: 1,
         entries: {
-          'sub-keep': { id: 'sub-keep', name: 'keep', status: 'done', tree: 'session:s1' },
+          'sub-keep': {
+            id: 'sub-keep',
+            name: 'keep',
+            status: 'done',
+            tree: 'session:s1',
+            preset: 'code-review',
+            presetRole: 'dev',
+            presetSource: 'role',
+          },
           'sub-old-err': {
             id: 'sub-old-err',
             name: 'old-err',
@@ -3145,17 +3192,23 @@ test('subagent：旧 store 里 archived 的条目读时忽略，下次写盘清�
       }),
       'utf8',
     );
-    assert.deepEqual(listSubagents(home, 'w1').map((r) => r.id), ['sub-keep']);
+    const rows = listSubagents(home, 'w1');
+    assert.deepEqual(rows.map((r) => r.id), ['sub-keep']);
+    assert.equal(rows[0].agentType, 'code-review', '旧 store 的 preset 字段读取时迁移为 agentType');
+    assert.equal(rows[0].agentTypeRole, 'dev');
+    assert.equal(rows[0].agentTypeSource, 'role');
     updateSubagent(home, 'w1', 'sub-keep', (e) => ({ ...e, description: 'x' }));
     const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
     assert.deepEqual(Object.keys(stored.entries), ['sub-keep'], '下一次写盘把旧归档条目清掉');
+    assert.equal(stored.entries['sub-keep'].agentType, 'code-review');
+    assert.equal(stored.entries['sub-keep'].agentTypeSource, 'role');
   } finally {
     removeDirSync(root);
   }
 });
 
 
-test('subagent：presetRole 记录创建来源，send 按创建来源解析同名 preset', async () => {
+test('subagent：agentTypeRole 记录创建来源，send 按创建来源解析同名 agent_type', async () => {
   const { root, home } = makeHome();
   try {
     fs.mkdirSync(path.join(home, 'roles', 'other'), { recursive: true });
@@ -3168,17 +3221,17 @@ test('subagent：presetRole 记录创建来源，send 按创建来源解析同�
     const promptFile = path.join(root, 'prompts.jsonl');
     const env = baseEnv(home, { PI_SESSION_ID: sid, FAKE_PI_PROMPT_FILE: promptFile, YAM_SUBAGENT_IDLE_MS: '60000' });
     await withEnv(env, async () => {
-      await tools.get('subagent_create').execute('c1', { preset: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_create').execute('c1', { agent_type: 'code-review', args: { a: 'one' }, name: 'p1' }, null, () => {}, parentCtx(sid));
       await waitFor(() => listSubagents(home, 'w1', { tree })[0]?.status === 'done');
       const [created] = listSubagents(home, 'w1', { tree });
-      assert.equal(created.presetRole, 'dev');
-      assert.equal(created.presetSource, 'role');
+      assert.equal(created.agentTypeRole, 'dev');
+      assert.equal(created.agentTypeSource, 'role');
       // 模拟调用方 role 改了 / 另一个 role 下也有同名 preset：send 仍应使用创建时的来源 role
       const metaFile = path.join(home, 'workspaces', 'w1', '.yam.json');
       const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
       meta.role = 'other';
       fs.writeFileSync(metaFile, JSON.stringify(meta), 'utf8');
-      await tools.get('subagent_send').execute('s1', { agent: 'p1', preset: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
+      await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'p1'), agent_type: 'code-review', args: { a: 'two' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
         const [e] = listSubagents(home, 'w1', { tree });
         return e?.status === 'done' && e.runs === 2;
