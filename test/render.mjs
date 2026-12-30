@@ -787,6 +787,29 @@ test('render：普通工具折叠组的起点仍取工具结果时间，不受 s
   assert.match(group, /已完成，用时 2 秒/, '普通工具折叠组应从工具结果时间算起，不把模型生成 toolCall 的时间算进去');
 });
 
+test('render：长工具调用不把耗时翻倍（toolResult 的时间戳已经是结束时间）', () => {
+  const t0 = 1_700_000_000_000;
+  const msgs = [
+    userMsg('跑个慢命令', t0),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'sleep 8' } }], {
+      timestamp: t0 + 1000,
+      durationMs: 0,
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'c1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'ok' }],
+      timestamp: t0 + 9000,
+      durationMs: 8000,
+    },
+  ];
+  const turn = buildTurns(msgs, null, false, md).find((t) => t.children);
+  const group = turn.children.find((c) => c.includes('class="fold actions"'));
+  assert.ok(group, '应该有动作组');
+  assert.match(group, /已完成，用时 8 秒/, '8 秒的工具只算 8 秒，不能按 结束时间 + 时长 算成 16 秒');
+});
+
 test('render：跑着的轮次显示“正在运行中”，结束的显示“已完成”', () => {
 
   const t0 = Date.now();

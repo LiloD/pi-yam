@@ -671,7 +671,7 @@ function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting 
   const parts = [];
   let end = 0;
   for (const m of turn.msgs) {
-    const at = (m.timestamp || 0) + (m.durationMs || 0);
+    const at = (m.timestamp || 0) + (m.role === 'toolResult' ? 0 : m.durationMs || 0);
     if (at > end) end = at;
     const mi = msgIndex.get(m) ?? -1;
     if (m.role === 'assistant') parts.push(...assistantParts(m, ctx, m === live, turn.ti, md, mi));

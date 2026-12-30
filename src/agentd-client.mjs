@@ -8,6 +8,11 @@ import { readJson, sleep, writeJsonAtomic } from './fsutil.mjs';
 import { resolveAgentWake } from './settings.mjs';
 
 export const AGENTD_IDLE_EXIT_ENV = 'YAM_AGENTD_IDLE_EXIT_MS';
+export const AGENTD_API_VERSION = 2;
+
+export function agentdListHasNoLiveAgents(res) {
+  return Boolean(res && Array.isArray(res.agents) && res.agents.every((a) => a?.stopping));
+}
 
 export function agentsRoot(home) {
   return path.join(path.resolve(home), 'agents');
@@ -237,6 +242,7 @@ export class AgentdClient {
     this.disconnectListeners = new Set();
     this._buf = '';
     this.info = null;
+    this.apiVersion = null;
   }
 
   onEvent(fn) {
@@ -273,6 +279,7 @@ export class AgentdClient {
         try {
           const res = await this._requestRaw('hello', { token: st.token }, { timeoutMs: 5000 });
           if (!res?.success) throw new Error(res?.error || 'agentd 鉴权失败');
+          this.apiVersion = Number(res.data?.apiVersion) || 1;
           this.connected = true;
           settled = true;
           socket.removeListener('error', fail);
@@ -281,8 +288,13 @@ export class AgentdClient {
           fail(err);
         }
       });
-      socket.on('data', (chunk) => this._feed(chunk));
-      socket.on('close', () => this._onClose());
+      socket.on('data', (chunk) => {
+        if (this.socket !== socket) return;
+        this._feed(chunk);
+      });
+      socket.on('close', () => {
+        if (this.socket === socket) this._onClose();
+      });
     });
     return this;
   }

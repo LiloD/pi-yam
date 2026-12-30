@@ -8,6 +8,8 @@ import { execFileSync } from 'node:child_process';
 
 import {
   AgentdClient,
+  AGENTD_API_VERSION,
+  agentdListHasNoLiveAgents,
   agentdInfoFile,
   daemonStatus,
   ensureAgentd,
@@ -55,6 +57,11 @@ test('agentd：启动、request/event、多客户端、pendingUi、stop', async 
     try {
       await c1.connect();
       await c2.connect();
+      assert.equal(c1.apiVersion, AGENTD_API_VERSION, '握手要带回 agentd 协议版本');
+      assert.equal(agentdListHasNoLiveAgents(null), false, 'list 失败/无结果时不能判定没有存活 agent');
+      assert.equal(agentdListHasNoLiveAgents({}), false, 'list 返回结构异常时不能判定没有存活 agent');
+      assert.equal(agentdListHasNoLiveAgents({ agents: [] }), true, '明确空列表才可安全重建旧 agentd');
+      assert.equal(agentdListHasNoLiveAgents({ agents: [{ key: 'a', stopping: false }] }), false, '有运行中 agent 时不能重启旧 agentd');
       await c1.subscribe();
       await c2.subscribe();
 
