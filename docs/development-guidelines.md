@@ -28,11 +28,11 @@
 
 ### 1.2 参数、默认值与 schema
 
-- 参数语义要显式、正交，避免一个字段承担多种含义。互斥组合（如 `prompt` / `preset`、`preset` / `role`）优先用 JSON Schema（`anyOf` / `not` / `if-then` / `dependentRequired`）表达，让模型在调用前得到约束反馈，而不是只靠 `execute` 抛错。
+- 参数语义要显式、正交，避免一个字段承担多种含义；模式差异大时优先拆成不同工具或清晰参数，不要把多种模式塞进同一组参数再堆 `anyOf` / `not` / `if-then` 条件约束（示例见 §9 `subagent_create`）。确实需要互斥/依赖时，可在 JSON Schema 里表达以尽早给模型反馈。
 - schema 不能替代运行时校验：测试、直接调用 manager/HTTP 入口不经过 Pi 的工具 schema 校验。把参数校验集中在共享模块里，由 extension 和 manager 共用同一套规则，避免两处规则漂移。
 - 注意不同模型/provider 对根级 JSON Schema 条件关键字支持可能不同：schema 负责模型引导和尽早报错，运行时校验负责最终正确性。
 - 默认值、覆盖顺序和不合法输入要写清楚（例如显式 `cwd` 覆盖 preset cwd，preset 缺省时沿用调用方 cwd）；不要依赖调用方猜。
-- 不要让参数名产生歧义或暗示错误约束：例如 `preset + args` 容易让人以为 `args` 必填，有可选参数时应写 `preset（可带 args）`；已不支持的字段不要继续出现在 schema/description 里。
+- 不要让参数名产生歧义或暗示错误约束；已不支持的字段不要继续出现在 schema/description 里。
 - 错误信息要具体、可操作：说明哪个组合不合法、缺少什么、有哪些可选值；能在启动进程/产生副作用前拒绝的尽早拒绝。
 
 ### 1.3 返回值、异步语义与模型可见反馈
@@ -41,7 +41,7 @@
 - 模型可见文本必须准确反映真实结果：
   - 排队、已启动、已处理、丢弃、失败是不同状态，不要都写成 “delivered”；
   - 异步/长任务应快速返回 accepted/queued/started 语义，并约定稳定的完成通知或查询路径，不要在工具调用里长时间阻塞等待；
-  - 成功可附带关键摘要（role/preset/cwd），但不要冗长复制 store；
+  - 异步创建类工具成功可只返回后续寻址所需 handle（如 `subagent_create` 只返回 id），不要冗长复制 store；只有模型确实需要摘要时才附带关键字段；
   - 错误/截断要说明原因和可读的后续路径。
 - `details` 保持最小、稳定、可预测：只放调用方真正需要的字段；不要把 store 全部内部字段镜像一份，否则每次内部存储改动都会变成工具 API 变更。
 - 只用于日志/调试而模型不需要的字段，不要放进模型上下文或默认返回里。
@@ -102,7 +102,7 @@
 
 - 对 prompt/context 相关改动，实际 context 验证优先于“看源码觉得够短”：
   1. 用真实 Pi（可用本地确定性 mock provider）跑代表性场景，抓取实际请求体（system、rules、tools、首条 user/envelope）；
-  2. 核对工具列表（root/中间深度/受限/禁用/preset 场景）、schema 条件约束是否传到请求里、system 中是否还有旧工具名/旧字段/旧别名；
+  2. 核对工具列表（root/中间深度/受限/禁用/preset 场景）、参数 schema/description 是否与真实契约一致、system 中是否还有旧工具名/旧字段/旧别名；
   3. 统计关键场景的 system/context 长度，对比精简前后，确认真的减少了重复而不是把必要信息删掉；
   4. 人工读一遍 `<rules>` 和 envelope，找重复、矛盾、对当前角色无意义的规则。
 - 探针脚本和报告是临时产物，放 workspace `tmp/`，验证完清理，不留下测试 home/进程。
@@ -220,7 +220,7 @@ Pi 自己往 system prompt 里注入的块都用 XML 风格 tag 包边界（`<ad
 
 - **彻底删除而不是隐藏**：移除 archive/restore 时同步清掉 manager action、store 字段、CLI/Web、文档和测试，避免留下不可达的死代码；旧 store 的 `archived: true` 在读取时忽略即可。
 - **准确反馈**：`subagent_send` 对排队状态也返回 “message delivered” 是模型可见的错误信息；改为按 `disposition` 返回 `started/queued/handled/dropped`。
-- **schema 与共享校验**：`prompt`/`preset` 二选一、`preset` 不能带 `role`、`args` 只能配 `preset`，既写进 JSON Schema，也由共享校验函数在 extension/manager 两侧统一执行。
+- **schema 保持正交**：旧版 `subagent_create` 把 `prompt`/`preset`/`role`/`args` 揉在一起，需要 `anyOf`/`not`/`if-then` 多组互斥，模型仍会填错并收到难懂的校验错误；现改为 `agent_type` + `args`（`message` 作为内置参数放在 `args` 里），`create` 只返回 id，`send`/`read`/`interrupt` 只认 id，复杂度留在服务端解析 preset。
 - **最小权限**：preset 白名单曾把 `subagent_create` / `subagent_interrupt` 自动补回，等于绕过 preset 的只读意图；改为只自动补通信/查询协议工具和无副作用的基础能力（`plan_upsert`）。
 - **死工具**：`maxDepth=0` 时根 agent 仍看到 send/read/list；应完全隐藏，已存在的子进程才保留收尾工具。
 - **名称语义**：工具改名后，schema 里残留旧的 `lead` 目标/保留名文案会让模型尝试不存在的用法；对模型可见的文本必须与真实契约一致。

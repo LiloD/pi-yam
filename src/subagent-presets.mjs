@@ -10,6 +10,10 @@ const PRESET_EXT = '.yaml';
 const ARG_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const PLACEHOLDER_RE = /\{\{([^{}]*)\}\}/g;
 const MESSAGE_PLACEHOLDER = 'message';
+export const GENERAL_AGENT_TYPE = 'general';
+const GENERAL_AGENT_DESCRIPTION = '通用任务，继承当前 role，使用默认工具集';
+const GENERAL_MESSAGE_ARG = { required: true, description: '任务正文' };
+const EXTRA_MESSAGE_ARG = { required: false, description: '额外补充消息' };
 const MAX_PRESET_ARG_CHARS = 8000;
 const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
 const ARG_FIELDS = new Set(['required', 'default', 'description']);
@@ -42,7 +46,7 @@ export function callerRoleOf(home, workspace, parent = {}) {
 }
 
 function loadPresetFile(file, expectedName) {
-  const fail = (msg) => new Error(`subagent preset "${expectedName}" 无效（${file}）: ${msg}`);
+  const fail = (msg) => new Error(`subagent agent_type "${expectedName}" 无效（${file}）: ${msg}`);
   let raw;
   try {
     raw = parseYaml(fs.readFileSync(file, 'utf8'));
@@ -234,65 +238,94 @@ export function listSubagentPresets(home, role) {
   return out;
 }
 
-export function listCallerPresets(home, workspace, parent = {}) {
-  return listSubagentPresets(home, callerRoleOf(home, workspace, parent));
+function generalAgentTypeDefinition() {
+  return {
+    name: GENERAL_AGENT_TYPE,
+    description: GENERAL_AGENT_DESCRIPTION,
+    args: { message: { ...GENERAL_MESSAGE_ARG } },
+  };
 }
 
-function loadPreset(home, role, name, { sharedFallback = true } = {}) {
-  if (!isSafePathName(name)) throw new Error(`subagent preset 名不合法: ${JSON.stringify(name)}`);
+function presetAgentTypeDefinition(preset) {
+  return {
+    name: preset.name,
+    description: preset.description,
+    args: { ...preset.args, message: { ...EXTRA_MESSAGE_ARG } },
+  };
+}
+
+export function listCallerAgentTypes(home, workspace, parent = {}) {
+  const role = callerRoleOf(home, workspace, parent);
+  const presets = listSubagentPresets(home, role);
+  const generalPreset = presets.find((preset) => preset.name === GENERAL_AGENT_TYPE);
+  const others = presets
+    .filter((preset) => preset.name !== GENERAL_AGENT_TYPE)
+    .map((preset) => presetAgentTypeDefinition(preset));
+  const hasGeneralPreset = Boolean(presetLocation(home, role, GENERAL_AGENT_TYPE));
+  if (hasGeneralPreset) return generalPreset ? [presetAgentTypeDefinition(generalPreset), ...others] : others;
+  return [generalAgentTypeDefinition(), ...others];
+}
+
+function loadPreset(home, role, name, { sharedFallback = true, includeGeneral = true } = {}) {
+  if (!isSafePathName(name)) throw new Error(`agent_type 名不合法: ${JSON.stringify(name)}`);
   const location = presetLocation(home, role, name, { sharedFallback });
   if (!location) {
-    const names = sharedFallback
+    const presetNames = sharedFallback
       ? listSubagentPresets(home, role).map((preset) => preset.name)
       : presetNamesIn(rolePresetsDirOf(home, role)).sort();
+    const names = [...new Set([...(includeGeneral ? [GENERAL_AGENT_TYPE] : []), ...presetNames])];
     throw new Error(
-      `找不到 subagent preset "${name}"（role: ${role}${sharedFallback ? '，含共享 preset' : ''}）；可用 preset: ${names.length ? names.join(', ') : '（无）'}`,
+      `找不到 subagent agent_type "${name}"（role: ${role}${sharedFallback ? '，含共享 preset' : ''}）；可用 agent_type: ${names.length ? names.join(', ') : '（无）'}`,
     );
   }
   return loadPresetLocation(location, name);
 }
 
-function loadSharedPreset(home, name) {
-  if (!isSafePathName(name)) throw new Error(`subagent preset 名不合法: ${JSON.stringify(name)}`);
+function loadSharedPreset(home, name, { includeGeneral = true } = {}) {
+  if (!isSafePathName(name)) throw new Error(`agent_type 名不合法: ${JSON.stringify(name)}`);
   const file = path.join(sharedPresetsDirOf(home), `${name}${PRESET_EXT}`);
   if (!fs.existsSync(file)) {
-    const names = presetNamesIn(sharedPresetsDirOf(home)).sort();
-    throw new Error(`找不到共享 subagent preset "${name}"；可用共享 preset: ${names.length ? names.join(', ') : '（无）'}`);
+    const presetNames = presetNamesIn(sharedPresetsDirOf(home)).sort();
+    const names = [...new Set([...(includeGeneral ? [GENERAL_AGENT_TYPE] : []), ...presetNames])];
+    throw new Error(
+      `找不到共享 subagent agent_type "${name}"；可用共享 agent_type: ${names.length ? names.join(', ') : '（无）'}`,
+    );
   }
   return loadPresetLocation({ file, source: 'shared', sourceRole: null }, name);
 }
 
-export function renderPresetPrompt(preset, rawArgs = {}, options = {}) {
+export function renderPresetPrompt(preset, rawArgs = {}) {
   if (rawArgs !== undefined && rawArgs !== null && !isPlain(rawArgs)) {
-    throw new Error(`preset "${preset.name}" 的 args 必须是键值对象`);
+    throw new Error(`agent_type "${preset.name}" 的 args 必须是键值对象`);
   }
-  const rawMessage = options?.message ?? '';
-  if (typeof rawMessage !== 'string') {
-    throw new Error(`preset "${preset.name}" 的 message 必须是字符串`);
-  }
-  const message = rawMessage;
   const args = rawArgs || {};
+  let message = '';
+  if (Object.hasOwn(args, MESSAGE_PLACEHOLDER)) {
+    if (args.message !== undefined && args.message !== null && typeof args.message !== 'string') {
+      throw new Error(`agent_type "${preset.name}" 的 args.message 必须是字符串`);
+    }
+    message = typeof args.message === 'string' ? args.message : '';
+  }
+  const availableNames = [...Object.keys(preset.args), MESSAGE_PLACEHOLDER];
   for (const name of Object.keys(args)) {
+    if (name === MESSAGE_PLACEHOLDER) continue;
     if (!Object.hasOwn(preset.args, name)) {
-      const names = Object.keys(preset.args);
-      throw new Error(
-        `preset "${preset.name}" 不支持参数: ${name}${names.length ? `（可用: ${names.join(', ')}）` : '（该 preset 没有参数）'}`,
-      );
+      throw new Error(`agent_type "${preset.name}" 不支持参数: ${name}（可用: ${availableNames.join(', ')}）`);
     }
   }
   const values = Object.create(null);
   for (const [name, def] of Object.entries(preset.args)) {
     const provided = Object.hasOwn(args, name) ? args[name] : undefined;
     if (provided !== undefined && provided !== null && typeof provided !== 'string') {
-      throw new Error(`preset "${preset.name}" 的 args.${name} 必须是字符串`);
+      throw new Error(`agent_type "${preset.name}" 的 args.${name} 必须是字符串`);
     }
     const hasProvided = typeof provided === 'string';
     if (def.required && (!hasProvided || !provided.trim())) {
-      throw new Error(`preset "${preset.name}" 缺少必填参数: ${name}`);
+      throw new Error(`agent_type "${preset.name}" 缺少必填参数: ${name}`);
     }
     const value = hasProvided ? provided : (def.default ?? '');
     if ([...value].length > MAX_PRESET_ARG_CHARS) {
-      throw new Error(`preset "${preset.name}" 的 args.${name} 太长（上限 ${MAX_PRESET_ARG_CHARS} 字符）`);
+      throw new Error(`agent_type "${preset.name}" 的 args.${name} 太长（上限 ${MAX_PRESET_ARG_CHARS} 字符）`);
     }
     values[name] = value;
   }
@@ -304,26 +337,81 @@ export function renderPresetPrompt(preset, rawArgs = {}, options = {}) {
     return name === MESSAGE_PLACEHOLDER ? message : (values[name] ?? '');
   });
   if (!hasMessagePlaceholder && message.trim()) out = `${out.replace(/\n+$/, '')}\n\n${message}`;
-  if (!out.trim()) throw new Error(`preset "${preset.name}" 渲染后的 prompt 为空`);
+  if (!out.trim()) throw new Error(`agent_type "${preset.name}" 渲染后的 prompt 为空`);
   if (Buffer.byteLength(out, 'utf8') > MESSAGE_TEXT_MAX) {
-    throw new Error(`preset "${preset.name}" 渲染后的 prompt 太长（上限 ${MESSAGE_TEXT_MAX} 字节）`);
+    throw new Error(`agent_type "${preset.name}" 渲染后的 prompt 太长（上限 ${MESSAGE_TEXT_MAX} 字节）`);
   }
   return out;
 }
 
-export function resolvePresetForRole(home, role, name, args = {}, options = {}) {
-  const preset = loadPreset(home, role, name, options);
-  const prompt = renderPresetPrompt(preset, args, { message: options.message });
-  return { ...preset, prompt, callerRole: role };
+function resolveGeneralAgentType(args = {}) {
+  if (!isPlain(args)) throw new Error('args 必须是键值对象');
+  for (const name of Object.keys(args)) {
+    if (name !== MESSAGE_PLACEHOLDER) {
+      throw new Error(`agent_type "${GENERAL_AGENT_TYPE}" 不支持参数: ${name}（可用: message）`);
+    }
+  }
+  if (args.message !== undefined && args.message !== null && typeof args.message !== 'string') {
+    throw new Error(`agent_type "${GENERAL_AGENT_TYPE}" 的 args.message 必须是字符串`);
+  }
+  if (typeof args.message !== 'string' || !args.message.trim()) {
+    throw new Error(`agent_type "${GENERAL_AGENT_TYPE}" 缺少必填参数: message`);
+  }
+  return {
+    name: GENERAL_AGENT_TYPE,
+    file: null,
+    description: GENERAL_AGENT_DESCRIPTION,
+    role: null,
+    cwd: null,
+    tools: [],
+    webSearch: null,
+    mcp: null,
+    excludeTools: [],
+    args: { message: { ...GENERAL_MESSAGE_ARG } },
+    prompt: args.message,
+    source: null,
+    sourceRole: null,
+    callerRole: null,
+  };
 }
 
-export function resolveSharedPreset(home, name, args = {}, options = {}) {
-  const preset = loadSharedPreset(home, name);
-  const prompt = renderPresetPrompt(preset, args, { message: options.message });
-  return { ...preset, prompt, callerRole: null };
+function resolvePresetOrGeneral(home, role, name, args, { options = {}, allowBuiltinGeneral = true } = {}) {
+  if (!isSafePathName(name)) throw new Error(`agent_type 名不合法: ${JSON.stringify(name)}`);
+  const location = presetLocation(home, role, name, options);
+  if (location) {
+    const preset = loadPresetLocation(location, name);
+    return { ...preset, prompt: renderPresetPrompt(preset, args), callerRole: role };
+  }
+  if (name === GENERAL_AGENT_TYPE && allowBuiltinGeneral) {
+    return { ...resolveGeneralAgentType(args), callerRole: role };
+  }
+  const preset = loadPreset(home, role, name, { ...options, includeGeneral: allowBuiltinGeneral });
+  return { ...preset, prompt: renderPresetPrompt(preset, args), callerRole: role };
 }
 
-export function resolveCallerPreset(home, workspace, parent = {}, name, args = {}, options = {}) {
+export function resolveAgentTypeForRole(home, role, name, args = {}, options = {}) {
+  const agentType = typeof name === 'string' ? name.trim() : name;
+  return resolvePresetOrGeneral(home, role, agentType, args, {
+    options,
+    allowBuiltinGeneral: options.sharedFallback !== false,
+  });
+}
+
+export function resolveSharedAgentType(home, name, args = {}, { allowBuiltinGeneral = true } = {}) {
+  const agentType = typeof name === 'string' ? name.trim() : name;
+  if (!isSafePathName(agentType)) throw new Error(`agent_type 名不合法: ${JSON.stringify(name)}`);
+  const file = path.join(sharedPresetsDirOf(home), `${agentType}${PRESET_EXT}`);
+  if (fs.existsSync(file)) {
+    const preset = loadPresetLocation({ file, source: 'shared', sourceRole: null }, agentType);
+    return { ...preset, prompt: renderPresetPrompt(preset, args), callerRole: null };
+  }
+  if (agentType === GENERAL_AGENT_TYPE && allowBuiltinGeneral) return resolveGeneralAgentType(args);
+  const preset = loadSharedPreset(home, agentType, { includeGeneral: allowBuiltinGeneral });
+  return { ...preset, prompt: renderPresetPrompt(preset, args), callerRole: null };
+}
+
+export function resolveCallerAgentType(home, workspace, parent = {}, name = GENERAL_AGENT_TYPE, args = {}) {
   const callerRole = callerRoleOf(home, workspace, parent);
-  return resolvePresetForRole(home, callerRole, name, args, options);
+  const agentType = typeof name === 'string' && name.trim() ? name.trim() : GENERAL_AGENT_TYPE;
+  return resolvePresetOrGeneral(home, callerRole, agentType, args);
 }

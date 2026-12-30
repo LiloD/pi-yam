@@ -139,9 +139,24 @@ function sanitizeEntry(raw) {
   return {
     id: raw.id,
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : null,
-    preset: typeof raw.preset === 'string' && raw.preset ? raw.preset : null,
-    presetRole: typeof raw.presetRole === 'string' && raw.presetRole ? raw.presetRole : null,
-    presetSource: raw.presetSource === 'shared' || raw.presetSource === 'role' ? raw.presetSource : null,
+    agentType:
+      typeof raw.agentType === 'string' && raw.agentType
+        ? raw.agentType
+        : typeof raw.preset === 'string' && raw.preset
+          ? raw.preset
+          : 'general',
+    agentTypeRole:
+      typeof raw.agentTypeRole === 'string' && raw.agentTypeRole
+        ? raw.agentTypeRole
+        : typeof raw.presetRole === 'string' && raw.presetRole
+          ? raw.presetRole
+          : null,
+    agentTypeSource:
+      raw.agentTypeSource === 'shared' || raw.agentTypeSource === 'role'
+        ? raw.agentTypeSource
+        : raw.presetSource === 'shared' || raw.presetSource === 'role'
+          ? raw.presetSource
+          : null,
     tools: Array.isArray(raw.tools)
       ? raw.tools
           .filter((x) => typeof x === 'string' && x.trim())
@@ -350,9 +365,9 @@ export function subagentListRow(entry, { resident = false, streaming = false, qu
     rootAgent: entry.rootAgent || DEFAULT_AGENT_NAME,
     role: entry.role || null,
     cwd: entry.cwd || null,
-    preset: entry.preset || null,
-    presetRole: entry.presetRole || null,
-    presetSource: entry.presetSource || null,
+    agentType: entry.agentType || 'general',
+    agentTypeRole: entry.agentTypeRole || null,
+    agentTypeSource: entry.agentTypeSource || null,
     tools: [...(entry.tools || [])],
     webSearch: typeof entry.webSearch === 'boolean' ? entry.webSearch : null,
     mcp: typeof entry.mcp === 'boolean' ? entry.mcp : null,
@@ -435,18 +450,12 @@ export function isSubagentDescendant(home, workspace, ancestorId, entryId) {
   return false;
 }
 
-export function resolveSubagent(home, workspace, tree, ref) {
+export function resolveSubagent(home, workspace, tree, id) {
+  const ref = typeof id === 'string' ? id.trim() : '';
+  if (!ref) throw new Error('id 不能为空');
   const store = readSubagentStore(home, workspace);
-  const rows = treeEntries(store, tree);
   const byId = store.entries[ref];
   if (byId && byId.tree === tree) return { entry: withPath(store, byId), path: entryPath(store, byId) };
-  const exact = rows.filter((e) => entryPath(store, e) === ref);
-  if (exact.length === 1) return { entry: withPath(store, exact[0]), path: ref };
-  const local = rows.filter((e) => e.name === ref);
-  if (local.length === 1) return { entry: withPath(store, local[0]), path: entryPath(store, local[0]) };
-  if (local.length > 1) {
-    throw new Error(`subagent 名 "${ref}" 不唯一，请用完整路径: ${local.map((e) => entryPath(store, e)).join(', ')}`);
-  }
   throw new Error(`找不到 subagent "${ref}"`);
 }
 
@@ -479,9 +488,9 @@ export function createSubagent({
   description = '',
   pi = 'pi',
   cwd = null,
-  preset = null,
-  presetRole = null,
-  presetSource = null,
+  agentType = 'general',
+  agentTypeRole = null,
+  agentTypeSource = null,
   tools = [],
   webSearch = null,
   mcp = null,
@@ -551,9 +560,9 @@ export function createSubagent({
       rootAgent: parentEntry?.rootAgent || DEFAULT_AGENT_NAME,
       role: finalRole,
       cwd: resolvedCwd,
-      preset: typeof preset === 'string' && preset ? preset : null,
-      presetRole: typeof presetRole === 'string' && presetRole ? presetRole : null,
-      presetSource: presetSource === 'shared' || presetSource === 'role' ? presetSource : null,
+      agentType: typeof agentType === 'string' && agentType ? agentType : 'general',
+      agentTypeRole: typeof agentTypeRole === 'string' && agentTypeRole ? agentTypeRole : null,
+      agentTypeSource: agentTypeSource === 'shared' || agentTypeSource === 'role' ? agentTypeSource : null,
       tools: Array.isArray(tools)
         ? [...new Set(tools.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, 50)
         : [],
@@ -609,15 +618,16 @@ export function updateSubagent(home, workspace, id, fn) {
   });
 }
 
-export function formatAgentSenderMessage(from, intent, message) {
+export function formatAgentSenderMessage(from, intent, message, { replyTo = null } = {}) {
+  const target = replyTo || from;
   const line =
     intent === 'question'
-      ? `Agent ${from} asks (reply with subagent_send to ${from}):`
+      ? `Agent ${from} asks (reply with subagent_send to ${target}):`
       : intent === 'note'
         ? `Agent ${from} sent a note (no reply needed):`
         : `Agent ${from} sent a message:`;
   const attrs = { from, intent: intent || 'message' };
-  if (intent === 'question') attrs.reply_to = from;
+  if (intent === 'question') attrs.reply_to = target;
   return tagBlock('yam_agent_message', attrs, [line, '', escapeTagText(String(message ?? ''))].join('\n'));
 }
 
@@ -650,7 +660,9 @@ export function wrapSubagentPrompt(entry, prompt, { workspace = null, limits = n
       ? [`- 你还可以再委派 ${remaining} 层；只剩等待子 agent 结果时直接结束本轮，不要 sleep 或轮询。`]
       : ['- 你所在深度不能再创建 subagent；需要更多帮助时把任务拆清楚或向父 agent 说明。']),
   ];
-  const task = sender ? formatAgentSenderMessage(sender.from, sender.intent, prompt) : escapeTagText(String(prompt ?? ''));
+  const task = sender
+    ? formatAgentSenderMessage(sender.from, sender.intent, prompt, { replyTo: sender.replyTo || sender.fromId || null })
+    : escapeTagText(String(prompt ?? ''));
   return (
     tagBlock('yam_subagent_runtime', attrs, escapeTagText(lines.join('\n'))) +
     '\n' +
@@ -669,6 +681,7 @@ export function deliverAgentMessage({
   text,
   label = null,
   attention = false,
+  replyTo = null,
   data = null,
   id = null,
 }) {
@@ -682,6 +695,7 @@ export function deliverAgentMessage({
     text,
     label,
     attention,
+    replyTo,
     data,
     id,
   });

@@ -322,9 +322,9 @@ export function subagentDetailHtml(row) {
   if (name) basic.push(['名字', esc(name)]);
   basic.push(['状态', esc(row.status || '')]);
   if (row.role) basic.push(['role', esc(row.role)]);
-  if (row.preset) basic.push(['preset', esc(row.preset)]);
-  if (row.presetRole) basic.push(['presetRole', esc(row.presetRole)]);
-  if (row.presetSource) basic.push(['presetSource', esc(row.presetSource)]);
+  if (row.agentType) basic.push(['agent_type', esc(row.agentType)]);
+  if (row.agentTypeRole) basic.push(['agent_type_role', esc(row.agentTypeRole)]);
+  if (row.agentTypeSource) basic.push(['agent_type_source', esc(row.agentTypeSource)]);
   if (row.cwd) basic.push(['cwd', esc(row.cwd)]);
   if (row.id) basic.push(['id', esc(row.id)]);
   basic.push(['session', row.sessionId ? esc(row.sessionId) : '尚未创建']);
@@ -397,15 +397,15 @@ export function subagentBarHtml(rows = [], { currentId = null, runningOnly = fal
     .map((row) => {
       const on = currentId && row.id === currentId;
       const path = row.path || row.name || row.id || '';
-      const preset = String(row.preset || '').trim();
+      const agentType = String(row.agentType || '').trim();
       const desc = String(row.description || '').replace(/\s+/g, ' ').trim();
-      const title = [path, preset ? `preset=${preset}` : '', desc].filter(Boolean).join(' · ');
+      const title = [path, agentType ? `agent_type=${agentType}` : '', desc].filter(Boolean).join(' · ');
       const statusText = row.status || '';
       const dot = subagentDotClass(row.status);
       return `<button type="button" class="subagent-chip${on ? ' on' : ''}" data-subagent-id="${esc(row.id)}" title="${esc(title)}">
         ${dot ? `<span class="dot ${dot}"></span>` : ''}
         <span class="subagent-chip-name">${esc(path)}</span>
-        ${preset ? `<span class="subagent-chip-preset">${esc(preset)}</span>` : ''}
+        ${agentType ? `<span class="subagent-chip-preset">${esc(agentType)}</span>` : ''}
         <span class="subagent-chip-status">${esc(statusText)}</span>
       </button>`;
     })
@@ -1854,9 +1854,10 @@ function objectArgsOf(args) {
   return null;
 }
 
-function presetArgTags(obj) {
+function agentArgTags(obj) {
   const tags = [];
-  if (obj?.preset) tags.push(['preset', String(obj.preset)]);
+  if (obj?.agent_type) tags.push(['agent_type', String(obj.agent_type)]);
+  else if (obj?.preset) tags.push(['preset', String(obj.preset)]);
   if (obj?.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) {
     for (const [key, value] of Object.entries(obj.args)) {
       tags.push([key, typeof value === 'string' ? value : JSON.stringify(value)]);
@@ -1870,8 +1871,7 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
   const name = obj?.name ? String(obj.name) : '';
   const tags = [];
   if (obj?.description) tags.push(['description', String(obj.description)]);
-  tags.push(...presetArgTags(obj));
-  if (obj?.role) tags.push(['role', String(obj.role)]);
+  tags.push(...agentArgTags(obj));
   if (obj?.cwd) tags.push(['cwd', String(obj.cwd)]);
   const tagsHtml = tags
     .map(([key, value]) => `<span class="subagent-spawn-tag"><span class="k">${esc(key)}</span>=${esc(clipText(value, 160))}</span>`)
@@ -1884,7 +1884,14 @@ function renderSubagentSpawnHtml({ id, args, fallbackBrief = '', at = 0, anchor 
     noteParts.push(`${key}=${clipText(value, 100)}`);
   }
   const note = noteParts.join(' · ');
-  const prompt = typeof obj?.prompt === 'string' ? obj.prompt : typeof args === 'string' && !obj ? args : '';
+  const prompt =
+    typeof obj?.args?.message === 'string'
+      ? obj.args.message
+      : typeof obj?.prompt === 'string'
+        ? obj.prompt
+        : typeof args === 'string' && !obj
+          ? args
+          : '';
   const promptPreview = prompt.trim() ? `<div class="fold-body subagent-spawn-prompt">${esc(prompt.trim())}</div>` : '';
   const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
   const resultHtml = resultText
@@ -1923,19 +1930,23 @@ function subagentSendLabel(intent) {
 function renderSubagentSendHtml({ id, args, fallbackBrief = '', at = 0, anchor = '', result = null } = {}) {
   const obj = objectArgsOf(args);
   const details = result?.details && typeof result.details === 'object' && !Array.isArray(result.details) ? result.details : {};
-  const target = String(details.agent || obj?.agent || '').trim() || 'agent';
+  const target = String(details.id || obj?.id || details.agent || obj?.agent || '').trim() || 'agent';
   const intent = obj?.intent ?? details.intent;
   const resultText = result?.role === 'toolResult' ? textOf(result.content).trim() : '';
   const dropped = details.disposition === 'dropped';
   const failed = Boolean(result?.isError) || dropped;
-  const tags = presetArgTags(obj);
+  const tags = agentArgTags(obj);
   if (obj?.mode) tags.push(['mode', String(obj.mode)]);
   const note = failed ? clipText(resultText, 160) : tags.map(([k, v]) => `${k}=${clipText(v, 120)}`).join(' · ');
-  const message = typeof obj?.message === 'string' ? obj.message : '';
+  const message =
+    typeof obj?.args?.message === 'string'
+      ? obj.args.message
+      : typeof obj?.message === 'string'
+        ? obj.message
+        : '';
   let body = message;
   if (!body.trim() && obj) {
-    const { message: _message, ...rest } = obj;
-    body = JSON.stringify(rest, null, 2);
+    body = JSON.stringify(obj, null, 2);
   }
   if (!body.trim()) body = fallbackBrief || resultText;
   if (failed && resultText && !body.includes(resultText)) body = body ? `${body}\n\n${resultText}` : resultText;

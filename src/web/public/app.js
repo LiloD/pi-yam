@@ -4618,7 +4618,7 @@ function paintSubagentChrome() {
   const showToggle = (runningOnly && totalCount > 0) || (runningCount > 0 && totalCount > runningCount);
   if (bar) {
     const sig = active
-      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.role, r.preset].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${runningOnly ? '1' : '0'}\u0003${runningCount}\u0003${totalCount}`
+      ? `${rows.map((r) => [r.id, r.path, r.name, r.status, r.updatedAt, r.description, r.role, r.agentType].join('\u0001')).join('\u0002')}\u0003${S.view.subagent || ''}\u0003${error}\u0003${runningOnly ? '1' : '0'}\u0003${runningCount}\u0003${totalCount}`
       : '';
     if (bar._sig !== sig) {
       const focusedId =
@@ -4655,7 +4655,7 @@ function paintSubagentChrome() {
   const row = active && S.view.subagent ? subagentById(S.view.subagent) : null;
   if (banner) {
     const sig = row
-      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.preset, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', typeof row.mcp === 'boolean' ? String(row.mcp) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.sessionId, row.runs, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
+      ? [row.id, row.path, row.name, row.status, row.updatedAt, row.description, row.error, row.role, row.agentType, Array.isArray(row.tools) ? row.tools.join(',') : '', typeof row.webSearch === 'boolean' ? String(row.webSearch) : '', typeof row.mcp === 'boolean' ? String(row.mcp) : '', Array.isArray(row.excludeTools) ? row.excludeTools.join(',') : '', row.sessionId, row.runs, row.model, row.usage?.total, row.usage?.input, row.usage?.output, row.usage?.cacheRead, row.usage?.cacheWrite, row.usage?.cost, row.contextUsage?.tokens, row.contextUsage?.contextWindow, row.contextUsage?.percent].join('\u0001')
       : '';
     if (banner._sig !== sig) {
       banner.innerHTML = row ? subagentBannerHtml(row) : '';

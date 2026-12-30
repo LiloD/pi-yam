@@ -3541,7 +3541,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
             type: 'toolCall',
             id: 'spawn-1',
             name: 'subagent_create',
-            arguments: { preset: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
+            arguments: { agent_type: 'code-review', args: { scope: 'src/cache.js', focus: '并发' }, name: 'review-cache' },
           },
         ],
       },
@@ -3550,7 +3550,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
         toolCallId: 'spawn-1',
         toolName: 'subagent_create',
         timestamp: 3,
-        content: [{ type: 'text', text: 'started subagent review-cache' }],
+        content: [{ type: 'text', text: 'sub-review-cache' }],
       },
       {
         role: 'assistant',
@@ -3560,7 +3560,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
             type: 'toolCall',
             id: 'send-1',
             name: 'subagent_send',
-            arguments: { agent: 'review-cache', message: '修复后请再复核', intent: 'question' },
+            arguments: { id: 'sub-review-cache', args: { message: '修复后请再复核' }, intent: 'question' },
           },
         ],
       },
@@ -3569,8 +3569,8 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
         toolCallId: 'send-1',
         toolName: 'subagent_send',
         timestamp: 5,
-        details: { agent: 'review-cache', intent: 'question' },
-        content: [{ type: 'text', text: 'message delivered to agent review-cache' }],
+        details: { id: 'sub-review-cache', intent: 'question' },
+        content: [{ type: 'text', text: 'message delivered to agent sub-review-cache' }],
       },
       { role: 'assistant', timestamp: 6, content: [{ type: 'text', text: '主会话的回答' }] },
     ]);
@@ -3616,7 +3616,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       status: 'done',
       sessionId: 'sub-s1',
       sessionFile: subFile,
-      preset: 'code-review',
+      agentType: 'code-review',
       tools: ['read', 'grep'],
       webSearch: true,
       excludeTools: ['write', 'edit'],
@@ -3649,14 +3649,14 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     const spawnText = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').querySelector('summary').innerText`);
     assert.match(spawnText, /SUBAGENT/);
     assert.match(spawnText, /创建 subagent · review-cache/);
-    assert.match(spawnText, /preset=code-review/);
+    assert.match(spawnText, /agent_type=code-review/);
     assert.match(spawnText, /scope=src\/cache\.js/);
-    assert.equal(spawnText.includes('started subagent review-cache'), false, '收起时摘要不包含结果正文');
+    assert.equal(spawnText.includes('sub-review-cache'), false, '收起时摘要不包含结果正文');
     assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('#timeline .subagent-spawn .fold-note')).whiteSpace`), 'nowrap', '摘要单行不换行');
     await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
     assert.ok(await page.waitFor(`document.querySelector('#timeline .subagent-spawn').open`), '点击摘要能展开创建卡片');
     const spawnBody = await page.evaluate(`document.querySelector('#timeline .subagent-spawn').innerText`);
-    assert.match(spawnBody, /started subagent review-cache/);
+    assert.match(spawnBody, /sub-review-cache/);
     assert.match(spawnBody, /参数 JSON/);
     await page.evaluate(`document.querySelector('#timeline .subagent-spawn > summary').click(), true`);
     assert.ok(await page.waitFor(`!document.querySelector('#timeline .subagent-spawn').open`), '再次点击能收起');
@@ -3664,7 +3664,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.equal(await page.evaluate(`!document.querySelector('#timeline .agent-msg.sent').closest('details.actions')`), true, '发消息卡片不在折叠动作组里');
     const sendText = await page.evaluate(`document.querySelector('#timeline .agent-msg.sent').textContent`);
     assert.match(sendText, /MSG TO/);
-    assert.match(sendText, /发给 review-cache · subagent question（需要回复）/);
+    assert.match(sendText, /发给 sub-review-cache · subagent question（需要回复）/);
     assert.match(sendText, /修复后请再复核/);
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子代理 tab 要能看到它的会话');
@@ -3687,7 +3687,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(bannerText, /只读/);
     assert.match(bannerText, /详细信息/);
     assert.match(bannerText, /context 2\.8%/);
-    for (const hidden of ['role=', 'preset=', 'tools=', 'web_search=', 'exclude=', 'session=', 'tokens ', 'cost ']) {
+    for (const hidden of ['role=', 'agent_type=', 'tools=', 'web_search=', 'exclude=', 'session=', 'tokens ', 'cost ']) {
       assert.equal(bannerText.includes(hidden), false, `精简 banner 不应直接展示 ${hidden}`);
     }
     assert.equal(await page.evaluate(`!!document.querySelector('.subagent-preset')`), false, 'banner 不再展示 preset yaml');
@@ -3696,7 +3696,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     const modalText = await page.evaluate(`document.querySelector('.modal').innerText`);
     assert.match(modalText, /详细信息/);
     assert.match(modalText, /role\s+dev/);
-    assert.match(modalText, /preset\s+code-review/);
+    assert.match(modalText, /agent_type\s+code-review/);
     assert.match(modalText, /tools\s+read, grep/);
     assert.match(modalText, /web_search\s+true（含 web_search \+ web_fetch）/);
     assert.match(modalText, /exclude_tools\s+write, edit/);
