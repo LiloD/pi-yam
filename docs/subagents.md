@@ -20,7 +20,7 @@
 - 主会话上方的 **subagents 条**：每个 chip 显示路径、状态和 agent_type 标签；同时有运行中和已结束的成员时，条上有一个「只看运行中 / 显示全部」小开关，方便子代理多时只看正在跑的。
 - 时间线里的 **MSG 卡片**：收到其他 agent 的消息（`yam-msg`）和用 `subagent_send` 发出的消息都会单独显示成 MSG 卡片，不混进折叠的动作组；收到的卡片是蓝色 `MSG FROM`（标题写「来自 …」），发出的是绿色 `MSG TO`（标题写「发给 …」），点开可看消息正文。
 - 点开某个 subagent：只读会话视图。顶部 banner 保持精简，只显示描述、当前 context 使用百分比（悬停看 tokens/window 明细）、错误（如果有）和「只读」标记；其余信息放到「详细信息」按钮里，点开弹出一个只读 modal：
-  - 基本信息：名字、状态、agent_type、agentTypeRole / agentTypeSource、role、cwd、id、session、runs、描述；
+  - 基本信息：名字、状态、agent_type、agentTypeRole / agentTypeSource、role、cwd、配置模型（`modelOverride`，仅 preset 指定时显示）、id、session、runs、描述；
   - 工具：`tools`（未限制时写「默认工具集」）、`web_search`（true/false/未设置）、`mcp`（true/false/未设置）、`exclude_tools`；
   - 统计：`model`、`tokens`（总计与 input/output/cacheRead/cacheWrite）、`cost`、`context`（当前 tokens / contextWindow 及百分比）；
   - 错误：`error` 与失败原因 `failure`（`reason` / `detail`）。

@@ -3620,6 +3620,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
       tools: ['read', 'grep'],
       webSearch: true,
       excludeTools: ['write', 'edit'],
+      modelOverride: 'ark-bridge/gpt6.2-astra',
       model: 'fake/fake-1',
       usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600, cost: 0.0123 },
       contextUsage: { tokens: 3600, contextWindow: 128000, percent: 2.8125 },
@@ -3701,6 +3702,7 @@ test('web：主会话能选 subagent，只读看它的会话，侧栏仍只列�
     assert.match(modalText, /web_search\s+true（含 web_search \+ web_fetch）/);
     assert.match(modalText, /exclude_tools\s+write, edit/);
     assert.match(modalText, /session\s+sub-s1/);
+    assert.match(modalText, /配置模型\s+ark-bridge\/gpt6\.2-astra/);
     assert.match(modalText, /model\s+fake\/fake-1/);
     assert.match(modalText, /tokens\s+总计 3\.6k（↑1\.0k ↓500 · cache R 2\.0k W 100）/);
     assert.match(modalText, /context\s+3\.6k\/128\.0k \(2\.8%\)/);
