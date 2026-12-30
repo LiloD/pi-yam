@@ -326,6 +326,7 @@ export function subagentDetailHtml(row) {
   if (row.agentTypeRole) basic.push(['agent_type_role', esc(row.agentTypeRole)]);
   if (row.agentTypeSource) basic.push(['agent_type_source', esc(row.agentTypeSource)]);
   if (row.cwd) basic.push(['cwd', esc(row.cwd)]);
+  if (row.modelOverride) basic.push(['配置模型', esc(row.modelOverride)]);
   if (row.id) basic.push(['id', esc(row.id)]);
   basic.push(['session', row.sessionId ? esc(row.sessionId) : '尚未创建']);
   if (row.runs) basic.push(['runs', esc(String(row.runs))]);

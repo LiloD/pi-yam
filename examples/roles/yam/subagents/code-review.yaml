@@ -26,6 +26,10 @@ description: 只读 code review，只报有代码证据的真实问题
 # 显式在 subagent_create 调用里传 cwd 可以覆盖这里写的值。
 # cwd: focus
 
+# 可选：子 agent 使用的模型，映射到 Pi --model：写成 provider/model，可带 :<thinking> 后缀。
+#   省略 -> 不传 --model，用 Pi 的默认模型（~/.pi/agent/settings.json）。
+# 示例：model: ark-bridge/gpt6.2-astra
+
 # 可选：工具白名单，映射到 Pi --tools（整体替换默认工具集，支持 * 通配，不能为空数组）。
 # yam 会自动把通信/查询协议工具（subagent_send / subagent_read / subagent_list）和无副作用的 plan_upsert 补进白名单；
 # 需要再委派或管理时在 tools 里显式写 subagent_create / subagent_interrupt，

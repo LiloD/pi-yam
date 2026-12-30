@@ -735,6 +735,7 @@ export class SubagentManager {
       );
       args.push(...runtimeArgs);
       if (roleAgents && fs.existsSync(roleAgents)) args.push('--append-system-prompt', roleAgents);
+      if (entry.modelOverride) args.push('--model', entry.modelOverride);
 
       const env = agentEnv({ home: this.home, workspace: ws, agent: entry.id, pi });
       env.YAM_PI = pi;
@@ -1326,6 +1327,7 @@ export class SubagentManager {
       webSearch: resolved.webSearch,
       mcp: resolved.mcp,
       excludeTools: resolved.excludeTools,
+      modelOverride: resolved.model ?? null,
       limits,
     });
     const pendingInput = {

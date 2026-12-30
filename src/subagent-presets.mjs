@@ -15,7 +15,7 @@ const GENERAL_AGENT_DESCRIPTION = '通用任务，继承当前 role，使用默�
 const GENERAL_MESSAGE_ARG = { required: true, description: '任务正文' };
 const EXTRA_MESSAGE_ARG = { required: false, description: '额外补充消息' };
 const MAX_PRESET_ARG_CHARS = 8000;
-const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
+const TOP_FIELDS = new Set(['name', 'description', 'role', 'cwd', 'model', 'tools', 'web_search', 'mcp', 'exclude_tools', 'args', 'prompt']);
 const ARG_FIELDS = new Set(['required', 'default', 'description']);
 
 function isPlain(value) {
@@ -118,6 +118,17 @@ function loadPresetFile(file, expectedName) {
     excludeTools = [...new Set(excludeTools)].slice(0, 50);
   }
 
+  let model = null;
+  if (raw.model !== undefined && raw.model !== null) {
+    if (typeof raw.model !== 'string') throw fail('model 必须是字符串');
+    const value = raw.model.trim();
+    if (!value) throw fail('model 不能为空');
+    if (/\s/.test(value)) throw fail('model 不能含空白字符');
+    const slash = value.indexOf('/');
+    if (slash <= 0 || slash === value.length - 1) throw fail('model 必须写成 provider/model');
+    model = value;
+  }
+
   const argDefs = Object.create(null);
   if (raw.args !== undefined && raw.args !== null) {
     if (!isPlain(raw.args)) throw fail('args 必须是键值映射');
@@ -170,6 +181,7 @@ function loadPresetFile(file, expectedName) {
     description,
     role,
     cwd,
+    model,
     tools,
     webSearch,
     mcp,
@@ -218,6 +230,7 @@ export function listSubagentPresets(home, role) {
         description: preset.description,
         role: preset.role || null,
         cwd: preset.cwd || null,
+        model: preset.model,
         tools: preset.tools,
         webSearch: preset.webSearch,
         mcp: preset.mcp,
@@ -363,6 +376,7 @@ function resolveGeneralAgentType(args = {}) {
     description: GENERAL_AGENT_DESCRIPTION,
     role: null,
     cwd: null,
+    model: null,
     tools: [],
     webSearch: null,
     mcp: null,
