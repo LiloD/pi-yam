@@ -8164,7 +8164,7 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
     assert.equal(await page.evaluate(`document.querySelector('#side-more-menu').hidden`), true, '打开设置后更多菜单收起');
 
     const nav = await page.evaluate(`[...document.querySelectorAll('#settings-overlay [data-settings-section]')].map((b) => b.innerText.trim())`);
-    assert.deepEqual(nav, ['Agent', 'Subagent', '联网搜索']);
+    assert.deepEqual(nav, ['Agent', 'Subagent', '界面', '联网搜索']);
     const agentFields = await page.evaluate(`[...document.querySelectorAll('#settings-overlay [data-setting-key]')].map((el) => ({
       key: el.dataset.settingKey,
       value: el.type === 'checkbox' ? el.checked : el.value,
@@ -8242,6 +8242,270 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
     assert.ok(await page.waitFor(`!document.getElementById('settings-overlay')`), 'Esc 关闭设置');
   } finally {
     if (page) await page.close();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索、上下键切换并可在设置里录制快捷键（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => {
+      const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+      return res.json();
+    };
+    const w1 = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const w2 = await post('/api/workspaces', { role: 'dev', id: 'w2' });
+    const fileA = writeSession(
+      sessionsRoot,
+      w1.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: 'alpha 会话内容' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新回复' }] },
+      ],
+      'alpha',
+      'sa',
+    );
+    const fileC = writeSession(
+      sessionsRoot,
+      w1.workspace,
+      [{ role: 'user', content: [{ type: 'text', text: 'plain 未连接' }] }],
+      'plain',
+      'sc',
+    );
+    const fileB = writeSession(
+      sessionsRoot,
+      w2.workspace,
+      [
+        { role: 'user', content: [{ type: 'text', text: 'beta 会话内容' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'beta 最新回复' }] },
+      ],
+      'beta',
+      'sb',
+    );
+    fs.utimesSync(fileA, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
+    fs.utimesSync(fileB, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
+    fs.utimesSync(fileC, new Date('2026-01-31T00:00:00Z'), new Date('2026-01-31T00:00:00Z'));
+    await post('/api/ws/w1/start', { session: fileA });
+    await post('/api/ws/w2/start', { session: fileB });
+    await waitFor(
+      async () => {
+        const res = await fetch(`${url}/api/state?full=*`, { headers: H });
+        const st = await res.json();
+        const attached = st.workspaces.flatMap((w) => w.sessions.items || []).filter((s) => s.attached);
+        return attached.length === 2;
+      },
+      { timeoutMs: 15000, label: '两个会话都连上 agent' },
+    );
+
+    page = await openBrowser({ tag: 'launcher', width: 1100, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`localStorage.setItem('yam-seen', JSON.stringify({ [${JSON.stringify(fileA)}]: 1 })), true`);
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '刷新后侧栏仍列出会话');
+
+    const pressDefaultShortcut = () =>
+      page.evaluate(`(() => {
+        const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
+        const ev = new KeyboardEvent('keydown', {
+          key: 'k', code: 'KeyK', bubbles: true, cancelable: true,
+          ctrlKey: !mac, metaKey: mac,
+        });
+        document.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+
+    assert.equal(await pressDefaultShortcut(), true, '默认快捷键被页面接住');
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '呼出会话 launcher');
+    assert.equal(
+      await page.evaluate(`document.activeElement?.id`),
+      'launcher-input',
+      '呼出后焦点在搜索框',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('.launcher-row .launcher-row-name')].map((el) => el.textContent)`),
+      ['alpha 会话内容', 'beta 会话内容'],
+      '只列出已连接 agent 的会话，未连接的不出现',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'alpha 会话内容',
+      '默认选中第一条',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-unread')`),
+      true,
+      '未读会话在 launcher 行上显示未读圆点',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('launcher-detail')?.innerText.includes('Workspace')`),
+      true,
+      '右侧显示选中会话信息',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('1.5%')`),
+      '右侧异步加载 token 与 context 统计',
+    );
+    const detailText = await page.evaluate(`document.getElementById('launcher-detail')?.innerText`);
+    assert.match(detailText, /最近消息[\s\S]*助手/, '右侧预览标成最近消息并显示角色');
+    assert.match(detailText, /alpha 最新回复/, '右侧预览显示最新一条消息而不是首条');
+    assert.doesNotMatch(detailText, /最近消息[\s\S]*alpha 会话内容/, '不再把首条用户消息当预览');
+    assert.match(detailText, /Tokens[\s\S]*15/, '右侧显示 token 总数');
+    assert.match(detailText, /上下文[\s\S]*1\.5%（15 \/ 1\.0k）/, '右侧显示 context 百分比');
+    assert.match(
+      await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
+      /2 个已连接会话/,
+    );
+
+    await page.evaluate(`(() => {
+      const input = document.getElementById('launcher-input');
+      input.value = 'beta';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('.launcher-row').length === 1`),
+      '搜索过滤会话',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row .launcher-row-name')?.textContent`),
+      'beta 会话内容',
+    );
+    assert.match(await page.evaluate(`document.getElementById('launcher-count')?.innerText`), /1 \/ 2 个会话/);
+
+    await page.evaluate(`(() => {
+      const input = document.getElementById('launcher-input');
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'beta 会话内容',
+      '下键移动选择',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })), true`);
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'alpha 会话内容',
+      '上键移动选择',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })), true`);
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), '回车切换后关闭 launcher');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.sess.on')?.dataset.sessWs === 'w2' && document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(fileB)}`,
+      ),
+      '回车切换到选中的 w2 会话',
+    );
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(fileC)})`,
+      ),
+      '未连接会话仍在侧栏',
+    );
+
+    assert.equal(await pressDefaultShortcut(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '再次呼出 launcher');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'beta 会话内容',
+      '当前会话优先被选中',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-tag.current')`),
+      true,
+      '当前会话带「当前」标记',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');
+
+    await page.evaluate(`document.getElementById('btn-side-more').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('side-more-menu').hidden`), '打开更多菜单');
+    assert.equal(
+      await page.evaluate(`!!document.getElementById('btn-open-launcher') && document.getElementById('side-more-shortcut').textContent.length > 0`),
+      true,
+      '更多菜单里有会话切换入口和当前快捷键提示',
+    );
+    await page.evaluate(`document.getElementById('btn-open-settings').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay .settings-panel')`), '打开设置');
+    await page.evaluate(`document.querySelector('#settings-overlay [data-settings-section="ui"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')`), '设置里有快捷键配置');
+    assert.match(
+      await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')?.value`),
+      /⌘K|Ctrl\+K/,
+      '默认快捷键按平台显示',
+    );
+    await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')?.classList.contains('recording')`),
+      '点击后进入录制状态',
+    );
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]');
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'L', code: 'KeyL', bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('settings-status')?.innerText.includes('至少一个修饰键')`),
+      '没有修饰键的组合会被拒绝并提示',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')?.classList.contains('recording')`),
+      true,
+      '录制失败时继续等待按键',
+    );
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]');
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'L', code: 'KeyL', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('settings-status')?.innerText === '已保存'`),
+      '录制新快捷键后自动保存',
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).launcherShortcut,
+      'Alt+Shift+L',
+    );
+    await page.evaluate(`document.querySelector('#settings-overlay .settings-panel').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('settings-overlay')`), 'Esc 关闭设置');
+
+    const oldPrevented = await pressDefaultShortcut();
+    await sleep(60);
+    assert.equal(oldPrevented, false, '旧快捷键不再被拦截');
+    assert.equal(await page.evaluate(`!!document.getElementById('launcher-overlay')`), false, '旧快捷键不再打开 launcher');
+    const newPrevented = await page.evaluate(`(() => {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'L', code: 'KeyL', altKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      });
+      document.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })()`);
+    assert.equal(newPrevented, true, '新快捷键立刻生效');
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '用新快捷键呼出 launcher');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
     await new Promise((r) => srv.server.close(r));
     removeDirSync(base);
   }

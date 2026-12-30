@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { readJson, writeJsonAtomic } from './fsutil.mjs';
+import { DEFAULT_LAUNCHER_SHORTCUT, normalizeShortcut } from './shortcut.mjs';
 
 export const SETTINGS_FILE = '.settings.json';
 
@@ -22,6 +23,11 @@ export const SETTINGS_SECTIONS = [
     id: 'subagent',
     label: 'Subagent',
     description: '动态子 agent 的委派限制、超时与常驻窗口',
+  },
+  {
+    id: 'ui',
+    label: '界面',
+    description: '控制台界面的快捷键与交互',
   },
   {
     id: 'search',
@@ -150,6 +156,14 @@ export const SETTINGS_FIELDS = [
     env: { name: 'YAM_PLAN_REMINDER_INTERVAL', convert: integerEnv },
   },
   {
+    key: 'launcherShortcut',
+    section: 'ui',
+    label: '会话启动器快捷键',
+    description: '在控制台里呼出会话搜索/切换器（只列出已连接 agent 的会话）。点击输入框后按下带修饰键的组合键录制；默认 ⌘/Ctrl+K。',
+    type: 'shortcut',
+    default: DEFAULT_LAUNCHER_SHORTCUT,
+  },
+  {
     key: 'deepseekApiKey',
     section: 'search',
     label: 'DeepSeek API Key',
@@ -198,6 +212,14 @@ function coerceFieldValue(field, raw) {
     const max = field.maxLength ?? 4096;
     if (text.length > max) throw new Error(`${field.label} 不能超过 ${max} 个字符`);
     return text;
+  }
+  if (field.type === 'shortcut') {
+    if (typeof raw !== 'string') throw new Error(`${field.label} 必须是快捷键字符串`);
+    const normalized = normalizeShortcut(raw);
+    if (!normalized) {
+      throw new Error(`${field.label} 需要至少一个修饰键（Ctrl / Meta / Alt）加一个按键，且 Mod 不能和 Ctrl / Meta 同时使用`);
+    }
+    return normalized;
   }
   throw new Error(`未知设置类型: ${field.type}`);
 }
