@@ -8278,6 +8278,8 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       [
         { role: 'user', content: [{ type: 'text', text: 'alpha 会话内容' }] },
         { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新回复' }] },
+        { role: 'user', content: [{ type: 'text', text: 'alpha 追问' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新结论' }] },
       ],
       'alpha',
       'sa',
@@ -8299,11 +8301,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       'beta',
       'sb',
     );
-    fs.utimesSync(fileA, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
-    fs.utimesSync(fileB, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
+    fs.utimesSync(fileA, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
+    fs.utimesSync(fileB, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
     fs.utimesSync(fileC, new Date('2026-01-31T00:00:00Z'), new Date('2026-01-31T00:00:00Z'));
     await post('/api/ws/w1/start', { session: fileA });
     await post('/api/ws/w2/start', { session: fileB });
+    const colored = await post('/api/ws/w1/color', { session: fileA, color: 'blue' });
+    assert.equal(colored.color, 'blue');
     await waitFor(
       async () => {
         const res = await fetch(`${url}/api/state?full=*`, { headers: H });
@@ -8334,6 +8338,10 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
 
     assert.equal(await pressDefaultShortcut(), true, '默认快捷键被页面接住');
     assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '呼出会话 launcher');
+    const defaultWidthRatio = await page.evaluate(
+      `document.querySelector('.launcher-panel').getBoundingClientRect().width / window.innerWidth`,
+    );
+    assert.ok(Math.abs(defaultWidthRatio - 0.86) < 0.01, `默认宽度约为窗口宽度的 86%，实际 ${defaultWidthRatio}`);
     assert.equal(
       await page.evaluate(`document.activeElement?.id`),
       'launcher-input',
@@ -8342,33 +8350,57 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.launcher-row .launcher-row-name')].map((el) => el.textContent)`),
       ['alpha 会话内容', 'beta 会话内容'],
-      '只列出已连接 agent 的会话，未连接的不出现',
+      '未读会话即使活动更早也排最前，未连接的不出现',
     );
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
       'alpha 会话内容',
       '默认选中第一条',
     );
-    assert.equal(
-      await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-unread')`),
-      true,
-      '未读会话在 launcher 行上显示未读圆点',
-    );
-    assert.equal(
-      await page.evaluate(`document.getElementById('launcher-detail')?.innerText.includes('Workspace')`),
-      true,
-      '右侧显示选中会话信息',
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const row = document.querySelector('.launcher-row.on');
+        const dot = row?.querySelector('.sess-dot');
+        const sideDot = document.querySelector('.sess.unread .sess-dot');
+        const cs = dot ? getComputedStyle(dot) : null;
+        const sideCs = sideDot ? getComputedStyle(sideDot) : null;
+        return {
+          classes:
+            row?.classList.contains('sess') &&
+            row.classList.contains('marked') &&
+            row.classList.contains('color-blue') &&
+            row.classList.contains('unread'),
+          noOldDot: !document.querySelector('.launcher-unread'),
+          leftUnread:
+            Boolean(cs && sideCs) &&
+            cs.backgroundColor === sideCs.backgroundColor &&
+            cs.backgroundColor === 'rgb(255, 158, 100)',
+          titleBold:
+            Boolean(row?.querySelector('.launcher-row-name')) &&
+            Number(getComputedStyle(row.querySelector('.launcher-row-name')).fontWeight) >= 600,
+          markedBg: Boolean(row) && getComputedStyle(row).backgroundImage.includes('linear-gradient'),
+        };
+      })()`),
+      { classes: true, noOldDot: true, leftUnread: true, titleBold: true, markedBg: true },
+      'launcher 行复用侧栏的标色与未读展示：选中标色渐变、未读左侧圆点变橙且标题加粗',
     );
     assert.ok(
-      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('1.5%')`),
-      '右侧异步加载 token 与 context 统计',
+      await page.waitFor(
+        `document.querySelectorAll('#launcher-detail .launcher-detail-msg').length === 4 && document.getElementById('launcher-detail')?.innerText.includes('alpha 会话内容')`,
+      ),
+      '右侧加载选中会话的最近对话',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('alpha 最新结论')`),
+      '右侧显示最新一条消息',
     );
     const detailText = await page.evaluate(`document.getElementById('launcher-detail')?.innerText`);
-    assert.match(detailText, /最近消息[\s\S]*助手/, '右侧预览标成最近消息并显示角色');
-    assert.match(detailText, /alpha 最新回复/, '右侧预览显示最新一条消息而不是首条');
-    assert.doesNotMatch(detailText, /最近消息[\s\S]*alpha 会话内容/, '不再把首条用户消息当预览');
-    assert.match(detailText, /Tokens[\s\S]*15/, '右侧显示 token 总数');
-    assert.match(detailText, /上下文[\s\S]*1\.5%（15 \/ 1\.0k）/, '右侧显示 context 百分比');
+    assert.doesNotMatch(detailText, /Information|Workspace|Tokens|上下文/, '右侧不再展示 Information 信息区');
+    assert.match(
+      detailText,
+      /用户[\s\S]*alpha 会话内容[\s\S]*助手[\s\S]*alpha 最新回复[\s\S]*用户[\s\S]*alpha 追问[\s\S]*助手[\s\S]*alpha 最新结论/,
+      '右侧按时间顺序显示最近多条对话',
+    );
     assert.match(
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
       /2 个已连接会话/,
@@ -8401,6 +8433,12 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
       'beta 会话内容',
       '下键移动选择',
+    );
+    assert.ok(
+      await page.waitFor(
+        `document.querySelectorAll('#launcher-detail .launcher-detail-msg').length === 2 && document.getElementById('launcher-detail')?.innerText.includes('beta 最新回复')`,
+      ),
+      '切换选中会话后右侧更新为对应会话的最近对话',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })), true`);
     assert.equal(
@@ -8455,6 +8493,23 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       /⌘K|Ctrl\+K/,
       '默认快捷键按平台显示',
     );
+    assert.equal(
+      await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherWidth"]')?.value`),
+      '86',
+      '设置里有启动器宽度配置',
+    );
+    await page.evaluate(`(() => {
+      const el = document.querySelector('#settings-overlay [data-setting-key="launcherWidth"]');
+      el.focus();
+      el.value = '70';
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('settings-status')?.innerText === '已保存'`),
+      '修改启动器宽度后自动保存',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.settings.json'), 'utf8')).launcherWidth, 70);
     await page.evaluate(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]').click(), true`);
     assert.ok(
       await page.waitFor(`document.querySelector('#settings-overlay [data-setting-key="launcherShortcut"]')?.classList.contains('recording')`),
@@ -8503,6 +8558,10 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     })()`);
     assert.equal(newPrevented, true, '新快捷键立刻生效');
     assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '用新快捷键呼出 launcher');
+    const configuredWidthRatio = await page.evaluate(
+      `document.querySelector('.launcher-panel').getBoundingClientRect().width / window.innerWidth`,
+    );
+    assert.ok(Math.abs(configuredWidthRatio - 0.7) < 0.01, `宽度设置调整后立即按新百分比显示，实际 ${configuredWidthRatio}`);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

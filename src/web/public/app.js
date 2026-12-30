@@ -117,10 +117,9 @@ import {
 } from './shortcut.mjs';
 import {
   filterLauncherRows,
-  launcherContextSummary,
+  launcherRecentMessages,
   launcherRowsFromState,
   launcherStatusOf,
-  launcherUsageSummary,
   resolveLauncherIndex,
 } from './launcher.mjs';
 
@@ -686,7 +685,23 @@ const S = {
   pins: readPins(),
   moreOpen: false,
   launcherShortcut: DEFAULT_LAUNCHER_SHORTCUT,
-  launcher: { open: false, query: '', rows: [], filtered: [], index: 0, selectedKey: null, returnFocus: null, stats: {} },
+  launcherWidth: 86,
+  launcher: {
+    open: false,
+    query: '',
+    rows: [],
+    filtered: [],
+    index: 0,
+    selectedKey: null,
+    returnFocus: null,
+    transcripts: {},
+    transcriptLoading: new Set(),
+    transcriptTimer: 0,
+    transcriptAbort: null,
+    transcriptPendingKey: null,
+    detailKey: null,
+    scrollDetail: false,
+  },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
   models: null,
   modelsDefault: null,
@@ -1128,7 +1143,7 @@ function init() {
   wireSideMore();
   wireLauncher();
   paintLauncherShortcut();
-  void loadLauncherShortcut();
+  void loadUiSettings();
   wireFollow();
   wireLightbox();
   wireQuoteView();
@@ -4754,12 +4769,19 @@ function paintLauncherShortcut() {
   if (hint) hint.textContent = formatShortcut(S.launcherShortcut);
 }
 
-async function loadLauncherShortcut() {
+function applyLauncherWidth(raw) {
+  const n = Number(raw);
+  S.launcherWidth = Number.isFinite(n) && n >= 40 && n <= 100 ? Math.round(n) : 86;
+  document.documentElement.style.setProperty('--launcher-width', String(S.launcherWidth));
+}
+
+async function loadUiSettings() {
   try {
     const data = await api('/api/settings');
-    const field = findSettingField(data, 'launcherShortcut');
-    const shortcut = normalizeShortcut(field?.value);
+    const shortcutField = findSettingField(data, 'launcherShortcut');
+    const shortcut = normalizeShortcut(shortcutField?.value);
     if (shortcut) S.launcherShortcut = shortcut;
+    applyLauncherWidth(findSettingField(data, 'launcherWidth')?.value);
   } catch {}
   paintLauncherShortcut();
 }
@@ -4768,7 +4790,6 @@ function launcherSync({ resetIndex = false, preferCurrent = false } = {}) {
   const rows = launcherRowsFromState(S.state?.workspaces || [], {
     currentWs: S.view.kind === 'ws' ? S.view.id : null,
     currentSession: S.view.kind === 'ws' ? S.view.session : null,
-    stats: S.launcher.stats,
     unreadOf: (session) => isUnread(S.seen, session),
   });
   const filtered = filterLauncherRows(rows, S.launcher.query);
@@ -4793,15 +4814,15 @@ function launcherRowHtml(row, index, selected) {
   if (row.current) tags.push('<span class="launcher-tag current">当前</span>');
   if (status.cls === 'running') tags.push('<span class="launcher-tag running">运行中</span>');
   else if (status.cls === 'waiting') tags.push('<span class="launcher-tag waiting">等子代理</span>');
-  if (row.unread) tags.push('<span class="launcher-unread" title="有新回复没看"></span>');
   const meta = [row.wsLabel, row.role].filter(Boolean).join(' · ');
   const bits = [meta, row.at ? ago(row.at) : '', row.messages ? `${row.messages} 条消息` : ''].filter(Boolean);
-  return `<div class="launcher-row${selected ? ' on' : ''}${colorClassOf(color)}" role="option" aria-selected="${selected}"
+  const dotTitle = `${dot.title}${row.unread ? ' · 有新消息没看' : ''}`;
+  return `<div class="sess launcher-row${selected ? ' on' : ''}${row.unread ? ' unread' : ''}${colorClassOf(color)}" role="option" aria-selected="${selected}"
     data-launcher-key="${esc(row.key)}" data-launcher-index="${index}">
-    <span class="dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dot.title)}"></span>
+    <span class="dot sess-dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dotTitle)}"></span>
     <div class="launcher-row-main">
       <div class="launcher-row-title">
-        <span class="launcher-row-name">${esc(row.title)}</span>${tags.join('')}
+        <span class="t launcher-row-name">${esc(row.title)}</span>${row.unread ? `<span class="sess-unread-dot" title="有新回复没看" aria-label="有新回复没看"></span>` : ''}${tags.join('')}
       </div>
       <div class="launcher-row-sub">${esc(bits.join(' · '))}</div>
     </div>
@@ -4809,37 +4830,44 @@ function launcherRowHtml(row, index, selected) {
   </div>`;
 }
 
+function launcherMessageHtml(msg) {
+  const cls = msg.role === 'user' ? 'user' : 'assistant';
+  return `<div class="launcher-detail-msg ${cls}">
+    <div class="launcher-detail-msg-role">${esc(msg.label || '')}</div>
+    <div class="launcher-detail-msg-text">${esc(msg.text)}</div>
+  </div>`;
+}
+
 function launcherDetailHtml(row) {
   if (!row) return '<div class="launcher-detail-empty">没有可显示的会话</div>';
-  const status = launcherStatusOf(row);
-  const usage = launcherUsageSummary(row);
-  const context = launcherContextSummary(row);
-  const latest = row.lastPreview || row.preview || '';
-  const role = row.lastPreview && row.lastRole ? (row.lastRole === 'assistant' ? '助手' : '用户') : '';
-  const items = [
-    { key: 'Workspace', value: row.wsLabel + (row.wsLabel !== row.wsId ? ` (${row.wsId})` : '') },
-    { key: 'Role', value: row.role || '—' },
-    { key: '状态', value: status.label || '—' },
-    { key: 'Tokens', value: usage ? usage.text : '—', title: usage?.title || '' },
-    { key: '上下文', value: context ? context.text : '—', title: context?.title || '' },
-    { key: '最近更新', value: row.at ? `${ago(row.at)} · ${time(row.at)}` : '—' },
-    { key: '消息数', value: String(row.messages || 0) },
-    { key: '会话 ID', value: row.sessionId || '—' },
-    { key: 'Workspace 路径', value: row.wsDir || '—' },
-    { key: '会话文件', value: row.file || '—' },
-  ];
+  const loaded = S.launcher.transcripts[row.key];
+  if (loaded?.error) {
+    return `<div class="launcher-detail-title">${esc(row.title)}</div>
+      <div class="launcher-detail-messages" id="launcher-detail-messages">
+        <div class="launcher-detail-empty">${esc(loaded.error)}</div>
+      </div>`;
+  }
+  let messages = loaded?.messages || [];
+  if (!messages.length) {
+    const latest = row.lastPreview || row.preview || '';
+    if (latest) {
+      const role = row.lastPreview && row.lastRole ? row.lastRole : '';
+      messages = [
+        {
+          role: role === 'user' ? 'user' : 'assistant',
+          label: role === 'assistant' ? '助手' : role === 'user' ? '用户' : '',
+          text: latest,
+        },
+      ];
+    }
+  }
+  const body = messages.length
+    ? messages.map(launcherMessageHtml).join('')
+    : loaded
+      ? '<div class="launcher-detail-empty">（没有消息）</div>'
+      : '<div class="launcher-detail-empty">加载最近会话…</div>';
   return `<div class="launcher-detail-title">${esc(row.title)}</div>
-    <div class="launcher-detail-preview-head">最近消息${role ? ` · ${esc(role)}` : ''}</div>
-    <div class="launcher-detail-preview">${esc(latest || '（没有消息预览）')}</div>
-    <div class="launcher-detail-section-title">Information</div>
-    <div class="launcher-detail-rows">${items
-      .map(
-        (item) => `<div class="launcher-detail-row">
-          <span class="launcher-detail-key">${esc(item.key)}</span>
-          <span class="launcher-detail-val" title="${esc(item.title || item.value)}">${esc(item.value)}</span>
-        </div>`,
-      )
-      .join('')}</div>`;
+    <div class="launcher-detail-messages" id="launcher-detail-messages">${body}</div>`;
 }
 
 function paintLauncher() {
@@ -4864,7 +4892,26 @@ function paintLauncher() {
     }
   }
   const detail = overlay.querySelector('#launcher-detail');
+  const prevDetailKey = S.launcher.detailKey;
+  if (selected && prevDetailKey !== selected.key && S.launcher.transcripts[selected.key]?.error) {
+    delete S.launcher.transcripts[selected.key];
+  }
+  const prevMessages = detail?.querySelector('#launcher-detail-messages');
+  const prevScrollTop = prevMessages ? prevMessages.scrollTop : 0;
+  const prevAtBottom = prevMessages
+    ? prevMessages.scrollHeight - prevMessages.scrollTop - prevMessages.clientHeight < 4
+    : true;
   if (detail) detail.innerHTML = launcherDetailHtml(selected);
+  const detailMessages = detail?.querySelector('#launcher-detail-messages');
+  if (detailMessages) {
+    if (prevDetailKey !== selected?.key || S.launcher.scrollDetail || prevAtBottom) {
+      detailMessages.scrollTop = detailMessages.scrollHeight;
+    } else {
+      detailMessages.scrollTop = prevScrollTop;
+    }
+  }
+  S.launcher.detailKey = selected?.key || null;
+  S.launcher.scrollDetail = false;
   const count = overlay.querySelector('#launcher-count');
   if (count) {
     const total = S.launcher.rows.length;
@@ -4876,6 +4923,8 @@ function paintLauncher() {
   }
   const selectedEl = list?.querySelector('.launcher-row.on');
   if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' });
+  if (selected) scheduleLauncherTranscript(selected);
+  else cancelLauncherTranscript();
 }
 
 function launcherMove(delta) {
@@ -4978,17 +5027,80 @@ function launcherOverlay() {
   return overlay;
 }
 
-let launcherStatsSeq = 0;
+const LAUNCHER_TRANSCRIPT_DELAY_MS = 120;
 
-async function loadLauncherStats() {
-  const seq = ++launcherStatsSeq;
+function cancelLauncherTranscript() {
+  if (S.launcher.transcriptTimer) {
+    clearTimeout(S.launcher.transcriptTimer);
+    S.launcher.transcriptTimer = 0;
+  }
+  if (S.launcher.transcriptAbort) {
+    S.launcher.transcriptAbort.abort();
+    S.launcher.transcriptAbort = null;
+  }
+  S.launcher.transcriptPendingKey = null;
+}
+
+function resetLauncherTranscript() {
+  cancelLauncherTranscript();
+  S.launcher.transcripts = {};
+  S.launcher.transcriptLoading = new Set();
+}
+
+function scheduleLauncherTranscript(row) {
+  if (!row) {
+    cancelLauncherTranscript();
+    return;
+  }
+  const key = row.key;
+  const entry = S.launcher.transcripts[key];
+  if (entry && !entry.error) {
+    if (S.launcher.transcriptPendingKey !== key) cancelLauncherTranscript();
+    return;
+  }
+  if (entry?.error) {
+    cancelLauncherTranscript();
+    return;
+  }
+  if (S.launcher.transcriptPendingKey === key || S.launcher.transcriptLoading.has(key)) return;
+  cancelLauncherTranscript();
+  S.launcher.transcriptPendingKey = key;
+  S.launcher.transcriptTimer = setTimeout(() => {
+    S.launcher.transcriptTimer = 0;
+    if (!S.launcher.open || S.launcher.selectedKey !== key) return;
+    S.launcher.transcriptPendingKey = null;
+    void loadLauncherTranscript(row);
+  }, LAUNCHER_TRANSCRIPT_DELAY_MS);
+}
+
+async function loadLauncherTranscript(row) {
+  if (!row || !S.launcher.open) return;
+  const key = row.key;
+  const store = S.launcher.transcripts;
+  const loading = S.launcher.transcriptLoading;
+  if (store[key] && !store[key].error) return;
+  if (loading.has(key)) return;
+  const controller = new AbortController();
+  S.launcher.transcriptAbort = controller;
+  loading.add(key);
   try {
-    const data = await api('/api/launcher');
-    if (!S.launcher.open || seq !== launcherStatsSeq) return;
-    S.launcher.stats = data?.stats && typeof data.stats === 'object' ? data.stats : {};
-    launcherSync();
+    const r = await api(
+      `/api/ws/${encodeURIComponent(row.wsId)}/transcript?session=${encodeURIComponent(row.file)}&recent=20`,
+      { signal: controller.signal },
+    );
+    if (S.launcher.transcripts !== store || controller.signal.aborted) return;
+    store[key] = { messages: launcherRecentMessages(r?.messages || [], 20) };
+  } catch (err) {
+    if (S.launcher.transcripts !== store || controller.signal.aborted || err?.name === 'AbortError') return;
+    store[key] = { messages: [], error: '读取最近会话失败' };
+  } finally {
+    loading.delete(key);
+    if (S.launcher.transcriptAbort === controller) S.launcher.transcriptAbort = null;
+  }
+  if (S.launcher.open && S.launcher.transcripts === store && S.launcher.selectedKey === key) {
+    S.launcher.scrollDetail = true;
     paintLauncher();
-  } catch {}
+  }
 }
 
 function openLauncher() {
@@ -4997,7 +5109,9 @@ function openLauncher() {
   S.launcher.query = '';
   S.launcher.index = 0;
   S.launcher.selectedKey = null;
-  S.launcher.stats = {};
+  resetLauncherTranscript();
+  S.launcher.detailKey = null;
+  S.launcher.scrollDetail = false;
   S.launcher.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   launcherOverlay();
   const input = document.getElementById('launcher-input');
@@ -5006,13 +5120,12 @@ function openLauncher() {
   paintLauncher();
   input?.focus();
   void refreshSidebarOnly(S.view.kind === 'ws' ? S.view.id : undefined);
-  void loadLauncherStats();
 }
 
 function closeLauncher({ restoreFocus = true } = {}) {
   if (!S.launcher.open) return;
   S.launcher.open = false;
-  launcherStatsSeq++;
+  resetLauncherTranscript();
   const returnFocus = S.launcher.returnFocus;
   S.launcher.returnFocus = null;
   document.getElementById('launcher-overlay')?.remove();
@@ -5403,6 +5516,7 @@ async function saveSetting(key, value) {
         if (shortcut) S.launcherShortcut = shortcut;
         paintLauncherShortcut();
       }
+      if (key === 'launcherWidth') applyLauncherWidth(field.value);
     }
     state.pending = Math.max(0, (state.pending || 1) - 1);
     state.status = state.pending > 0 ? { kind: 'saving', text: '保存中…' } : { kind: 'ok', text: '已保存' };
