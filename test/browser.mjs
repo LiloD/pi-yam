@@ -8418,7 +8418,9 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       '回车切换到选中的 w2 会话',
     );
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-sess-file="${fileC.replace(/\\/g, '\\\\')}"]')`),
+      await page.waitFor(
+        `[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(fileC)})`,
+      ),
       '未连接会话仍在侧栏',
     );
 
