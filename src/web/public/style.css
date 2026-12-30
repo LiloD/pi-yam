@@ -3856,7 +3856,7 @@ body.inbox-dragging .sess.inbox-row {
   background: var(--ok);
   box-shadow: 0 0 7px var(--ok);
 }
-/* 圆点不跟标色走：未连接灰、连接绿、运行/等子代理绿色转圈、连接后未读橙。 */
+/* 圆点不跟标色走：未连接灰、连接绿、运行/等子代理绿色转圈、未读（无论是否连接）橙。 */
 .sess-dot.waiting {
   border-color: rgba(108, 195, 138, 0.25);
   border-top-color: var(--ok);
@@ -3952,7 +3952,7 @@ body.inbox-dragging .sess.inbox-row {
   color: var(--text);
 }
 
-.sess.unread .sess-dot.on:not(.running):not(.waiting),
+.sess.unread .sess-dot:not(.running):not(.waiting),
 .ov-row.unread .dot:not(.running):not(.waiting) {
   background: var(--unread);
   box-shadow: 0 0 7px rgba(255, 158, 100, 0.55);
@@ -3961,14 +3961,6 @@ body.inbox-dragging .sess.inbox-row {
 .ov-row.unread .ov-title {
   color: var(--text);
   font-weight: 600;
-}
-.sess-unread-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--unread);
-  box-shadow: 0 0 6px rgba(255, 158, 100, 0.6);
 }
 
 details.fold.tool {

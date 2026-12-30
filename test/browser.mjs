@@ -4454,9 +4454,16 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
     assert.ok(
       await page.waitFor(`(() => {
         const row = [...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenW1File)});
-        return !!row && row.classList.contains('unread') && !!row.querySelector('.sess-unread-dot');
+        if (!row || !row.classList.contains('unread')) return false;
+        const dot = row.querySelector('.sess-dot');
+        return !!dot && getComputedStyle(dot).backgroundColor === 'rgb(255, 158, 100)';
       })()`),
-      '窗口外的未读会话要出现在分组里并带未读标记',
+      '窗口外的未读会话要出现在分组里，未连接也呈橙色未读圆点',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.sess-unread-dot')`),
+      false,
+      '未读只在左侧状态点一处展示，不再额外加小圆点',
     );
 
     await page.evaluate(`document.getElementById('btn-new-ws').click(), true`);
@@ -6872,7 +6879,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.equal(halo.after, 'none', '有光晕后不再额外画一个描边圆圈');
     assert.equal(halo.cls, 'dot sess-dot on', '标色不影响已连接圆点的样式 class');
 
-    // 2b-2. 运行结束未读：已连接空闲 + 未读 -> 橙色；未连接 + 未读仍是灰色
+    // 2b-2. 运行结束未读：无论是否连接，未读圆点都是橙色
     await page.evaluate(`(() => {
       const seen = JSON.parse(localStorage.getItem('yam-seen') || '{}');
       for (const k of Object.keys(seen)) seen[k] = seen[k] - 60000;
@@ -6893,8 +6900,8 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     })()`);
     assert.equal(unreadDots.connected.bg, 'rgb(255, 158, 100)', '连接后未读的圆点是橙色');
     assert.ok(unreadDots.connected.shadow.includes('rgba(255, 158, 100'), '未读圆点带橙色光晕');
-    assert.equal(unreadDots.idle.bg, 'rgb(74, 74, 74)', '未连接会话即使未读，圆点也统一灰色');
-    assert.equal(unreadDots.idle.shadow, 'none');
+    assert.equal(unreadDots.idle.bg, 'rgb(255, 158, 100)', '未连接会话未读时圆点也是橙色');
+    assert.ok(unreadDots.idle.shadow.includes('rgba(255, 158, 100'), '未连接未读圆点也带橙色光晕');
 
     // 2c. 正在等子代理运行：转圈也归位运行绿色
     const sub = createSubagent({
@@ -6933,8 +6940,8 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     );
     assert.equal(
       await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; const dot = row.querySelector('.sess-dot'); return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on'); })()`),
-      'rgba(63, 185, 80, 0.12)|rgb(74, 74, 74)|false',
-      '另一条未连接 agent 的标色会话仍染绿色背景，但圆点保持灰色',
+      'rgba(63, 185, 80, 0.12)|rgb(255, 158, 100)|false',
+      '另一条未连接 agent 的标色会话仍染绿色背景，圆点不跟标色走而是按未读变橙',
     );
 
     const headBox = () =>
@@ -8778,7 +8785,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
             row.classList.contains('marked') &&
             row.classList.contains('color-blue') &&
             row.classList.contains('unread'),
-          noOldDot: !document.querySelector('.launcher-unread'),
+          noOldDot: !document.querySelector('.launcher-unread, .sess-unread-dot'),
           leftUnread:
             Boolean(cs && sideCs) &&
             cs.backgroundColor === sideCs.backgroundColor &&

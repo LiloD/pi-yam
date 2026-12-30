@@ -44,6 +44,12 @@ test('style.css：选中态渐变只在 --active-bg 定义一次，workspace 头
   assert.doesNotMatch(css.slice(css.indexOf('.sess.on {'), css.indexOf('.sess.on::before {')), /box-shadow:/, '会话选中环不再用 box-shadow');
 });
 
+test('style.css：未读圆点只在左侧状态点展示，不依赖连接态', () => {
+  const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.sess\.unread \.sess-dot:not\(\.running\):not\(\.waiting\)/, '未读圆点规则不限定 .on 连接态');
+  assert.doesNotMatch(css, /\.sess-unread-dot\b/, '不再保留独立的未读小圆点样式');
+});
+
 test('style.css：整个 Web 隐藏原生滚动条，且没有局部重新启用滚动条', () => {
   const css = fs.readFileSync(new URL('../src/web/public/style.css', import.meta.url), 'utf8');
   assert.match(css, /\*\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/, '全局隐藏 Firefox 滚动条');
