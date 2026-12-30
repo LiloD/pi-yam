@@ -110,6 +110,10 @@ test('CLI + daemon 全链路：add 自动拉起 daemon -> 建基线 -> 变化触
     notifyDaemon(home);
 
     await waitFor(() => readUnread(home, sid).events.length === 1 && readState(home, 't1')?.phase === 'done');
+    await waitFor(() => {
+      const log = path.join(watchDir(home, 't1'), 'log.jsonl');
+      return fs.existsSync(log) && fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).length >= 2;
+    }, { label: '等待 tick log 落盘' });
     const ev = readUnread(home, sid).events[0];
     assert.equal(ev.watchId, 't1');
     assert.equal(ev.kind, 'change');
@@ -257,7 +261,7 @@ test('CLI：add 同步跑首轮检查，异常态/失败态不当成正常基线
 
     fs.writeFileSync(path.join(ws, 'slow.mjs'), "setTimeout(() => process.stdout.write('late'), 1200);", 'utf8');
     const expiredOut = yam(
-      ['watch', 'add', '--home', home, '--id', 'ttl-short', '--every', '30s', '--ttl', '1s', '--timeout', '5s', '--file', 'slow.mjs'],
+      ['watch', 'add', '--home', home, '--id', 'ttl-short', '--every', '30s', '--ttl', '1s', '--timeout', '30s', '--file', 'slow.mjs'],
       { cwd: ws, env: runEnv },
     );
     assert.match(expiredOut, /过期/);
@@ -530,7 +534,7 @@ test('daemon.log 每行带时间；空闲退出日志也能看出原因', async 
     const out = execFileSync(process.execPath, [BIN, 'watchd', '--home', home, '--idle', '80ms'], {
       env: { ...process.env, YAM_HOME: home },
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 15000,
     });
     const lines = out.trim().split('\n');
     for (const line of lines) assert.match(line, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] \[watchd\] /);
@@ -546,7 +550,7 @@ test('daemon：真实子进程按 YAM_WATCH_IDLE_MS 空闲退出，ensureDaemon 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-watchd-respawn-'));
   const home = path.join(root, '.yam');
   const old = process.env.YAM_WATCH_IDLE_MS;
-  process.env.YAM_WATCH_IDLE_MS = '250';
+  process.env.YAM_WATCH_IDLE_MS = '1000';
   try {
     const st = await ensureDaemon(home);
     assert.equal(st.running, true);

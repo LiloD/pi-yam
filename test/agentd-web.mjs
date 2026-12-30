@@ -76,7 +76,7 @@ test('web 重启不丢运行中 agent；没有浏览器连接时也继续跑', a
 
     const started = await api.post('/api/ws/w1/start', { session: file });
     assert.ok(started.key);
-    const prompted = await api.post('/api/ws/w1/prompt', { key: started.key, message: 'progress:1600:working' });
+    const prompted = await api.post('/api/ws/w1/prompt', { key: started.key, message: 'progress:4000:working' });
     assert.equal(prompted.disposition, 'started');
 
     const live = await waitFor(async () => {
@@ -126,7 +126,7 @@ test('web 重启不丢运行中 agent；没有浏览器连接时也继续跑', a
     const snap = await waitFor(async () => {
       const s = await api.post('/api/ws/w1/start', { session: file });
       const last = s.messages?.[s.messages.length - 1];
-      return last?.role === 'assistant' && /echo: progress:1600/.test(JSON.stringify(last.content)) ? s : null;
+      return last?.role === 'assistant' && /echo: progress:4000/.test(JSON.stringify(last.content)) ? s : null;
     });
     assert.ok(snap.messages.length >= 3);
     const done = (await api.get('/api/ws/w1')).agents.find((a) => a.key === started.key);

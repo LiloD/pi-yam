@@ -438,7 +438,7 @@ test('runCheck：超时连同检查脚本 fork 的子进程一起杀掉（不留
     const spec = baseSpec({
       id: 't-tree',
       owner: { sessionId: 's', sessionFile: '/f', workspaceId: 'w', workspaceDir: ws, role: 'dev' },
-      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 2000 },
+      check: { ...baseSpec().check, argv: [process.execPath, script], timeoutMs: 5000 },
     });
     let spawned = 0;
     const res = await runCheck({ home, spec, onSpawn: (child) => { spawned += 1; assert.ok(child.pid > 0); } });

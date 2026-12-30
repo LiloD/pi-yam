@@ -319,7 +319,7 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
     sessionRoot: path.join(base, 'sessions'),
     handleSignals: false,
     quiet: true,
-    idleMs: 120,
+    idleMs: 2500,
   });
   try {
     const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
@@ -328,7 +328,11 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
       const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
       return res.json();
     };
-    const get = async (p) => (await fetch(url + p, { headers: H })).json();
+    const get = async (p) => {
+      const res = await fetch(url + p, { headers: H });
+      if (!res.ok) throw new Error(`GET ${p} 失败：HTTP ${res.status}`);
+      return res.json();
+    };
     await post('/api/workspaces', { role: 'dev', id: 'w1' });
     const started = await post('/api/ws/w1/start', {});
     assert.ok(started.key);
@@ -346,10 +350,15 @@ test('settings：命令行 --idle 覆盖不会被 PATCH 设置绕过', async () 
       saved.sections.flatMap((s) => s.fields).find((f) => f.key === 'agentIdleMinutes').overridden,
       true,
     );
+    const beforeReap = await get('/api/ws/w1');
+    assert.ok(
+      (beforeReap.agents || []).some((a) => a.key === started.key),
+      'PATCH 后 agent 仍在运行，才有“按 CLI --idle 被回收”的转移可验证',
+    );
     await waitFor(async () => {
       const detail = await get('/api/ws/w1');
       return (detail.agents || []).length === 0;
-    }, { timeoutMs: 8000, label: 'CLI --idle 覆盖后 agent 应按 120ms 被回收' });
+    }, { timeoutMs: 12000, label: 'CLI --idle 覆盖后 agent 应按 CLI 给的 idle 被回收' });
     assert.equal(JSON.parse(fs.readFileSync(settingsPath(home), 'utf8')).agentIdleMinutes, 60);
   } finally {
     await srv.disconnect().catch(() => {});

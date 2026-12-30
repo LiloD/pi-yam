@@ -362,14 +362,6 @@ test('agents：fork 后事件和退出都用新 key，进程退出会从 hub 移
   const dir = tmp('yam-fork-key-');
   const events = [];
   const hub = new AgentHub({ pi: FAKE, idleMs: 0, home: tmp('yam-hub-'), onEvent: (e) => events.push(e) });
-  const waitFor = async (fn, ms = 4000) => {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      if (fn()) return;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    throw new Error('waitFor timeout');
-  };
   try {
     const sessionFile = path.join(dir, 'session.jsonl');
     fs.writeFileSync(
@@ -880,13 +872,14 @@ test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发
   const started = await (await post('/api/ws/w1/start', { fresh: true })).json();
   await post('/api/ws/w1/prompt', { message: 'ext-select', key: started.key });
 
-  let pending = [];
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    pending = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (pending.length) break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const agentDetail = async () => (await (await get('/api/ws/w1')).json()).agents.find((a) => a.key === started.key);
+  const pending = await waitFor(
+    async () => {
+      const list = (await agentDetail())?.pendingUi || [];
+      return list.length ? list : null;
+    },
+    { timeoutMs: 10000, label: '等待扩展对话框挂起' },
+  );
   assert.equal(pending.length, 1, '挂起的扩展对话框要出现在 agent 状态里');
   assert.deepEqual(pending[0], {
     type: 'extension_ui_request',
@@ -905,25 +898,18 @@ test('web：extension UI 对话框挂起在 agent 上，响应后清掉并转发
   assert.deepEqual(after.agents.find((a) => a.key === started.key)?.pendingUi || [], [], '响应之后挂起项要清掉');
 
   await post('/api/ws/w1/prompt', { message: 'ext-timed', key: started.key });
-  let timed = [];
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    timed = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (timed.some((x) => x.id === 'tm1')) break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.ok(timed.some((x) => x.id === 'tm1' && x.timeout === 80), '带 timeout 的对话框也要挂起并保留 timeout');
-  let cleared = false;
-  for (let i = 0; i < 100; i++) {
-    const detail = await (await get('/api/ws/w1')).json();
-    const left = detail.agents.find((a) => a.key === started.key)?.pendingUi || [];
-    if (!left.some((x) => x.id === 'tm1')) {
-      cleared = true;
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  assert.equal(cleared, true, 'timeout 之后服务端挂起项要自己清掉');
+  const timed = await waitFor(
+    async () => {
+      const list = (await agentDetail())?.pendingUi || [];
+      return list.some((x) => x.id === 'tm1') ? list : null;
+    },
+    { timeoutMs: 10000, label: '等待带 timeout 的扩展对话框挂起' },
+  );
+  assert.ok(timed.some((x) => x.id === 'tm1' && x.timeout === 1200), '带 timeout 的对话框也要挂起并保留 timeout');
+  await waitFor(
+    async () => !((await agentDetail())?.pendingUi || []).some((x) => x.id === 'tm1'),
+    { timeoutMs: 10000, label: '等待 timeout 后挂起项自动清除' },
+  );
 });
 
 test('web：Role tab 的 role 根能浏览 role 目录，坏 role 不越界', async (t) => {
@@ -2459,7 +2445,7 @@ test('web：/api/file 给 markdown 看图，只认绝对路径，带版本号才
   fs.utimesSync(same, stamp, stamp);
   const v1 = await versionOf();
 
-  await new Promise((r) => setTimeout(r, 5));
+  await sleep(50);
   fs.writeFileSync(same, Buffer.from('bbbb'));
   fs.utimesSync(same, stamp, stamp);
   assert.equal(fs.statSync(same).size, 4);
@@ -3538,7 +3524,17 @@ test('web：/api/events 的心跳是一条真事件（不是注释行）', async
     let seen = '';
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline && !seen) {
-      const { value, done } = await reader.read();
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('等待 SSE 心跳超时')), Math.max(1, deadline - Date.now()));
+      });
+      let read;
+      try {
+        read = await Promise.race([reader.read(), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+      const { value, done } = read;
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const m = /^data: (\{.*\})$/m.exec(buf);

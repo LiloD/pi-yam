@@ -394,7 +394,8 @@ test('session lock：外部占用时 agentd start 拒绝，释放后可启动', 
           client.close();
         }
         releaseSessionLock(fx.home, { sessionFile: fx.sessionFile, pid: sleeper.pid });
-        // agentd 在没客户端且没 agent 时会自己退出（5s）；这里手动停掉重来，确保没有残留客户端
+        // agentd 在没客户端且没 agent 时会自己退出（5s），慢机器上可能已经退出；重连前确保它还活着
+        await ensureAgentd(fx.home, { pi: FAKE, idleMs: 0 });
         const c2 = new AgentdClient({ home: fx.home });
         await c2.connect();
         try {
@@ -659,7 +660,7 @@ test('unknown-target 启动：agentd 先占 workspace 锁，拿到实际 session
             session: null,
             fresh: true,
             snapshot: false,
-            env: { ...process.env, FAKE_PI_GET_STATE_DELAY_MS: '450' },
+            env: { ...process.env, FAKE_PI_GET_STATE_DELAY_MS: '3000' },
           },
           { timeoutMs: 15000 },
         );
