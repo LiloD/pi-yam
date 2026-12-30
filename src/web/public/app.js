@@ -703,6 +703,7 @@ const S = {
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
+  hub: { activeId: 'local', environments: [], localVersion: null, sshHosts: [], open: false, busy: '', error: null, logs: {}, addOpen: false },
   models: null,
   modelsDefault: null,
   modelsDefaultWs: null,
@@ -1075,6 +1076,316 @@ function addCopyButtons(root) {
   }
 }
 
+function hubRequest(path, opts = {}) {
+  const headers = { 'x-yam-token': S.token || '' };
+  if (opts.body) headers['content-type'] = 'application/json';
+  return fetch(path, { ...opts, headers }).then(async (res) => {
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.code = data.code || null;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  });
+}
+
+function activeHubEnv() {
+  return S.hub.environments.find((e) => e.id === S.hub.activeId) || null;
+}
+
+function applyEnvChip() {
+  const chipName = document.getElementById('env-chip-name');
+  const dot = document.getElementById('env-chip-dot');
+  const btn = document.getElementById('btn-env-switch');
+  const notice = document.getElementById('env-notice');
+  const env = activeHubEnv();
+  const name = env?.name || (S.hub.activeId === 'local' ? '本机' : S.hub.activeId);
+  if (chipName) chipName.textContent = name;
+  if (dot) dot.className = `env-chip-dot ${env?.status === 'error' ? 'err' : env?.status === 'connecting' ? 'wait' : env?.kind === 'ssh' ? (env.status === 'ready' ? 'ok' : '') : 'local'}`;
+  if (btn) {
+    btn.title = env?.kind === 'ssh'
+      ? `${env.name} · ${env.host}${env.version ? ` · 远程 v${env.version}` : ''}${env.localVersion ? ` · 本机 v${env.localVersion}` : ''}`
+      : '切换/管理环境';
+    btn.onclick = () => void openEnvironmentsModal();
+  }
+  if (!notice) return;
+  if (env?.kind === 'ssh' && env.versionMismatch) {
+    notice.hidden = false;
+    notice.textContent = `远程 yam v${env.version || '?'} ≠ 本机 v${env.localVersion || '?'}，点击查看并更新`;
+    notice.onclick = () => void openEnvironmentsModal();
+  } else if (env?.kind === 'ssh' && env.status === 'error') {
+    notice.hidden = false;
+    notice.textContent = `环境 ${env.name} 不可用：${String(env.lastError || '连接失败').split('\n')[0]}`;
+    notice.onclick = () => void openEnvironmentsModal();
+  } else {
+    notice.hidden = true;
+    notice.textContent = '';
+    notice.onclick = null;
+  }
+}
+
+async function loadHubEnvironments() {
+  try {
+    const data = await hubRequest('/hub/api/environments');
+    S.hub.activeId = data.activeId || 'local';
+    S.hub.environments = data.environments || [];
+    S.hub.localVersion = data.localVersion || null;
+    S.hub.sshHosts = Array.isArray(data.sshHosts) ? data.sshHosts : [];
+    applyEnvChip();
+    if (S.hub.open) renderEnvironmentsModal();
+    return data;
+  } catch {
+    applyEnvChip();
+    return null;
+  }
+}
+
+function wireEnv() {
+  const btn = document.getElementById('btn-env-switch');
+  if (btn) btn.onclick = () => void openEnvironmentsModal();
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !S.hub.open) return;
+    e.preventDefault();
+    closeEnvironmentsModal();
+  });
+}
+
+function envChecksHtml(checks) {
+  if (!Array.isArray(checks) || !checks.length) return '';
+  return `<ul class="env-checks">${checks
+    .map((c) => `<li class="env-check ${esc(c.status)}"><span class="env-check-tag">${c.status === 'ok' ? 'ok' : c.status === 'warn' ? 'warn' : 'FAIL'}</span><span>${esc(c.label || c.id || '')}</span><span class="env-check-msg">${esc(c.message || '')}</span></li>`)
+    .join('')}</ul>`;
+}
+
+function envRowHtml(env) {
+  const active = env.id === S.hub.activeId;
+  const isLocal = env.kind === 'local';
+  const busy = S.hub.busy;
+  const statusText = isLocal
+    ? `本机${env.version ? ` · v${env.version}` : ''}`
+    : `${env.host}${env.remoteHome ? ` · home ${env.remoteHome}` : ''} · ${env.status || 'disconnected'}`;
+  const versionBits = !isLocal && env.localVersion
+    ? `远程 v${env.version || '未知'} / 本机 v${env.localVersion}${env.versionMismatch ? ' · 版本不一致' : ''}`
+    : '';
+  const serviceBits = !isLocal && env.serviceKind
+    ? env.serviceKind === 'external'
+      ? '外部服务（控制台不停止/不覆盖）'
+      : `控制台管理的服务${env.remotePort ? ` · 端口 ${env.remotePort}` : ''}`
+    : '';
+  const logs = S.hub.logs[env.id];
+  const anyBusy = Boolean(busy);
+  const disabled = (prefix) => (anyBusy ? ' disabled' : '');
+  return `<div class="env-row${active ? ' active' : ''}" data-env-id="${esc(env.id)}">
+    <div class="env-row-main">
+      <div class="env-row-title">
+        <span class="env-name">${esc(env.name || env.id)}</span>
+        ${active ? '<span class="env-badge current">当前</span>' : ''}
+        ${isLocal ? '<span class="env-badge">本机</span>' : `<span class="env-badge status-${esc(env.status || 'disconnected')}">${esc(env.status || 'disconnected')}</span>`}
+        ${env.versionMismatch ? '<span class="env-badge warn">版本不一致</span>' : ''}
+      </div>
+      <div class="env-row-sub">${esc(statusText)}${versionBits ? ` · ${esc(versionBits)}` : ''}${serviceBits ? ` · ${esc(serviceBits)}` : ''}</div>
+      ${env.lastError ? `<pre class="env-error">${esc(env.lastError)}</pre>` : ''}
+      ${envChecksHtml(env.checks)}
+      ${logs ? `<pre class="env-logs">${esc(logs)}</pre>` : ''}
+    </div>
+    <div class="env-row-actions">
+      ${!active ? `<button type="button" class="mini" data-env-select="${esc(env.id)}"${anyBusy ? ' disabled' : ''}>切换</button>` : ''}
+      ${!isLocal ? `<button type="button" class="mini" data-env-check="${esc(env.id)}"${disabled('check')}>${busy === `check:${env.id}` ? '检查中…' : '检查'}</button>` : ''}
+      ${!isLocal && env.status !== 'ready' ? `<button type="button" class="mini" data-env-connect="${esc(env.id)}"${disabled('connect')}>${busy === `connect:${env.id}` ? '连接中…' : '连接'}</button>` : ''}
+      ${!isLocal && env.status === 'ready' ? `<button type="button" class="mini" data-env-connect="${esc(env.id)}"${disabled('connect')}>重连</button>` : ''}
+      ${!isLocal ? `<button type="button" class="mini" data-env-update="${esc(env.id)}"${disabled('update') || (env.serviceKind === 'external' ? ' disabled title="外部服务请手动更新"' : '')}>${busy === `update:${env.id}` ? '更新中…' : '更新'}</button>` : ''}
+      ${!isLocal ? `<button type="button" class="mini" data-env-stop="${esc(env.id)}"${env.serviceKind === 'external' ? ' disabled title="外部服务请手动停止"' : disabled('stop')}>停止</button>` : ''}
+      ${!isLocal ? `<button type="button" class="mini" data-env-logs="${esc(env.id)}"${disabled('logs')}>日志</button>` : ''}
+      ${!isLocal ? `<button type="button" class="mini danger" data-env-remove="${esc(env.id)}"${disabled('remove')}>移除</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderEnvironmentsModal() {
+  let overlay = document.getElementById('env-overlay');
+  if (!S.hub.open) {
+    overlay?.remove();
+    return;
+  }
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'env-overlay';
+    overlay.className = 'env-overlay';
+    document.body.appendChild(overlay);
+  }
+  const rows = S.hub.environments.length
+    ? S.hub.environments.map(envRowHtml).join('')
+    : envRowHtml({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: S.hub.localVersion });
+  overlay.innerHTML = `<div class="env-mask" data-env-close aria-hidden="true"></div>
+    <div class="env-panel" role="dialog" aria-modal="true" aria-labelledby="env-title">
+      <div class="env-head">
+        <div class="env-title" id="env-title">环境</div>
+        <button type="button" class="env-close" data-env-close title="关闭（Esc）" aria-label="关闭">×</button>
+      </div>
+      <div class="env-body">
+        <div class="env-desc">远程环境通过 SSH 连接到独立运行的远程 yam 服务；切换后控制台展示该环境的 roles / workspace / 会话。远程服务独立常驻，断开隧道不会停止它。</div>
+        ${S.hub.error ? `<div class="env-error-banner">${esc(S.hub.error)}</div>` : ''}
+        <div class="env-list">${rows}</div>
+        <div class="env-add">
+          <button type="button" class="mini" id="env-add-toggle">${S.hub.addOpen ? '收起添加' : '+ 添加 SSH 环境'}</button>
+          ${S.hub.addOpen ? `<form class="env-add-form" id="env-add-form">
+            <label>名称<input name="name" placeholder="例如 production" autocomplete="off" /></label>
+            <label>SSH 主机 / alias<input name="host" list="env-ssh-hosts" placeholder="user@host 或 ~/.ssh/config 里的 alias" autocomplete="off" required /><datalist id="env-ssh-hosts">${(S.hub.sshHosts || []).map((h) => `<option value="${esc(h)}"></option>`).join('')}</datalist></label>
+            <label>远程 yam home<input name="remoteHome" placeholder="~/.yam" autocomplete="off" /></label>
+            <label>远程端口<input name="port" type="number" placeholder="7777" min="1" max="65535" /></label>
+            <div class="env-add-actions"><span class="env-add-tip">只使用本机 ssh 配置/key/agent；连不上直接报错，不弹密码。</span><button type="submit" class="primary">添加并连接</button></div>
+          </form>` : ''}
+        </div>
+      </div>
+    </div>`;
+  overlay.onclick = async (e) => {
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('[data-env-close]')) {
+      closeEnvironmentsModal();
+      return;
+    }
+    const toggle = e.target.closest('#env-add-toggle');
+    if (toggle) {
+      S.hub.addOpen = !S.hub.addOpen;
+      renderEnvironmentsModal();
+      return;
+    }
+    const selectBtn = e.target.closest('[data-env-select]');
+    if (selectBtn) {
+      const id = selectBtn.dataset.envSelect;
+      try {
+        await hubRequest('/hub/api/select', { method: 'POST', body: JSON.stringify({ id }) });
+        location.reload();
+      } catch (err) {
+        S.hub.error = err.message;
+        renderEnvironmentsModal();
+      }
+      return;
+    }
+    const actionBtn = e.target.closest('[data-env-check],[data-env-connect],[data-env-update],[data-env-stop],[data-env-logs],[data-env-remove]');
+    if (actionBtn) {
+      const map = [
+        ['envCheck', 'check'],
+        ['envConnect', 'connect'],
+        ['envUpdate', 'update'],
+        ['envStop', 'stop'],
+        ['envLogs', 'logs'],
+        ['envRemove', 'remove'],
+      ];
+      for (const [key, action] of map) {
+        const id = actionBtn.dataset[key];
+        if (id) {
+          await runEnvAction(action, id);
+          return;
+        }
+      }
+    }
+  };
+  overlay.onkeydown = (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeEnvironmentsModal();
+  };
+  const form = overlay.querySelector('#env-add-form');
+  if (form) {
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const name = String(fd.get('name') || '').trim();
+      const host = String(fd.get('host') || '').trim();
+      const remoteHome = String(fd.get('remoteHome') || '').trim();
+      const portRaw = String(fd.get('port') || '').trim();
+      if (!host) {
+        S.hub.error = '请填写 SSH 主机或 alias';
+        renderEnvironmentsModal();
+        return;
+      }
+      S.hub.busy = 'add';
+      S.hub.error = null;
+      renderEnvironmentsModal();
+      try {
+        const created = await hubRequest('/hub/api/environments', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: name || host,
+            host,
+            ...(remoteHome ? { remoteHome } : {}),
+            ...(portRaw ? { port: Number(portRaw) } : {}),
+          }),
+        });
+        const id = created.environment.id;
+        await hubRequest('/hub/api/connect', { method: 'POST', body: JSON.stringify({ id }) });
+        S.hub.addOpen = false;
+      } catch (err) {
+        S.hub.error = err.message;
+      } finally {
+        S.hub.busy = '';
+        await loadHubEnvironments();
+        renderEnvironmentsModal();
+      }
+    };
+  }
+  if (S.hub.open) overlay.querySelector('.env-panel')?.focus?.();
+}
+
+async function runEnvAction(action, id) {
+  if (action === 'update' || action === 'stop' || action === 'remove') {
+    const env = S.hub.environments.find((item) => item.id === id);
+    const labels = {
+      update: ['更新远程 yam', `会把本机 yam 运行时上传到 ${env?.name || id} 并重启远程服务（agentd 和正在跑的 agent 不会被停止）。`],
+      stop: ['停止远程服务', `会停止 ${env?.name || id} 上由控制台启动的远程 yam web 服务（外部服务不会被动）。`],
+      remove: ['移除环境', `只从本机移除 ${env?.name || id} 的配置，不会停止远程服务。`],
+    };
+    if (!(await confirmModal(labels[action][0], labels[action][1], action === 'remove' ? '移除' : '确定'))) return;
+  }
+  S.hub.busy = `${action}:${id}`;
+  S.hub.error = null;
+  renderEnvironmentsModal();
+  try {
+    if (action === 'check') {
+      const res = await hubRequest('/hub/api/check', { method: 'POST', body: JSON.stringify({ id }) });
+      const env = S.hub.environments.find((item) => item.id === id);
+      if (env) env.checks = res.checks || env.checks;
+      if (!res.ok && res.error) S.hub.error = res.error;
+    } else if (action === 'logs') {
+      const res = await hubRequest(`/hub/api/environments/${encodeURIComponent(id)}/logs`);
+      S.hub.logs = { ...S.hub.logs, [id]: res.logs || '(空)' };
+    } else if (action === 'remove') {
+      await hubRequest(`/hub/api/environments/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (id === S.hub.activeId) {
+        location.reload();
+        return;
+      }
+    } else {
+      await hubRequest(`/hub/api/${action}`, { method: 'POST', body: JSON.stringify({ id }) });
+    }
+  } catch (err) {
+    S.hub.error = err.message;
+  } finally {
+    S.hub.busy = '';
+    await loadHubEnvironments();
+    renderEnvironmentsModal();
+  }
+}
+
+async function openEnvironmentsModal() {
+  closeSideMore();
+  S.hub.open = true;
+  S.hub.error = null;
+  await loadHubEnvironments();
+  renderEnvironmentsModal();
+}
+
+function closeEnvironmentsModal() {
+  S.hub.open = false;
+  S.hub.error = null;
+  renderEnvironmentsModal();
+  document.getElementById('btn-env-switch')?.focus();
+}
+
 function init() {
   const url = new URL(location.href);
   const t = url.searchParams.get('t');
@@ -1148,6 +1459,8 @@ function init() {
   wireUpdate();
   wireQuoteMenu();
   wireSideMore();
+  wireEnv();
+  void loadHubEnvironments();
   wireLauncher();
   paintLauncherShortcut();
   void loadUiSettings();
@@ -1169,14 +1482,19 @@ function init() {
 
   window.addEventListener('storage', (e) => {
     if (e.storageArea && e.storageArea !== localStorage) return;
-    if (e.key === null) {
+    let storageKey = e.key;
+    const envPrefix = typeof window.__YAM_STORAGE_PREFIX__ === 'string' ? window.__YAM_STORAGE_PREFIX__ : '';
+    if (storageKey !== null && envPrefix && storageKey.startsWith(envPrefix)) {
+      storageKey = storageKey.slice(envPrefix.length);
+    }
+    if (storageKey === null) {
       syncMarksFromStorage();
       return;
     }
-    if (!e.key.startsWith(MARKS_PREFIX)) return;
+    if (!storageKey.startsWith(MARKS_PREFIX)) return;
     const key = currentMarksKey();
 
-    if (!key || e.key !== MARKS_PREFIX + key) return;
+    if (!key || storageKey !== MARKS_PREFIX + key) return;
     syncMarksFromStorage();
   });
 
@@ -1387,7 +1705,8 @@ function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button type="button" class="env-chip" id="btn-env-switch" title="切换/管理环境"><span class="env-chip-dot" id="env-chip-dot"></span><span id="env-chip-name">本机</span></button><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
+        <div class="env-notice" id="env-notice" hidden></div>
         <div class="side-section side-shell" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
         <div class="side-foot" id="side-foot">
@@ -1395,6 +1714,9 @@ function build() {
             <div class="side-more-menu" id="side-more-menu" role="menu" hidden>
               <button type="button" class="side-more-item" id="btn-open-launcher" role="menuitem">
                 <span class="side-more-glyph" aria-hidden="true">⌕</span><span>切换会话</span><kbd class="side-more-kbd" id="side-more-shortcut"></kbd>
+              </button>
+              <button type="button" class="side-more-item" id="btn-open-environments" role="menuitem">
+                <span class="side-more-glyph" aria-hidden="true">⇄</span><span>环境</span>
               </button>
               <button type="button" class="side-more-item" id="btn-open-settings" role="menuitem">
                 <span class="side-more-glyph" aria-hidden="true">⚙</span><span>设置</span>
@@ -1571,9 +1893,13 @@ async function refresh() {
     const wsIds = (S.state?.workspaces || []).map((w) => w.id);
     if (wsIds.length) pruneMarks(wsIds);
     renderSidebar();
+    if (S.hub.activeId !== 'local') void loadHubEnvironments();
     if (S.view.kind === 'empty') await restoreLastView();
   } catch (err) {
-    app.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    const msg = err.message || String(err);
+    app.innerHTML = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
+    document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
+    void loadHubEnvironments();
   }
 }
 
@@ -4785,6 +5111,14 @@ function wireSideMore() {
       e.stopPropagation();
       closeSideMore();
       void openSettings();
+    };
+  }
+  const openEnvironmentsBtn = document.getElementById('btn-open-environments');
+  if (openEnvironmentsBtn) {
+    openEnvironmentsBtn.onclick = (e) => {
+      e.stopPropagation();
+      closeSideMore();
+      void openEnvironmentsModal();
     };
   }
 }

@@ -21,6 +21,8 @@ import {
   managerRequest,
   managerStatus,
 } from '../src/subagent-manager.mjs';
+import { yamVersion } from '../src/version.mjs';
+import { envCommand, runRemoteCli } from '../src/env-cli.mjs';
 
 const USAGE = `yam — Pi 之上的角色与资源层
 
@@ -42,6 +44,16 @@ const USAGE = `yam — Pi 之上的角色与资源层
   yam subagent ls [<workspace>] [--json]
                                         列出动态 subagent 树和状态
   yam subagent stop                     停掉这个 yam home 的 subagent manager
+  yam env ls [--json]                   列出远程 SSH 环境
+  yam env add <名称> --ssh <host|alias> [--remote-home ~/.yam] [--port 7777] [--no-connect]
+                                        添加远程环境并检查/安装/启动远程 yam（远程独立常驻）
+  yam env connect <名称>|up             确保远程 yam 运行时和后台服务已就绪
+  yam env check <名称>                  只做 SSH 与远程前置检查
+  yam env update <名称>                 上传本机 yam 运行时并重启远程服务（不打断 agentd）
+  yam env stop <名称>                   停止控制台管理的远程 yam 服务（不碰外部服务）
+  yam env logs <名称>                   查看远程 yam 服务日志
+  yam env rm <名称>                     从本机移除环境（不停远程服务）
+  yam --env <名称> <yam 命令...>        在远程环境执行 yam 命令（如 yam --env prod ls / up）
 
 up 的选项:
   --new             不接上次的会话，开一个新的
@@ -54,11 +66,41 @@ yam 不会替你发第一条消息：要的话在对话里说，或者脚本里�
 
 全局:
   --home <dir>   指定 yam home（默认 ~/.yam，可用 YAM_HOME）
+  --env <名称>   把后面的 yam 命令通过 SSH 在指定远程环境执行（local 表示本机）
+  --version      打印版本号
 `;
 
 main(process.argv.slice(2));
 
+function stripRemoteGlobalArgs(argv) {
+  const out = [];
+  let afterDashDash = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      afterDashDash = true;
+      out.push(arg);
+      continue;
+    }
+    if (afterDashDash) {
+      out.push(arg);
+      continue;
+    }
+    if (arg === '--env' || arg === '-e' || arg === '--home' || arg === '-H') {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--env=') || arg.startsWith('--home=')) continue;
+    out.push(arg);
+  }
+  return out;
+}
+
 async function main(argv) {
+  if (argv[0] === '--version' || argv[0] === '-v') {
+    console.log(yamVersion());
+    return;
+  }
 
   if (argv[0] === '--home' || argv[0] === '-H' || argv[0]?.startsWith('--home=')) {
     const homeVal = argv[0] === '--home' || argv[0] === '-H' ? argv[1] : argv[0].slice('--home='.length);
@@ -128,10 +170,28 @@ async function main(argv) {
   const { values, positionals } = parseCli(argv);
   if (values.help) return process.stdout.write(USAGE);
 
+  if (values.version) {
+    console.log(yamVersion());
+    return;
+  }
   const home = path.resolve(values.home ?? process.env.YAM_HOME ?? defaultHome());
   const [cmd, arg, ...rest] = positionals;
 
   try {
+    if (values.env && values.env !== 'local' && cmd !== 'env') {
+      const code = await runRemoteCli({
+        home,
+        envRef: values.env,
+        argv: stripRemoteGlobalArgs(process.argv.slice(2)),
+      });
+      process.exit(code ?? 0);
+      return;
+    }
+    if (cmd === 'env') {
+      const code = await envCommand({ home, args: [arg, ...rest].filter(Boolean), values });
+      process.exit(code ?? 0);
+      return;
+    }
     switch (cmd) {
       case undefined:
         return process.stdout.write(USAGE);
@@ -329,6 +389,13 @@ async function main(argv) {
     }
   } catch (e) {
     console.error(`yam: ${e.message}`);
+    if (Array.isArray(e.checks) && e.checks.length) {
+      for (const check of e.checks) {
+        const tag = check.status === 'ok' ? 'ok' : check.status === 'warn' ? 'warn' : 'FAIL';
+        if (check.status === 'ok' && e.code !== 'ENV_PRECHECK_FAILED') continue;
+        console.error(`  [${tag}] ${check.label || check.id || ''}${check.message ? `：${check.message}` : ''}`);
+      }
+    }
     process.exit(1);
   }
 }
@@ -340,6 +407,8 @@ function parseCli(argv) {
       allowPositionals: true,
       options: {
         home: { type: 'string', short: 'H' },
+        env: { type: 'string', short: 'e' },
+        version: { type: 'boolean', short: 'v' },
         pi: { type: 'string' },
         new: { type: 'boolean' },
         port: { type: 'string', short: 'p' },
@@ -348,6 +417,11 @@ function parseCli(argv) {
         name: { type: 'string' },
         all: { type: 'boolean' },
         json: { type: 'boolean' },
+        ssh: { type: 'string' },
+        host: { type: 'string' },
+        id: { type: 'string' },
+        'remote-home': { type: 'string' },
+        'no-connect': { type: 'boolean' },
 
         force: { type: 'boolean', short: 'f' },
         help: { type: 'boolean', short: 'h' },

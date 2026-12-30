@@ -10067,3 +10067,118 @@ test('web：刷新后运行中会话的已插入气泡还在（真浏览器）',
     removeDirSync(base);
   }
 });
+
+test('web：环境切换器与管理面板（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const remoteEnv = {
+    id: 'prod',
+    name: 'production',
+    kind: 'ssh',
+    host: 'prod-box',
+    remoteHome: '~/.yam',
+    port: 7777,
+    status: 'ready',
+    lastError: null,
+    checks: [
+      { id: 'node', label: 'Node.js >= 22', status: 'ok', message: 'Node 24' },
+      { id: 'pi-auth', label: 'Pi 登录状态', status: 'warn', message: 'pi 可能未登录' },
+    ],
+    version: '0.0.1',
+    localVersion: '0.1.0',
+    versionMismatch: true,
+    serviceKind: 'managed',
+    remotePort: 17777,
+    localPort: 17778,
+    hasToken: true,
+  };
+  let checksRefreshed = false;
+  const fakeHub = {
+    version: '0.1.0',
+    list() {
+      return {
+        activeId: null,
+        localVersion: '0.1.0',
+        environments: [
+          { id: 'local', name: '本机', kind: 'local', status: 'ready', version: '0.1.0', localVersion: '0.1.0', versionMismatch: false },
+          { ...remoteEnv, checks: checksRefreshed ? [{ id: 'node', label: 'Node.js >= 22', status: 'ok', message: 'Node 24 · 已检查' }] : remoteEnv.checks },
+        ],
+      };
+    },
+    get(id) {
+      if (id === 'local') return { id: 'local', name: '本机', kind: 'local', status: 'ready', version: '0.1.0' };
+      if (id === 'prod') return remoteEnv;
+      return null;
+    },
+    add() { throw new Error('not used'); },
+    async remove() { throw new Error('not used'); },
+    async connect() { return remoteEnv; },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async check() {
+      checksRefreshed = true;
+      return { ok: true, checks: [{ id: 'node', label: 'Node.js >= 22', status: 'ok', message: 'Node 24 · 已检查' }] };
+    },
+    async logs() { return { id: 'prod', logs: 'remote log line' }; },
+    async obtainTarget() { return { ok: true, local: true }; },
+    async closeAll() {},
+  };
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    environmentHub: fakeHub,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    page = await openBrowser({ tag: 'env-ui', width: 1100, height: 850, dpr: 2 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-env-switch')`), '侧栏有环境切换按钮');
+    assert.equal(await page.evaluate(`document.getElementById('env-chip-name').textContent`), '本机');
+    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('env-overlay')`), '点击后打开环境面板');
+    const modal = await page.evaluate(`(() => {
+      const panel = document.getElementById('env-overlay');
+      return {
+        text: panel.textContent,
+        rows: panel.querySelectorAll('.env-row').length,
+        hasProd: panel.textContent.includes('production'),
+        hasHost: panel.textContent.includes('prod-box'),
+        hasMismatch: panel.textContent.includes('版本不一致'),
+        hasCheck: panel.textContent.includes('Pi 登录状态'),
+        hasLogsBtn: !!panel.querySelector('[data-env-logs="prod"]'),
+        hasCheckBtn: !!panel.querySelector('[data-env-check="prod"]'),
+      };
+    })()`);
+    assert.equal(modal.rows, 2);
+    assert.equal(modal.hasProd, true);
+    assert.equal(modal.hasHost, true);
+    assert.equal(modal.hasMismatch, true);
+    assert.equal(modal.hasCheck, true);
+    assert.equal(modal.hasLogsBtn, true);
+    assert.equal(modal.hasCheckBtn, true);
+
+    await page.evaluate(`document.querySelector('[data-env-check="prod"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('env-overlay').textContent.includes('已检查')`), '检查结果会刷新到面板里');
+    await page.evaluate(`document.querySelector('[data-env-logs="prod"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('env-overlay').textContent.includes('remote log line')`), '日志会显示到面板里');
+
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('env-overlay')`), 'Esc 关闭面板');
+    await page.evaluate(`document.getElementById('btn-side-more').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('btn-open-environments')`), '更多菜单里有环境入口');
+  } finally {
+    await page?.close();
+    await srv.disconnect().catch(() => {});
+    await stopAgentd(home).catch(() => {});
+    try { removeDirSync(base); } catch {}
+  }
+});

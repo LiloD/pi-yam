@@ -40,6 +40,10 @@ import { LOWER_ID_RE, SAFE_ID_RE, isSafePathName } from '../ids.mjs';
 import { resolveAgentIdleMs, saveSettings, settingsView } from '../settings.mjs';
 import { resolveApiKeyInfo } from '../web-search.mjs';
 import { spawnSpec } from '../spawn.mjs';
+import { yamVersion } from '../version.mjs';
+import { LOCAL_ENV_ID } from '../environments.mjs';
+import { createEnvironmentHub } from './environment-hub.mjs';
+import { discoverSshHosts } from '../ssh-config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(HERE, 'public');
@@ -210,8 +214,23 @@ export async function serve({
   checkUpdate = checkYamUpdate,
   sourceHead = readYamHead,
   restart = restartSelf,
+  environmentHub = null,
+  sshRunner = null,
+  remoteDriver = null,
+  tunnelManager = null,
 } = {}) {
   const root = path.resolve(home);
+  const version = yamVersion();
+  const envHub =
+    environmentHub ||
+    createEnvironmentHub({
+      home: root,
+      version,
+      ...(sshRunner ? { runner: sshRunner } : {}),
+      ...(remoteDriver ? { driver: remoteDriver } : {}),
+      ...(tunnelManager ? { tunnel: tunnelManager } : {}),
+      logger: quiet ? { log() {}, info() {}, warn() {}, error() {} } : console,
+    });
   const cliIdleMs = idleMs === null || idleMs === undefined ? null : Number(idleMs);
   const hasCliIdle = cliIdleMs !== null && Number.isFinite(cliIdleMs);
   const effectiveIdleMs = () => (hasCliIdle ? cliIdleMs : resolveAgentIdleMs(root, process.env));
@@ -441,6 +460,35 @@ export async function serve({
     if (fileCookieOk(req, url)) return true;
     const cookie = req.headers.cookie || '';
     return cookie.split(';').some((c) => c.trim() === `yam=${token}`);
+  }
+
+  function cookieList(req) {
+    return (req.headers.cookie || '')
+      .split(';')
+      .map((c) => c.trim())
+      .filter(Boolean);
+  }
+
+  function cookieValue(req, name) {
+    for (const item of cookieList(req)) {
+      const index = item.indexOf('=');
+      if (index < 0) continue;
+      if (item.slice(0, index) === name) return decodeURIComponent(item.slice(index + 1));
+    }
+    return null;
+  }
+
+  function activeEnvironmentId(req) {
+    const id = cookieValue(req, 'yam-env');
+    if (!id || id === LOCAL_ENV_ID) return LOCAL_ENV_ID;
+    return envHub.get(id) ? id : LOCAL_ENV_ID;
+  }
+
+  function appendSetCookie(res, value) {
+    const existing = res.getHeader('set-cookie');
+    if (!existing) res.setHeader('Set-Cookie', [value]);
+    else if (Array.isArray(existing)) res.setHeader('Set-Cookie', [...existing, value]);
+    else res.setHeader('Set-Cookie', [existing, value]);
   }
 
   function fileCookieOk(req, url) {
@@ -2058,14 +2106,23 @@ export async function serve({
 
     try {
 
-      if (req.method === 'GET' && parts[0] !== 'api') {
-        return sendFile(res, parts.length === 0 ? 'index.html' : parts.join('/'));
+      if (req.method === 'GET' && parts[0] !== 'api' && parts[0] !== 'hub') {
+        return sendFile(res, parts.length === 0 ? 'index.html' : parts.join('/'), activeEnvironmentId(req));
+      }
+
+      if (parts[0] === 'hub' && parts[1] === 'api') {
+        return handleHubApi(req, res, url, parts, json);
       }
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
+      const activeEnvId = activeEnvironmentId(req);
+      if (activeEnvId !== LOCAL_ENV_ID) {
+        return handleRemoteProxy(activeEnvId, req, res, url, json);
+      }
+
       if (req.method === 'GET' && parts[1] === 'health') {
-        return json(200, { ok: true, instance: instanceId });
+        return json(200, { ok: true, instance: instanceId, version, runtimeId: process.env.YAM_RUNTIME_ID || null });
       }
 
       if (req.method === 'GET' && parts[1] === 'state') {
@@ -2756,7 +2813,47 @@ export async function serve({
     }
   }
 
-  function sendFile(res, name) {
+  function storageNamespaceScript(envId) {
+    if (!envId || envId === LOCAL_ENV_ID) return '';
+    const prefix = `yam-env:${envId}:`;
+    return `<script>(function(){
+  var pref = ${JSON.stringify(prefix)};
+  if (!pref || !window.localStorage) return;
+  window.__YAM_STORAGE_PREFIX__ = pref;
+  var proto = Storage.prototype;
+  var getName = proto.getItem, setName = proto.setItem, removeName = proto.removeItem, keyName = proto.key, clearName = proto.clear;
+  var lengthDesc = Object.getOwnPropertyDescriptor(proto, 'length');
+  var isLocal = function (self) { return self === window.localStorage; };
+  var prefixedKeys = function (self) {
+    var out = [];
+    var n = lengthDesc.get.call(self);
+    for (var i = 0; i < n; i += 1) {
+      var raw = keyName.call(self, i);
+      if (raw && raw.indexOf(pref) === 0) out.push(raw);
+    }
+    return out;
+  };
+  proto.getItem = function (key) { return getName.call(this, isLocal(this) ? pref + String(key) : key); };
+  proto.setItem = function (key, value) { return setName.call(this, isLocal(this) ? pref + String(key) : key, value); };
+  proto.removeItem = function (key) { return removeName.call(this, isLocal(this) ? pref + String(key) : key); };
+  proto.clear = function () {
+    if (!isLocal(this)) return clearName.call(this);
+    prefixedKeys(this).forEach(function (raw) { removeName.call(this, raw); }, this);
+  };
+  proto.key = function (i) {
+    if (!isLocal(this)) return keyName.call(this, i);
+    var keys = prefixedKeys(this);
+    var raw = keys[Number(i)];
+    return raw == null ? null : raw.slice(pref.length);
+  };
+  Object.defineProperty(proto, 'length', {
+    configurable: true,
+    get: function () { return isLocal(this) ? prefixedKeys(this).length : lengthDesc.get.call(this); },
+  });
+})();</script>`;
+  }
+
+  function sendFile(res, name, envId = LOCAL_ENV_ID) {
     const shared = SHARED_ASSETS.get(name) || null;
     const file = shared || path.join(PUBLIC, name);
     const rel = path.relative(PUBLIC, file);
@@ -2764,11 +2861,168 @@ export async function serve({
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end('not found');
     }
+    const contentType = MIME[path.extname(file)] || 'application/octet-stream';
+    if (!shared && name === 'index.html') {
+      let html = fs.readFileSync(file, 'utf8');
+      const script = storageNamespaceScript(envId);
+      if (script) html = html.replace('</head>', `${script}\n  </head>`);
+      res.writeHead(200, { 'content-type': contentType, 'cache-control': 'no-store' });
+      return res.end(html);
+    }
     res.writeHead(200, {
-      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+      'content-type': contentType,
       'cache-control': 'no-store',
     });
     fs.createReadStream(file).pipe(res);
+  }
+
+  async function handleHubApi(req, res, url, parts, json) {
+    const sub = parts[2] || '';
+    const id = parts[3] ? decodeURIComponent(parts[3]) : null;
+    if (sub === 'environments') {
+      if (!id) {
+        if (req.method === 'GET') {
+          const data = envHub.list();
+          return json(200, { ...data, activeId: activeEnvironmentId(req), sshHosts: discoverSshHosts() });
+        }
+        if (req.method === 'POST') {
+          const body = await readRequestBody(req);
+          try {
+            const env = envHub.add({
+              name: body?.name,
+              host: body?.host,
+              remoteHome: body?.remoteHome,
+              port: body?.port,
+            });
+            return json(200, { environment: env });
+          } catch (err) {
+            return json(400, { error: err.message || String(err) });
+          }
+        }
+        return json(405, { error: '方法不支持' });
+      }
+      if (req.method === 'GET' && parts[4] === 'logs') {
+        try {
+          return json(200, await envHub.logs(id));
+        } catch (err) {
+          return json(400, { error: err.message || String(err) });
+        }
+      }
+      if (req.method === 'DELETE' && !parts[4]) {
+        try {
+          return json(200, await envHub.remove(id));
+        } catch (err) {
+          return json(400, { error: err.message || String(err) });
+        }
+      }
+      return json(404, { error: 'not found' });
+    }
+    if (sub === 'select') {
+      if (req.method !== 'POST') return json(405, { error: '方法不支持' });
+      const body = await readRequestBody(req);
+      const targetId = String(body?.id || '');
+      if (!targetId) return json(400, { error: '缺少环境 id' });
+      const env = targetId === LOCAL_ENV_ID ? envHub.get(LOCAL_ENV_ID) : envHub.get(targetId);
+      if (!env) return json(404, { error: `找不到环境: ${targetId}` });
+      appendSetCookie(res, `yam-env=${encodeURIComponent(targetId)}; Path=/; HttpOnly; SameSite=Strict`);
+      return json(200, { activeId: targetId, environment: env });
+    }
+    if (sub === 'environments-action') {
+      return json(404, { error: 'not found' });
+    }
+    const action = sub;
+    if (action === 'connect' || action === 'update' || action === 'stop' || action === 'check') {
+      if (req.method !== 'POST') return json(405, { error: '方法不支持' });
+      const body = await readRequestBody(req);
+      const targetId = String(body?.id || '');
+      if (!targetId || targetId === LOCAL_ENV_ID) return json(400, { error: '需要远程环境 id' });
+      try {
+        if (action === 'connect') {
+          return json(200, { environment: await envHub.connect(targetId, { force: Boolean(body?.force) }) });
+        }
+        if (action === 'update') {
+          return json(200, { environment: await envHub.update(targetId) });
+        }
+        if (action === 'stop') {
+          return json(200, await envHub.stop(targetId));
+        }
+        return json(200, await envHub.check(targetId));
+      } catch (err) {
+        return json(400, {
+          error: err?.message || String(err),
+          code: err?.code || null,
+          checks: err?.checks || null,
+          environment: envHub.get(targetId),
+        });
+      }
+    }
+    return json(404, { error: 'not found' });
+  }
+
+  async function handleRemoteProxy(envId, req, res, url, json) {
+    if (url.pathname === '/api/update') {
+      if (req.method === 'GET') {
+        return json(200, { available: false, behind: 0, pullable: false, stale: false, updating: false, remote: true });
+      }
+      return json(409, { error: '远程环境的 yam 请通过「环境」管理面板更新' });
+    }
+    const target = await envHub.obtainTarget(envId);
+    if (!target.ok) {
+      const status = target.status === 'connecting' ? 503 : 502;
+      return json(status, {
+        error: target.error || '远程环境不可用',
+        code: target.code || 'ENV_UNAVAILABLE',
+        checks: target.checks || null,
+        environment: envHub.get(envId),
+      });
+    }
+    const remoteBase = new URL(target.baseUrl);
+    const headers = {};
+    for (const name of ['accept', 'content-type', 'content-length', 'content-encoding', 'range', 'if-none-match', 'if-modified-since', 'accept-language']) {
+      const value = req.headers[name];
+      if (value !== undefined) headers[name] = value;
+    }
+    headers['x-yam-token'] = target.token;
+    headers.host = `${remoteBase.hostname}:${remoteBase.port}`;
+    const proxyReq = http.request(
+      {
+        host: remoteBase.hostname,
+        port: remoteBase.port,
+        method: req.method,
+        path: `${url.pathname}${url.search}`,
+        headers,
+      },
+      (proxyRes) => {
+        const outHeaders = {};
+        for (const [name, value] of Object.entries(proxyRes.headers)) {
+          if (name === 'connection' || name === 'keep-alive' || name === 'proxy-authenticate' || name === 'proxy-authorization' || name === 'te' || name === 'trailer' || name === 'transfer-encoding' || name === 'upgrade' || name === 'set-cookie') continue;
+          outHeaders[name] = value;
+        }
+        if (res.destroyed || res.writableEnded) {
+          proxyRes.destroy();
+          return;
+        }
+        res.writeHead(proxyRes.statusCode || 502, outHeaders);
+        if (url.pathname.startsWith('/api/events')) {
+          try {
+            res.flushHeaders?.();
+          } catch {}
+          res.write(': yam-proxy\\n\\n');
+        }
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on('error', (err) => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      json(502, { error: `远程环境连接失败：${err.message || err}`, code: 'ENV_PROXY_FAILED', environment: envHub.get(envId) });
+    });
+    req.on('aborted', () => proxyReq.destroy());
+    res.on('close', () => proxyReq.destroy());
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'DELETE') proxyReq.end();
+    else req.pipe(proxyReq);
   }
 
   const server = http.createServer((req, res) => {
@@ -2887,6 +3141,7 @@ export async function serve({
     }
     clients.clear();
     client.close();
+    await envHub.closeAll().catch(() => {});
     await new Promise((resolve) => {
       try {
         server.close(() => resolve());
@@ -3053,7 +3308,7 @@ export async function serve({
     process.once('SIGTERM', shutdown);
   }
 
-  return { server, url, hub, port: actualPort, token, fileToken, shutdown, disconnect };
+  return { server, url, hub, port: actualPort, token, fileToken, envHub, version, shutdown, disconnect };
 }
 
 export function encodeSessionDir(cwd) {
