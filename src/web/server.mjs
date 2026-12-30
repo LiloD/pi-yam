@@ -39,6 +39,7 @@ const PUBLIC = path.join(HERE, 'public');
 const SHARED_ASSETS = new Map([
   ['plan.mjs', path.join(HERE, '..', 'plan.mjs')],
   ['session-colors.mjs', path.join(HERE, '..', 'session-colors.mjs')],
+  ['shortcut.mjs', path.join(HERE, '..', 'shortcut.mjs')],
   // 过渡兼容：旧页面/缓存可能还请求 /progress.mjs。
   ['progress.mjs', path.join(HERE, '..', 'plan.mjs')],
   ['tags.mjs', path.join(HERE, '..', 'tags.mjs')],
@@ -303,8 +304,10 @@ export async function serve({
     async abort(key) {
       return call('abort', { key });
     },
-    async stats(key) {
-      return call('stats', { key }, { spawn: false });
+    async stats(key, opts = {}) {
+      const requestOpts = { spawn: false };
+      if (opts.timeoutMs > 0) requestOpts.timeoutMs = opts.timeoutMs;
+      return call('stats', { key }, requestOpts);
     },
     async commands(key) {
       const res = await call('commands', { key }, { spawn: false });
@@ -559,7 +562,7 @@ export async function serve({
     }
   }
 
-  const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', messages: 0 };
+  const EMPTY_SCAN = { size: 0, mtime: 0, id: null, name: null, preview: '', lastPreview: '', lastRole: null, messages: 0 };
 
   function listItem(file, scan, wsId = null) {
     const s = scan || EMPTY_SCAN;
@@ -573,6 +576,8 @@ export async function serve({
       id: s.id,
       name: s.name,
       preview: s.preview,
+      lastPreview: s.lastPreview || '',
+      lastRole: s.lastRole || null,
       messages: s.messages,
       createdAt,
       sentAt,
@@ -644,8 +649,15 @@ export async function serve({
     }
     if (e.type !== 'message') return;
     out.messages += 1;
-    if (e.message?.role !== 'user') return;
-    if (!out.preview) out.preview = sessionPreviewOf(e.message.content).slice(0, 160);
+    const role = e.message?.role;
+    if (role !== 'user' && role !== 'assistant') return;
+    const preview = sessionPreviewOf(e.message.content).slice(0, 160);
+    if (preview) {
+      out.lastPreview = preview;
+      out.lastRole = role;
+    }
+    if (role !== 'user') return;
+    if (!out.preview) out.preview = preview;
 
     const at = typeof e.message.timestamp === 'number' ? e.message.timestamp : Date.parse(e.timestamp);
     if (Number.isFinite(at) && at > out.lastPromptAt) out.lastPromptAt = at;
@@ -710,6 +722,8 @@ export async function serve({
       lastPromptAt: 0,
       name: null,
       preview: '',
+      lastPreview: '',
+      lastRole: null,
       messages: 0,
     };
     let buf;
@@ -830,6 +844,58 @@ export async function serve({
   async function visibleAgents(id) {
     const agents = await hub.wsAgents(id);
     return agents.filter((a) => !a.sessionFile || !isArchived(id, a.sessionFile));
+  }
+
+  const sessionStatsCache = new Map();
+  const SESSION_STATS_TTL_MS = 1500;
+
+  async function agentStatsOf(agents = []) {
+    const now = Date.now();
+    const out = new Map();
+    await Promise.all(
+      agents
+        .filter((a) => a?.key)
+        .map(async (a) => {
+          const cached = sessionStatsCache.get(a.key);
+          if (cached && cached.at + SESSION_STATS_TTL_MS > now) {
+            out.set(a.key, cached.stats);
+            return;
+          }
+          let stats = null;
+          try {
+            const data = await hub.stats(a.key, { timeoutMs: 1500 });
+            const t = data?.tokens && typeof data.tokens === 'object' ? data.tokens : {};
+            const num = (value) => {
+              const n = Number(value);
+              return Number.isFinite(n) ? n : 0;
+            };
+            const input = num(t.input);
+            const output = num(t.output);
+            const cacheRead = num(t.cacheRead);
+            const cacheWrite = num(t.cacheWrite);
+            const total = Number.isFinite(Number(t.total)) ? Number(t.total) : input + output + cacheRead + cacheWrite;
+            const usage = { input, output, cacheRead, cacheWrite, total };
+            const c = data?.contextUsage && typeof data.contextUsage === 'object' ? data.contextUsage : null;
+            const numOrNull = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+            const contextUsage = c
+              ? {
+                  tokens: numOrNull(c.tokens),
+                  contextWindow: numOrNull(c.contextWindow),
+                  percent: numOrNull(c.percent),
+                }
+              : null;
+            stats = { usage, contextUsage };
+          } catch {}
+          if (stats) sessionStatsCache.set(a.key, { at: Date.now(), stats });
+          else sessionStatsCache.delete(a.key);
+          out.set(a.key, stats);
+        }),
+    );
+    if (sessionStatsCache.size > 128) {
+      const cutoff = Date.now() - 60_000;
+      for (const [key, entry] of sessionStatsCache) if (entry.at < cutoff) sessionStatsCache.delete(key);
+    }
+    return out;
   }
 
   async function workspaceRow(row, sessionLimit = 12, { activity: withActivity = true, includeArchived = false } = {}) {
@@ -1984,6 +2050,26 @@ export async function serve({
 
       if (req.method === 'GET' && parts[1] === 'health') {
         return json(200, { ok: true, instance: instanceId });
+      }
+
+      if (req.method === 'GET' && parts[1] === 'launcher') {
+        let rows = [];
+        try {
+          rows = list({ home: root });
+        } catch {}
+        const stats = {};
+        await Promise.all(
+          rows.map(async (row) => {
+            const agents = await visibleAgents(row.instance);
+            const statsByKey = await agentStatsOf(agents);
+            for (const a of agents) {
+              if (!a?.sessionFile) continue;
+              const st = statsByKey.get(a.key);
+              if (st) stats[`${row.instance}\n${a.sessionFile}`] = st;
+            }
+          }),
+        );
+        return json(200, { stats });
       }
 
       if (req.method === 'GET' && parts[1] === 'state') {

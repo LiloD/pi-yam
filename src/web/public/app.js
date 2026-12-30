@@ -107,6 +107,22 @@ import { applyDeltaToMessage, isVisibleCustomMessage } from './messages.mjs';
 import { textToSegments, segmentsToText, removeRefTextFrom, splitRefSpans } from './editor.mjs';
 import { detectSlashTrigger, filterCommands, moveHighlight } from './input-trigger.mjs';
 import { SESSION_COLORS, COLOR_BY_ID } from './session-colors.mjs';
+import {
+  DEFAULT_LAUNCHER_SHORTCUT,
+  formatShortcut,
+  isPureModifierKey,
+  normalizeShortcut,
+  shortcutFromEvent,
+  shortcutMatches,
+} from './shortcut.mjs';
+import {
+  filterLauncherRows,
+  launcherContextSummary,
+  launcherRowsFromState,
+  launcherStatusOf,
+  launcherUsageSummary,
+  resolveLauncherIndex,
+} from './launcher.mjs';
 
 const app = document.getElementById('app');
 
@@ -669,6 +685,8 @@ const S = {
   inboxDragEndAt: 0,
   pins: readPins(),
   moreOpen: false,
+  launcherShortcut: DEFAULT_LAUNCHER_SHORTCUT,
+  launcher: { open: false, query: '', rows: [], filtered: [], index: 0, selectedKey: null, returnFocus: null, stats: {} },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
   models: null,
   modelsDefault: null,
@@ -1108,6 +1126,9 @@ function init() {
   wireUpdate();
   wireQuoteMenu();
   wireSideMore();
+  wireLauncher();
+  paintLauncherShortcut();
+  void loadLauncherShortcut();
   wireFollow();
   wireLightbox();
   wireQuoteView();
@@ -1350,6 +1371,9 @@ function build() {
         <div class="side-foot" id="side-foot">
           <div class="side-more" id="side-more">
             <div class="side-more-menu" id="side-more-menu" role="menu" hidden>
+              <button type="button" class="side-more-item" id="btn-open-launcher" role="menuitem">
+                <span class="side-more-glyph" aria-hidden="true">⌕</span><span>切换会话</span><kbd class="side-more-kbd" id="side-more-shortcut"></kbd>
+              </button>
               <button type="button" class="side-more-item" id="btn-open-settings" role="menuitem">
                 <span class="side-more-glyph" aria-hidden="true">⚙</span><span>设置</span>
               </button>
@@ -2631,6 +2655,7 @@ function renderSidebar() {
   if (rolesChanged)
     for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
   queueInboxScrollFade();
+  syncLauncherIfOpen();
 }
 
 function sidebarScopeAll() {
@@ -4706,6 +4731,14 @@ function wireSideMore() {
     if (S.moreOpen) closeSideMore();
     else openSideMore();
   };
+  const openLauncherBtn = document.getElementById('btn-open-launcher');
+  if (openLauncherBtn) {
+    openLauncherBtn.onclick = (e) => {
+      e.stopPropagation();
+      closeSideMore();
+      openLauncher();
+    };
+  }
   const openSettingsBtn = document.getElementById('btn-open-settings');
   if (openSettingsBtn) {
     openSettingsBtn.onclick = (e) => {
@@ -4714,6 +4747,376 @@ function wireSideMore() {
       void openSettings();
     };
   }
+}
+
+function paintLauncherShortcut() {
+  const hint = document.getElementById('side-more-shortcut');
+  if (hint) hint.textContent = formatShortcut(S.launcherShortcut);
+}
+
+async function loadLauncherShortcut() {
+  try {
+    const data = await api('/api/settings');
+    const field = findSettingField(data, 'launcherShortcut');
+    const shortcut = normalizeShortcut(field?.value);
+    if (shortcut) S.launcherShortcut = shortcut;
+  } catch {}
+  paintLauncherShortcut();
+}
+
+function launcherSync({ resetIndex = false, preferCurrent = false } = {}) {
+  const rows = launcherRowsFromState(S.state?.workspaces || [], {
+    currentWs: S.view.kind === 'ws' ? S.view.id : null,
+    currentSession: S.view.kind === 'ws' ? S.view.session : null,
+    stats: S.launcher.stats,
+    unreadOf: (session) => isUnread(S.seen, session),
+  });
+  const filtered = filterLauncherRows(rows, S.launcher.query);
+  let index = resetIndex
+    ? preferCurrent
+      ? Math.max(0, filtered.findIndex((row) => row.current))
+      : 0
+    : resolveLauncherIndex(filtered, S.launcher.selectedKey, S.launcher.index);
+  if (filtered.length) index = Math.max(0, Math.min(index, filtered.length - 1));
+  S.launcher.rows = rows;
+  S.launcher.filtered = filtered;
+  S.launcher.index = filtered.length ? index : 0;
+  S.launcher.selectedKey = filtered[S.launcher.index]?.key || null;
+}
+
+function launcherRowHtml(row, index, selected) {
+  const status = launcherStatusOf(row);
+  const dot = sessionDotOf(row);
+  const color = validColor(row.color);
+  const delay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
+  const tags = [];
+  if (row.current) tags.push('<span class="launcher-tag current">当前</span>');
+  if (status.cls === 'running') tags.push('<span class="launcher-tag running">运行中</span>');
+  else if (status.cls === 'waiting') tags.push('<span class="launcher-tag waiting">等子代理</span>');
+  if (row.unread) tags.push('<span class="launcher-unread" title="有新回复没看"></span>');
+  const meta = [row.wsLabel, row.role].filter(Boolean).join(' · ');
+  const bits = [meta, row.at ? ago(row.at) : '', row.messages ? `${row.messages} 条消息` : ''].filter(Boolean);
+  return `<div class="launcher-row${selected ? ' on' : ''}${colorClassOf(color)}" role="option" aria-selected="${selected}"
+    data-launcher-key="${esc(row.key)}" data-launcher-index="${index}">
+    <span class="dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dot.title)}"></span>
+    <div class="launcher-row-main">
+      <div class="launcher-row-title">
+        <span class="launcher-row-name">${esc(row.title)}</span>${tags.join('')}
+      </div>
+      <div class="launcher-row-sub">${esc(bits.join(' · '))}</div>
+    </div>
+    <span class="launcher-row-when">${esc(time(row.at || row.mtime))}</span>
+  </div>`;
+}
+
+function launcherDetailHtml(row) {
+  if (!row) return '<div class="launcher-detail-empty">没有可显示的会话</div>';
+  const status = launcherStatusOf(row);
+  const usage = launcherUsageSummary(row);
+  const context = launcherContextSummary(row);
+  const latest = row.lastPreview || row.preview || '';
+  const role = row.lastPreview && row.lastRole ? (row.lastRole === 'assistant' ? '助手' : '用户') : '';
+  const items = [
+    { key: 'Workspace', value: row.wsLabel + (row.wsLabel !== row.wsId ? ` (${row.wsId})` : '') },
+    { key: 'Role', value: row.role || '—' },
+    { key: '状态', value: status.label || '—' },
+    { key: 'Tokens', value: usage ? usage.text : '—', title: usage?.title || '' },
+    { key: '上下文', value: context ? context.text : '—', title: context?.title || '' },
+    { key: '最近更新', value: row.at ? `${ago(row.at)} · ${time(row.at)}` : '—' },
+    { key: '消息数', value: String(row.messages || 0) },
+    { key: '会话 ID', value: row.sessionId || '—' },
+    { key: 'Workspace 路径', value: row.wsDir || '—' },
+    { key: '会话文件', value: row.file || '—' },
+  ];
+  return `<div class="launcher-detail-title">${esc(row.title)}</div>
+    <div class="launcher-detail-preview-head">最近消息${role ? ` · ${esc(role)}` : ''}</div>
+    <div class="launcher-detail-preview">${esc(latest || '（没有消息预览）')}</div>
+    <div class="launcher-detail-section-title">Information</div>
+    <div class="launcher-detail-rows">${items
+      .map(
+        (item) => `<div class="launcher-detail-row">
+          <span class="launcher-detail-key">${esc(item.key)}</span>
+          <span class="launcher-detail-val" title="${esc(item.title || item.value)}">${esc(item.value)}</span>
+        </div>`,
+      )
+      .join('')}</div>`;
+}
+
+function paintLauncher() {
+  const overlay = document.getElementById('launcher-overlay');
+  if (!overlay || !S.launcher.open) return;
+  const rows = S.launcher.filtered;
+  const selected = rows[S.launcher.index] || null;
+  const list = overlay.querySelector('#launcher-list');
+  if (list) {
+    if (rows.length) {
+      list.innerHTML = rows.map((row, index) => launcherRowHtml(row, index, row.key === S.launcher.selectedKey)).join('');
+    } else if (S.launcher.rows.length) {
+      list.innerHTML = `<div class="launcher-empty">
+        <div class="launcher-empty-title">没有匹配的会话</div>
+        <div class="launcher-empty-tip">换个关键词试试</div>
+      </div>`;
+    } else {
+      list.innerHTML = `<div class="launcher-empty">
+        <div class="launcher-empty-title">当前没有已连接 agent 的会话</div>
+        <div class="launcher-empty-tip">先在侧栏打开会话并连接 agent，再用快捷键呼出。</div>
+      </div>`;
+    }
+  }
+  const detail = overlay.querySelector('#launcher-detail');
+  if (detail) detail.innerHTML = launcherDetailHtml(selected);
+  const count = overlay.querySelector('#launcher-count');
+  if (count) {
+    const total = S.launcher.rows.length;
+    count.textContent = total
+      ? S.launcher.query.trim()
+        ? `${rows.length} / ${total} 个会话`
+        : `${total} 个已连接会话`
+      : '';
+  }
+  const selectedEl = list?.querySelector('.launcher-row.on');
+  if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' });
+}
+
+function launcherMove(delta) {
+  const rows = S.launcher.filtered;
+  if (!rows.length) return;
+  const next = Math.max(0, Math.min(rows.length - 1, S.launcher.index + delta));
+  S.launcher.index = next;
+  S.launcher.selectedKey = rows[next].key;
+  paintLauncher();
+}
+
+function chooseLauncherKey(key) {
+  const row = (S.launcher.filtered || []).find((item) => item.key === key) || null;
+  if (!row) return;
+  closeLauncher({ restoreFocus: false });
+  void Promise.resolve(openSession(row.wsId, row.file)).then(() => document.getElementById('input')?.focus());
+}
+
+function onLauncherKeyDown(e) {
+  if (e.isComposing) return;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    launcherMove(1);
+    return;
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    launcherMove(-1);
+    return;
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const row = S.launcher.filtered[S.launcher.index];
+    if (row) chooseLauncherKey(row.key);
+    return;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeLauncher();
+  }
+}
+
+function launcherOverlay() {
+  let overlay = document.getElementById('launcher-overlay');
+  if (overlay) return overlay;
+  overlay = document.createElement('div');
+  overlay.id = 'launcher-overlay';
+  overlay.className = 'launcher-overlay';
+  overlay.innerHTML = `
+    <div class="launcher-mask" data-launcher-close aria-hidden="true"></div>
+    <div class="launcher-panel" role="dialog" aria-modal="true" aria-label="切换会话">
+      <div class="launcher-search">
+        <span class="launcher-search-icon" aria-hidden="true">${ICON_SEARCH}</span>
+        <input id="launcher-input" class="launcher-input" type="text" placeholder="搜索已连接 agent 的会话…"
+          autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list"
+          aria-controls="launcher-list" aria-expanded="true" />
+        <button type="button" class="launcher-close" data-launcher-close title="关闭（Esc）" aria-label="关闭">×</button>
+      </div>
+      <div class="launcher-body">
+        <div class="launcher-list" id="launcher-list" role="listbox" aria-label="已连接的会话"></div>
+        <aside class="launcher-detail" id="launcher-detail"></aside>
+      </div>
+      <div class="launcher-foot">
+        <span class="launcher-keys"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+        <span class="launcher-keys"><kbd>Enter</kbd> 切换</span>
+        <span class="launcher-keys"><kbd>Esc</kbd> 关闭</span>
+        <span class="spacer"></span>
+        <span class="launcher-count" id="launcher-count"></span>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const input = overlay.querySelector('#launcher-input');
+  input.addEventListener('input', () => {
+    S.launcher.query = input.value;
+    launcherSync({ resetIndex: true });
+    paintLauncher();
+  });
+  input.addEventListener('keydown', onLauncherKeyDown);
+  const list = overlay.querySelector('#launcher-list');
+  list.addEventListener('click', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
+    if (el) chooseLauncherKey(el.dataset.launcherKey);
+  });
+  list.addEventListener('mousemove', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
+    if (!el) return;
+    const index = Number(el.dataset.launcherIndex);
+    if (!Number.isInteger(index) || index < 0 || index >= S.launcher.filtered.length || index === S.launcher.index) return;
+    S.launcher.index = index;
+    S.launcher.selectedKey = S.launcher.filtered[index].key;
+    paintLauncher();
+  });
+  overlay.addEventListener('pointerdown', (e) => {
+    if (e.target instanceof Element && e.target.closest('[data-launcher-close]')) {
+      e.preventDefault();
+      closeLauncher();
+    }
+  });
+  return overlay;
+}
+
+let launcherStatsSeq = 0;
+
+async function loadLauncherStats() {
+  const seq = ++launcherStatsSeq;
+  try {
+    const data = await api('/api/launcher');
+    if (!S.launcher.open || seq !== launcherStatsSeq) return;
+    S.launcher.stats = data?.stats && typeof data.stats === 'object' ? data.stats : {};
+    launcherSync();
+    paintLauncher();
+  } catch {}
+}
+
+function openLauncher() {
+  if (S.launcher.open || !S.state) return;
+  S.launcher.open = true;
+  S.launcher.query = '';
+  S.launcher.index = 0;
+  S.launcher.selectedKey = null;
+  S.launcher.stats = {};
+  S.launcher.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  launcherOverlay();
+  const input = document.getElementById('launcher-input');
+  if (input) input.value = '';
+  launcherSync({ resetIndex: true, preferCurrent: true });
+  paintLauncher();
+  input?.focus();
+  void refreshSidebarOnly(S.view.kind === 'ws' ? S.view.id : undefined);
+  void loadLauncherStats();
+}
+
+function closeLauncher({ restoreFocus = true } = {}) {
+  if (!S.launcher.open) return;
+  S.launcher.open = false;
+  launcherStatsSeq++;
+  const returnFocus = S.launcher.returnFocus;
+  S.launcher.returnFocus = null;
+  document.getElementById('launcher-overlay')?.remove();
+  if (restoreFocus && returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
+}
+
+function syncLauncherIfOpen() {
+  if (!S.launcher.open) return;
+  launcherSync();
+  paintLauncher();
+}
+
+function wireLauncher() {
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (S.launcher.open) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeLauncher();
+        }
+        return;
+      }
+      if (S.settings.open) return;
+      if (document.querySelector('.modal, .ext-ui-modal')) return;
+      if (!shortcutMatches(e, S.launcherShortcut)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openLauncher();
+    },
+    true,
+  );
+}
+
+function fieldForSettingKey(key) {
+  return findSettingField(S.settings.data, key);
+}
+
+function stopShortcutRecording(input) {
+  if (!input || input.dataset.recording !== '1') return;
+  delete input.dataset.recording;
+  input.classList.remove('recording');
+  const field = fieldForSettingKey(input.dataset.settingKey);
+  const raw = normalizeShortcut(field?.value) || field?.value || '';
+  input.dataset.shortcutRaw = raw;
+  input.value = formatShortcut(raw);
+}
+
+function startShortcutRecording(input) {
+  if (!S.settings.open || input.dataset.recording === '1') return;
+  const other = document.querySelector('#settings-overlay .settings-shortcut-input[data-recording="1"]');
+  if (other && other !== input) stopShortcutRecording(other);
+  input.dataset.recording = '1';
+  input.classList.add('recording');
+  input.value = '按下组合键…';
+  S.settings.status = null;
+  paintSettingStatus();
+  input.focus();
+}
+
+function wireShortcutInput(input) {
+  input.addEventListener('click', () => startShortcutRecording(input));
+  input.addEventListener('blur', () => {
+    if (input.dataset.recording === '1') stopShortcutRecording(input);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (input.dataset.recording !== '1') {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        startShortcutRecording(input);
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      stopShortcutRecording(input);
+      return;
+    }
+    if (e.key === 'Tab') {
+      stopShortcutRecording(input);
+      return;
+    }
+    if (isPureModifierKey(e.key)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    const captured = shortcutFromEvent(e);
+    e.preventDefault();
+    e.stopPropagation();
+    if (!captured) {
+      S.settings.status = { kind: 'err', text: '快捷键需要至少一个修饰键（Ctrl / Meta / Alt）加一个按键' };
+      paintSettingStatus();
+      return;
+    }
+    delete input.dataset.recording;
+    input.classList.remove('recording');
+    input.dataset.shortcutRaw = captured;
+    input.value = formatShortcut(captured);
+    void saveSetting(input.dataset.settingKey, captured);
+  });
 }
 
 function settingsSourceText(field) {
@@ -4773,6 +5176,20 @@ function settingsFieldHtml(field) {
         <span class="settings-extra" data-setting-extra="${esc(field.key)}">${settingsFieldExtra(field)}</span>
       </span>
     </label>`;
+  }
+  if (field.type === 'shortcut') {
+    const raw = normalizeShortcut(field.value) || field.value || '';
+    return `<div class="settings-row" data-shortcut-row="${esc(field.key)}">
+      <span class="settings-row-text">
+        <span class="settings-row-label">${esc(field.label)}${pills}</span>
+        <span class="settings-row-desc">${esc(field.description)}</span>
+      </span>
+      <span class="settings-control">
+        <input class="settings-input settings-shortcut-input" id="${id}" type="text" readonly
+          data-setting-key="${esc(field.key)}" data-shortcut-raw="${esc(raw)}"
+          value="${esc(formatShortcut(raw))}" title="点击后按下组合键录制" aria-label="${esc(field.label)}，点击后按下组合键录制" />
+      </span>
+    </div>`;
   }
   const attrs = [
     field.min !== undefined ? `min="${esc(String(field.min))}"` : '',
@@ -4836,6 +5253,14 @@ function paintSettingField(field, { force = false } = {}) {
   }
   if (field.type === 'toggle') {
     input.checked = Boolean(field.value);
+    return;
+  }
+  if (field.type === 'shortcut') {
+    const raw = normalizeShortcut(field.value) || field.value || '';
+    delete input.dataset.recording;
+    input.classList.remove('recording');
+    input.dataset.shortcutRaw = raw;
+    input.value = formatShortcut(raw);
     return;
   }
   if ((force || document.activeElement !== input) && input.value !== String(field.value)) input.value = String(field.value);
@@ -4913,6 +5338,7 @@ function renderSettingsModal() {
     e.stopPropagation();
     closeSettings();
   };
+  for (const input of overlay.querySelectorAll('.settings-shortcut-input')) wireShortcutInput(input);
   for (const input of overlay.querySelectorAll('[data-setting-key]')) {
     input.addEventListener('change', () => {
       const key = input.dataset.settingKey;
@@ -4972,6 +5398,11 @@ async function saveSetting(key, value) {
     if (field) {
       replaceSettingField(state.data, field);
       paintSettingField(field);
+      if (key === 'launcherShortcut') {
+        const shortcut = normalizeShortcut(field.value);
+        if (shortcut) S.launcherShortcut = shortcut;
+        paintLauncherShortcut();
+      }
     }
     state.pending = Math.max(0, (state.pending || 1) - 1);
     state.status = state.pending > 0 ? { kind: 'saving', text: '保存中…' } : { kind: 'ok', text: '已保存' };

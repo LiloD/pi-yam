@@ -1236,7 +1236,17 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const attachedItem = withAgent.sessionsList.find((s) => s.file === sessionFile);
   assert.equal(attachedItem.attached, true);
   assert.equal(attachedItem.streaming, false);
+  assert.equal(attachedItem.preview, '你好', '首条用户消息仍作为标题预览');
+  assert.equal(attachedItem.lastPreview, '收到', 'launcher 用最新消息预览');
+  assert.equal(attachedItem.lastRole, 'assistant');
+  assert.equal('usage' in attachedItem, false, 'state 请求不阻塞查 get_session_stats');
+  const statKey = `w1\n${sessionFile}`;
+  const launcherStats = await (await get('/api/launcher')).json();
+  assert.equal(launcherStats.stats[statKey].usage.total, 15, '/api/launcher 带 token 总数');
+  assert.equal(launcherStats.stats[statKey].contextUsage.percent, 1.5, '/api/launcher 带 context 百分比');
   await post('/api/ws/w1/stop', { key: attachedAgent.key });
+  const afterStopStats = await (await get('/api/launcher')).json();
+  assert.equal(statKey in afterStopStats.stats, false, '断开 agent 后不再返回统计');
 
   const transcript = await (await get(`/api/ws/w1/transcript?session=${encodeURIComponent(sessionFile)}`)).json();
   assert.deepEqual(transcript.messages.map((m) => m.role), ['user', 'assistant']);
@@ -1253,6 +1263,8 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   assert.ok(listedSession.at >= listedSession.sentAt);
 
   assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.preview, '你好');
+  assert.equal(withSession.sessionsList.find((s) => s.file === sessionFile)?.lastPreview, '收到');
+  assert.equal('usage' in withSession.sessionsList.find((s) => s.file === sessionFile), false, '未连接会话不查 stats');
 
   const archived = await post('/api/ws/w1/archive', { session: sessionFile });
   assert.equal(archived.status, 200);
