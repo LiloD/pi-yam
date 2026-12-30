@@ -176,7 +176,7 @@ test('environments：注册表增删改、id 去重、公开视图隐藏 token',
   assert.equal(list[0].hasToken, true);
   assert.equal('token' in list[0], false);
   assert.equal(getEnvironment(home, 'prod').token, 'a'.repeat(24));
-  assert.equal(fs.statSync(path.join(home, 'environments.json')).mode & 0o077, 0);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(home, 'environments.json')).mode & 0o077, 0);
   assert.throws(() => addEnvironment(home, { name: 'x', host: 'h', id: 'local' }), /非法环境 id/);
   assert.throws(() => addEnvironment(home, { name: 'x', host: '-oProxyCommand=bad' }), /非法 SSH/);
   assert.equal(removeEnvironment(home, 'prod'), true);
@@ -198,7 +198,8 @@ test('packYamRuntime 打出的 tar.gz 可解压并运行 --version', () => {
   assert.equal(version, yamVersion());
 });
 
-test('SSH remote driver：预检、安装并启动远程 yam、复用、日志、更新、外部服务与停止', async () => {
+test('SSH remote driver：预检、安装并启动远程 yam、复用、日志、更新、外部服务与停止', async (t) => {
+  if (process.platform === 'win32') return t.skip('需要 POSIX sh 模拟远程主机');
   const port = await freePort();
   const ctx = makeLocalRemote({ port });
   testServices.push({ cleanup: () => cleanupRemote(ctx.runner, ctx.home, envSpec) });
@@ -313,7 +314,8 @@ test('SSH remote driver：预检、安装并启动远程 yam、复用、日志�
   }
 });
 
-test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换/更新/停止', async () => {
+test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换/更新/停止', async (t) => {
+  if (process.platform === 'win32') return t.skip('需要 POSIX sh 模拟远程主机');
   const port = await freePort();
   const remote = makeLocalRemote({ port, roles: ['dev'] });
   testRoots.add(remote.base);
@@ -515,7 +517,8 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(finalList.data.environments.length, 1);
 });
 
-test('CLI：yam env 管理命令与 yam --env 远程命令透传', async () => {
+test('CLI：yam env 管理命令与 yam --env 远程命令透传', async (t) => {
+  if (process.platform === 'win32') return t.skip('需要 POSIX sh 模拟远程主机');
   const port = await freePort();
   const remote = makeLocalRemote({ port, roles: ['dev'] });
   testRoots.add(remote.base);
@@ -839,7 +842,8 @@ test('CLI bin：--version 与 yam env add --no-connect / ls --json', () => {
 });
 
 
-test('driver：远程 Pi 未登录时给出 warn 而不阻止连接；remoteHome 自定义路径正确展开', async () => {
+test('driver：远程 Pi 未登录时给出 warn 而不阻止连接；remoteHome 自定义路径正确展开', async (t) => {
+  if (process.platform === 'win32') return t.skip('需要 POSIX sh 模拟远程主机');
   const { remoteHomePrelude } = await import('../src/remote-runtime.mjs');
   const envScript = `${remoteHomePrelude('~/custom-yam')}\nprintf '%s' "$REMOTE_HOME"`;
   const homeRes = await runProcess('sh', ['-s'], { env: { ...process.env, HOME: '/home/tester', SHELL: '/bin/sh' }, input: envScript });
@@ -862,7 +866,8 @@ test('driver：远程 Pi 未登录时给出 warn 而不阻止连接；remoteHome
 });
 
 
-test('driver：只在非交互 login shell PATH 找 pi，不在 ~/.bashrc 交互路径里偷偷回退', async () => {
+test('driver：只在非交互 login shell PATH 找 pi，不在 ~/.bashrc 交互路径里偷偷回退', async (t) => {
+  if (process.platform === 'win32') return t.skip('需要 POSIX sh 模拟远程主机');
   const root = tmp('yam-strict-path-');
   testRoots.add(root);
   const home = path.join(root, 'remote-home');
