@@ -435,9 +435,11 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   const htmlRemote = await indexRemote.text();
   assert.match(htmlRemote, /yam-env:prod:/);
   assert.match(htmlRemote, /__YAM_STORAGE_PREFIX__ = pref/);
+  assert.match(htmlRemote, /__yamSetEnvStorage/);
   const indexLocal = await fetch(`${base}/?t=${encodeURIComponent(token)}`, { headers: { cookie: 'yam-env=local' } });
   const htmlLocal = await indexLocal.text();
   assert.doesNotMatch(htmlLocal, /yam-env:prod:/);
+  assert.match(htmlLocal, /__yamSetEnvStorage/);
 
   const sse = await new Promise((resolve, reject) => {
     import('node:http').then(({ default: http }) => {
@@ -510,6 +512,25 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(stopped.data.environment.version, null);
   assert.equal(stopped.data.environment.serviceKind, null);
   assert.equal(stopped.data.environment.remotePort, null);
+
+  const origConnect = remote.driver.connect;
+  remote.driver.connect = async () => {
+    throw new Error('模拟切换连接失败');
+  };
+  try {
+    const failedSelect = await request('/hub/api/select', { method: 'POST', body: { id: 'prod' }, cookie: 'yam-env=local' });
+    assert.equal(failedSelect.res.status, 400);
+    assert.match(failedSelect.data.error, /模拟切换连接失败/);
+    assert.equal(failedSelect.setCookies.some((c) => c.startsWith('yam-env=prod')), false);
+  } finally {
+    remote.driver.connect = origConnect;
+  }
+
+  const autoSelected = await request('/hub/api/select', { method: 'POST', body: { id: 'prod' }, cookie: 'yam-env=local' });
+  assert.equal(autoSelected.res.status, 200, JSON.stringify(autoSelected.data));
+  assert.equal(autoSelected.data.activeId, 'prod');
+  assert.equal(autoSelected.data.environment.status, 'ready');
+  assert.ok(autoSelected.setCookies.some((c) => c.startsWith('yam-env=prod')));
 
   const removed = await request('/hub/api/environments/prod', { method: 'DELETE' });
   assert.equal(removed.res.status, 200);

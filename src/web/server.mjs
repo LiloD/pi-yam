@@ -2814,12 +2814,19 @@ export async function serve({
   }
 
   function storageNamespaceScript(envId) {
-    if (!envId || envId === LOCAL_ENV_ID) return '';
-    const prefix = `yam-env:${envId}:`;
+    const id = envId && envId !== LOCAL_ENV_ID ? envId : LOCAL_ENV_ID;
+    const prefix = id === LOCAL_ENV_ID ? '' : `yam-env:${id}:`;
     return `<script>(function(){
   var pref = ${JSON.stringify(prefix)};
-  if (!pref || !window.localStorage) return;
+  window.__YAM_ENV_ID__ = ${JSON.stringify(id)};
   window.__YAM_STORAGE_PREFIX__ = pref;
+  window.__yamSetEnvStorage = function(nextId) {
+    var id = nextId || ${JSON.stringify(LOCAL_ENV_ID)};
+    pref = id === ${JSON.stringify(LOCAL_ENV_ID)} ? '' : 'yam-env:' + id + ':';
+    window.__YAM_ENV_ID__ = id;
+    window.__YAM_STORAGE_PREFIX__ = pref;
+  };
+  if (!window.localStorage) return;
   var proto = Storage.prototype;
   var getName = proto.getItem, setName = proto.setItem, removeName = proto.removeItem, keyName = proto.key, clearName = proto.clear;
   var lengthDesc = Object.getOwnPropertyDescriptor(proto, 'length');
@@ -2865,7 +2872,7 @@ export async function serve({
     if (!shared && name === 'index.html') {
       let html = fs.readFileSync(file, 'utf8');
       const script = storageNamespaceScript(envId);
-      if (script) html = html.replace('</head>', `${script}\n  </head>`);
+      html = html.replace('</head>', `${script}\n  </head>`);
       res.writeHead(200, { 'content-type': contentType, 'cache-control': 'no-store' });
       return res.end(html);
     }
@@ -2922,6 +2929,21 @@ export async function serve({
       const body = await readRequestBody(req);
       const targetId = String(body?.id || '');
       if (!targetId) return json(400, { error: '缺少环境 id' });
+      if (targetId !== LOCAL_ENV_ID) {
+        if (!envHub.get(targetId)) return json(404, { error: `找不到环境: ${targetId}` });
+        if (typeof envHub.connect === 'function') {
+          try {
+            await envHub.connect(targetId);
+          } catch (err) {
+            return json(400, {
+              error: err?.message || String(err),
+              code: err?.code || null,
+              checks: err?.checks || null,
+              environment: envHub.get(targetId),
+            });
+          }
+        }
+      }
       const env = targetId === LOCAL_ENV_ID ? envHub.get(LOCAL_ENV_ID) : envHub.get(targetId);
       if (!env) return json(404, { error: `找不到环境: ${targetId}` });
       appendSetCookie(res, `yam-env=${encodeURIComponent(targetId)}; Path=/; HttpOnly; SameSite=Strict`);
