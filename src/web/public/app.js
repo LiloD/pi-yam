@@ -99,12 +99,25 @@ import {
   writeInboxScope,
   writeInboxShelves,
   writePins,
+  migrateLegacyEnvInboxStorage,
+  inboxWorkspaceScopeId,
 } from './inbox.mjs';
+import {
+  readEnvFilterExcluded,
+  writeEnvFilterExcluded,
+  normalizeEnvFilterExcluded,
+  selectedEnvIds,
+  envFilterAllChecked,
+  envFilterPartial,
+  toggleEnvFilterId,
+  toggleEnvFilterAll,
+} from './env-filter.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
 import { envStorage, getActiveEnvId, setActiveEnvId } from './env-storage.mjs';
 import { buildRoute, parseRoute, readTabQuery, tabSearch } from './routes.mjs';
 import { normalizeEnvId } from './scope.mjs';
+import { loadEnvSnapshot, saveEnvSnapshot, deleteEnvSnapshot, pruneEnvSnapshots } from './env-cache.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 import { countUnread, paintTabBadge } from './tab-badge.mjs';
 import { langOf, isImage } from './file-kind.mjs';
@@ -143,22 +156,35 @@ function trackSeen() {
   }
   let dirty = advanceSeen(S.seen, items, watching, S.watched);
   if (pruneSeen(S.seen, items)) dirty = true;
-  if (dirty) writeSeen(S.seen);
+  if (dirty) writeSeen(S.seen, envStorage(S.envId));
+  const rt = ensureEnvRuntime(S.envId);
+  rt.seen = S.seen;
 }
 
 function paintTab() {
-  paintTabBadge({ unread: countUnread(S.state?.workspaces || [], S.seen) });
+  let unread = 0;
+  const seen = new Set();
+  for (const rt of envRuntimes.values()) {
+    if (!envIdConnected(rt.envId)) continue;
+    seen.add(rt.envId);
+    unread += countUnread(rt.state?.workspaces || [], rt.seen);
+  }
+  if (!seen.has(S.envId)) unread += countUnread(S.state?.workspaces || [], S.seen);
+  paintTabBadge({ unread });
 }
 
 function markSeen(file, mtime) {
   if (!file || !mtime || S.seen[file] === mtime) return;
   S.seen[file] = mtime;
-  writeSeen(S.seen);
+  writeSeen(S.seen, envStorage(S.envId));
+  const rt = ensureEnvRuntime(S.envId);
+  rt.seen = S.seen;
   paintTab();
 }
 
-function withUnread(items = []) {
-  return (items || []).map((s) => ({ ...s, unread: isUnread(S.seen, s) }));
+function withUnread(items = [], envId = S.envId, seen = null) {
+  const map = seen || ensureEnvRuntime(envId).seen || S.seen;
+  return (items || []).map((s) => ({ ...s, unread: isUnread(map, s) }));
 }
 
 function validColor(color) {
@@ -170,20 +196,28 @@ function colorClassOf(color) {
   return id ? ` marked color-${id}` : '';
 }
 
-function sessionRecordOf(wsId, file) {
+function sessionRecordOf(wsId, file, envId = S.envId) {
   if (!wsId || !file) return null;
-  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  const id = normalizeEnvId(envId);
+  const rt = ensureEnvRuntime(id);
+  const state = id === S.envId && S.state ? S.state : rt.state;
+  const w = (state?.workspaces || []).find((x) => x.id === wsId);
   const s = (w?.sessions?.items || []).find((x) => sameLoose(x.file, file));
   if (s) return s;
-  if (S.detail && S.detail.id === wsId) return (S.detail.sessionsList || []).find((x) => sameLoose(x.file, file)) || null;
+  if (id === S.envId && S.detail && S.detail.id === wsId) {
+    return (S.detail.sessionsList || []).find((x) => sameLoose(x.file, file)) || null;
+  }
   return null;
 }
 
-function applySessionColor(wsId, file, color) {
+function applySessionColor(wsId, file, color, envId = S.envId) {
   const next = validColor(color);
-  const w = (S.state?.workspaces || []).find((x) => x.id === wsId);
+  const id = normalizeEnvId(envId);
+  const rt = ensureEnvRuntime(id);
+  const state = id === S.envId && S.state ? S.state : rt.state;
+  const w = (state?.workspaces || []).find((x) => x.id === wsId);
   for (const s of w?.sessions?.items || []) if (sameLoose(s.file, file)) s.color = next;
-  if (S.detail && S.detail.id === wsId) {
+  if (id === S.envId && S.detail && S.detail.id === wsId) {
     for (const s of S.detail.sessionsList || []) if (sameLoose(s.file, file)) s.color = next;
   }
 }
@@ -201,9 +235,52 @@ function closeColorPicker() {
   document.getElementById('color-pop')?.remove();
 }
 
-function fullInboxView(now = Date.now()) {
+function runtimeWorkspaces(envId) {
+  const id = normalizeEnvId(envId);
+  if (envIsDisabledOffline(id)) return [];
+  const rt = ensureEnvRuntime(id);
+  const envLabel = envLabelOf(id);
+  const stale = Boolean(rt.state) && (!envIdConnected(id) || rt.fromCache);
+  const decorateSession = (s) => ({ ...s, envStale: stale });
+  return (rt.state?.workspaces || []).map((w) => ({
+    ...w,
+    ...(w.sessions
+      ? {
+          sessions: {
+            ...w.sessions,
+            items: (w.sessions.items || []).map(decorateSession),
+            activity: (w.sessions.activity || []).map(decorateSession),
+          },
+        }
+      : {}),
+    envId: id,
+    envLabel,
+    seen: rt.seen,
+    stale,
+    cachedAt: rt.cachedAt || 0,
+  }));
+}
+
+function aggregateWorkspaces({ markedOnly = false } = {}) {
+  const { selected } = visibleEnvSelection();
+  const out = [];
+  for (const envId of selected) {
+    const rt = ensureEnvRuntime(envId);
+    if (!rt.state) continue;
+    out.push(...runtimeWorkspaces(envId));
+  }
+  return markedOnly ? filterMarkedWorkspaces(out) : out;
+}
+
+function interactionWorkspaces() {
+  const base = aggregateWorkspaces();
+  const extra = currentSidebarExtraWorkspace();
+  return extra ? [...base, extra.ws] : base;
+}
+
+function fullInboxView(now = Date.now(), workspaces = interactionWorkspaces()) {
   return buildInboxView({
-    workspaces: S.state?.workspaces || [],
+    workspaces,
     seen: S.seen,
     pins: S.pins,
     orders: S.inboxOrders,
@@ -212,8 +289,8 @@ function fullInboxView(now = Date.now()) {
   });
 }
 
-function inboxRowOf(wsId, file) {
-  const key = inboxSessionKey(wsId, file);
+function inboxRowOf(envId, wsId, file) {
+  const key = inboxSessionKey(wsId, file, envId);
   const view = fullInboxView();
   for (const shelf of ['pinned', 'active', 'working', 'settled', 'archived']) {
     const row = view[shelf].find((r) => r.key === key);
@@ -222,10 +299,15 @@ function inboxRowOf(wsId, file) {
   return null;
 }
 
-function inboxSessionState(wsId, file) {
-  const row = inboxRowOf(wsId, file) || null;
+function inboxSessionState(envId, wsId, file) {
+  const id = normalizeEnvId(envId);
+  const row = inboxRowOf(id, wsId, file) || null;
   const here = Boolean(
-    S.view.kind === 'ws' && S.view.id === wsId && S.view.session && sameLoose(S.view.session, file),
+    id === S.envId &&
+      S.view.kind === 'ws' &&
+      S.view.id === wsId &&
+      S.view.session &&
+      sameLoose(S.view.session, file),
   );
   const queued =
     here &&
@@ -306,14 +388,14 @@ function revealSettledShelf() {
   startSettledHold();
 }
 
-async function settleInboxSession(wsId, file) {
-  if (!wsId || !file) return false;
-  const state = inboxSessionState(wsId, file);
+async function settleInboxSession(envId, wsId, file) {
+  if (!envId || !wsId || !file) return false;
+  const state = inboxSessionState(envId, wsId, file);
   if (state.busy) {
     showExtensionNotice('还在运行，先中止或等它跑完再沉淀', 'warning');
     return false;
   }
-  const key = inboxSessionKey(wsId, file);
+  const key = inboxSessionKey(wsId, file, envId);
   const now = Date.now();
   S.pins = unpinSession(S.pins, key);
   writePins(S.pins);
@@ -343,14 +425,14 @@ async function settleInboxSession(wsId, file) {
   if (state.here) void openNewSessionPage(wsId);
   if (state.attached) {
     try {
-      await api(`/api/ws/${encodeURIComponent(wsId)}/stop`, {
+      await apiForEnv(envId, `/api/ws/${encodeURIComponent(wsId)}/stop`, {
         method: 'POST',
         body: JSON.stringify({ session: file }),
       });
     } catch (err) {
       showExtensionNotice(`已沉淀，但断开连接失败：${err?.message || err}`, 'error');
     }
-    void refreshSidebarOnly(wsId);
+    await refreshEnvSidebarState(envId, wsId);
   }
   return true;
 }
@@ -392,9 +474,9 @@ function closeRowMenu() {
   }
 }
 
-function openRowMenu(wsId, file, anchor, point = null) {
-  if (!wsId || !file || !anchor) return;
-  const anchorKey = `${wsId}\n${file}`;
+function openRowMenu(envId, wsId, file, anchor, point = null) {
+  if (!envId || !wsId || !file || !anchor) return;
+  const anchorKey = inboxSessionKey(wsId, file, envId);
   const existing = document.getElementById('row-menu');
   if (
     !point &&
@@ -408,10 +490,10 @@ function openRowMenu(wsId, file, anchor, point = null) {
   closeRowMenu();
   closeColorPicker();
   closeInboxNewMenu();
-  const key = inboxSessionKey(wsId, file);
+  const key = inboxSessionKey(wsId, file, envId);
   const pinned = isPinned(S.pins, key);
-  const archived = Boolean(sessionRecordOf(wsId, file)?.archived);
-  const state = archived ? null : inboxSessionState(wsId, file);
+  const archived = Boolean(sessionRecordOf(wsId, file, envId)?.archived);
+  const state = archived ? null : inboxSessionState(envId, wsId, file);
   const settled = state?.row?.shelf === 'settled';
   const settleBlocked = Boolean(state?.busy);
   const settleItem =
@@ -488,7 +570,7 @@ function openRowMenu(wsId, file, anchor, point = null) {
       return;
     }
     if (action === 'settle') {
-      void settleInboxSession(wsId, file);
+      void settleInboxSession(envId, wsId, file);
       return;
     }
     if (action === 'wake') {
@@ -501,15 +583,15 @@ function openRowMenu(wsId, file, anchor, point = null) {
       return;
     }
     if (action === 'rename') {
-      void startRename(wsId, file);
+      void startRename(wsId, file, envId);
       return;
     }
     if (action === 'archive') {
-      void archiveSession(wsId, file);
+      void archiveSession(wsId, file, envId);
       return;
     }
     if (action === 'unarchive') {
-      void unarchiveSession(wsId, file);
+      void unarchiveSession(wsId, file, envId);
     }
   });
 
@@ -539,24 +621,25 @@ function openRowMenu(wsId, file, anchor, point = null) {
   };
 }
 
-function openColorPicker(wsId, file, anchor) {
-  if (!wsId || !file || !anchor) return;
+function openColorPicker(envId, wsId, file, anchor) {
+  if (!envId || !wsId || !file || !anchor) return;
   closeRowMenu();
   closeInboxNewMenu();
   const existing = document.getElementById('color-pop');
-  if (existing && existing.dataset.anchor === `${wsId}\n${file}` && existing.dataset.source === anchor.id) {
+  const anchorKey = inboxSessionKey(wsId, file, envId);
+  if (existing && existing.dataset.anchor === anchorKey && existing.dataset.source === anchor.id) {
     closeColorPicker();
     return;
   }
   closeColorPicker();
-  const rec = sessionRecordOf(wsId, file);
+  const rec = sessionRecordOf(wsId, file, envId);
   const cur = validColor(rec?.color);
   const pop = document.createElement('div');
   pop.id = 'color-pop';
   pop.className = 'color-pop';
   pop.setAttribute('role', 'dialog');
   pop.setAttribute('aria-label', '会话颜色');
-  pop.dataset.anchor = `${wsId}\n${file}`;
+  pop.dataset.anchor = anchorKey;
   pop.dataset.source = anchor.id || '';
   pop.innerHTML = `
     <div class="color-pop-row">${SESSION_COLORS.map(
@@ -580,14 +663,19 @@ function openColorPicker(wsId, file, anchor) {
     const picked = b.dataset.colorPick || null;
     const next = picked && picked === cur ? null : picked;
     try {
-      const res = await api(`/api/ws/${encodeURIComponent(wsId)}/color`, {
+      const res = await apiForEnv(envId, `/api/ws/${encodeURIComponent(wsId)}/color`, {
         method: 'POST',
         body: JSON.stringify({ session: file, color: next }),
       });
-      applySessionColor(wsId, file, res?.color ?? null);
+      applySessionColor(wsId, file, res?.color ?? null, envId);
       closeColorPicker();
-      renderSidebar();
-      paintHead();
+      if (normalizeEnvId(envId) === S.envId) {
+        renderSidebar();
+        paintHead();
+      } else {
+        await refreshRuntimeState(envId);
+        renderSidebar();
+      }
     } catch (err) {
       closeColorPicker();
       await alertModal(err.message || String(err), '设置颜色失败');
@@ -636,8 +724,12 @@ const initialRoute = parseRoute(typeof location !== 'undefined' ? location.pathn
 const initialEnvId = setActiveEnvId(initialRoute?.envId || (typeof window !== 'undefined' ? window.__YAM_ENV_ID__ : '') || 'local');
 setRenderEnvId(initialEnvId);
 
+const ENV_COLLAPSED_KEY = 'yam-env-collapsed';
+
 const S = {
-  seen: readSeen(),
+  seen: readSeen(envStorage(initialEnvId)),
+  envFilterExcluded: readEnvFilterExcluded(),
+  envCollapsed: readEnvCollapsed(),
 
   envId: initialEnvId,
   envEpoch: 0,
@@ -675,6 +767,7 @@ const S = {
   roleError: null,
   roleAffected: null,
   expanded: new Set(),
+  expandedKnown: new Set(),
 
   allFolded: false,
 
@@ -717,7 +810,7 @@ const S = {
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
-  hub: { activeId: initialEnvId, environments: [], localVersion: null, sshHosts: [], open: false, busy: '', switching: '', menuOpen: false, error: null, logs: {}, addOpen: false },
+  hub: { activeId: initialEnvId, environments: [], localVersion: null, sshHosts: [], open: false, busy: '', switching: '', error: null, logs: {}, addOpen: false },
   models: null,
   modelsDefault: null,
   modelsDefaultWs: null,
@@ -839,15 +932,56 @@ function envApiPath(envId, path) {
   return `/api/env/${encodeURIComponent(normalizeEnvId(envId))}${path.slice(4)}`;
 }
 
-async function envApi(envId, path, opts = {}) {
-  const epoch = S.envEpoch;
+function envRequestHeaders(opts = {}) {
   const headers = { 'x-yam-token': S.token || '' };
   if (opts.body) headers['content-type'] = 'application/json';
+  return headers;
+}
+
+function envResponseError(data, status) {
+  const err = new Error(data?.error || `HTTP ${status}`);
+  err.code = data?.code;
+  if (data?.sessionFile) err.sessionFile = data.sessionFile;
+  if (data?.key) err.key = data.key;
+  return err;
+}
+
+async function envFetch(envId, path, opts = {}) {
+  const id = normalizeEnvId(envId);
+  if (envRequestIsWrite(opts) && !envRuntimeIsLive(id)) {
+    const err = new Error(!envIdConnected(id)
+      ? `环境「${envLabelOf(id)}」未连接，请先连接`
+      : `环境「${envLabelOf(id)}」正在同步，请稍后再试`);
+    err.code = 'ENV_NOT_LIVE';
+    throw err;
+  }
+  const { signal, ...rest } = opts;
+  const res = await fetch(envApiPath(envId, path), {
+    ...rest,
+    headers: envRequestHeaders(opts),
+    ...(signal ? { signal } : {}),
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) throw envResponseError(data, res.status);
+  return data;
+}
+
+async function envApi(envId, path, opts = {}) {
+  const id = normalizeEnvId(envId);
+  if (envRequestIsWrite(opts) && !envRuntimeIsLive(id)) {
+    const err = new Error(!envIdConnected(id)
+      ? `环境「${envLabelOf(id)}」未连接，请先连接`
+      : `环境「${envLabelOf(id)}」正在同步，请稍后再试`);
+    err.code = 'ENV_NOT_LIVE';
+    throw err;
+  }
+  if (id !== S.envId) return envFetch(id, path, opts);
+  const epoch = S.envEpoch;
   const { signal: userSignal, ...rest } = opts;
   const signal = combineAbortSignals(userSignal, S.apiAbort?.signal);
   let res;
   try {
-    res = await fetch(envApiPath(envId, path), { ...rest, headers, signal });
+    res = await fetch(envApiPath(id, path), { ...rest, headers: envRequestHeaders(opts), signal });
   } catch (err) {
     if (epoch !== S.envEpoch) return staleApiResult();
     throw err;
@@ -855,19 +989,534 @@ async function envApi(envId, path, opts = {}) {
   if (epoch !== S.envEpoch) return staleApiResult();
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (epoch !== S.envEpoch) return staleApiResult();
-  if (!res.ok) {
-    const err = new Error(data.error || `HTTP ${res.status}`);
-    err.code = data.code;
-
-    if (data.sessionFile) err.sessionFile = data.sessionFile;
-    if (data.key) err.key = data.key;
-    throw err;
-  }
+  if (!res.ok) throw envResponseError(data, res.status);
   return data;
 }
 
 async function api(path, opts = {}) {
   return envApi(S.envId, path, opts);
+}
+
+function apiForEnv(envId, path, opts = {}) {
+  const id = normalizeEnvId(envId);
+  return id === S.envId ? api(path, opts) : envFetch(id, path, opts);
+}
+
+function readEnvCollapsed() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ENV_COLLAPSED_KEY) || '[]');
+    return new Set(Array.isArray(raw) ? raw.filter((id) => typeof id === 'string' && id) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeEnvCollapsed() {
+  try {
+    localStorage.setItem(ENV_COLLAPSED_KEY, JSON.stringify([...S.envCollapsed]));
+  } catch {}
+}
+
+const envRuntimes = new Map();
+
+function ensureEnvRuntime(envId) {
+  const id = normalizeEnvId(envId);
+  let rt = envRuntimes.get(id);
+  if (!rt) {
+    const isLocal = id === 'local';
+    const initialEnv = isLocal || typeof envConfigOf !== 'function' ? null : envConfigOf(id);
+    rt = {
+      envId: id,
+      state: null,
+      seen: id === S.envId && S.seen ? S.seen : readSeen(envStorage(id)),
+      lastEventAt: Date.now(),
+      hadError: false,
+      streamReady: false,
+      // null 对远程环境也可能是合法身份（旧登记没有 instanceId）；用 instanceKnown 区分“尚未拿到 hub 列表”和“已确认实例”。
+      instanceKnown: isLocal || Boolean(initialEnv),
+      instanceId: initialEnv?.instanceId || null,
+      resyncing: null,
+      refreshSeq: 0,
+      stateReqSeq: 0,
+      lastFullSeq: 0,
+      rowApplied: new Map(),
+      rowOverlays: new Map(),
+      connGen: 0,
+      stateVersion: 0,
+      refreshTimer: 0,
+      refreshPromise: null,
+      refreshQueued: false,
+      wasReady: false,
+      error: null,
+      fromCache: false,
+      cachedAt: 0,
+      cacheLoaded: false,
+      snapshotTimer: 0,
+      models: null,
+      modelsDefault: null,
+      modelsDefaultWs: null,
+      selectedModel: null,
+      selectedModelExplicit: false,
+      transcriptCache: new Map(),
+      snapshotCache: new Map(),
+      settingsData: null,
+      launcherShortcut: DEFAULT_LAUNCHER_SHORTCUT,
+      launcherWidth: 86,
+      watched: {},
+    };
+    envRuntimes.set(id, rt);
+  }
+  return rt;
+}
+
+function envConfigs() {
+  const list = S.hub.environments.length ? S.hub.environments : [];
+  const local = { id: 'local', name: '本机', kind: 'local', status: 'ready' };
+  if (list.some((env) => env.id === 'local')) return list;
+  return [local, ...list];
+}
+
+function envConfigOf(envId) {
+  return envConfigs().find((env) => env.id === normalizeEnvId(envId)) || null;
+}
+
+function envLabelOf(envId) {
+  const id = normalizeEnvId(envId);
+  if (id === 'local') return '本机';
+  const env = envConfigOf(id);
+  return env?.name || env?.host || id;
+}
+
+function envIdConnected(envId) {
+  const id = normalizeEnvId(envId);
+  if (id === 'local') return true;
+  return envIsConnected(envConfigOf(id));
+}
+
+function envIsEnabled(envId) {
+  const id = normalizeEnvId(envId);
+  if (id === 'local') return true;
+  const env = envConfigOf(id);
+  // hub 列表尚未加载时环境配置未知，按默认 enabled 处理，避免深链接被误判为已禁用。
+  return !env || env.enabled !== false;
+}
+
+function envIsDisabledOffline(envId) {
+  const id = normalizeEnvId(envId);
+  return !envIdConnected(id) && !envIsEnabled(id);
+}
+
+function envRuntimeIsLive(envId) {
+  const id = normalizeEnvId(envId);
+  if (!envIdConnected(id)) return false;
+  const rt = envRuntimes.get(id);
+  return Boolean(rt && rt.state && !rt.fromCache && !rt.hadError && rt.streamReady);
+}
+
+function envWriteGuard(envId, action = '操作') {
+  const id = normalizeEnvId(envId);
+  if (envRuntimeIsLive(id)) return true;
+  if (!envIdConnected(id)) showExtensionNotice(`环境「${envLabelOf(id)}」未连接，请先连接后再${action}`, 'warning');
+  else showExtensionNotice(`环境「${envLabelOf(id)}」正在同步，请稍后再${action}`, 'warning');
+  return false;
+}
+
+function envRequestIsWrite(opts = {}) {
+  const method = String(opts.method || 'GET').toUpperCase();
+  return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+}
+
+function envOpenGuard(envId, _what = '打开会话') {
+  const id = normalizeEnvId(envId);
+  if (id === 'local' || envIdConnected(id)) return true;
+  // enabled 环境暂时离线/重连中：允许点击触发连接；disabled 环境不允许打开，但由界面隐藏其缓存列表，不弹提示。
+  return envIsEnabled(id);
+}
+
+function workspaceDomKey(envId, wsId) {
+  const env = normalizeEnvId(envId);
+  // DOM dataset / HTML 属性不能保存 U+0000（会被解析成 U+FFFD），这里用可逆编码。
+  return env === 'local' ? String(wsId || '') : `${encodeURIComponent(env)}:${encodeURIComponent(String(wsId || ''))}`;
+}
+
+function visibleEnvSelection() {
+  const envs = envConfigs();
+  const ids = envs.map((env) => env.id);
+  const excluded = normalizeEnvFilterExcluded(S.envFilterExcluded, ids);
+  return { envs, ids, excluded, selected: selectedEnvIds(ids, excluded) };
+}
+
+function trackSeenForRuntime(rt) {
+  if (!rt?.state) return false;
+  const items = [];
+  for (const w of rt.state.workspaces || []) {
+    for (const s of [...(w.sessions?.items || []), ...(w.sessions?.activity || [])]) items.push(s);
+  }
+  const isWatching = (file) => rt.envId === S.envId && watching(file);
+  let dirty = advanceSeen(rt.seen, items, isWatching, rt.watched || (rt.watched = {}));
+  if (pruneSeen(rt.seen, items)) dirty = true;
+  if (dirty) writeSeen(rt.seen, envStorage(rt.envId));
+  return dirty;
+}
+
+function envInstanceIdOf(envId) {
+  const env = typeof envConfigOf === 'function' ? envConfigOf(envId) : null;
+  return env?.instanceId || null;
+}
+
+function scheduleEnvSnapshotSave(envId) {
+  const rt = ensureEnvRuntime(envId);
+  clearTimeout(rt.snapshotTimer);
+  rt.snapshotTimer = setTimeout(() => {
+    rt.snapshotTimer = 0;
+    if (!rt.state || rt.fromCache || !envIdConnected(rt.envId) || !rt.instanceKnown) return;
+    void saveEnvSnapshot(rt.envId, rt.state, Date.now(), rt.instanceId || envInstanceIdOf(rt.envId));
+  }, 200);
+}
+
+async function hydrateCachedEnvState(envId) {
+  const id = normalizeEnvId(envId);
+  const rt = ensureEnvRuntime(id);
+  if (rt.cacheLoaded) return;
+  // hub 列表还没到时远程实例身份未知，先不读写快照；绑定真实 instanceId 后再按身份校验加载。
+  if (!rt.instanceKnown) return;
+  rt.cacheLoaded = true;
+  if (rt.state && !rt.fromCache) return;
+  const expectedInstance = rt.instanceId || envInstanceIdOf(id) || null;
+  const cached = await loadEnvSnapshot(id, expectedInstance);
+  if (!cached) return;
+  if (envRuntimes.get(id) !== rt || !rt.instanceKnown || (rt.instanceId || null) !== expectedInstance) return;
+  if (rt.state && !rt.fromCache) return;
+  rt.state = {
+    ...cached.state,
+    workspaces: applyOrder(cached.state.workspaces || [], readOrder(envStorage(id))),
+  };
+  rt.fromCache = true;
+  rt.cachedAt = cached.savedAt || 0;
+  trackSeenForRuntime(rt);
+  paintTab();
+  if (document.getElementById('ws-list')) {
+    renderSidebar();
+    syncLauncherIfOpen();
+  }
+}
+
+function applyRuntimeState(next, envId = S.envId, meta = {}) {
+  const id = normalizeEnvId(envId);
+  const rt = ensureEnvRuntime(id);
+  const ordered = {
+    ...next,
+    workspaces: applyOrder(next.workspaces || [], readOrder(envStorage(id))),
+  };
+  rt.state = ordered;
+  rt.stateVersion = (rt.stateVersion || 0) + 1;
+  if (meta.cached) {
+    rt.fromCache = true;
+    rt.cachedAt = Number(meta.cachedAt) || rt.cachedAt || Date.now();
+  } else {
+    rt.fromCache = false;
+    rt.cachedAt = 0;
+    scheduleEnvSnapshotSave(id);
+  }
+  if (id === S.envId) {
+    S.state = ordered;
+    S.seen = rt.seen;
+    S.maxAttachmentBytes = Number(ordered?.maxAttachmentBytes) || 0;
+    setAttachmentRoot(ordered?.home ? `${String(ordered.home).replace(/[\\/]+$/, '')}/attachments` : '');
+    trackSeen();
+    paintTab();
+    if (document.getElementById('ws-list')) {
+      renderSidebar();
+      syncLauncherIfOpen();
+    }
+  } else {
+    trackSeenForRuntime(rt);
+    paintTab();
+    if (typeof renderSidebar === 'function' && document.getElementById('ws-list')) renderSidebar();
+    if (typeof syncLauncherIfOpen === 'function') syncLauncherIfOpen();
+  }
+  return ordered;
+}
+
+function applyFullRuntimeState(next, envId, seq) {
+  const rt = ensureEnvRuntime(envId);
+  let merged = next;
+  const overlays = rt.rowOverlays instanceof Map ? [...rt.rowOverlays.entries()] : [];
+  if (overlays.length) {
+    const workspaces = (next.workspaces || []).slice();
+    let changed = false;
+    for (const [wsId, entry] of overlays) {
+      if (entry.seq > seq) {
+        const index = workspaces.findIndex((w) => w.id === wsId);
+        if (index >= 0) {
+          workspaces[index] = entry.row;
+        } else {
+          // 旧 full 发出后新建的 workspace 只存在于更新 row 中，不能在旧 full 到达时丢掉。
+          workspaces.push(entry.row);
+        }
+        changed = true;
+      }
+    }
+    if (changed) merged = { ...next, workspaces };
+  }
+  rt.lastFullSeq = Math.max(rt.lastFullSeq || 0, seq);
+  if (rt.rowOverlays instanceof Map) {
+    for (const [wsId, entry] of [...rt.rowOverlays.entries()]) {
+      if (entry.seq <= seq) rt.rowOverlays.delete(wsId);
+    }
+  }
+  return applyRuntimeState(merged, envId);
+}
+
+function applyRowRuntimeState(next, envId, wsId, seq) {
+  if (!S.state || S.envId !== envId) return false;
+  const rt = ensureEnvRuntime(envId);
+  const row = (next.workspaces || []).find((w) => w.id === wsId) || (next.workspaces || [])[0];
+  if (!row) return false;
+  if (!(rt.rowApplied instanceof Map)) rt.rowApplied = new Map();
+  if (!(rt.rowOverlays instanceof Map)) rt.rowOverlays = new Map();
+  rt.rowApplied.set(wsId, seq);
+  rt.rowOverlays.set(wsId, { seq, row });
+  mergeStateRows(next);
+  return true;
+}
+
+async function refreshRuntimeState(envId) {
+  const id = normalizeEnvId(envId);
+  const rt = ensureEnvRuntime(id);
+  if (!envIdConnected(id)) return rt.state;
+  if (rt.refreshPromise) {
+    rt.refreshQueued = true;
+    return rt.refreshPromise;
+  }
+  const seq = (rt.refreshSeq = ++rt.stateReqSeq);
+  const connGen = rt.connGen || 0;
+  const job = (async () => {
+    try {
+      const next = await envFetch(id, '/api/state?full=*&archived=1');
+      if (
+        seq !== rt.refreshSeq ||
+        envRuntimes.get(id) !== rt ||
+        !envIdConnected(id) ||
+        (rt.connGen || 0) !== connGen
+      ) {
+        return rt.state;
+      }
+      rt.error = null;
+      return applyFullRuntimeState(next, id, seq);
+    } catch (err) {
+      if (rt.envId !== S.envId) {
+        rt.error = err?.message || String(err);
+      }
+      return rt.state;
+    } finally {
+      if (rt.refreshPromise === job) rt.refreshPromise = null;
+      if (rt.statePromise === job) rt.statePromise = null;
+      if (rt.refreshQueued) {
+        rt.refreshQueued = false;
+        void refreshRuntimeState(id);
+      }
+    }
+  })();
+  rt.refreshPromise = job;
+  rt.statePromise = job;
+  return job;
+}
+
+function scheduleRuntimeStateRefresh(rt, delay = 80) {
+  if (!rt || rt.refreshTimer) return;
+  rt.refreshTimer = setTimeout(() => {
+    rt.refreshTimer = 0;
+    void refreshRuntimeState(rt.envId);
+  }, delay);
+}
+
+const BG_STATE_EVENTS = new Set([
+  'agent_start',
+  'agent_settled',
+  'agent_exit',
+  'agent_stopped',
+  'agent_idle_stop',
+  'message_end',
+  'compaction_end',
+]);
+
+function onBackgroundEnvEvent(rt, ev) {
+  if (!ev) return;
+  if (BG_STATE_EVENTS.has(ev.type)) scheduleRuntimeStateRefresh(rt);
+}
+
+let muxStream = null;
+let muxEpoch = 0;
+let streamHubRefreshTimer = 0;
+
+// 所有“流失效”路径都走这里：只有真正从 ready 掉线时才推进 connGen，
+// 从而让断流前发出的 full/row 请求全部失效，且同一代只失效一次。
+function markRuntimeStreamLost(rt) {
+  if (!rt) return false;
+  const wasReady = Boolean(rt.streamReady);
+  rt.streamReady = false;
+  if (wasReady) rt.connGen = (rt.connGen || 0) + 1;
+  rt.hadError = true;
+  if (rt.envId === S.envId) {
+    S.streaming = false;
+    hadError = true;
+  }
+  return wasReady;
+}
+
+function closeMuxStream() {
+  const m = muxStream;
+  muxStream = null;
+  if (!m) return;
+  for (const id of m.ids) {
+    const rt = envRuntimes.get(id);
+    if (!rt) continue;
+    markRuntimeStreamLost(rt);
+  }
+  if (S.es === m.es) S.es = null;
+  const es = m.es;
+  if (es) {
+    es.onopen = null;
+    es.onmessage = null;
+    es.onerror = null;
+    try {
+      es.close();
+    } catch {}
+  }
+}
+
+function scheduleHubRefreshAfterStreamError() {
+  if (streamHubRefreshTimer) return;
+  streamHubRefreshTimer = setTimeout(() => {
+    streamHubRefreshTimer = 0;
+    void loadHubEnvironments();
+  }, 250);
+}
+
+function readyEnvIds() {
+  const { envs } = visibleEnvSelection();
+  const ids = [];
+  for (const env of envs) {
+    const id = normalizeEnvId(env.id);
+    if (id === 'local' || envIsConnected(env)) ids.push(id);
+  }
+  if (!ids.includes('local')) ids.unshift('local');
+  return ids;
+}
+
+function ensureMuxStream(envIds = readyEnvIds()) {
+  const ids = [...new Set((envIds || []).map((id) => normalizeEnvId(id)))];
+  if (!ids.length || !ids.includes('local')) ids.unshift('local');
+  const key = ids.join(',');
+  if (muxStream && muxStream.key === key && muxStream.es && muxStream.es.readyState !== 2) return muxStream.es;
+  closeMuxStream();
+  const epoch = ++muxEpoch;
+  const es = new EventSource(envApiPath('local', `/api/mux/events?envs=${encodeURIComponent(key)}&t=${encodeURIComponent(S.token)}`));
+  const m = { es, key, ids, epoch, lastAt: Date.now() };
+  muxStream = m;
+  S.es = es;
+  for (const id of ids) ensureEnvRuntime(id).streamReady = false;
+  const current = () => muxStream === m && muxEpoch === epoch;
+  es.onmessage = (ev) => {
+    if (!current()) return;
+    let payload;
+    try {
+      payload = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    m.lastAt = now;
+    const rawEnvId = payload?.envId;
+    const event = payload?.event;
+    if (rawEnvId === '*') {
+      for (const id of m.ids) ensureEnvRuntime(id).lastEventAt = now;
+      if (m.ids.includes(S.envId)) lastEventAt = now;
+      return;
+    }
+    const envId = normalizeEnvId(rawEnvId || 'local');
+    const rt = ensureEnvRuntime(envId);
+    rt.lastEventAt = now;
+    if (!event || event.type === 'heartbeat') {
+      if (envId === S.envId) lastEventAt = now;
+      return;
+    }
+    if (event.type === '__mux_stream_ready') {
+      rt.streamReady = true;
+      const wasError = rt.hadError;
+      rt.hadError = false;
+      if (envId === S.envId) {
+        hadError = false;
+        lastEventAt = now;
+        if (wasError) resyncFromServer();
+      } else if (wasError) {
+        scheduleRuntimeStateRefresh(rt, 0);
+      }
+      return;
+    }
+    if (event.type === '__mux_stream_closed') {
+      markRuntimeStreamLost(rt);
+      scheduleHubRefreshAfterStreamError();
+      return;
+    }
+    if (envId === S.envId) {
+      lastEventAt = now;
+      onEvent(event);
+    } else {
+      onBackgroundEnvEvent(rt, event);
+    }
+  };
+  es.onerror = () => {
+    if (!current()) return;
+    for (const id of m.ids) {
+      const rt = ensureEnvRuntime(id);
+      markRuntimeStreamLost(rt);
+    }
+    scheduleHubRefreshAfterStreamError();
+  };
+  es.onopen = () => {
+    if (!current()) return;
+    S.es = es;
+  };
+  return es;
+}
+
+function reconcileEnvRuntimes() {
+  const { envs } = visibleEnvSelection();
+  const ids = [];
+  for (const env of envs) {
+    const id = normalizeEnvId(env.id);
+    void hydrateCachedEnvState(id);
+    const ready = id === 'local' || envIsConnected(env);
+    if (!ready) {
+      const rt = envRuntimes.get(id);
+      if (rt) {
+        const wasReady = rt.wasReady;
+        const hadStream = Boolean(rt.streamReady);
+        rt.wasReady = false;
+        rt.hadError = false;
+        rt.streamReady = false;
+        rt.refreshSeq = ++rt.stateReqSeq;
+        if (wasReady || hadStream || (rt.state && !rt.fromCache)) {
+          rt.connGen = (rt.connGen || 0) + 1;
+        }
+        if (rt.state && !rt.fromCache) {
+          rt.fromCache = true;
+          rt.cachedAt = rt.cachedAt || Date.now();
+        }
+      }
+      continue;
+    }
+    const rt = ensureEnvRuntime(id);
+    const newlyReady = !rt.wasReady;
+    rt.wasReady = true;
+    ids.push(id);
+    if (!rt.state || newlyReady || rt.fromCache) {
+      void refreshRuntimeState(id);
+    }
+  }
+  ensureMuxStream(ids);
 }
 
 const SESSION_CACHE_MAX = 5;
@@ -1150,46 +1799,17 @@ function activeHubEnv() {
   return S.hub.environments.find((e) => e.id === S.hub.activeId) || null;
 }
 
-function envMenuLabel(env) {
-  if (!env || env.id === 'local' || env.kind === 'local') return '本机';
-  return env.host || env.name || env.id;
-}
-
 function envIsConnected(env) {
   if (!env) return false;
   if (env.id === 'local' || env.kind === 'local') return true;
   return env.status === 'ready';
 }
 
-function applyEnvChip() {
-  const chipName = document.getElementById('env-chip-name');
-  const dot = document.getElementById('env-chip-dot');
-  const btn = document.getElementById('btn-env-switch');
+function applyEnvStatus() {
   const notice = document.getElementById('env-notice');
-  const env = activeHubEnv();
-  const label = env ? envMenuLabel(env) : S.hub.activeId === 'local' ? '本机' : S.hub.activeId;
-  if (chipName) chipName.textContent = label;
-  const connecting = Boolean(S.hub.switching) || env?.status === 'connecting';
-  if (dot) {
-    dot.className = `env-chip-dot ${
-      env?.status === 'error'
-        ? 'err'
-        : connecting
-          ? 'wait'
-          : env?.kind === 'ssh'
-            ? envIsConnected(env)
-              ? 'ok'
-              : ''
-            : 'local'
-    }`;
-  }
-  if (btn) {
-    const state = connecting ? '连接中…' : env?.kind === 'ssh' && !envIsConnected(env) ? '未连接' : '';
-    btn.title = env?.kind === 'ssh' ? `${label} · ${env.host || ''}${state ? ` · ${state}` : ''}` : '切换环境';
-    btn.setAttribute('aria-haspopup', 'menu');
-    btn.setAttribute('aria-expanded', S.hub.menuOpen ? 'true' : 'false');
-  }
   if (!notice) return;
+  const env = activeHubEnv();
+  const label = env ? envLabelOf(env.id) : '本机';
   if (env?.kind === 'ssh' && env.versionMismatch) {
     notice.hidden = false;
     notice.textContent = `远程 yam v${env.version || '?'} ≠ 本机 v${env.localVersion || '?'}，点击查看并更新`;
@@ -1205,87 +1825,35 @@ function applyEnvChip() {
   }
 }
 
-function renderEnvMenu() {
-  let menu = document.getElementById('env-menu');
-  if (!S.hub.menuOpen) {
-    menu?.remove();
-    document.getElementById('btn-env-switch')?.setAttribute('aria-expanded', 'false');
-    return;
-  }
-  const btn = document.getElementById('btn-env-switch');
-  if (!btn) return;
-  if (!menu) {
-    menu = document.createElement('div');
-    menu.id = 'env-menu';
-    menu.className = 'env-menu';
-    menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', '切换环境');
-    document.body.appendChild(menu);
-  }
-  const switching = S.hub.switching;
-  const envs = S.hub.environments.length
-    ? S.hub.environments
-    : [{ id: 'local', name: '本机', kind: 'local', status: 'ready' }];
-  const rows = envs
-    .map((env) => {
-      const active = env.id === S.hub.activeId;
-      const connected = envIsConnected(env);
-      const connecting = switching === env.id || env.status === 'connecting';
-      const status = connecting ? '连接中…' : connected ? '已连接' : '未连接';
-      const dotClass = connecting ? 'wait' : connected ? 'ok' : env.status === 'error' ? 'err' : '';
-      const title = env.status === 'error' && env.lastError ? String(env.lastError).split('\n')[0] : status;
-      return `<button type="button" class="env-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" data-env-pick="${esc(env.id)}"${switching ? ' disabled' : ''} title="${esc(title)}">
-        <span class="env-menu-dot ${dotClass}"></span>
-        <span class="env-menu-name">${esc(envMenuLabel(env))}</span>
-        <span class="env-menu-status${connected ? ' ok' : env.status === 'error' ? ' err' : ''}">${esc(status)}</span>
-      </button>`;
-    })
-    .join('');
-  menu.innerHTML = `${rows}
-    ${S.hub.error ? `<div class="env-menu-error">${esc(String(S.hub.error).split('\n')[0])}</div>` : ''}
-    <div class="env-menu-sep"></div>
-    <button type="button" class="env-menu-manage" data-env-manage>管理环境…</button>`;
-  menu.onclick = (e) => {
-    if (!(e.target instanceof Element)) return;
-    if (e.target.closest('[data-env-manage]')) {
-      closeEnvMenu();
-      void openEnvironmentsModal();
-      return;
-    }
-    const pick = e.target.closest('[data-env-pick]');
-    if (pick) void switchEnvironment(pick.dataset.envPick);
-  };
-  const rect = btn.getBoundingClientRect();
-  const mr = menu.getBoundingClientRect();
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - mr.width - 8));
-  let top = rect.bottom + 6;
-  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, rect.top - mr.height - 6);
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
+let hubStatusTimer = 0;
+
+function scheduleHubStatusRefresh() {
+  if (hubStatusTimer) clearTimeout(hubStatusTimer);
+  hubStatusTimer = 0;
+  const pending = S.hub.environments.some(
+    (env) =>
+      env.id !== 'local' &&
+      (env.status === 'connecting' || (env.enabled !== false && (env.autoRetrying === true || env.status !== 'ready'))),
+  );
+  if (!pending) return;
+  hubStatusTimer = setTimeout(() => {
+    hubStatusTimer = 0;
+    void loadHubEnvironments();
+  }, 1500);
 }
 
-function openEnvMenu() {
-  closeSideMore();
-  S.hub.menuOpen = true;
-  S.hub.error = null;
-  applyEnvChip();
-  renderEnvMenu();
-  void loadHubEnvironments();
-}
+let envMigrationDone = false;
 
-function closeEnvMenu() {
-  if (!S.hub.menuOpen) {
-    document.getElementById('env-menu')?.remove();
-    return;
+function dropEnvRuntime(id, rt) {
+  if (rt) {
+    clearTimeout(rt.snapshotTimer);
+    clearTimeout(rt.refreshTimer);
+    rt.refreshSeq = (rt.refreshSeq || 0) + 1;
+    rt.refreshPromise = null;
+    rt.statePromise = null;
   }
-  S.hub.menuOpen = false;
-  document.getElementById('env-menu')?.remove();
-  applyEnvChip();
-}
-
-function toggleEnvMenu() {
-  if (S.hub.menuOpen) closeEnvMenu();
-  else openEnvMenu();
+  envRuntimes.delete(id);
+  void deleteEnvSnapshot(id);
 }
 
 async function loadHubEnvironments() {
@@ -1297,39 +1865,85 @@ async function loadHubEnvironments() {
     S.hub.environments = data.environments || [];
     S.hub.localVersion = data.localVersion || null;
     S.hub.sshHosts = Array.isArray(data.sshHosts) ? data.sshHosts : [];
-    applyEnvChip();
+    const ids = envConfigs().map((env) => env.id);
+    const normalized = normalizeEnvFilterExcluded(S.envFilterExcluded, ids);
+    if (normalized.join('\u0000') !== (S.envFilterExcluded || []).join('\u0000')) {
+      S.envFilterExcluded = normalized;
+      writeEnvFilterExcluded(normalized);
+    }
+    if (!envMigrationDone) {
+      envMigrationDone = true;
+      migrateLegacyEnvInboxStorage(ids);
+      S.pins = readPins();
+      S.inboxOrders = readInboxOrders();
+      S.inboxManual = readInboxManual();
+      S.inboxShelves = readInboxShelves();
+      S.inboxScope = readInboxScope();
+    }
+    const keep = new Set(ids);
+    const envById = new Map(envConfigs().map((env) => [env.id, env]));
+    let runtimeInvalidated = false;
+    let resetCurrent = false;
+    for (const [id, rt] of [...envRuntimes.entries()]) {
+      if (!keep.has(id)) {
+        const wasCurrent = S.envId === id;
+        dropEnvRuntime(id, rt);
+        runtimeInvalidated = true;
+        if (wasCurrent) {
+          resetEnvironmentClient('local');
+          try {
+            writeRouteRef({ envId: 'local', wsId: null }, { replace: true });
+          } catch {}
+          if (document.getElementById('main')) renderEmpty();
+          const localRt = ensureEnvRuntime('local');
+          localRt.wasReady = false;
+          localRt.cacheLoaded = false;
+          resetCurrent = true;
+        }
+        continue;
+      }
+      const nextInstance = id === 'local' ? null : (envById.get(id)?.instanceId || null);
+      if (!rt.instanceKnown) {
+        // 首次拿到 hub 列表：把“未知身份”绑定为真实实例，不能当成替换而删掉有效离线快照。
+        rt.instanceKnown = true;
+        rt.instanceId = nextInstance;
+        rt.cacheLoaded = false;
+        continue;
+      }
+      if (rt.instanceId !== nextInstance) {
+        dropEnvRuntime(id, rt);
+        runtimeInvalidated = true;
+        if (S.envId === id) {
+          resetEnvironmentClient(id);
+          if (document.getElementById('main')) renderEmpty();
+          resetCurrent = true;
+        }
+      }
+    }
+    if (runtimeInvalidated) closeMuxStream();
+    void pruneEnvSnapshots(ids);
+    reconcileEnvRuntimes();
+    applyEnvStatus();
+    scheduleHubStatusRefresh();
     if (S.hub.open) renderEnvironmentsModal();
-    if (S.hub.menuOpen) renderEnvMenu();
+    if (document.getElementById('ws-list')) {
+      renderSidebar();
+      syncLauncherIfOpen();
+    }
+    if (resetCurrent) void refresh();
     return data;
   } catch {
-    if (epoch === S.envEpoch) applyEnvChip();
+    if (epoch === S.envEpoch) {
+      reconcileEnvRuntimes();
+      applyEnvStatus();
+      if (document.getElementById('ws-list')) renderSidebar();
+    }
     return null;
   }
 }
 
 function wireEnv() {
-  const btn = document.getElementById('btn-env-switch');
-  if (btn) {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      toggleEnvMenu();
-    };
-  }
-  document.addEventListener('pointerdown', (e) => {
-    if (!S.hub.menuOpen) return;
-    if (e.target instanceof Element && e.target.closest('#env-menu, #btn-env-switch')) return;
-    closeEnvMenu();
-  });
-  window.addEventListener('resize', () => {
-    if (S.hub.menuOpen) renderEnvMenu();
-  });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && S.hub.menuOpen) {
-      e.preventDefault();
-      closeEnvMenu();
-      document.getElementById('btn-env-switch')?.focus();
-      return;
-    }
     if (e.key !== 'Escape' || !S.hub.open) return;
     e.preventDefault();
     closeEnvironmentsModal();
@@ -1346,11 +1960,19 @@ function envChecksHtml(checks) {
 function envRowHtml(env) {
   const active = env.id === S.hub.activeId;
   const isLocal = env.kind === 'local';
+  const switchable = !active && (isLocal || env.enabled !== false);
   const busy = S.hub.busy;
   const selectBusy = busy === `select:${env.id}`;
+  const enabled = env.enabled !== false;
+  const status =
+    selectBusy || busy === `connect:${env.id}`
+      ? '连接中…'
+      : env.autoRetrying || (enabled && env.status === 'error')
+        ? '重连中…'
+        : env.status || 'disconnected';
   const statusText = isLocal
     ? `本机${env.version ? ` · v${env.version}` : ''}${selectBusy ? ' · 切换中…' : ''}`
-    : `${env.host}${env.remoteHome ? ` · home ${env.remoteHome}` : ''} · ${selectBusy ? '连接中…' : env.status || 'disconnected'}`;
+    : `${env.host}${env.remoteHome ? ` · home ${env.remoteHome}` : ''} · ${status}`;
   const versionBits = !isLocal && env.localVersion
     ? `远程 v${env.version || '未知'} / 本机 v${env.localVersion}${env.versionMismatch ? ' · 版本不一致' : ''}`
     : '';
@@ -1362,9 +1984,9 @@ function envRowHtml(env) {
   const logs = S.hub.logs[env.id];
   const anyBusy = Boolean(busy);
   const disabled = (prefix) => (anyBusy ? ' disabled' : '');
-  return `<div class="env-row${active ? ' active' : ''}" data-env-id="${esc(env.id)}">
+  return `<div class="env-row${active ? ' active' : ''}" data-env-id="${esc(env.id)}"${switchable ? ' data-env-switchable="1"' : ''}>
     <div class="env-row-main">
-      <div class="env-row-title">
+      <div class="env-row-title"${switchable ? ' title="点击切换到这个环境"' : ''}>
         <span class="env-name">${esc(env.name || env.id)}</span>
         ${active ? '<span class="env-badge current">当前</span>' : ''}
         ${isLocal ? '<span class="env-badge">本机</span>' : `<span class="env-badge status-${esc(env.status || 'disconnected')}">${esc(env.status || 'disconnected')}</span>`}
@@ -1376,10 +1998,9 @@ function envRowHtml(env) {
       ${logs ? `<pre class="env-logs">${esc(logs)}</pre>` : ''}
     </div>
     <div class="env-row-actions">
-      ${!active ? `<button type="button" class="mini" data-env-select="${esc(env.id)}"${anyBusy ? ' disabled' : ''}>切换</button>` : ''}
       ${!isLocal ? `<button type="button" class="mini" data-env-check="${esc(env.id)}"${disabled('check')}>${busy === `check:${env.id}` ? '检查中…' : '检查'}</button>` : ''}
       ${!isLocal && env.status !== 'ready' ? `<button type="button" class="mini" data-env-connect="${esc(env.id)}"${disabled('connect')}>${busy === `connect:${env.id}` ? '连接中…' : '连接'}</button>` : ''}
-      ${!isLocal && env.status === 'ready' ? `<button type="button" class="mini" data-env-connect="${esc(env.id)}"${disabled('connect')}>重连</button>` : ''}
+      ${!isLocal && (env.status !== 'disconnected' || env.enabled !== false) ? `<button type="button" class="mini" data-env-disconnect="${esc(env.id)}" title="断开 SSH 隧道并停止自动重连；远程 yam 服务保持运行"${disabled('disconnect')}>断开</button>` : ''}
       ${!isLocal ? `<button type="button" class="mini" data-env-update="${esc(env.id)}"${disabled('update') || (env.serviceKind === 'external' ? ' disabled title="外部服务请手动更新"' : '')}>${busy === `update:${env.id}` ? '更新中…' : '更新'}</button>` : ''}
       ${!isLocal ? `<button type="button" class="mini" data-env-stop="${esc(env.id)}"${env.serviceKind === 'external' ? ' disabled title="外部服务请手动停止"' : disabled('stop')}>停止</button>` : ''}
       ${!isLocal ? `<button type="button" class="mini" data-env-logs="${esc(env.id)}"${disabled('logs')}>日志</button>` : ''}
@@ -1400,6 +2021,17 @@ function renderEnvironmentsModal() {
     overlay.className = 'env-overlay';
     document.body.appendChild(overlay);
   }
+  const oldForm = overlay.querySelector('#env-add-form');
+  const oldBody = overlay.querySelector('.env-body');
+  const bodyScrollTop = oldBody ? oldBody.scrollTop : null;
+  const formState = oldForm
+    ? {
+        values: Object.fromEntries([...oldForm.querySelectorAll('[name]')].map((el) => [el.name, el.value])),
+        focus: document.activeElement instanceof HTMLElement && oldForm.contains(document.activeElement) && document.activeElement.name ? document.activeElement.name : null,
+        start: document.activeElement instanceof HTMLInputElement ? document.activeElement.selectionStart : null,
+        end: document.activeElement instanceof HTMLInputElement ? document.activeElement.selectionEnd : null,
+      }
+    : null;
   const rows = S.hub.environments.length
     ? S.hub.environments.map(envRowHtml).join('')
     : envRowHtml({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: S.hub.localVersion });
@@ -1425,6 +2057,25 @@ function renderEnvironmentsModal() {
         </div>
       </div>
     </div>`;
+  if (formState && S.hub.addOpen) {
+    const nextForm = overlay.querySelector('#env-add-form');
+    if (nextForm) {
+      for (const [name, value] of Object.entries(formState.values)) {
+        const input = nextForm.querySelector(`[name="${name}"]`);
+        if (input && value) input.value = value;
+      }
+      if (formState.focus) {
+        const input = nextForm.querySelector(`[name="${formState.focus}"]`);
+        input?.focus?.();
+        if (input && formState.start != null && typeof input.setSelectionRange === 'function') {
+          try {
+            input.setSelectionRange(formState.start, formState.end ?? formState.start);
+          } catch {}
+        }
+      }
+    }
+  }
+  if (bodyScrollTop != null && overlay.querySelector('.env-body')) overlay.querySelector('.env-body').scrollTop = bodyScrollTop;
   overlay.onclick = async (e) => {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest('[data-env-close]')) {
@@ -1437,16 +2088,12 @@ function renderEnvironmentsModal() {
       renderEnvironmentsModal();
       return;
     }
-    const selectBtn = e.target.closest('[data-env-select]');
-    if (selectBtn) {
-      await switchEnvironment(selectBtn.dataset.envSelect);
-      return;
-    }
-    const actionBtn = e.target.closest('[data-env-check],[data-env-connect],[data-env-update],[data-env-stop],[data-env-logs],[data-env-remove]');
+    const actionBtn = e.target.closest('[data-env-check],[data-env-connect],[data-env-disconnect],[data-env-update],[data-env-stop],[data-env-logs],[data-env-remove]');
     if (actionBtn) {
       const map = [
         ['envCheck', 'check'],
         ['envConnect', 'connect'],
+        ['envDisconnect', 'disconnect'],
         ['envUpdate', 'update'],
         ['envStop', 'stop'],
         ['envLogs', 'logs'],
@@ -1459,6 +2106,12 @@ function renderEnvironmentsModal() {
           return;
         }
       }
+    }
+    const switchTitle = e.target.closest('.env-row[data-env-switchable] .env-row-title');
+    if (switchTitle) {
+      const envRow = switchTitle.closest('.env-row');
+      if (envRow?.dataset.envId) await switchEnvironment(envRow.dataset.envId);
+      return;
     }
   };
   overlay.onkeydown = (e) => {
@@ -1506,7 +2159,7 @@ function renderEnvironmentsModal() {
       }
     };
   }
-  if (S.hub.open) overlay.querySelector('.env-panel')?.focus?.();
+  if (S.hub.open && !overlay.contains(document.activeElement)) overlay.querySelector('.env-panel')?.focus?.();
 }
 
 async function runEnvAction(action, id) {
@@ -1522,6 +2175,7 @@ async function runEnvAction(action, id) {
   S.hub.busy = `${action}:${id}`;
   S.hub.error = null;
   renderEnvironmentsModal();
+  let switchToLocal = false;
   try {
     if (action === 'check') {
       const res = await hubRequest('/hub/api/check', { method: 'POST', body: JSON.stringify({ id }) });
@@ -1539,6 +2193,24 @@ async function runEnvAction(action, id) {
       }
     } else {
       await hubRequest(`/hub/api/${action}`, { method: 'POST', body: JSON.stringify({ id }) });
+      if (action === 'connect' || action === 'disconnect' || action === 'update' || action === 'stop') {
+        const rt = envRuntimes.get(normalizeEnvId(id));
+        if (rt) {
+          if (rt.state) {
+            rt.fromCache = true;
+            rt.cachedAt = rt.cachedAt || Date.now();
+          }
+          rt.wasReady = false;
+          rt.hadError = false;
+          rt.streamReady = false;
+          rt.refreshSeq = ++rt.stateReqSeq;
+          rt.connGen = (rt.connGen || 0) + 1;
+          closeMuxStream();
+        }
+      }
+      if ((action === 'disconnect' || action === 'stop') && normalizeEnvId(id) === S.envId) {
+        switchToLocal = true;
+      }
     }
   } catch (err) {
     S.hub.error = err.message;
@@ -1547,11 +2219,11 @@ async function runEnvAction(action, id) {
     await loadHubEnvironments();
     renderEnvironmentsModal();
   }
+  if (switchToLocal) await switchEnvironment('local');
 }
 
 async function openEnvironmentsModal() {
   closeSideMore();
-  closeEnvMenu();
   S.hub.open = true;
   S.hub.error = null;
   await loadHubEnvironments();
@@ -1562,10 +2234,11 @@ function closeEnvironmentsModal() {
   S.hub.open = false;
   S.hub.error = null;
   renderEnvironmentsModal();
-  document.getElementById('btn-env-switch')?.focus();
+  document.getElementById('btn-side-more')?.focus();
 }
 
 function pruneCurrentEnvDrafts() {
+  if (!envRuntimeIsLive(S.envId)) return;
   for (const { key, paths } of pruneDrafts()) {
     const wsId = key.split('\n')[0];
     for (const p of paths) {
@@ -1574,21 +2247,14 @@ function pruneCurrentEnvDrafts() {
   }
 }
 
-const envClientCaches = new Map();
-
 function envCacheOf(envId) {
-  const id = normalizeEnvId(envId);
-  let cache = envClientCaches.get(id);
-  if (!cache) {
-    cache = {};
-    envClientCaches.set(id, cache);
-  }
-  return cache;
+  return ensureEnvRuntime(envId);
 }
 
 function stashEnvClientCache() {
-  const c = envCacheOf(S.envId);
+  const c = ensureEnvRuntime(S.envId);
   c.state = S.state;
+  c.seen = S.seen;
   c.models = S.models;
   c.modelsDefault = S.modelsDefault;
   c.modelsDefaultWs = S.modelsDefaultWs;
@@ -1597,19 +2263,16 @@ function stashEnvClientCache() {
   c.transcriptCache = S.transcriptCache;
   c.snapshotCache = S.snapshotCache;
   c.settingsData = S.settings?.data || null;
-  c.launcherShortcut = S.launcherShortcut;
-  c.launcherWidth = S.launcherWidth;
   c.watched = S.watched || {};
-  c.expanded = new Set(S.expanded || []);
-  c.attachedOnly = new Set(S.attachedOnly || []);
-  c.allFolded = Boolean(S.allFolded);
 }
 
 function restoreEnvClientCache(envId) {
-  const c = envClientCaches.get(normalizeEnvId(envId));
+  const id = normalizeEnvId(envId);
+  const c = envRuntimes.get(id);
   if (!c) return false;
+  S.seen = c.seen || readSeen(envStorage(id));
   if (c.state) {
-    applyState(c.state);
+    applyState(c.state, id, { cached: c.fromCache, cachedAt: c.cachedAt });
     renderSidebar();
   }
   S.models = c.models || null;
@@ -1620,13 +2283,9 @@ function restoreEnvClientCache(envId) {
   S.transcriptCache = c.transcriptCache || new Map();
   S.snapshotCache = c.snapshotCache || new Map();
   if (S.settings && c.settingsData) S.settings.data = c.settingsData;
-  if (c.launcherShortcut) S.launcherShortcut = c.launcherShortcut;
-  applyLauncherWidth(c.launcherWidth ?? 86);
+  applyGlobalLauncherPrefs();
   paintLauncherShortcut();
   S.watched = c.watched || {};
-  S.expanded = c.expanded ? new Set(c.expanded) : new Set();
-  S.attachedOnly = c.attachedOnly ? new Set(c.attachedOnly) : new Set();
-  S.allFolded = Boolean(c.allFolded);
   return Boolean(c.state);
 }
 
@@ -1636,7 +2295,6 @@ function resetEnvironmentClient(targetId) {
   closeLightbox();
   closeQuoteView();
   closeEnvironmentsModal();
-  closeEnvMenu();
   closeSideMore();
   closeRowMenu();
   closeColorPicker();
@@ -1649,7 +2307,6 @@ function resetEnvironmentClient(targetId) {
     '#settings-overlay',
     '#launcher-overlay',
     '#env-overlay',
-    '#env-menu',
     '#row-menu',
     '#color-pop',
     '#new-session-menu',
@@ -1686,23 +2343,16 @@ function resetEnvironmentClient(targetId) {
     S.apiAbort.abort();
   } catch {}
   S.apiAbort = new AbortController();
-  const oldEs = S.es;
-  if (oldEs) {
-    oldEs.onopen = null;
-    oldEs.onmessage = null;
-    oldEs.onerror = null;
-    try {
-      oldEs.close();
-    } catch {}
-  }
   S.es = null;
   lastEventAt = Date.now();
   hadError = false;
   resyncing = null;
+  resyncQueued = false;
 
   setActiveEnvId(targetId);
   setRenderEnvId(targetId);
   S.envId = targetId;
+  ensureEnvRuntime(targetId);
 
   S.state = null;
   S.view = { kind: 'empty' };
@@ -1718,7 +2368,7 @@ function resetEnvironmentClient(targetId) {
   S.live = null;
   S.liveBlock = null;
   S.rendered = { count: 0, last: '', lastChildren: null };
-  S.sideHtml = { ws: '', roles: '' };
+  S.sideHtml = { ws: '', roles: '', envFilter: '' };
   S.overview = false;
   S.streaming = false;
   S.cost = 0;
@@ -1728,10 +2378,6 @@ function resetEnvironmentClient(targetId) {
   S.rolePreview = '';
   S.roleError = null;
   S.roleAffected = null;
-  S.expanded = new Set();
-  S.allFolded = false;
-  S.attachedOnly = new Set();
-  S.expandedReady = false;
   S.sideMode = readSideMode();
   S.prevSideMode = S.sideMode === 'marked' ? 'workspaces' : S.sideMode;
   S.inboxReturn = 'workspaces';
@@ -1748,11 +2394,12 @@ function resetEnvironmentClient(targetId) {
   S.inboxDragging = false;
   S.inboxDragEndAt = 0;
   S.pins = readPins();
-  S.seen = readSeen();
+  S.seen = ensureEnvRuntime(targetId).seen || readSeen(envStorage(targetId));
   S.watched = {};
   S.moreOpen = false;
   S.launcherShortcut = DEFAULT_LAUNCHER_SHORTCUT;
   S.launcherWidth = 86;
+  applyGlobalLauncherPrefs();
   S.launcher = {
     open: false,
     query: '',
@@ -1775,7 +2422,6 @@ function resetEnvironmentClient(targetId) {
   S.hub.open = false;
   S.hub.busy = '';
   S.hub.switching = '';
-  S.hub.menuOpen = false;
   S.hub.error = null;
   S.hub.activeId = targetId;
   S.models = null;
@@ -1786,7 +2432,7 @@ function resetEnvironmentClient(targetId) {
   S.rolesOpen = false;
   S.wsDragging = false;
   S.wsDragEndAt = 0;
-  S.inputH = Number(envStorage().getItem('yam-input-h')) || 0;
+  S.inputH = readGlobalUiSize(INPUT_H_KEY);
   S.follow = true;
   S.draft = [];
   S.quotes = [];
@@ -1892,11 +2538,10 @@ function resetEnvironmentClient(targetId) {
   paintOnlyLive = false;
 
   restoreSideWidth();
-  applyLauncherWidth(86);
+  applyGlobalLauncherPrefs();
   paintLauncherShortcut();
   paintTab();
-  applyEnvChip();
-  renderEnvMenu();
+  applyEnvStatus();
 
   const wsList = document.getElementById('ws-list');
   if (wsList) wsList.innerHTML = '<div class="item"><span class="sub">正在切换环境…</span></div>';
@@ -2002,6 +2647,46 @@ async function resolveSessionByUrlId(wsId, sessionId) {
   return null;
 }
 
+function renderEnvUnavailable(envId) {
+  const id = normalizeEnvId(envId);
+  const label = envLabelOf(id);
+  const main = document.getElementById('main');
+  if (!main) return;
+  main.dataset.wsId = '';
+  main.innerHTML = `<div class="empty env-unavailable" data-env-unavailable="${esc(id)}">
+    <div class="env-unavailable-title">环境「${esc(label)}」未连接</div>
+    <div class="env-unavailable-sep">该环境已断开或停止，连接后可查看会话。</div>
+    <div class="env-load-actions"><button type="button" class="primary" id="env-unavailable-connect">连接</button></div>
+  </div>`;
+  main.querySelector('#env-unavailable-connect')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (!(btn instanceof HTMLButtonElement) || btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '连接中…';
+    await connectEnvFromUnavailable(id);
+  });
+  renderSidebar();
+}
+
+async function connectEnvFromUnavailable(envId) {
+  const id = normalizeEnvId(envId);
+  const ok = await connectEnvFromSidebar(id);
+  if (!ok) {
+    renderEnvUnavailable(id);
+    return;
+  }
+  const route = parseRoute(location.pathname);
+  if (route && route.envId === id) {
+    await applyRoute(route);
+    if (!route.wsId && S.envId === id && S.view.kind === 'empty') await restoreLastView();
+    return;
+  }
+  if (S.envId === id) {
+    await refresh();
+    if (S.view.kind === 'empty') await restoreLastView();
+  }
+}
+
 function renderRouteError(message) {
   const main = document.getElementById('main');
   if (!main) return;
@@ -2011,6 +2696,19 @@ function renderRouteError(message) {
     writeRouteRef(ref, { replace: false });
     void applyRoute(ref);
   });
+}
+
+async function refreshForRoute(navToken, envId, rt) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (!navCurrent(navToken)) return false;
+    const gen = rt.connGen || 0;
+    const ok = await refresh({ navToken });
+    if (!navCurrent(navToken)) return false;
+    if (ok) return true;
+    if (S.envId !== envId || envRuntimes.get(envId) !== rt) return false;
+    if ((rt.connGen || 0) === gen) return false;
+  }
+  return false;
 }
 
 async function applyRoute(route) {
@@ -2028,13 +2726,25 @@ async function applyRoute(route) {
       }
       if (stale()) return;
     }
+    if (route.envId !== 'local' && !S.hub.environments.some((env) => env.id === route.envId)) {
+      await loadHubEnvironments();
+      if (stale()) return;
+    }
+    if (!envIdConnected(S.envId) && !envIsEnabled(S.envId)) {
+      S.view = { kind: 'empty' };
+      S.state = null;
+      renderEnvUnavailable(S.envId);
+      return;
+    }
     if (!S.es) connect();
     const wsKnown = Boolean(
       route.wsId && (S.state?.workspaces || []).some((w) => w.id === route.wsId),
     );
-    const needRefresh = envChanged || !S.state || (route.wsId && !wsKnown);
+    const needRefresh = !S.state || (route.wsId && !wsKnown);
     if (needRefresh) {
-      const refreshed = await refresh({ navToken: token });
+      const routeEnvId = S.envId;
+      const routeRt = ensureEnvRuntime(routeEnvId);
+      const refreshed = await refreshForRoute(token, routeEnvId, routeRt);
       if (stale()) return;
       if (!refreshed) return;
     }
@@ -2118,8 +2828,7 @@ async function switchEnvironment(targetId, opts = {}) {
   if (!targetId) return false;
   const target = S.hub.environments.find((env) => env.id === targetId);
   if (targetId === S.hub.activeId && (targetId === 'local' || envIsConnected(target))) {
-    closeEnvMenu();
-    if (!opts.fromRoute && targetId === S.envId) syncRouteForView();
+      if (!opts.fromRoute && targetId === S.envId) syncRouteForView();
     return true;
   }
   if (!target && targetId !== 'local') return false;
@@ -2139,9 +2848,8 @@ async function switchEnvironment(targetId, opts = {}) {
     if (S.hub.switching === targetId) {
       S.hub.switching = '';
       S.hub.busy = '';
-      applyEnvChip();
-      renderEnvMenu();
-      if (S.hub.open) renderEnvironmentsModal();
+      applyEnvStatus();
+          if (S.hub.open) renderEnvironmentsModal();
     }
     return true;
   };
@@ -2149,8 +2857,7 @@ async function switchEnvironment(targetId, opts = {}) {
   S.hub.switching = targetId;
   S.hub.busy = `select:${targetId}`;
   S.hub.error = null;
-  applyEnvChip();
-  renderEnvMenu();
+  applyEnvStatus();
   if (S.hub.open) renderEnvironmentsModal();
   activeEnvSwitchTarget = targetId;
   let resolveSwitch = () => {};
@@ -2170,8 +2877,7 @@ async function switchEnvironment(targetId, opts = {}) {
       S.hub.busy = '';
       S.hub.error = err.message || String(err);
       await loadHubEnvironments();
-      renderEnvMenu();
-      if (S.hub.open) renderEnvironmentsModal();
+          if (S.hub.open) renderEnvironmentsModal();
       return false;
     }
     if (clearStaleSwitch()) return false;
@@ -2186,6 +2892,21 @@ async function switchEnvironment(targetId, opts = {}) {
     stashEnvClientCache();
     resetEnvironmentClient(targetId);
     void loadHubEnvironments();
+    if (envIsDisabledOffline(targetId)) {
+      S.state = null;
+      S.view = { kind: 'empty' };
+      if (!opts.fromRoute && targetId !== previousEnvId) {
+        writeRouteRef({ envId: targetId, wsId: null }, { replace: false });
+      }
+      renderSidebar();
+      if (opts.fromRoute) {
+        pruneCurrentEnvDrafts();
+        return true;
+      }
+      renderEnvUnavailable(targetId);
+      pruneCurrentEnvDrafts();
+      return true;
+    }
     connect();
     if (!opts.fromRoute && targetId !== previousEnvId) {
       writeRouteRef({ envId: targetId, wsId: null }, { replace: false });
@@ -2194,7 +2915,11 @@ async function switchEnvironment(targetId, opts = {}) {
       pruneCurrentEnvDrafts();
       return true;
     }
-    await refresh();
+    if (!S.state) await refresh();
+    else {
+      renderSidebar();
+      if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
+    }
     void loadModels();
     void loadUiSettings();
     void refreshUpdateBadge();
@@ -2290,6 +3015,7 @@ function init() {
   wireEnv();
   void loadHubEnvironments();
   wireLauncher();
+  applyGlobalLauncherPrefs();
   paintLauncherShortcut();
   void loadUiSettings();
   wireFollow();
@@ -2299,7 +3025,7 @@ function init() {
   wireInboxDrag();
   wireSidebarKeys();
   wireInboxScrollFade();
-  S.inputH = Number(envStorage().getItem('yam-input-h')) || 0;
+  S.inputH = readGlobalUiSize(INPUT_H_KEY);
   pruneCurrentEnvDrafts();
 
   window.addEventListener('storage', (e) => {
@@ -2339,8 +3065,14 @@ function init() {
   void startInitialRoute();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
+    void loadHubEnvironments();
     const onlyWs = S.view.kind === 'ws' ? S.view.id : undefined;
     refreshSidebarOnly(onlyWs);
+    const { selected } = visibleEnvSelection();
+    for (const envId of selected) {
+      if (envId === S.envId || !envIdConnected(envId)) continue;
+      void refreshRuntimeState(envId);
+    }
   }, 15_000);
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
@@ -2355,7 +3087,9 @@ function init() {
 }
 
 function checkLive() {
-  if (Date.now() - lastEventAt < STALE_MS) return;
+  const rt = ensureEnvRuntime(S.envId);
+  const last = muxStream?.lastAt || rt.lastEventAt || 0;
+  if (Date.now() - last < STALE_MS) return;
   const gap = ensureLive();
 
   if (S.streaming || S.live || S.pendingConnect || S.autoConnecting || gap >= RESYNC_MS) resyncFromServer();
@@ -2530,10 +3264,11 @@ function build() {
   app.innerHTML = `
     <div class="layout">
       <aside class="side" id="side">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button type="button" class="env-chip" id="btn-env-switch" title="切换环境" aria-haspopup="menu" aria-expanded="false"><span class="env-chip-dot" id="env-chip-dot"></span><span id="env-chip-name">本机</span><span class="env-chip-caret" aria-hidden="true">▾</span></button><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
+        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" width="22" height="22" /><span class="brand-title">yam <small>· 控制台</small></span><button class="mini brand-update" id="btn-update" hidden title="发现新版本，点这里更新并重启">更新并重启</button></div>
         <div class="env-notice" id="env-notice" hidden></div>
         <div class="side-section side-shell" id="ws-list"></div>
         <div class="side-section" id="role-list"></div>
+        <div class="side-env-filter" id="env-filter"></div>
         <div class="side-foot" id="side-foot">
           <div class="side-more" id="side-more">
             <div class="side-more-menu" id="side-more-menu" role="menu" hidden>
@@ -2591,74 +3326,65 @@ const RESYNC_MS = 5 * 60_000;
 let hadError = false;
 
 function connect() {
-  const old = S.es;
-  if (old) {
-    old.onopen = null;
-    old.onmessage = null;
-    old.onerror = null;
-    try {
-      old.close();
-    } catch {}
-  }
-  const epoch = S.envEpoch;
-  const es = new EventSource(envApiPath(S.envId, `/api/events?t=${encodeURIComponent(S.token)}`));
-  const current = () => epoch === S.envEpoch && S.es === es;
-  es.onmessage = (ev) => {
-    if (!current()) return;
-    lastEventAt = Date.now();
-    let data;
-    try {
-      data = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-
-    if (data?.type === 'heartbeat') return;
-    onEvent(data);
-  };
-  es.onerror = () => {
-    if (!current()) return;
-    S.streaming = false;
-
-    hadError = true;
-  };
-  es.onopen = () => {
-    if (!current()) return;
-    lastEventAt = Date.now();
-
-    if (!hadError) return;
-    hadError = false;
-    resyncFromServer();
-  };
-  S.es = es;
+  ensureMuxStream(readyEnvIds());
+  const rt = ensureEnvRuntime(S.envId);
+  S.es = muxStream?.es || null;
+  lastEventAt = muxStream?.lastAt || rt.lastEventAt || Date.now();
+  hadError = rt.hadError;
 }
 
 function ensureLive() {
-  const gap = Date.now() - lastEventAt;
+  const rt = ensureEnvRuntime(S.envId);
+  const last = muxStream?.lastAt || rt.lastEventAt || 0;
+  const gap = Date.now() - last;
   if (gap < STALE_MS) return 0;
-  try {
-    S.es?.close();
-  } catch {}
-  connect();
-
-  lastEventAt = Date.now();
+  // closeMuxStream 会先按当前 streamReady 推进 connGen，再标记 hadError；
+  // 不能提前清掉 streamReady，否则超时重建会漏掉代际失效。
+  closeMuxStream();
+  if (S.envId) hadError = true;
+  ensureMuxStream(readyEnvIds());
+  S.es = muxStream?.es || null;
+  if (muxStream) muxStream.lastAt = Date.now();
+  rt.lastEventAt = Date.now();
+  lastEventAt = rt.lastEventAt;
   return gap;
 }
 
 async function ensureLiveOpen({ timeout = 3000 } = {}) {
   ensureLive();
+  if (!muxStream) connect();
   const started = Date.now();
-  while (S.es?.readyState !== EventSource.OPEN) {
+  while (muxStream?.es?.readyState !== EventSource.OPEN || !ensureEnvRuntime(S.envId).streamReady) {
     if (Date.now() - started >= timeout) return false;
     await new Promise((r) => setTimeout(r, 25));
   }
+  S.es = muxStream?.es || null;
   return true;
 }
 
 let resyncing = null;
+let resyncQueued = false;
 function resyncFromServer() {
-  if (!resyncing) resyncing = doResync().finally(() => (resyncing = null));
-  return resyncing;
+  if (resyncing) {
+    resyncQueued = true;
+    return resyncing;
+  }
+  let job;
+  job = (async () => {
+    try {
+      do {
+        resyncQueued = false;
+        await doResync();
+      } while (resyncQueued && resyncing === job);
+    } finally {
+      if (resyncing === job) {
+        resyncing = null;
+        if (resyncQueued) resyncFromServer();
+      }
+    }
+  })();
+  resyncing = job;
+  return job;
 }
 
 async function doResync() {
@@ -2687,14 +3413,8 @@ async function doResync() {
   } catch {}
 }
 
-function applyState(next) {
-  S.state = next;
-
-  next.workspaces = applyOrder(next.workspaces || [], readOrder());
-  S.maxAttachmentBytes = Number(next?.maxAttachmentBytes) || 0;
-  setAttachmentRoot(next?.home ? `${String(next.home).replace(/[\\/]+$/, '')}/attachments` : '');
-  trackSeen();
-  paintTab();
+function applyState(next, envId = S.envId, meta = {}) {
+  return applyRuntimeState(next, envId, meta);
 }
 
 let stateRequestSeq = 0;
@@ -2718,40 +3438,77 @@ function sidebarStateParams(onlyWsParam) {
 
 async function refresh(opts = {}) {
   const seq = ++stateRequestSeq;
+  const envId = S.envId;
+  const rt = ensureEnvRuntime(envId);
+  const rtSeq = (rt.refreshSeq = ++rt.stateReqSeq);
+  const connGen = rt.connGen || 0;
   const navToken = opts.navToken ?? null;
   const staleNav = () => navToken != null && !navCurrent(navToken);
+  const sameRuntime = () =>
+    S.envId === envId && envRuntimes.get(envId) === rt && (rt.connGen || 0) === connGen;
+  let job;
+  const stateStamp = rt.stateVersion || 0;
+  const fetchJob = (async () => {
+    try {
+      const params = new URLSearchParams();
+      params.set('full', '*');
+      if (inboxSideMode()) params.set('archived', '1');
+      const qs = params.toString();
+      const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+      if (staleNav() || !sameRuntime()) return false;
+      if (rtSeq !== rt.refreshSeq || rtSeq < (rt.lastFullSeq || 0)) {
+        const pending = rt.statePromise && rt.statePromise !== job ? rt.statePromise : null;
+        if (pending) await pending.catch(() => {});
+        if (staleNav() || !sameRuntime()) return false;
+        if ((rt.stateVersion || 0) === stateStamp) {
+          applyFullRuntimeState(next, envId, rtSeq);
+        }
+        return true;
+      }
+      applyFullRuntimeState(next, envId, rtSeq);
+      return true;
+    } catch (err) {
+      if (
+        staleNav() ||
+        !sameRuntime() ||
+        rtSeq !== rt.refreshSeq ||
+        (navToken == null && seq !== stateRequestSeq)
+      ) {
+        return false;
+      }
+      const msg = err.message || String(err);
+      // 手动清空 DOM 时必须同步失效侧栏缓存，否则缓存快照随后 renderSidebar 会因签名相同而跳过重绘。
+      const wsList = document.getElementById('ws-list');
+      if (wsList) wsList.innerHTML = '';
+      S.sideHtml.ws = '';
+      const roleList = document.getElementById('role-list');
+      if (roleList) roleList.innerHTML = '';
+      S.sideHtml.roles = '';
+      const main = document.getElementById('main');
+      const errorHtml = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
+      if (main) main.innerHTML = errorHtml;
+      else app.innerHTML = errorHtml;
+      document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
+      void loadHubEnvironments();
+      return false;
+    }
+  })();
+  job = fetchJob;
+  rt.statePromise = job;
+  let ok = false;
   try {
-    const params = new URLSearchParams();
-    params.set('full', '*');
-    if (inboxSideMode()) params.set('archived', '1');
-    const qs = params.toString();
-    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
-    if (staleNav()) return false;
-    if (seq < fullStateSeq) return true;
-    fullStateSeq = seq;
-    applyState(next);
-
-    const wsIds = (S.state?.workspaces || []).map((w) => w.id);
-    if (wsIds.length) pruneMarks(wsIds);
-    renderSidebar();
-    if (S.hub.activeId !== 'local') void loadHubEnvironments();
-    if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
-    return true;
-  } catch (err) {
-    if (staleNav() || (navToken == null && seq !== stateRequestSeq)) return false;
-    const msg = err.message || String(err);
-    const wsList = document.getElementById('ws-list');
-    if (wsList) wsList.innerHTML = '';
-    const roleList = document.getElementById('role-list');
-    if (roleList) roleList.innerHTML = '';
-    const main = document.getElementById('main');
-    const errorHtml = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
-    if (main) main.innerHTML = errorHtml;
-    else app.innerHTML = errorHtml;
-    document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
-    void loadHubEnvironments();
-    return false;
+    ok = await job;
+  } finally {
+    if (rt.statePromise === job) rt.statePromise = null;
   }
+  if (!ok || !sameRuntime()) return ok;
+  pruneCurrentEnvDrafts();
+  const wsIds = (S.state?.workspaces || []).map((w) => w.id);
+  if (wsIds.length) pruneMarks(wsIds);
+  renderSidebar();
+  if (S.hub.activeId !== 'local') void loadHubEnvironments();
+  if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
+  return true;
 }
 
 async function restoreLastView() {
@@ -2783,7 +3540,7 @@ function rememberView(subagent = S.view.subagent || null) {
 }
 
 function mergeStateRows(next) {
-  if (!S.state) return applyState(next);
+  if (!S.state) return S.state;
   const ws = (S.state.workspaces || []).slice();
   for (const row of next.workspaces || []) {
     const i = ws.findIndex((w) => w.id === row.id);
@@ -2794,27 +3551,60 @@ function mergeStateRows(next) {
 }
 
 async function refreshSidebarOnly(onlyWsParam) {
-  const seq = ++stateRequestSeq;
-  try {
-    const { onlyWs, params } = sidebarStateParams(onlyWsParam);
-    const qs = params.toString();
-    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
-    if (onlyWs) {
-      if (seq < fullStateSeq) return;
-      if (seq < (rowStateSeq.get(onlyWs) || 0)) return;
-      rowStateSeq.set(onlyWs, seq);
-      mergeStateRows(next);
-    } else {
-      if (seq < fullStateSeq) return;
-      fullStateSeq = seq;
-      applyState(next);
+  ++stateRequestSeq;
+  const envId = S.envId;
+  const rt = ensureEnvRuntime(envId);
+  const { onlyWs, params } = sidebarStateParams(onlyWsParam);
+  const isRow = Boolean(onlyWs);
+  const reqSeq = ++rt.stateReqSeq;
+  const rtSeq = isRow ? null : (rt.refreshSeq = reqSeq);
+  const connGen = rt.connGen || 0;
+  const stateStamp = rt.stateVersion || 0;
+  const sameRuntime = () =>
+    S.envId === envId && envRuntimes.get(envId) === rt && (rt.connGen || 0) === connGen;
+  const qs = params.toString();
+  let job;
+  job = (async () => {
+    try {
+      const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+      if (!sameRuntime()) return false;
+      if (isRow) {
+        if (reqSeq < (rt.lastFullSeq || 0)) return false;
+        if (reqSeq < ((rt.rowApplied instanceof Map ? rt.rowApplied.get(onlyWs) : 0) || 0)) return false;
+        if (!S.state) {
+          if (!rt.refreshPromise) void refreshRuntimeState(envId);
+          return false;
+        }
+        return applyRowRuntimeState(next, envId, onlyWs, reqSeq);
+      }
+      if (rtSeq !== rt.refreshSeq || rtSeq < (rt.lastFullSeq || 0)) {
+        const pending = rt.statePromise && rt.statePromise !== job ? rt.statePromise : null;
+        if (pending) await pending.catch(() => {});
+        if (!sameRuntime()) return false;
+        if ((rt.stateVersion || 0) === stateStamp) {
+          applyFullRuntimeState(next, envId, rtSeq);
+        }
+        return true;
+      }
+      applyFullRuntimeState(next, envId, rtSeq);
+      return true;
+    } catch {
+      return false;
     }
-    renderSidebar();
-    await catchUpAttach();
-    await refreshTranscriptIfIdle();
+  })();
+  if (!isRow) rt.statePromise = job;
+  let ok = false;
+  try {
+    ok = await job;
+  } finally {
+    if (!isRow && rt.statePromise === job) rt.statePromise = null;
+  }
+  if (!ok || !sameRuntime()) return;
+  renderSidebar();
+  await catchUpAttach();
+  await refreshTranscriptIfIdle();
 
-    if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
-  } catch {}
+  if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
 }
 
 async function refreshTranscriptIfIdle() {
@@ -2871,7 +3661,7 @@ function sameSessionBase(a, b) {
 }
 
 function currentViewSig() {
-  return `${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
+  return `${S.envId || ''}\u0000${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
 }
 
 function resetViewFlags({ preserveMain = false } = {}) {
@@ -2895,9 +3685,61 @@ function resetViewFlags({ preserveMain = false } = {}) {
   S.subTranscriptPending = false;
 }
 
-function restoreSideWidth() {
-  const w = Number(envStorage().getItem('yam-side-w'));
+const SIDE_WIDTH_KEY = 'yam-side-w';
+const INPUT_H_KEY = 'yam-input-h';
+const LAUNCHER_SHORTCUT_KEY = 'yam-launcher-shortcut';
+const LAUNCHER_WIDTH_KEY = 'yam-launcher-width';
 
+function readGlobalUiValue(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw != null) return raw;
+    // 兼容迁移旧版误按环境命名空间存的全局 UI 偏好
+    const suffix = `:${key}`;
+    const legacyKeys = [];
+    for (let i = 0; i < (Number(localStorage.length) || 0); i += 1) {
+      const k = localStorage.key(i);
+      if (typeof k === 'string' && k.startsWith('yam-env:') && k.endsWith(suffix)) legacyKeys.push(k);
+    }
+    for (const k of legacyKeys) {
+      const value = localStorage.getItem(k);
+      if (value != null) {
+        localStorage.setItem(key, String(value));
+        for (const old of legacyKeys) localStorage.removeItem(old);
+        return String(value);
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function readGlobalUiSize(key) {
+  const raw = readGlobalUiValue(key);
+  const n = Number(raw);
+  return raw != null && Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function writeGlobalUiValue(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {}
+}
+
+function clearGlobalUiValue(key) {
+  try {
+    localStorage.removeItem(key);
+    const suffix = `:${key}`;
+    const legacyKeys = [];
+    for (let i = 0; i < (Number(localStorage.length) || 0); i += 1) {
+      const k = localStorage.key(i);
+      if (typeof k === 'string' && k.startsWith('yam-env:') && k.endsWith(suffix)) legacyKeys.push(k);
+    }
+    for (const k of legacyKeys) localStorage.removeItem(k);
+  } catch {}
+}
+
+function restoreSideWidth() {
+  const w = readGlobalUiSize(SIDE_WIDTH_KEY);
   const max = Math.max(180, window.innerWidth - 420);
   if (w >= 180) document.documentElement.style.setProperty('--side-w', `${Math.min(w, max)}px`);
   else document.documentElement.style.removeProperty('--side-w');
@@ -2932,7 +3774,7 @@ function wireResizer() {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('dragging');
-    envStorage().setItem('yam-side-w', String(Math.round(side.getBoundingClientRect().width)));
+    writeGlobalUiValue(SIDE_WIDTH_KEY, Math.round(side.getBoundingClientRect().width));
   };
   bar.addEventListener('pointerup', stop);
   bar.addEventListener('pointercancel', stop);
@@ -3151,7 +3993,7 @@ const SIDE_MODE_KEY = 'yam-side-mode';
 
 function readSideMode() {
   try {
-    const mode = envStorage().getItem(SIDE_MODE_KEY);
+    const mode = readGlobalUiValue(SIDE_MODE_KEY);
     return mode === 'marked' || mode === 'inbox' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
@@ -3160,7 +4002,7 @@ function readSideMode() {
 
 function saveSideMode(mode) {
   try {
-    envStorage().setItem(SIDE_MODE_KEY, mode);
+    writeGlobalUiValue(SIDE_MODE_KEY, mode);
   } catch {}
 }
 
@@ -3193,20 +4035,77 @@ function setSideMode(mode) {
   void refreshSidebarOnly();
 }
 
-function statsOfWorkspace(w) {
+function statsOfWorkspace(w, seen = null) {
   const rows = [...(w?.sessions?.items || []), ...(w?.sessions?.activity || [])].filter((s) => !s.archived);
+  const seenMap = seen || w?.seen || S.seen;
   let unread = 0;
   let running = 0;
   let mainRunning = 0;
   let subagentWaiting = 0;
   for (const s of rows) {
-    if (isUnread(S.seen, s)) unread++;
+    if (isUnread(seenMap, s)) unread++;
+    if (w?.stale || s.envStale) continue;
     const sub = Number(s.subagentRunning) || 0;
     if (s.streaming) mainRunning++;
     if (s.streaming || sub) running++;
     if (!s.streaming && sub) subagentWaiting++;
   }
   return { unread, running, mainRunning, subagentWaiting };
+}
+
+function runtimeStatsOf(envId) {
+  const rt = ensureEnvRuntime(envId);
+  const stale = !envIdConnected(envId) || rt.fromCache;
+  let unread = 0;
+  let running = 0;
+  let mainRunning = 0;
+  let subagentWaiting = 0;
+  for (const w of rt.state?.workspaces || []) {
+    const stats = statsOfWorkspace(stale ? { ...w, stale: true } : w, rt.seen);
+    unread += stats.unread;
+    running += stats.running;
+    mainRunning += stats.mainRunning;
+    subagentWaiting += stats.subagentWaiting;
+  }
+  return { unread, running, mainRunning, subagentWaiting };
+}
+
+function refreshEnvSidebarState(envId, wsId = null) {
+  const id = normalizeEnvId(envId);
+  if (id === S.envId) return refreshSidebarOnly(wsId || undefined);
+  return refreshRuntimeState(id).then(() => {
+    if (document.getElementById('ws-list')) renderSidebar();
+    syncLauncherIfOpen();
+  });
+}
+
+async function connectEnvFromSidebar(envId) {
+  const id = normalizeEnvId(envId);
+  if (id === 'local') return true;
+  S.hub.busy = `connect:${id}`;
+  S.hub.error = null;
+  try {
+    await hubRequest('/hub/api/connect', { method: 'POST', body: JSON.stringify({ id, force: true }) });
+    const rt = envRuntimes.get(id);
+    if (rt) {
+      if (rt.state) {
+        rt.fromCache = true;
+        rt.cachedAt = rt.cachedAt || Date.now();
+      }
+      rt.wasReady = false;
+      rt.hadError = false;
+      rt.streamReady = false;
+      rt.refreshSeq = ++rt.stateReqSeq;
+      rt.connGen = (rt.connGen || 0) + 1;
+      closeMuxStream();
+    }
+  } catch (err) {
+    S.hub.error = err.message || String(err);
+  } finally {
+    S.hub.busy = '';
+    await loadHubEnvironments();
+  }
+  return envIdConnected(id);
 }
 
 function runningTitle(running, subagentWaiting) {
@@ -3282,7 +4181,7 @@ function sideFilterEmptyHtml(text = '没有符合筛选的会话') {
 
 function sideScopeState(ws = []) {
   const scopeAll = {
-    workspaces: ws.map((w) => w.id),
+    workspaces: ws.map((w) => inboxWorkspaceScopeId(w)),
     roles: [...new Set(ws.map((w) => w.role || '?'))].sort(),
   };
   const scope = normalizeInboxScope(S.inboxScope, scopeAll);
@@ -3319,32 +4218,34 @@ function inboxWhenText(s, busy, dot) {
   return ago(s.at || s.mtime);
 }
 
-function sessionDotHtmlOf(wsId, s, busy) {
-  const dot = sessionDotOf(s, { busy });
+function sessionDotHtmlOf(envId, wsId, s, busy) {
+  const stale = Boolean(s.envStale) || !envRuntimeIsLive(envId);
+  const dot = stale ? { cls: '', delay: '', title: '环境未连接 · 显示上次同步状态' } : sessionDotOf(s, { busy });
   const color = validColor(s.color);
   const colorTitle = color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色';
   const dotDelay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
   const title = `${dot.title}${s.unread ? ' · 有新消息没看' : ''} · ${colorTitle}（点击${color ? '改色' : '标色'}）`;
-  const dotHtml = `<button type="button" class="dot sess-dot${dot.cls ? ` ${dot.cls}` : ''}"${dotDelay} data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
+  const dotHtml = `<button type="button" class="dot sess-dot${dot.cls ? ` ${dot.cls}` : ''}"${dotDelay} data-env-id="${esc(envId)}" data-color-sess-ws="${esc(wsId)}" data-color-sess-file="${esc(s.file)}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
   return { dot, color, dotHtml };
 }
 
-function classicSessHtml(wsId, s, { current, busy, flat = false }) {
-  const { color, dotHtml } = sessionDotHtmlOf(wsId, s, busy);
-  const here = current != null && current === s.file;
+function classicSessHtml(envId, wsId, s, { current, busy, flat = false }) {
+  const { color, dotHtml } = sessionDotHtmlOf(envId, wsId, s, busy);
+  const here = current != null && sameLoose(current, s.file);
+  const rowTitle = s.envStale ? '环境未连接 · 显示上次同步列表（连接后可打开）' : `${time(s.mtime)} · 双击改名`;
   return `<div class="sess${flat ? ' flat' : ''}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
-    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
-    title="${esc(time(s.mtime))} · 双击改名">
+    data-env-id="${esc(envId)}" data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}"${color ? ` data-color="${esc(color)}"` : ''}
+    title="${esc(rowTitle)}">
     ${dotHtml}
     <span class="t">${esc(s.name || s.preview || '(空会话)')}</span>
-    <button class="x" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
+    <button class="x" data-env-id="${esc(envId)}" data-archive-sess-ws="${esc(wsId)}" data-archive-sess-file="${esc(s.file)}" title="归档这条会话（不删 pi 的会话文件）">×</button>
   </div>`;
 }
 
-function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, tag = null }) {
-  const { dot, color, dotHtml } = sessionDotHtmlOf(wsId, s, busy);
-  const here = current != null && current === s.file;
-  const key = inboxSessionKey(wsId, s.file);
+function inboxSessHtml(envId, wsId, s, { current, busy, flat = false, pinned = false, tag = null, showEnv = false }) {
+  const { dot, color, dotHtml } = sessionDotHtmlOf(envId, wsId, s, busy);
+  const here = current != null && sameLoose(current, s.file);
+  const key = inboxSessionKey(wsId, s.file, envId);
   // 只有 Settled / Archived 的行整体压暗；Active / Pinned / Working 的标题保持正常亮度（T3 的做法）。
   const shelf = s.shelf || '';
   const dimmedShelf = shelf === 'settled' || shelf === 'archived' || Boolean(s.archived);
@@ -3353,20 +4254,24 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
   const archived = s.archived ? ' archived' : '';
   const tagText = s.archived ? '已归档' : tag;
   const tagHtml = tagText ? `<span class="sess-archived">${esc(tagText)}</span>` : '';
-  const wsLabel = esc(workspaceLabel(wsId));
+  const wsLabel = esc(s.wsName || workspaceLabel(wsId));
   const pinMark =
     pinned && !s.archived ? `<span class="pin-mark" title="已置顶" aria-label="已置顶">${ICON_PIN}</span>` : '';
-  const when = esc(inboxWhenText(s, busy, dot));
+  const when = esc(inboxWhenText(s, s.envStale ? false : busy, dot));
+  const rowTitle = s.envStale ? '环境未连接 · 显示上次同步列表（连接后可打开）' : `${time(s.mtime)} · 双击改名`;
+  const envTag = showEnv
+    ? `<span class="sess-env" title="${esc(s.envLabel || envLabelOf(envId))}">${esc(s.envLabel || envLabelOf(envId))}</span>`
+    : '';
   return `<div class="sess inbox-row${flat ? ' flat' : ''}${recede}${kbd}${archived}${here ? ' on' : ''}${s.unread ? ' unread' : ''}${colorClassOf(color)}"
-    data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}" data-shelf="${esc(s.shelf || '')}"${color ? ` data-color="${esc(color)}"` : ''}
-    title="${esc(time(s.mtime))} · 双击改名">
+    data-env-id="${esc(envId)}" data-sess-ws="${esc(wsId)}" data-sess-file="${esc(s.file)}" data-shelf="${esc(s.shelf || '')}"${color ? ` data-color="${esc(color)}"` : ''}
+    title="${esc(rowTitle)}">
     ${dotHtml}
     <div class="sess-body">
       <div class="sess-line1">
-        <span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}
+        ${envTag}<span class="sess-ws" title="${esc(wsId)}">${wsLabel}</span>${tagHtml}${pinMark}
         <span class="sess-right">
           <span class="sess-when">${when}</span>
-          <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
+          <button type="button" class="row-menu-btn${s.archived ? ' always' : ''}" data-env-id="${esc(envId)}" data-row-menu-ws="${esc(wsId)}" data-row-menu-file="${esc(s.file)}" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">⋯</button>
         </span>
       </div>
       <div class="sess-title">${esc(s.name || s.preview || '(空会话)')}</div>
@@ -3376,7 +4281,7 @@ function inboxSessHtml(wsId, s, { current, busy, flat = false, pinned = false, t
 
 
 
-function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
+function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn, showEnv = false) {
   const group = (kind, title, options) => {
     const selected = scope[kind];
     const isAll = selected === null;
@@ -3391,8 +4296,8 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
       </label>
       ${options
         .map(
-          (o) => `<label class="side-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(o.id)}">
-        <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(o.id)}"${chosen(o.id) ? ' checked' : ''} />
+          (o) => `<label class="side-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(encodeURIComponent(o.id))}">
+        <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(encodeURIComponent(o.id))}"${chosen(o.id) ? ' checked' : ''} />
         <span class="side-filter-label">${esc(o.label)}</span>
         ${o.sub ? `<span class="side-filter-sub">${esc(o.sub)}</span>` : ''}
         <span class="side-filter-count">${o.count}</span>
@@ -3407,8 +4312,8 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
     return (w.sessions?.items || []).filter((s) => !s.archived).length;
   };
   const wsOptions = ws.map((w) => ({
-    id: w.id,
-    label: workspaceLabelOf(w),
+    id: inboxWorkspaceScopeId(w),
+    label: showEnv ? `${w.envLabel || envLabelOf(w.envId)} · ${workspaceLabelOf(w)}` : workspaceLabelOf(w),
     sub: w.role || '',
     count: unarchivedCountOf(w),
   }));
@@ -3435,10 +4340,11 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) {
   </div>`;
 }
 
-function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false } = {}) {
+function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false, showEnv = false, extra = null } = {}) {
+  const onEnv = S.envId;
   const onWs = S.view.kind === 'ws' ? S.view.id : null;
   const current = onWs ? S.view.session : null;
-  const currentKey = onWs && current ? inboxSessionKey(onWs, current) : null;
+  const currentKey = onWs && current ? inboxSessionKey(onWs, current, onEnv) : null;
   const sourceWs = markedOnly ? filterMarkedWorkspaces(ws) : ws;
   const { scopeAll, scope, scopeOn } = sideScopeState(sourceWs);
   const filteredWs = scopeOn ? sourceWs.filter((w) => matchesInboxScope(scope, w)) : sourceWs;
@@ -3452,27 +4358,67 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
     now,
   });
   const rowHtml = (r, { tag = null } = {}) => {
-    const here = onWs === r.wsId && current != null && sameLoose(current, r.file);
+    const here =
+      onEnv === r.envId && onWs === r.wsId && current != null && sameLoose(current, r.file);
     const busy = r.streaming || (here && S.streaming);
-    return inboxSessHtml(r.wsId, r, {
+    return inboxSessHtml(r.envId, r.wsId, r, {
       current: here ? r.file : null,
       busy,
       flat: true,
       pinned: r.pinned,
       tag,
+      showEnv,
     });
   };
   const head = sideHeadHtml(label, actions);
   const bar = sideSearchBarHtml(scopeOn);
-  const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(sourceWs, scope, scopeAll, scopeOn) : '';
+  const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(sourceWs, scope, scopeAll, scopeOn, showEnv) : '';
   const fixed = `${head}${bar}${panel}`;
   const query = S.sideQuery.trim();
+  let extraRowHtml = '';
+  if (extra?.ws) {
+    const extraSession = extra.ws.sessions?.items?.[0];
+    const extraWs = { ...extra.ws, envId: extra.envId, envLabel: envLabelOf(extra.envId) };
+    let extraRow = null;
+    if (extraSession) {
+      const interaction = fullInboxView(now);
+      const extraKey = inboxSessionKey(extra.ws.id, extraSession.file, extra.envId);
+      for (const shelf of ['pinned', 'active', 'working', 'settled', 'archived']) {
+        const found = (interaction[shelf] || []).find((row) => row.key === extraKey);
+        if (found) {
+          extraRow = found;
+          break;
+        }
+      }
+    }
+    if (
+      extraRow &&
+      (!query || matchesSessionQuery(extraWs, extraRow, query)) &&
+      (!markedOnly || validColor(extraRow.color))
+    ) {
+      const here = onEnv === extra.envId && onWs === extra.ws.id && current != null && sameLoose(current, extraRow.file);
+      const busy = Boolean(extraRow.streaming || (here && S.streaming));
+      extraRowHtml = `<div class="inbox-current-extra">${inboxSessHtml(
+        extra.envId,
+        extra.ws.id,
+        extraRow,
+        {
+          current: here ? extraRow.file : null,
+          busy,
+          flat: true,
+          pinned: Boolean(extraRow.pinned),
+          tag: extraRow.shelf === 'settled' ? '已沉淀' : null,
+          showEnv: true,
+        },
+      )}</div>`;
+    }
+  }
   if (query) {
     const results = inboxSearchResults(view, query);
     const rows = results
       .map((r) => rowHtml(r, { tag: r.shelf === 'settled' ? '已沉淀' : null }))
       .join('');
-    return sideFrameHtml(fixed, sideSearchResultsHtml(query, results.length, rows));
+    return sideFrameHtml(fixed, sideSearchResultsHtml(query, results.length + (extraRowHtml ? 1 : 0), extraRowHtml + rows));
   }
   const shelves = S.inboxShelves;
   const shelfOpen = (name) => shelves[name] === true;
@@ -3525,6 +4471,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
   return sideFrameHtml(
     fixed,
     `
+      ${extraRowHtml}
       ${view.pinned.map((r) => rowHtml(r)).join('')}
       ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
       ${activeMore}${activeLess}
@@ -3549,16 +4496,129 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
             archivedRows.map((r) => rowHtml(r)).join('')
           : ''
       }
-      ${empty ? emptyHtml : ''}
+      ${empty && !extraRowHtml ? emptyHtml : ''}
     `,
   );
+}
+
+function envFilterPanelHtml(selection) {
+  const { envs, ids, excluded, selected } = selection;
+  const allChecked = envFilterAllChecked(ids, excluded);
+  const partial = envFilterPartial(ids, excluded);
+  const rows = envs
+    .map((env) => {
+      const id = normalizeEnvId(env.id);
+      const checked = !excluded.includes(id);
+      const connected = envIdConnected(id);
+      const enabled = id === 'local' || env?.enabled !== false;
+      const rt = ensureEnvRuntime(id);
+      const cached = Boolean(rt.state) && (!connected || rt.fromCache) && !(!enabled && !connected);
+      const connecting =
+        env?.status === 'connecting' || S.hub.switching === id || (enabled && !connected && env?.status !== 'error');
+      const retrying = enabled && !connected && !connecting;
+      const stats = connected && rt.state ? runtimeStatsOf(id) : { unread: 0, running: 0 };
+      const meta = connecting
+        ? '连接中…'
+        : retrying
+          ? '重连中…'
+          : !connected
+            ? '未连接'
+            : rt.fromCache
+              ? '同步中…'
+              : stats.running
+                ? `${stats.running} 运行中`
+                : stats.unread
+                  ? `${stats.unread} 未读`
+                  : '在线';
+      const metaCls =
+        connecting || retrying || (connected && rt.fromCache)
+          ? ' wait'
+          : !connected
+            ? ' off'
+            : stats.running
+              ? ' running'
+              : stats.unread
+                ? ' unread'
+                : '';
+      const dotCls = connecting || retrying ? ' wait' : connected ? ' ok' : env?.status === 'error' ? ' err' : cached ? ' cache' : '';
+      return `<label class="env-filter-row${checked ? '' : ' off'}" data-env-filter-row="${esc(id)}"${cached && !connected ? ' title="显示上次同步列表"' : ''}>
+        <input type="checkbox" data-env-filter-id="${esc(id)}"${checked ? ' checked' : ''} />
+        <span class="env-filter-dot ${dotCls}"></span>
+        <span class="env-filter-name">${esc(envLabelOf(id))}${id === 'local' ? '' : ` <small>${esc(env?.kind === 'ssh' ? 'SSH' : '')}</small>`}</span>
+        <span class="env-filter-meta${metaCls}">${esc(meta)}</span>
+      </label>`;
+    })
+    .join('');
+  return `<div class="env-filter-head">
+      <span class="env-filter-title">环境</span>
+      <span class="env-filter-count">${selected.length}/${envs.length} 已选</span>
+      <button type="button" class="env-filter-manage" data-env-filter-manage title="管理环境">管理…</button>
+    </div>
+    <label class="env-filter-row env-filter-all">
+      <input type="checkbox" data-env-filter-all${allChecked ? ' checked' : ''}${partial ? ' data-indeterminate="1"' : ''} />
+      <span class="env-filter-name">全部环境</span>
+      <span class="env-filter-meta">${partial ? `${selected.length}/${envs.length}` : envs.length}</span>
+    </label>
+    <div class="env-filter-rows">${rows}</div>`;
+}
+
+function renderEnvFilterPanel(selection = visibleEnvSelection()) {
+  const root = document.getElementById('env-filter');
+  if (!root) return;
+  const html = envFilterPanelHtml(selection);
+  setSideHtml('envFilter', 'env-filter', html);
+  const all = root.querySelector('[data-env-filter-all]');
+  if (all) {
+    all.indeterminate = all.dataset.indeterminate === '1';
+    all.onchange = () => {
+      S.envFilterExcluded = toggleEnvFilterAll(S.envFilterExcluded, selection.ids, all.checked);
+      writeEnvFilterExcluded(S.envFilterExcluded);
+      renderSidebar();
+      syncLauncherIfOpen();
+    };
+  }
+  for (const el of root.querySelectorAll('[data-env-filter-id]')) {
+    el.onchange = () => {
+      S.envFilterExcluded = toggleEnvFilterId(S.envFilterExcluded, el.dataset.envFilterId, el.checked);
+      writeEnvFilterExcluded(S.envFilterExcluded);
+      renderSidebar();
+      syncLauncherIfOpen();
+    };
+  }
+  const manage = root.querySelector('[data-env-filter-manage]');
+  if (manage) manage.onclick = () => void openEnvironmentsModal();
+}
+
+function currentSidebarExtraWorkspace() {
+  if (S.view.kind !== 'ws' || !S.view.session) return null;
+  const envId = normalizeEnvId(S.envId);
+  const { selected } = visibleEnvSelection();
+  if (selected.includes(envId)) return null;
+  const rt = ensureEnvRuntime(envId);
+  if (!rt.state) return null;
+  const w = runtimeWorkspaces(envId).find((item) => item.id === S.view.id);
+  if (!w) return null;
+  const sessions = [...(w.sessions?.items || []), ...(w.sessions?.activity || [])];
+  const session = sessions.find((s) => sameLoose(s.file, S.view.session));
+  if (!session) return null;
+  return {
+    envId,
+    ws: {
+      ...w,
+      sessions: { ...(w.sessions || {}), count: 1, items: [session], activity: [] },
+    },
+  };
 }
 
 function renderSidebar() {
   paintTab();
   if (S.wsDragging || S.inboxDragging) return;
   let wsChanged = false;
-  const ws = S.state?.workspaces || [];
+  const selection = visibleEnvSelection();
+  const extra = currentSidebarExtraWorkspace();
+  const showEnv = selection.selected.length > 1;
+  const ws = aggregateWorkspaces();
+  const displayWs = extra ? [...ws, extra.ws] : ws;
   const roles = S.state?.roles || [];
   const markedMode = S.sideMode === 'marked';
   const inboxMode = S.sideMode === 'inbox';
@@ -3581,74 +4641,178 @@ function renderSidebar() {
   const workspaceBtn = `<button type="button" class="mini icon${inboxSideMode() ? '' : ' cur'}" id="btn-side-workspace"
     title="workspace 视图" aria-pressed="${!inboxSideMode()}" aria-label="workspace 视图"><span class="workspace-ico" aria-hidden="true">${ICON_WORKSPACE}</span></button>`;
 
-  if (!S.expandedReady && ws.length > 0) {
-    for (const w of ws) S.expanded.add(w.id);
-    S.expandedReady = true;
+  if (!S.expandedKnown) S.expandedKnown = new Set();
+  for (const w of displayWs) {
+    const key = workspaceDomKey(w.envId, w.id);
+    if (!S.expandedKnown.has(key)) {
+      S.expandedKnown.add(key);
+      S.expanded.add(key);
+    }
   }
 
-  const allFolded = S.allFolded && ws.length > 0;
-  const wsStats = new Map(ws.map((w) => [w.id, statsOfWorkspace(w)]));
+  const allFolded = S.allFolded && displayWs.length > 0;
+  const wsStats = new Map(displayWs.map((w) => [workspaceDomKey(w.envId, w.id), statsOfWorkspace(w, w.seen)]));
+  const actions = `${workspaceBtn}${inboxBtn}${modeBtn}`;
 
   if (inboxSideMode()) {
-    wsChanged = setSideHtml(
-      'ws',
-      'ws-list',
-      inboxSideHtml(ws, `${workspaceBtn}${inboxBtn}${modeBtn}`, {
-        label: markedMode ? 'marked 视图' : 'inbox 视图',
-        markedOnly: markedMode,
-      }),
-    );
+    if (selection.selected.length === 0 && !extra) {
+      wsChanged = setSideHtml(
+        'ws',
+        'ws-list',
+        sideFrameHtml(
+          `${sideHeadHtml(markedMode ? 'marked 视图' : 'inbox 视图', actions)}${sideSearchBarHtml(false)}`,
+          '<div class="item"><span class="sub">未选择环境</span></div>',
+        ),
+      );
+    } else {
+      wsChanged = setSideHtml(
+        'ws',
+        'ws-list',
+        inboxSideHtml(ws, actions, {
+          label: markedMode ? 'marked 视图' : 'inbox 视图',
+          markedOnly: markedMode,
+          showEnv,
+          extra,
+        }),
+      );
+    }
   } else {
     const q = S.sideQuery.trim();
     const { scope, scopeAll, scopeOn } = sideScopeState(ws);
-    const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn) : '';
+    const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn, showEnv) : '';
     const scopedWs = scopeOn ? ws.filter((w) => matchesInboxScope(scope, w)) : ws;
+    const itemWs = extra ? [...scopedWs, extra.ws] : scopedWs;
     const itemsByWs = new Map(
-      scopedWs.map((w) => {
-        const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived));
-        return [w.id, q ? all.filter((s) => matchesSessionQuery(w, s, q)) : all];
+      itemWs.map((w) => {
+        const key = workspaceDomKey(w.envId, w.id);
+        const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived), w.envId, w.seen);
+        return [key, q ? all.filter((s) => matchesSessionQuery(w, s, q)) : all];
       }),
     );
-    const visibleWs = q ? scopedWs.filter((w) => itemsByWs.get(w.id).length > 0) : scopedWs;
-    const matchedCount = q ? visibleWs.reduce((n, w) => n + itemsByWs.get(w.id).length, 0) : 0;
-    const blocks = visibleWs
-      .map((w) => {
-        const onWs = S.view.kind === 'ws' && S.view.id === w.id;
+    const visibleWs = q
+      ? scopedWs.filter((w) => itemsByWs.get(workspaceDomKey(w.envId, w.id)).length > 0)
+      : scopedWs;
+    const matchedCount = q
+      ? visibleWs.reduce((n, w) => n + itemsByWs.get(workspaceDomKey(w.envId, w.id)).length, 0)
+      : 0;
 
-        const active = onWs && !S.view.session;
-        const expanded = q || S.expanded.has(w.id);
-        const onlyAttached = S.attachedOnly.has(w.id);
-        const current = onWs ? S.view.session : null;
-        const all = itemsByWs.get(w.id);
-        const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8, keepUnread: !q });
-        const more = q || onlyAttached ? 0 : Math.max(0, (w.sessions?.count || 0) - items.length);
+    const renderWsBlock = (w, { forceExpanded = false, extraBlock = false } = {}) => {
+      const envId = normalizeEnvId(w.envId);
+      const wsKey = workspaceDomKey(envId, w.id);
+      const onWs = envId === S.envId && S.view.kind === 'ws' && S.view.id === w.id;
+      const active = onWs && !S.view.session;
+      const expanded = forceExpanded || q || S.expanded.has(wsKey);
+      const onlyAttached = S.attachedOnly.has(wsKey);
+      const current = onWs ? S.view.session : null;
+      const all = itemsByWs.get(wsKey) || [];
+      const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8, keepUnread: !q });
+      const more = q || onlyAttached ? 0 : Math.max(0, (w.sessions?.count || 0) - items.length);
+      const label = workspaceLabelOf(w);
+      return `<div class="ws-block${extraBlock ? ' ws-block-extra' : ''}" data-block="${esc(wsKey)}" data-ws-id="${esc(w.id)}" data-env-id="${esc(envId)}"${extraBlock ? ' data-current-extra="1"' : ''}>
+        <div class="item ${active ? 'active' : ''}" data-env-id="${esc(envId)}" data-ws="${esc(w.id)}">
+          <span class="id"${w.name ? ` title="${esc(w.id)}"` : ''}>${extraBlock ? `<span class="sess-env">${esc(envLabelOf(envId))}</span> ` : ''}${esc(label)}</span>
+          ${wsBadgesHtml(wsStats.get(wsKey))}
+          <button type="button" class="ws-row-new" data-new-sess-env="${esc(envId)}" data-new-sess-ws="${esc(w.id)}"
+            title="在 ${esc(label)} 新建会话" aria-label="在 ${esc(label)} 新建会话">+</button>
+          ${extraBlock ? '' : `<span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(wsKey)}"
+            title="${expanded ? '收起' : '展开'}"></span>`}
+        </div>
+        ${
+          expanded
+            ? items
+                .map((s) => {
+                  const here = current && sameLoose(current, s.file);
+                  const busy = s.streaming || (here && S.streaming);
+                  return classicSessHtml(envId, w.id, s, { current, busy });
+                })
+                .join('') + (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
+            : ''
+        }</div>`;
+    };
 
-        const label = workspaceLabelOf(w);
-        return `<div class="ws-block" data-block="${esc(w.id)}">
-          <div class="item ${active ? 'active' : ''}" data-ws="${esc(w.id)}">
-            <span class="id"${w.name ? ` title="${esc(w.id)}"` : ''}>${esc(label)}</span>
-            ${wsBadgesHtml(wsStats.get(w.id))}
-            <button type="button" class="ws-row-new" data-new-sess-ws="${esc(w.id)}"
-              title="在 ${esc(label)} 新建会话" aria-label="在 ${esc(label)} 新建会话">+</button>
-            <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(w.id)}"
-              title="${expanded ? '收起' : '展开'}"></span>
-          </div>
-          ${
-            expanded
-              ? items
-                  .map((s) => {
-                    const here = current && current === s.file;
-                    const busy = s.streaming || (here && S.streaming);
-                    return classicSessHtml(w.id, s, { current, busy });
-                  })
-                  .join('') + (more > 0 ? `<div class="sess more">还有更多…</div>` : '')
-              : ''
+    const renderEnvSection = (envId) => {
+      const env = envConfigOf(envId);
+      const rt = ensureEnvRuntime(envId);
+      const hasState = Boolean(rt.state);
+      const connected = envIdConnected(envId);
+      const enabled = envId === 'local' || env?.enabled !== false;
+      const disabledOffline = !enabled && !connected;
+      const hasViewState = hasState && !disabledOffline;
+      const connecting =
+        env?.status === 'connecting' || S.hub.switching === envId || (enabled && !connected && env?.status !== 'error');
+      const retrying = enabled && !connected && !connecting;
+      const cached = hasViewState && (!connected || rt.fromCache);
+      const blocks = visibleWs.filter((w) => w.envId === envId).map(renderWsBlock).join('');
+      if (!showEnv) {
+        if (!connected && !hasViewState) {
+          const message = env?.status === 'error' && env.lastError
+            ? String(env.lastError).split('\n')[0]
+            : '未连接';
+          return `<div class="item side-env-offline"><span class="sub">${esc(message)}</span>${
+            connecting || retrying
+              ? ` <span class="sub">${connecting ? '连接中…' : '重连中…'}</span>`
+              : ` <button type="button" class="side-clear-inline" data-env-connect-sidebar="${esc(envId)}">连接</button>`
           }</div>`;
-      })
-      .join('');
-    const body = q
-      ? sideSearchResultsHtml(q, matchedCount, blocks)
-      : blocks || (scopeOn ? sideFilterEmptyHtml() : '<div class="item"><span class="sub">（空）</span></div>');
+        }
+        if (!hasViewState) return '<div class="item"><span class="sub">加载中…</span></div>';
+        const banner = cached
+          ? `<div class="side-cache-banner"><span>${connecting ? '连接中…' : retrying ? '重连中…' : rt.fromCache ? '同步中…' : '未连接'} · 显示上次同步列表</span>${
+              connecting ? '' : `<button type="button" class="side-clear-inline" data-env-connect-sidebar="${esc(envId)}">连接</button>`
+            }</div>`
+          : '';
+        return `${banner}${blocks || (scopeOn ? sideFilterEmptyHtml() : '<div class="item"><span class="sub">（空）</span></div>')}`;
+      }
+      if (q && !blocks) return '';
+      const collapsed = !q && S.envCollapsed.has(envId);
+      const stats = hasViewState ? runtimeStatsOf(envId) : { unread: 0, running: 0 };
+      const stateText = connecting ? '连接中…' : retrying ? '重连中…' : '';
+      const head = `<div class="side-env-head" data-env-toggle="${esc(envId)}" title="${esc(envLabelOf(envId))}">
+        <span class="caret ${collapsed ? '' : 'open'}"></span>
+        <span class="env-group-dot ${connecting || retrying ? 'wait' : connected ? 'ok' : cached ? 'cache' : 'off'}"></span>
+        <span class="side-env-name">${esc(envLabelOf(envId))}</span>
+        ${envId === 'local' ? '' : '<span class="side-env-kind">SSH</span>'}
+        ${hasViewState ? wsBadgesHtml(stats) : ''}
+        ${!connected && !connecting && !retrying ? `<button type="button" class="side-env-connect" data-env-connect-sidebar="${esc(envId)}">连接</button>` : ''}
+        ${stateText ? `<span class="side-env-state">${stateText}</span>` : ''}
+      </div>`;
+      let body = '';
+      if (!collapsed) {
+        if (!hasViewState) {
+          const message = env?.status === 'error' && env.lastError
+            ? String(env.lastError).split('\n')[0]
+            : !connected
+              ? '未连接'
+              : '加载中…';
+          body = `<div class="side-env-body"><div class="item"><span class="sub">${esc(message)}</span></div></div>`;
+        } else {
+          const content = blocks || (scopeOn ? '<div class="item"><span class="sub">没有符合筛选的会话</span></div>' : '');
+          const note = cached && !connecting && !retrying
+            ? `<div class="item side-cache-note"><span class="sub">${rt.fromCache ? '同步中… · ' : ''}显示上次同步列表</span></div>`
+            : '';
+          body = `<div class="side-env-body">${note}${content}</div>`;
+        }
+      }
+      return `<div class="side-env-group${collapsed ? ' collapsed' : ''}" data-env-group="${esc(envId)}">${head}${body}</div>`;
+    };
+    const groupsHtml = selection.selected.map(renderEnvSection).join('');
+    const extraKey = extra ? workspaceDomKey(extra.envId, extra.ws.id) : null;
+    const extraItems = extraKey ? itemsByWs.get(extraKey) || [] : [];
+    const showExtra = Boolean(extra && (!q || extraItems.length > 0));
+    const extraHtml = showExtra ? renderWsBlock(extra.ws, { forceExpanded: true, extraBlock: true }) : '';
+    let body;
+    if (selection.selected.length === 0 && !extra) {
+      body = '<div class="item"><span class="sub">未选择环境</span></div>';
+    } else if (q) {
+      body = sideSearchResultsHtml(q, matchedCount + (showExtra ? extraItems.length : 0), extraHtml + groupsHtml);
+    } else {
+      const selectedEmpty = selection.selected.length === 0
+        ? ''
+        : scopeOn
+          ? sideFilterEmptyHtml()
+          : '<div class="item"><span class="sub">（空）</span></div>';
+      body = extraHtml + (groupsHtml || selectedEmpty);
+      if (!body) body = '<div class="item"><span class="sub">未选择环境</span></div>';
+    }
     wsChanged = setSideHtml(
       'ws',
       'ws-list',
@@ -3661,7 +4825,7 @@ function renderSidebar() {
                   allFolded ? '展开全部' : '收起全部（连着 agent 的会留着）'
                 }">${allFolded ? '⇊' : '⇈'}</button>`
               : ''
-          }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${workspaceBtn}${inboxBtn}${modeBtn}`,
+          }<button class="mini icon" id="btn-new-ws" title="新建 workspace">+</button>${actions}`,
         )}${sideSearchBarHtml(scopeOn)}${panel}`,
         body,
       ),
@@ -3720,20 +4884,20 @@ function renderSidebar() {
     expandAll.onclick = (e) => {
       e.stopPropagation();
       if (S.allFolded) {
-
         for (const w of ws) {
-          S.expanded.add(w.id);
-          S.attachedOnly.delete(w.id);
+          const key = workspaceDomKey(w.envId, w.id);
+          S.expanded.add(key);
+          S.attachedOnly.delete(key);
         }
         S.allFolded = false;
       } else {
-
         for (const w of ws) {
+          const key = workspaceDomKey(w.envId, w.id);
           if ((w.sessions?.items || []).some((s) => s.attached)) {
-            S.attachedOnly.add(w.id);
+            S.attachedOnly.add(key);
           } else {
-            S.expanded.delete(w.id);
-            S.attachedOnly.delete(w.id);
+            S.expanded.delete(key);
+            S.attachedOnly.delete(key);
           }
         }
         S.allFolded = true;
@@ -3749,23 +4913,28 @@ function renderSidebar() {
   if (wsChanged) {
     for (const el of document.querySelectorAll('[data-ws]')) {
       el.onclick = () => {
-
         if (Date.now() < S.wsDragEndAt) return;
-        S.expanded.add(el.dataset.ws);
-        S.attachedOnly.delete(el.dataset.ws);
-        selectWorkspace(el.dataset.ws);
+        const envId = normalizeEnvId(el.dataset.envId || S.envId);
+        const wsId = el.dataset.ws;
+        const key = workspaceDomKey(envId, wsId);
+        S.expanded.add(key);
+        S.attachedOnly.delete(key);
+        if (envId !== S.envId) void openWorkspaceInEnv(envId, wsId);
+        else selectWorkspace(wsId);
       };
       el.ondblclick = (e) => {
         if (Date.now() < S.wsDragEndAt) return;
         if (e.target.closest('button, [data-toggle]')) return;
         e.stopPropagation();
-        void startRenameWorkspace(el.dataset.ws);
+        void startRenameWorkspace(el.dataset.ws, el.dataset.envId || S.envId);
       };
     }
     for (const el of document.querySelectorAll('[data-new-sess-ws]')) {
       el.onclick = (e) => {
         e.stopPropagation();
-        void startNewSessionInWorkspace(el.dataset.newSessWs);
+        void startNewSessionInWorkspace(el.dataset.newSessWs, {
+          envId: el.dataset.newSessEnv || S.envId,
+        });
       };
       el.onpointerdown = (e) => e.stopPropagation();
     }
@@ -3779,21 +4948,43 @@ function renderSidebar() {
         renderSidebar();
       };
     }
+    for (const el of document.querySelectorAll('[data-env-toggle]')) {
+      el.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        e.stopPropagation();
+        const envId = normalizeEnvId(el.dataset.envToggle);
+        if (S.envCollapsed.has(envId)) S.envCollapsed.delete(envId);
+        else S.envCollapsed.add(envId);
+        writeEnvCollapsed();
+        renderSidebar();
+      };
+    }
+    for (const el of document.querySelectorAll('[data-env-connect-sidebar]')) {
+      el.onclick = (e) => {
+        e.stopPropagation();
+        void connectEnvFromSidebar(el.dataset.envConnectSidebar);
+      };
+    }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
       el.onclick = () => {
         if (Date.now() < S.inboxDragEndAt) return;
+        const envId = normalizeEnvId(el.dataset.envId || S.envId);
         const wsId = el.dataset.sessWs;
         const file = el.dataset.sessFile;
-        if (S.sideQuery) {
-          setSideQuery('');
-        }
-        openSession(wsId, file);
+        if (S.sideQuery) setSideQuery('');
+        openSessionInEnv(envId, wsId, file);
       };
       el.oncontextmenu = (e) => {
         const btn = el.querySelector('[data-row-menu-ws]');
         e.preventDefault();
         e.stopPropagation();
-        openRowMenu(el.dataset.sessWs, el.dataset.sessFile, btn || el, { x: e.clientX, y: e.clientY });
+        openRowMenu(
+          el.dataset.envId || S.envId,
+          el.dataset.sessWs,
+          el.dataset.sessFile,
+          btn || el,
+          { x: e.clientX, y: e.clientY },
+        );
       };
     }
     for (const el of document.querySelectorAll('[data-sess-file]')) {
@@ -3801,25 +4992,35 @@ function renderSidebar() {
         if (Date.now() < S.inboxDragEndAt) return;
         if (e.target.closest('[data-color-sess-ws], [data-archive-sess-ws], [data-row-menu-ws]')) return;
         e.stopPropagation();
-        startRename(el.dataset.sessWs, el.dataset.sessFile);
+        startRename(el.dataset.sessWs, el.dataset.sessFile, el.dataset.envId || S.envId);
       };
     }
     for (const el of document.querySelectorAll('[data-color-sess-ws]')) {
       el.onclick = (e) => {
         e.stopPropagation();
-        openColorPicker(el.dataset.colorSessWs, el.dataset.colorSessFile, el);
+        openColorPicker(
+          el.dataset.envId || S.envId,
+          el.dataset.colorSessWs,
+          el.dataset.colorSessFile,
+          el,
+        );
       };
     }
     for (const el of document.querySelectorAll('[data-archive-sess-file]')) {
       el.onclick = (e) => {
         e.stopPropagation();
-        archiveSession(el.dataset.archiveSessWs, el.dataset.archiveSessFile);
+        archiveSession(el.dataset.archiveSessWs, el.dataset.archiveSessFile, el.dataset.envId || S.envId);
       };
     }
     for (const el of document.querySelectorAll('[data-row-menu-ws]')) {
       el.onclick = (e) => {
         e.stopPropagation();
-        openRowMenu(el.dataset.rowMenuWs, el.dataset.rowMenuFile, el);
+        openRowMenu(
+          el.dataset.envId || S.envId,
+          el.dataset.rowMenuWs,
+          el.dataset.rowMenuFile,
+          el,
+        );
       };
     }
     for (const el of document.querySelectorAll('[data-shelf-toggle]')) {
@@ -3860,16 +5061,16 @@ function renderSidebar() {
   }
   if (rolesChanged)
     for (const el of document.querySelectorAll('[data-role]')) el.onclick = () => selectRole(el.dataset.role);
+  renderEnvFilterPanel(selection);
   queueInboxScrollFade();
   syncLauncherIfOpen();
 }
-
 function sidebarScopeAll() {
-  return sideScopeState(S.state?.workspaces || []).scopeAll;
+  return sideScopeState(aggregateWorkspaces()).scopeAll;
 }
 
 function newSessionWorkspaceCandidates() {
-  const ws = S.state?.workspaces || [];
+  const ws = aggregateWorkspaces();
   const { scope } = sideScopeState(ws);
   const scoped = ws.filter((w) => matchesInboxScope(scope, w));
   return scoped.length ? scoped : ws;
@@ -4341,9 +5542,12 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
   closeColorPicker();
   const ws = candidates || S.state?.workspaces || [];
   const currentId = currentSideWorkspaceId();
+  const currentEnv = S.envId;
+  const sameCurrent = (w) => normalizeEnvId(w.envId || S.envId) === currentEnv && w.id === currentId;
   const ordered = currentId
-    ? [...ws.filter((w) => w.id === currentId), ...ws.filter((w) => w.id !== currentId)]
+    ? [...ws.filter(sameCurrent), ...ws.filter((w) => !sameCurrent(w))]
     : [...ws];
+  const showEnv = visibleEnvSelection().selected.length > 1;
   const scopeNote = opts.scopeNote ?? '';
   const menu = document.createElement('div');
   menu.id = 'new-session-menu';
@@ -4363,11 +5567,14 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
     ${
       ordered
         .map((w) => {
-          const current = w.id === currentId;
-          const label = workspaceLabelOf(w);
+          const current = sameCurrent(w);
+          const envId = normalizeEnvId(w.envId || S.envId);
+          const rawLabel = workspaceLabelOf(w);
+          const label = showEnv ? `${envLabelOf(envId)} · ${rawLabel}` : rawLabel;
           const dir = workspaceShortPath(w.dir);
           return `<button type="button" class="new-sess-item${current ? ' current' : ''}" role="option"
-            data-new-ws="${esc(w.id)}" data-search="${esc(`${w.id} ${w.name || ''} ${w.role || ''}`.toLowerCase())}"
+            data-new-env="${esc(envId)}" data-new-ws="${esc(w.id)}"
+            data-search="${esc(`${w.id} ${w.name || ''} ${w.role || ''} ${envLabelOf(envId)} ${envId}`.toLowerCase())}"
             title="${esc(w.dir || label)}">
             <span class="new-sess-ico" aria-hidden="true">${esc(newSessionInitials(label))}</span>
             <span class="new-sess-body">
@@ -4413,22 +5620,22 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
     active.classList.add('active');
     active.scrollIntoView({ block: 'nearest' });
   };
-  const pick = (id) => {
+  const pick = (id, envId = S.envId) => {
     if (!id) return;
     closeNewSessionMenu();
     closeRowMenu();
     closeColorPicker();
     if (opts.onPick) {
-      void opts.onPick(id);
+      void opts.onPick(id, envId);
       return;
     }
-    void startNewSessionInWorkspace(id);
+    void startNewSessionInWorkspace(id, { envId });
   };
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('[data-new-ws]');
     if (!b) return;
     e.stopPropagation();
-    pick(b.dataset.newWs);
+    pick(b.dataset.newWs, b.dataset.newEnv || S.envId);
   });
   menu.querySelector('#new-sess-new-ws').onclick = (e) => {
     e.stopPropagation();
@@ -4462,7 +5669,7 @@ function openNewSessionMenu(anchor, candidates, opts = {}) {
       paintActive(activeIndex - 1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      pick((items[activeIndex] || items[0]).dataset.newWs);
+      pick((items[activeIndex] || items[0]).dataset.newWs, (items[activeIndex] || items[0]).dataset.newEnv || S.envId);
     }
   });
   paintActive(0);
@@ -4503,12 +5710,14 @@ function openSidebarNewSession(anchor, event) {
   const ws = sidebarNewSessionCandidates();
   if (!ws.length) return openNewWorkspace();
   const current = currentSideWorkspaceId();
-  if (event?.shiftKey && current && ws.some((w) => w.id === current)) {
-    void startInboxNewSession(current);
+  const isCurrent = (w) => normalizeEnvId(w.envId || S.envId) === S.envId && w.id === current;
+  const currentWorkspace = current ? ws.find(isCurrent) : null;
+  if (event?.shiftKey && currentWorkspace) {
+    void startInboxNewSession(current, S.envId);
     return;
   }
-  if (ws.length === 1) return void startInboxNewSession(ws[0].id);
-  if (current && ws.some((w) => w.id === current)) return void startInboxNewSession(current);
+  if (ws.length === 1) return void startInboxNewSession(ws[0].id, ws[0].envId || S.envId);
+  if (currentWorkspace) return void startInboxNewSession(current, S.envId);
   const scope = normalizeInboxScope(S.inboxScope, sidebarScopeAll());
   openNewSessionMenu(anchor, ws, { scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '' });
 }
@@ -4562,16 +5771,22 @@ async function startNewSessionInWorkspace(wsId, opts = {}) {
   closeRowMenu();
   closeColorPicker();
   if (S.sideQuery) setSideQuery('');
-  if (opts.carryDraft) return switchNewSessionWorkspace(wsId);
+  const envId = normalizeEnvId(opts.envId || S.envId);
+  if (!envOpenGuard(envId, '新建会话')) return;
+  if (envId !== S.envId) {
+    const ok = await switchFocusEnv(envId);
+    if (!ok) return;
+  }
+  if (opts.carryDraft && envId === S.envId) return switchNewSessionWorkspace(wsId);
   if (S.view.kind === 'ws' && S.view.id === wsId && S.view.newPage && !S.view.session) {
     document.getElementById('input')?.focus();
     return;
   }
-  await openNewSessionPage(wsId);
+  await openNewSessionPage(wsId, envId !== S.envId ? { envId } : {});
 }
 
-function startInboxNewSession(wsId) {
-  return startNewSessionInWorkspace(wsId);
+function startInboxNewSession(wsId, envId = S.envId) {
+  return startNewSessionInWorkspace(wsId, { envId });
 }
 
 function wireSidebarToolbar() {
@@ -4597,7 +5812,9 @@ function wireSidebarToolbar() {
       if (!rows.length) return;
       const findRow = () =>
         rows.find(
-          (el) => inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile) === S.inboxKbdKey,
+          (el) =>
+            inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile, el.dataset.envId || S.envId) ===
+            S.inboxKbdKey,
         ) || null;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -4620,7 +5837,7 @@ function wireSidebarToolbar() {
         const wsId = row.dataset.sessWs;
         const file = row.dataset.sessFile;
         setSideQuery('');
-        openSession(wsId, file);
+        openSessionInEnv(row.dataset.envId || S.envId, wsId, file);
       }
     };
   }
@@ -4652,7 +5869,7 @@ function wireSidebarToolbar() {
     el.onchange = () => toggleInboxScopeAll(el.dataset.filterAll, el.checked);
   }
   for (const el of document.querySelectorAll('[data-filter-kind]')) {
-    el.onchange = () => toggleInboxScopeId(el.dataset.filterKind, el.dataset.filterId, el.checked);
+    el.onchange = () => toggleInboxScopeId(el.dataset.filterKind, decodeURIComponent(el.dataset.filterId), el.checked);
   }
   for (const btn of document.querySelectorAll('#btn-inbox-filter-clear, #btn-inbox-empty-clear')) {
     btn.onclick = (e) => {
@@ -4664,7 +5881,9 @@ function wireSidebarToolbar() {
 
 function setInboxKbd(row) {
   for (const el of document.querySelectorAll('#ws-list [data-sess-file].kbd')) el.classList.remove('kbd');
-  S.inboxKbdKey = row ? inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile) : null;
+  S.inboxKbdKey = row
+    ? inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile, row.dataset.envId || S.envId)
+    : null;
   if (!row) return;
   row.classList.add('kbd');
   row.scrollIntoView({ block: 'nearest' });
@@ -4707,17 +5926,27 @@ function wireSidebarKeys() {
     const rows = [...document.querySelectorAll('#ws-list [data-sess-file]')];
     if (!rows.length) return;
     const indexOf = () =>
-      rows.findIndex((el) => inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile) === S.inboxKbdKey);
+      rows.findIndex(
+        (el) =>
+          inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile, el.dataset.envId || S.envId) ===
+          S.inboxKbdKey,
+      );
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       const index = indexOf();
       const row = rows[index < 0 ? 0 : index];
       if (!row) return;
       e.preventDefault();
       const rect = row.getBoundingClientRect();
-      openRowMenu(row.dataset.sessWs, row.dataset.sessFile, row.querySelector('[data-row-menu-ws]') || row, {
-        x: Math.min(rect.left + 24, window.innerWidth - 148),
-        y: rect.bottom - 2,
-      });
+      openRowMenu(
+        row.dataset.envId || S.envId,
+        row.dataset.sessWs,
+        row.dataset.sessFile,
+        row.querySelector('[data-row-menu-ws]') || row,
+        {
+          x: Math.min(rect.left + 24, window.innerWidth - 148),
+          y: rect.bottom - 2,
+        },
+      );
       return;
     }
     if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
@@ -4740,10 +5969,10 @@ function wireSidebarKeys() {
     const row = rows[index];
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      openSession(row.dataset.sessWs, row.dataset.sessFile);
+      openSessionInEnv(row.dataset.envId || S.envId, row.dataset.sessWs, row.dataset.sessFile);
     } else if (e.key === 'F2') {
       e.preventDefault();
-      startRename(row.dataset.sessWs, row.dataset.sessFile);
+      startRename(row.dataset.sessWs, row.dataset.sessFile, row.dataset.envId || S.envId);
     }
   });
 }
@@ -4864,7 +6093,7 @@ function wireInboxDrag() {
         rect,
         kind: 'row',
         shelf: el.dataset.shelf || '',
-        key: inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile),
+        key: inboxSessionKey(el.dataset.sessWs, el.dataset.sessFile, el.dataset.envId || S.envId),
       });
     }
     // 「还有 N 条 / 收起」这类非会话行是投放禁区，不能穿透到下面的分区架头。
@@ -4913,8 +6142,12 @@ function wireInboxDrag() {
       return {
         row,
         shelf,
-        key: inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile),
-        settleBlocked: inboxSessionState(row.dataset.sessWs, row.dataset.sessFile).busy,
+        key: inboxSessionKey(row.dataset.sessWs, row.dataset.sessFile, row.dataset.envId || S.envId),
+        settleBlocked: inboxSessionState(
+          row.dataset.envId || S.envId,
+          row.dataset.sessWs,
+          row.dataset.sessFile,
+        ).busy,
         target: null,
         tip: null,
       };
@@ -4987,7 +6220,11 @@ function wireInboxDrag() {
           allowSettle: !d.settleBlocked,
         });
         if (plan.kind === 'settle') {
-          void settleInboxSession(d.row.dataset.sessWs, d.row.dataset.sessFile);
+          void settleInboxSession(
+            d.row.dataset.envId || S.envId,
+            d.row.dataset.sessWs,
+            d.row.dataset.sessFile,
+          );
           return;
         }
         if (plan.kind !== 'none') {
@@ -5023,6 +6260,8 @@ function wireWsDrag() {
       const blocks = [...list.querySelectorAll('.ws-block')];
       const from = blocks.indexOf(block);
       if (from < 0 || blocks.length < 2) return null;
+      const selection = visibleEnvSelection();
+      if (selection.selected.length !== 1 || selection.selected[0] !== S.envId) return null;
       if (S.sideQuery.trim() || blocks.length !== (S.state?.workspaces || []).length) return null;
       const scroller = sideScrollEl();
       const d = {
@@ -5063,12 +6302,14 @@ function wireWsDrag() {
       S.wsDragEndAt = Date.now() + 200;
       if (commit) {
         const next = reorder(
-          d.blocks.map((b) => b.dataset.block),
+          d.blocks.map((b) => b.dataset.wsId),
           d.from,
           d.ins,
         );
-        writeOrder(next);
+        writeOrder(next, envStorage(S.envId));
         if (S.state) S.state.workspaces = applyOrder(S.state.workspaces || [], next);
+        const rt = ensureEnvRuntime(S.envId);
+        if (rt.state) rt.state.workspaces = applyOrder(rt.state.workspaces || [], next);
       }
       renderSidebar();
     },
@@ -5086,6 +6327,7 @@ function renderEmpty() {
 let workspaceDetailSeq = 0;
 
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
+  if (!envOpenGuard(S.envId, '打开 workspace')) return;
   const navToken = opts.navToken || (opts.fromRoute ? null : beginNav('manual'));
   const detailSeq = ++workspaceDetailSeq;
   let autoConnectTarget = null;
@@ -5134,7 +6376,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   restoreDraft();
   S.openDetails.clear();
   clearToolBodies();
-  S.expanded.add(id);
+  S.expanded.add(workspaceDomKey(S.envId, id));
 
   resetPane(id, session || null, { tab: opts.tab || null });
   renderSidebar();
@@ -5297,13 +6539,40 @@ async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
   refreshStats();
 }
 
+async function switchFocusEnv(envId) {
+  const id = normalizeEnvId(envId);
+  if (id === S.envId) return true;
+  const ok = await switchEnvironment(id, { fromRoute: true });
+  if (!ok) return false;
+  if (!S.state) await refresh();
+  return true;
+}
+
+async function openWorkspaceInEnv(envId, wsId, opts = {}) {
+  const id = normalizeEnvId(envId);
+  if (!envOpenGuard(id, '打开 workspace')) return false;
+  if (!(await switchFocusEnv(id))) return false;
+  return selectWorkspace(wsId, null, null, opts);
+}
+
+async function openSessionInEnv(envId, wsId, file, opts = {}) {
+  const id = normalizeEnvId(envId);
+  if (!envOpenGuard(id, '打开会话')) return false;
+  if (!(await switchFocusEnv(id))) return false;
+  const next = { autoConnect: true, ...opts };
+  if (S.view.kind === 'ws' && S.view.id === wsId) return selectSession(file, next);
+  return selectWorkspace(wsId, file, null, next);
+}
+
 async function openSession(wsId, file, opts = {}) {
+  if (!envOpenGuard(S.envId, '打开会话')) return;
   const next = { autoConnect: true, ...opts };
   if (S.view.kind === 'ws' && S.view.id === wsId) return selectSession(file, next);
   return selectWorkspace(wsId, file, null, next);
 }
 
 async function selectSession(file, opts = {}) {
+  if (!envOpenGuard(S.envId, '打开会话')) return;
   if (!opts.fromRoute) beginNav('manual');
   endEditQuietly();
   saveDraftNow();
@@ -5971,6 +7240,7 @@ function openModal({ title, body = '', html = '', value = null, placeholder = ''
     el.onkeydown = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         done(false);
       }
     };
@@ -6056,22 +7326,90 @@ function applyLauncherWidth(raw) {
   document.documentElement.style.setProperty('--launcher-width', String(S.launcherWidth));
 }
 
+function readGlobalLauncherPrefs() {
+  const prefs = {};
+  const shortcut = normalizeShortcut(readGlobalUiValue(LAUNCHER_SHORTCUT_KEY));
+  if (shortcut) prefs.launcherShortcut = shortcut;
+  const widthRaw = readGlobalUiValue(LAUNCHER_WIDTH_KEY);
+  const width = Number(widthRaw);
+  if (widthRaw != null && Number.isFinite(width) && width >= 40 && width <= 100) prefs.launcherWidth = Math.round(width);
+  return prefs;
+}
+
+function applyGlobalLauncherPrefs() {
+  const prefs = readGlobalLauncherPrefs();
+  if (prefs.launcherShortcut) S.launcherShortcut = prefs.launcherShortcut;
+  if (prefs.launcherWidth != null) applyLauncherWidth(prefs.launcherWidth);
+  return prefs;
+}
+
+function saveGlobalLauncherPref(key, value) {
+  if (key === 'launcherShortcut') {
+    const shortcut = normalizeShortcut(value);
+    if (shortcut) writeGlobalUiValue(LAUNCHER_SHORTCUT_KEY, shortcut);
+  } else if (key === 'launcherWidth') {
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 40 && n <= 100) writeGlobalUiValue(LAUNCHER_WIDTH_KEY, Math.round(n));
+  }
+}
+
+function applyGlobalLauncherPrefsToSettings(data) {
+  if (!data || !Array.isArray(data.sections)) return data;
+  const prefs = readGlobalLauncherPrefs();
+  for (const section of data.sections) {
+    for (const field of section.fields || []) {
+      if (field.key === 'launcherShortcut' && prefs.launcherShortcut) field.value = prefs.launcherShortcut;
+      if (field.key === 'launcherWidth' && prefs.launcherWidth != null) field.value = prefs.launcherWidth;
+    }
+  }
+  return data;
+}
+
 async function loadUiSettings() {
+  applyGlobalLauncherPrefs();
+  if (S.envId !== 'local' && !envConfigOf(S.envId)) {
+    await loadHubEnvironments();
+    applyGlobalLauncherPrefs();
+  }
+  if (!envIdConnected(S.envId) && !envIsEnabled(S.envId)) {
+    paintLauncherShortcut();
+    return;
+  }
   try {
     const data = await api('/api/settings');
     const shortcutField = findSettingField(data, 'launcherShortcut');
-    const shortcut = normalizeShortcut(shortcutField?.value);
-    if (shortcut) S.launcherShortcut = shortcut;
-    applyLauncherWidth(findSettingField(data, 'launcherWidth')?.value);
+    const widthField = findSettingField(data, 'launcherWidth');
+    const prefs = readGlobalLauncherPrefs();
+    if (!prefs.launcherShortcut) {
+      const shortcut = normalizeShortcut(shortcutField?.value);
+      if (shortcut) {
+        writeGlobalUiValue(LAUNCHER_SHORTCUT_KEY, shortcut);
+        prefs.launcherShortcut = shortcut;
+      }
+    }
+    if (prefs.launcherWidth == null) {
+      const n = Number(widthField?.value);
+      if (Number.isFinite(n) && n >= 40 && n <= 100) {
+        writeGlobalUiValue(LAUNCHER_WIDTH_KEY, Math.round(n));
+        prefs.launcherWidth = Math.round(n);
+      }
+    }
+    if (prefs.launcherShortcut) S.launcherShortcut = prefs.launcherShortcut;
+    else {
+      const shortcut = normalizeShortcut(shortcutField?.value);
+      if (shortcut) S.launcherShortcut = shortcut;
+    }
+    applyLauncherWidth(prefs.launcherWidth ?? widthField?.value);
   } catch {}
   paintLauncherShortcut();
 }
 
 function launcherSync({ resetIndex = false, preferCurrent = false } = {}) {
-  const rows = launcherRowsFromState(S.state?.workspaces || [], {
+  const rows = launcherRowsFromState(aggregateWorkspaces(), {
+    currentEnv: S.envId,
     currentWs: S.view.kind === 'ws' ? S.view.id : null,
     currentSession: S.view.kind === 'ws' ? S.view.session : null,
-    unreadOf: (session) => isUnread(S.seen, session),
+    unreadOf: (session, ws) => isUnread(ws?.seen || S.seen, session),
   });
   const filtered = filterLauncherRows(rows, S.launcher.query);
   let index = resetIndex
@@ -6087,11 +7425,15 @@ function launcherSync({ resetIndex = false, preferCurrent = false } = {}) {
 }
 
 function launcherRowHtml(row, index, selected) {
-  const status = launcherStatusOf(row);
-  const dot = sessionDotOf(row);
+  const stale = Boolean(row.stale);
+  const status = stale ? { cls: '' } : launcherStatusOf(row);
+  const dot = stale ? { cls: '', delay: '', title: '环境未连接 · 显示上次同步状态' } : sessionDotOf(row);
   const color = validColor(row.color);
   const delay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
   const tags = [];
+  if (visibleEnvSelection().selected.length > 1) {
+    tags.push(`<span class="launcher-tag env">${esc(row.envLabel || envLabelOf(row.envId))}</span>`);
+  }
   if (row.current) tags.push('<span class="launcher-tag current">当前</span>');
   if (status.cls === 'running') tags.push('<span class="launcher-tag running">运行中</span>');
   else if (status.cls === 'waiting') tags.push('<span class="launcher-tag waiting">等子代理</span>');
@@ -6099,7 +7441,7 @@ function launcherRowHtml(row, index, selected) {
   const bits = [meta, row.at ? ago(row.at) : '', row.messages ? `${row.messages} 条消息` : ''].filter(Boolean);
   const dotTitle = `${dot.title}${row.unread ? ' · 有新消息没看' : ''}`;
   return `<div class="sess launcher-row${selected ? ' on' : ''}${row.unread ? ' unread' : ''}${colorClassOf(color)}" role="option" aria-selected="${selected}"
-    data-launcher-key="${esc(row.key)}" data-launcher-index="${index}">
+    data-launcher-index="${index}">
     <span class="dot sess-dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dotTitle)}"></span>
     <div class="launcher-row-main">
       <div class="launcher-row-title">
@@ -6221,7 +7563,9 @@ function chooseLauncherKey(key) {
   const row = (S.launcher.filtered || []).find((item) => item.key === key) || null;
   if (!row) return;
   closeLauncher({ restoreFocus: false });
-  void Promise.resolve(openSession(row.wsId, row.file)).then(() => document.getElementById('input')?.focus());
+  void Promise.resolve(openSessionInEnv(row.envId, row.wsId, row.file)).then(() =>
+    document.getElementById('input')?.focus(),
+  );
 }
 
 function onLauncherKeyDown(e) {
@@ -6287,11 +7631,14 @@ function launcherOverlay() {
   input.addEventListener('keydown', onLauncherKeyDown);
   const list = overlay.querySelector('#launcher-list');
   list.addEventListener('click', (e) => {
-    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
-    if (el) chooseLauncherKey(el.dataset.launcherKey);
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-index]') : null;
+    if (!el) return;
+    const index = Number(el.dataset.launcherIndex);
+    const row = Number.isInteger(index) && index >= 0 ? S.launcher.filtered[index] : null;
+    if (row) chooseLauncherKey(row.key);
   });
   list.addEventListener('mousemove', (e) => {
-    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-index]') : null;
     if (!el) return;
     const index = Number(el.dataset.launcherIndex);
     if (!Number.isInteger(index) || index < 0 || index >= S.launcher.filtered.length || index === S.launcher.index) return;
@@ -6335,13 +7682,20 @@ function scheduleLauncherTranscript(row) {
   }
   const key = row.key;
   const entry = S.launcher.transcripts[key];
-  if (entry && !entry.error) {
+  if (entry && !entry.error && !entry.offline) {
     if (S.launcher.transcriptPendingKey !== key) cancelLauncherTranscript();
     return;
   }
   if (entry?.error) {
     cancelLauncherTranscript();
     return;
+  }
+  if (entry?.offline) {
+    if (!envIdConnected(row.envId)) {
+      cancelLauncherTranscript();
+      return;
+    }
+    delete S.launcher.transcripts[key];
   }
   if (S.launcher.transcriptPendingKey === key || S.launcher.transcriptLoading.has(key)) return;
   cancelLauncherTranscript();
@@ -6359,13 +7713,20 @@ async function loadLauncherTranscript(row) {
   const key = row.key;
   const store = S.launcher.transcripts;
   const loading = S.launcher.transcriptLoading;
-  if (store[key] && !store[key].error) return;
+  if (store[key] && !store[key].error && !store[key].offline) return;
   if (loading.has(key)) return;
+  if (!envIdConnected(row.envId)) {
+    // 离线缓存只展示已有预览；环境恢复后重新拉取，不能把这个占位当成已加载缓存。
+    store[key] = { messages: [], offline: true };
+    if (S.launcher.open && S.launcher.transcripts === store && S.launcher.selectedKey === key) paintLauncher();
+    return;
+  }
   const controller = new AbortController();
   S.launcher.transcriptAbort = controller;
   loading.add(key);
   try {
-    const r = await api(
+    const r = await apiForEnv(
+      row.envId,
       `/api/ws/${encodeURIComponent(row.wsId)}/transcript?session=${encodeURIComponent(row.file)}&recent=20`,
       { signal: controller.signal },
     );
@@ -6385,7 +7746,8 @@ async function loadLauncherTranscript(row) {
 }
 
 function openLauncher() {
-  if (S.launcher.open || !S.state) return;
+  if (S.launcher.open) return;
+  if (!S.state && !aggregateWorkspaces().length) return;
   S.launcher.open = true;
   S.launcher.query = '';
   S.launcher.index = 0;
@@ -6757,7 +8119,7 @@ function renderSettingsModal() {
 async function openSettings(sectionId = null) {
   closeSideMore();
   try {
-    const data = await api('/api/settings');
+    const data = applyGlobalLauncherPrefsToSettings(await api('/api/settings'));
     const sections = data.sections || [];
     const active = sectionId && sections.some((section) => section.id === sectionId) ? sectionId : sections[0]?.id || '';
     S.settings = { open: true, data, active, status: null, pending: 0 };
@@ -6795,9 +8157,13 @@ async function saveSetting(key, value) {
       if (key === 'launcherShortcut') {
         const shortcut = normalizeShortcut(field.value);
         if (shortcut) S.launcherShortcut = shortcut;
+        saveGlobalLauncherPref('launcherShortcut', S.launcherShortcut);
         paintLauncherShortcut();
       }
-      if (key === 'launcherWidth') applyLauncherWidth(field.value);
+      if (key === 'launcherWidth') {
+        applyLauncherWidth(field.value);
+        saveGlobalLauncherPref('launcherWidth', S.launcherWidth);
+      }
     }
     state.pending = Math.max(0, (state.pending || 1) - 1);
     state.status = state.pending > 0 ? { kind: 'saving', text: '保存中…' } : { kind: 'ok', text: '已保存' };
@@ -7163,21 +8529,26 @@ function ingestPendingUi(snap) {
   }
 }
 
-async function startRenameWorkspace(wsId) {
-  const ws = (S.state?.workspaces || []).find((w) => w.id === wsId) || (S.detail?.id === wsId ? S.detail : null);
+async function startRenameWorkspace(wsId, envId = S.envId) {
+  const id = normalizeEnvId(envId);
+  const state = id === S.envId ? S.state : ensureEnvRuntime(id).state;
+  const ws =
+    (state?.workspaces || []).find((w) => w.id === wsId) ||
+    (id === S.envId && S.detail?.id === wsId ? S.detail : null);
   const { ok, value } = await openModal({
     title: '重命名 workspace',
     value: ws?.name || '',
     placeholder: ws?.id || '留空就显示 id',
     okText: '保存',
   });
-  if (ok) await saveWorkspaceName(wsId, value || '');
+  if (ok) await saveWorkspaceName(wsId, value || '', id);
 }
 
-async function saveWorkspaceName(wsId, name) {
+async function saveWorkspaceName(wsId, name, envId = S.envId) {
+  const id = normalizeEnvId(envId);
   let res;
   try {
-    res = await api(`/api/workspaces/${encodeURIComponent(wsId)}`, {
+    res = await apiForEnv(id, `/api/workspaces/${encodeURIComponent(wsId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
     });
@@ -7185,33 +8556,46 @@ async function saveWorkspaceName(wsId, name) {
     await alertModal(err.message, '改名失败');
     return;
   }
-  await refreshSidebarOnly(wsId);
-  const ws = (S.state?.workspaces || []).find((w) => w.id === wsId);
-  if (ws) ws.name = res?.name || null;
-  if (S.view.kind === 'ws' && S.view.id === wsId) {
-    if (S.detail) S.detail.name = res?.name || null;
+  if (id === S.envId) {
+    await refreshSidebarOnly(wsId);
+    const ws = (S.state?.workspaces || []).find((w) => w.id === wsId);
+    if (ws) ws.name = res?.name || null;
+    if (S.view.kind === 'ws' && S.view.id === wsId) {
+      if (S.detail) S.detail.name = res?.name || null;
+      renderSidebar();
+      if (!S.detail) renderWorkspaceShell(true);
+      else if (S.view.newPage && !S.view.session) renderNewSessionPage(false);
+      else if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
+      return;
+    }
     renderSidebar();
-    if (!S.detail) renderWorkspaceShell(true);
-    else if (S.view.newPage && !S.view.session) renderNewSessionPage(false);
-    else if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
+    return;
   }
+  const rt = ensureEnvRuntime(id);
+  const ws = (rt.state?.workspaces || []).find((w) => w.id === wsId);
+  if (ws) ws.name = res?.name || null;
+  await refreshEnvSidebarState(id, wsId);
 }
 
-async function startRename(wsId, file) {
-  const s = (S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items?.find((x) => sameLoose(x.file, file));
+async function startRename(wsId, file, envId = S.envId) {
+  const id = normalizeEnvId(envId);
+  const state = id === S.envId ? S.state : ensureEnvRuntime(id).state;
+  const s = (state?.workspaces || [])
+    .find((w) => w.id === wsId)
+    ?.sessions?.items?.find((x) => sameLoose(x.file, file));
   const { ok, value } = await openModal({
     title: '重命名会话',
-
     value: s?.name || '',
     placeholder: s?.preview || '给这条会话起个名字',
     okText: '重命名',
   });
-  if (ok) await saveSessionName(wsId, file, value);
+  if (ok) await saveSessionName(wsId, file, value, id);
 }
 
-async function saveSessionName(wsId, file, name) {
+async function saveSessionName(wsId, file, name, envId = S.envId) {
+  const id = normalizeEnvId(envId);
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/rename`, {
+    await apiForEnv(id, `/api/ws/${encodeURIComponent(wsId)}/rename`, {
       method: 'POST',
       body: JSON.stringify({ session: file, name }),
     });
@@ -7219,15 +8603,16 @@ async function saveSessionName(wsId, file, name) {
     await alertModal(err.message, '改名失败');
     return;
   }
-  await refreshSidebarOnly(wsId);
-  if (S.view.kind === 'ws' && S.view.id === wsId) {
+  await refreshEnvSidebarState(id, wsId);
+  if (id === S.envId && S.view.kind === 'ws' && S.view.id === wsId) {
     S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
     paintHead();
     renderSidebar();
   }
 }
 
-async function archiveSession(wsId, file) {
+async function archiveSession(wsId, file, envId = S.envId) {
+  const id = normalizeEnvId(envId);
   const { ok, danger } = await openModal({
     title: '归档这条会话？',
     body: '默认归档：不再显示在这个 workspace 的会话列表里，pi 的会话文件不会被删。\n点「删除」会真的删掉 pi 的会话文件，不能恢复。',
@@ -7237,9 +8622,11 @@ async function archiveSession(wsId, file) {
   if (!ok && !danger) return;
   try {
     if (danger) {
-      await api(`/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, { method: 'DELETE' });
+      await apiForEnv(id, `/api/ws/${encodeURIComponent(wsId)}/session?session=${encodeURIComponent(file)}`, {
+        method: 'DELETE',
+      });
     } else {
-      await api(`/api/ws/${encodeURIComponent(wsId)}/archive`, {
+      await apiForEnv(id, `/api/ws/${encodeURIComponent(wsId)}/archive`, {
         method: 'POST',
         body: JSON.stringify({ session: file }),
       });
@@ -7249,22 +8636,28 @@ async function archiveSession(wsId, file) {
     return;
   }
 
-  const wasCurrent = S.view.kind === 'ws' && S.view.id === wsId && sameLoose(S.view.session, file);
-
-  removeDraft(draftKeyOf(wsId, file));
-  removeMarks(marksKeyOf(wsId, file));
-  forgetPaneMemo(wsId, file);
-  if (wasCurrent) {
-    S.draft = [];
-    S.quotes = [];
-    S.atts = [];
-    S.marks = [];
+  const wasCurrent =
+    id === S.envId && S.view.kind === 'ws' && S.view.id === wsId && sameLoose(S.view.session, file);
+  const store = id === S.envId ? undefined : envStorage(id);
+  removeDraft(draftKeyOf(wsId, file), store);
+  removeMarks(marksKeyOf(wsId, file), store);
+  if (id === S.envId) {
+    forgetPaneMemo(wsId, file);
+    if (wasCurrent) {
+      S.draft = [];
+      S.quotes = [];
+      S.atts = [];
+      S.marks = [];
+    }
+    S.transcriptCache.delete(file);
+    S.snapshotCache.delete(file);
+  } else {
+    const rt = ensureEnvRuntime(id);
+    rt.transcriptCache.delete(file);
+    rt.snapshotCache.delete(file);
   }
-
-  S.transcriptCache.delete(file);
-  S.snapshotCache.delete(file);
-  await refreshSidebarOnly(wsId);
-  if (S.view.kind === 'ws' && S.view.id === wsId) {
+  await refreshEnvSidebarState(id, wsId);
+  if (id === S.envId && S.view.kind === 'ws' && S.view.id === wsId) {
     S.detail = await api(`/api/ws/${encodeURIComponent(wsId)}`).catch(() => S.detail);
 
     if (wasCurrent || !S.view.session) return newSession();
@@ -7274,9 +8667,10 @@ async function archiveSession(wsId, file) {
   renderSidebar();
 }
 
-async function unarchiveSession(wsId, file) {
+async function unarchiveSession(wsId, file, envId = S.envId) {
+  const id = normalizeEnvId(envId);
   try {
-    await api(`/api/ws/${encodeURIComponent(wsId)}/unarchive`, {
+    await apiForEnv(id, `/api/ws/${encodeURIComponent(wsId)}/unarchive`, {
       method: 'POST',
       body: JSON.stringify({ session: file }),
     });
@@ -7284,7 +8678,7 @@ async function unarchiveSession(wsId, file) {
     await alertModal(err.message, '取消归档失败');
     return;
   }
-  await refreshSidebarOnly(wsId);
+  await refreshEnvSidebarState(id, wsId);
 }
 
 async function deleteWorkspace() {
@@ -8700,13 +10094,13 @@ function wireGrip(ta) {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('row-dragging');
-    envStorage().setItem('yam-input-h', String(S.inputH || 0));
+    writeGlobalUiValue(INPUT_H_KEY, S.inputH || 0);
   };
   grip.addEventListener('pointerup', stop);
   grip.addEventListener('pointercancel', stop);
   grip.addEventListener('dblclick', () => {
     S.inputH = 0;
-    envStorage().removeItem('yam-input-h');
+    clearGlobalUiValue(INPUT_H_KEY);
     applyInputH(ta.closest('.composer'));
   });
 }
@@ -9097,10 +10491,12 @@ function paintHead() {
     const rec = sessionRecordOf(S.view.id, S.view.session);
     const color = validColor(rec?.color);
     const streaming = mainAgentStreaming();
-    const dot = sessionDotOf(
-      { ...(rec || {}), attached: headerAgentOn(), streaming, subagentRunning: rec?.subagentRunning || 0 },
-      { busy: streaming },
-    );
+    const dot = envRuntimeIsLive(S.envId)
+      ? sessionDotOf(
+          { ...(rec || {}), attached: headerAgentOn(), streaming, subagentRunning: rec?.subagentRunning || 0 },
+          { busy: streaming },
+        )
+      : { cls: '', delay: '', title: '环境未连接 · 显示上次同步状态' };
     colorBtn.className = `dot sess-dot header-dot${dot.cls ? ` ${dot.cls}` : ''}${color ? ` color-${color}` : ''}`;
     colorBtn.style.animationDelay = dot.delay || '';
     const title = `${dot.title} · ${color ? `标记颜色：${COLOR_BY_ID[color].name}` : '未标色'}（点击${color ? '改色' : '标色'}）`;
@@ -9108,7 +10504,7 @@ function paintHead() {
     colorBtn.setAttribute('aria-label', title);
     colorBtn.onclick = (e) => {
       e.stopPropagation();
-      openColorPicker(S.view.id, S.view.session, colorBtn);
+      openColorPicker(S.envId, S.view.id, S.view.session, colorBtn);
     };
   }
   const when = document.getElementById('session-time');
@@ -11522,6 +12918,9 @@ function clearComposerForCommand() {
 
 async function runYamCommand(hit) {
   if (S.view.kind !== 'ws' || !S.view.id) return;
+  const envId = S.envId;
+  const envEpoch = S.envEpoch;
+  const sameEnv = () => S.envId === envId && S.envEpoch === envEpoch;
   const ws = S.view.id;
   if (S.view.subagent) {
     showExtensionNotice('子代理只读视图里不能执行这个命令', 'warning');
@@ -11573,6 +12972,7 @@ async function runYamCommand(hit) {
       return;
     }
     await selectSession(r.sessionFile);
+    if (!sameEnv()) return;
     if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent || !sameLoose(S.view.session, r.sessionFile)) return;
     if (prompt) {
       await refreshSidebarOnly(ws);
@@ -11585,6 +12985,7 @@ async function runYamCommand(hit) {
       showExtensionNotice(`已 fork 到新会话：${r.name}（原会话不受影响）`, 'info');
     }
   } catch (err) {
+    if (!sameEnv()) return;
     const sameView = currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent;
     if (!sameView) {
       if (draft.length || quotes.length || atts.length) {
@@ -11646,6 +13047,16 @@ async function send() {
   }
   const initialMessage = composeMessage(readEditor(), S.quotes, S.atts);
   if (!initialMessage) return;
+  const sendEnvId = S.envId;
+  const sendEpoch = S.envEpoch;
+  const sendStartSig = currentViewSig();
+  const sameSendContext = () => S.envId === sendEnvId && S.envEpoch === sendEpoch;
+  if (!envRuntimeIsLive(S.envId)) await ensureLiveOpen();
+  if (!sameSendContext() || currentViewSig() !== sendStartSig) return;
+  if (!envRuntimeIsLive(S.envId)) {
+    envWriteGuard(S.envId, '发送消息');
+    return;
+  }
   const yamCommand = parseYamCommand(initialMessage);
   if (yamCommand) {
     await runYamCommand(yamCommand);
@@ -11656,8 +13067,16 @@ async function send() {
     const ws0 = S.view.id;
     const session0 = S.view.session || null;
     await leaveSubagent();
-    if (S.view.kind !== 'ws' || S.view.subagent || S.view.id !== ws0) return;
+    if (!sameSendContext() || S.view.kind !== 'ws' || S.view.subagent || S.view.id !== ws0) return;
     if (session0 ? !sameLoose(S.view.session, session0) : Boolean(S.view.session)) return;
+  }
+  if (!sameSendContext()) return;
+  const readySig = currentViewSig();
+  if (!envRuntimeIsLive(S.envId)) await ensureLiveOpen();
+  if (!sameSendContext() || currentViewSig() !== readySig || S.view.kind !== 'ws' || !S.view.id) return;
+  if (!envRuntimeIsLive(S.envId)) {
+    envWriteGuard(S.envId, '发送消息');
+    return;
   }
   if (S.pane.tab !== 'chat') setPaneTab('chat');
 
@@ -11703,8 +13122,6 @@ async function send() {
   S.sending = true;
   try {
 
-    await ensureLiveOpen();
-
     const selectedModel = !S.view.session
       ? !S.agentKey &&
         S.selectedModelExplicit &&
@@ -11726,9 +13143,9 @@ async function send() {
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-      refreshSidebarOnly(ws);
-      scheduleSubagents();
+    if (currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      if (sameSendContext()) refreshSidebarOnly(ws);
+      if (sameSendContext()) scheduleSubagents();
       return;
     }
     if (r?.disposition === 'handled') {
@@ -11750,8 +13167,8 @@ async function send() {
     if (fromOverview && r.sessionFile) {
       const nextSig = currentViewSig();
       S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
-      if (currentViewSig() !== nextSig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-        refreshSidebarOnly(ws);
+      if (currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+        if (sameSendContext()) refreshSidebarOnly(ws);
         return;
       }
       syncRouteForView({ replace: true });
@@ -11763,6 +13180,7 @@ async function send() {
     refreshSidebarOnly(ws);
     scheduleSubagents();
   } catch (err) {
+    if (!sameSendContext()) return;
     if (currentViewSig() !== sig) {
       if (draft.length || atts.length) {
         writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
@@ -12082,6 +13500,10 @@ async function sendEdit() {
   if (!e) return;
   const text = (e.text || '').trim();
   if (!text) return;
+  if (!envRuntimeIsLive(S.envId)) {
+    envWriteGuard(S.envId, '编辑消息');
+    return;
+  }
   const ws = S.view.id;
   const session = S.view.session || null;
   const sig = currentViewSig();

@@ -248,6 +248,40 @@ export async function serve({
   // 另给一个只限 GET /api/file、Path=/api/file 的 HttpOnly Lax cookie。
   const fileToken = crypto.createHmac('sha256', token).update('yam-file-preview').digest('hex').slice(0, 24);
   const clients = new Set();
+  const muxClients = new Set();
+
+  function closeMuxClient(client) {
+    if (!client || client.closed) return;
+    client.closed = true;
+    muxClients.delete(client);
+    for (const timer of client.retryTimers.values()) clearTimeout(timer);
+    client.retryTimers.clear();
+    for (const upstream of client.upstreams.values()) {
+      try {
+        upstream.req.destroy();
+      } catch {}
+    }
+    client.upstreams.clear();
+  }
+
+  function closeAllMuxClients() {
+    for (const client of [...muxClients]) {
+      try {
+        client.res.end();
+      } catch {}
+      closeMuxClient(client);
+    }
+  }
+
+  function writeMuxEvent(client, envId, ev) {
+    if (!client || client.closed) return true;
+    if (envId !== '*' && !client.envs.has(envId)) return true;
+    try {
+      return client.res.write(`data: ${JSON.stringify({ envId, event: ev })}\n\n`) !== false;
+    } catch {
+      return true;
+    }
+  }
 
   function broadcast(ev) {
     const line = `data: ${JSON.stringify(ev)}\n\n`;
@@ -256,6 +290,7 @@ export async function serve({
         res.write(line);
       } catch {}
     }
+    for (const client of muxClients) writeMuxEvent(client, LOCAL_ENV_ID, ev);
   }
 
   let shuttingDown = false;
@@ -2179,6 +2214,10 @@ export async function serve({
         return json(200, { ok: true, instance: instanceId, version, runtimeId: process.env.YAM_RUNTIME_ID || null });
       }
 
+      if (req.method === 'GET' && parts[1] === 'mux' && parts[2] === 'events') {
+        return handleMuxEvents(req, res, url);
+      }
+
       if (req.method === 'GET' && parts[1] === 'state') {
         const ws = url.searchParams.get('ws') || null;
         return json(
@@ -3057,6 +3096,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
               host: body?.host,
               remoteHome: body?.remoteHome,
               port: body?.port,
+              ...(body?.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
             });
             return json(200, { environment: env });
           } catch (err) {
@@ -3087,8 +3127,10 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       const targetId = String(body?.id || '');
       if (!targetId) return json(400, { error: '缺少环境 id' });
       if (targetId !== LOCAL_ENV_ID) {
-        if (!envHub.get(targetId)) return json(404, { error: `找不到环境: ${targetId}` });
-        if (typeof envHub.connect === 'function') {
+        const targetEnv = envHub.get(targetId);
+        if (!targetEnv) return json(404, { error: `找不到环境: ${targetId}` });
+        // enabled=false 是用户明确断开/停止的环境：切换只展示不可用状态，不自动拉起；连接由用户显式触发。
+        if (targetEnv.enabled !== false && typeof envHub.connect === 'function') {
           try {
             await envHub.connect(targetId);
           } catch (err) {
@@ -3116,7 +3158,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       return json(404, { error: 'not found' });
     }
     const action = sub;
-    if (action === 'connect' || action === 'update' || action === 'stop' || action === 'check') {
+    if (action === 'connect' || action === 'disconnect' || action === 'update' || action === 'stop' || action === 'check') {
       if (req.method !== 'POST') return json(405, { error: '方法不支持' });
       const body = await readRequestBody(req);
       const targetId = String(body?.id || '');
@@ -3124,6 +3166,9 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       try {
         if (action === 'connect') {
           return json(200, { environment: await envHub.connect(targetId, { force: Boolean(body?.force) }) });
+        }
+        if (action === 'disconnect') {
+          return json(200, { environment: await envHub.disconnect(targetId) });
         }
         if (action === 'update') {
           return json(200, { environment: await envHub.update(targetId) });
@@ -3144,6 +3189,170 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
     return json(404, { error: 'not found' });
   }
 
+  function handleMuxEvents(req, res, url) {
+    const requested = String(url.searchParams.get('envs') || LOCAL_ENV_ID)
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const envs = new Set([LOCAL_ENV_ID]);
+    for (const id of requested) {
+      if (id === LOCAL_ENV_ID) continue;
+      const info = envHub.get(id);
+      if (info && info.enabled !== false) envs.add(id);
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+    });
+    res.write(': yam\n\n');
+    const client = { res, envs, upstreams: new Map(), retryTimers: new Map(), retryAttempts: new Map(), pending: new Set(), closed: false };
+    const close = () => closeMuxClient(client);
+    req.on('close', close);
+    res.on('close', close);
+    muxClients.add(client);
+    writeMuxEvent(client, LOCAL_ENV_ID, { type: '__mux_stream_ready' });
+    for (const id of envs) {
+      if (id === LOCAL_ENV_ID) continue;
+      void openMuxUpstream(client, id).catch(() => scheduleMuxRetry(client, id));
+    }
+  }
+
+  function scheduleMuxRetry(client, envId) {
+    if (client.closed || !client.envs.has(envId) || client.retryTimers.has(envId) || client.pending.has(envId)) return;
+    const attempt = (client.retryAttempts.get(envId) || 0) + 1;
+    client.retryAttempts.set(envId, attempt);
+    const delay = Math.min(5000, 500 * 2 ** Math.max(0, attempt - 1));
+    const timer = setTimeout(() => {
+      client.retryTimers.delete(envId);
+      if (client.closed || !client.envs.has(envId) || client.upstreams.has(envId)) return;
+      void openMuxUpstream(client, envId).catch(() => scheduleMuxRetry(client, envId));
+    }, delay);
+    timer.unref?.();
+    client.retryTimers.set(envId, timer);
+  }
+
+  async function openMuxUpstream(client, envId) {
+    if (client.closed || !client.envs.has(envId) || client.upstreams.has(envId) || client.pending.has(envId)) return;
+    let target = typeof envHub.readyTarget === 'function' ? envHub.readyTarget(envId) : null;
+    if (!target && typeof envHub.readyTarget !== 'function') {
+      client.pending.add(envId);
+      try {
+        target = await envHub.obtainTarget?.(envId);
+      } catch {
+        target = null;
+      } finally {
+        client.pending.delete(envId);
+      }
+      if (client.closed || !client.envs.has(envId) || client.upstreams.has(envId)) return;
+    }
+    if (!target?.ok) {
+      scheduleMuxRetry(client, envId);
+      return;
+    }
+    let req = null;
+    let ended = false;
+    let upstreamRes = null;
+    let buf = '';
+    let paused = false;
+    let drainListener = null;
+    const cleanupUpstream = () => {
+      if (client.upstreams.get(envId)?.req === req) client.upstreams.delete(envId);
+      if (drainListener) {
+        try {
+          client.res.removeListener('drain', drainListener);
+        } catch {}
+        drainListener = null;
+      }
+    };
+    const markClosed = () => {
+      if (ended || client.closed) return;
+      ended = true;
+      if (req && client.upstreams.get(envId)?.req === req) client.upstreams.delete(envId);
+      writeMuxEvent(client, envId, { type: '__mux_stream_closed' });
+      scheduleMuxRetry(client, envId);
+      cleanupUpstream();
+    };
+    const flush = () => {
+      if (ended || client.closed || !upstreamRes) return;
+      for (;;) {
+        const index = buf.indexOf('\n\n');
+        if (index < 0) break;
+        const block = buf.slice(0, index);
+        buf = buf.slice(index + 2);
+        const data = block
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).replace(/^ /, ''))
+          .join('\n');
+        if (!data) continue;
+        let ev;
+        try {
+          ev = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        const ok = writeMuxEvent(client, envId, ev);
+        if (!ok) {
+          paused = true;
+          upstreamRes.pause();
+          if (!drainListener) {
+            drainListener = () => {
+              drainListener = null;
+              paused = false;
+              if (ended || client.closed || !upstreamRes) return;
+              flush();
+              if (!paused && !ended && !client.closed) upstreamRes.resume();
+            };
+            client.res.once('drain', drainListener);
+          }
+          return;
+        }
+      }
+    };
+    const remoteBase = new URL(target.baseUrl);
+    const headers = {
+      accept: 'text/event-stream',
+      'x-yam-token': target.token,
+      host: `${remoteBase.hostname}:${remoteBase.port}`,
+    };
+    req = http.request(
+      {
+        host: remoteBase.hostname,
+        port: remoteBase.port,
+        method: 'GET',
+        path: '/api/events',
+        headers,
+      },
+      (res) => {
+        upstreamRes = res;
+        if (client.closed || ended) {
+          res.resume();
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          markClosed();
+          return;
+        }
+        client.retryAttempts.delete(envId);
+        writeMuxEvent(client, envId, { type: '__mux_stream_ready' });
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (ended || client.closed) return;
+          buf += chunk;
+          flush();
+        });
+        res.on('end', markClosed);
+        res.on('close', markClosed);
+        res.on('error', markClosed);
+      },
+    );
+    client.upstreams.set(envId, { req, target, markClosed });
+    req.on('error', markClosed);
+    req.end();
+  }
+
   async function handleRemoteProxy(envId, req, res, url, json) {
     if (url.pathname === '/api/update') {
       if (req.method === 'GET') {
@@ -3153,7 +3362,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
     }
     const target = await envHub.obtainTarget(envId);
     if (!target.ok) {
-      const status = target.status === 'connecting' ? 503 : 502;
+      const status = target.status === 'connecting' ? 503 : target.status === 'error' ? 502 : 502;
       return json(status, {
         error: target.error || '远程环境不可用',
         code: target.code || 'ENV_UNAVAILABLE',
@@ -3169,12 +3378,17 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
     }
     headers['x-yam-token'] = target.token;
     headers.host = `${remoteBase.hostname}:${remoteBase.port}`;
+    const proxyParams = new URLSearchParams(url.search);
+    // 本机 token 只用于本机鉴权；远端只使用它自己的 token（通过 x-yam-token 头）。
+    proxyParams.delete('t');
+    const proxyQuery = proxyParams.toString();
+    const proxyPath = proxyQuery ? `${url.pathname}?${proxyQuery}` : url.pathname;
     const proxyReq = http.request(
       {
         host: remoteBase.hostname,
         port: remoteBase.port,
         method: req.method,
-        path: `${url.pathname}${url.search}`,
+        path: proxyPath,
         headers,
       },
       (proxyRes) => {
@@ -3235,6 +3449,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       } catch {}
     }
     clients.clear();
+    closeAllMuxClients();
     let forceTimer = null;
     rawClose(async (err) => {
       if (forceTimer) clearTimeout(forceTimer);
@@ -3269,6 +3484,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
           res.write(line);
         } catch {}
       }
+      for (const client of muxClients) writeMuxEvent(client, '*', { type: 'heartbeat' });
     }, beatMs);
     beat.unref?.();
   }
@@ -3302,6 +3518,9 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
   actualPort = server.address().port;
   issuedRandomPorts.add(actualPort);
   startBeat();
+  try {
+    void envHub.startAutoConnect?.();
+  } catch {}
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
   if (!quiet) {
@@ -3325,6 +3544,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       } catch {}
     }
     clients.clear();
+    closeAllMuxClients();
     client.close();
     await envHub.closeAll().catch(() => {});
     await new Promise((resolve) => {
@@ -3368,6 +3588,9 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
         tryBind();
       });
       startBeat();
+      try {
+        void envHub.startAutoConnect?.();
+      } catch {}
     } catch (err) {
       console.error(`yam web: 恢复旧服务失败: ${err.message}`);
       process.exit(1);

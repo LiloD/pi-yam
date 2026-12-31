@@ -168,19 +168,33 @@ test('environments：注册表增删改、id 去重、公开视图隐藏 token',
   assert.equal(a.id, 'prod');
   assert.equal(a.remoteHome, '~/.yam');
   assert.equal(a.port, 7777);
+  assert.equal(a.enabled, true);
+  assert.match(a.instanceId, /^[0-9a-f]{16}$/);
   const b = addEnvironment(home, { name: 'prod', host: 'prod-box-2' });
   assert.equal(b.id, 'prod-2');
+  assert.notEqual(b.instanceId, a.instanceId);
   updateEnvironment(home, 'prod', { token: 'a'.repeat(24), service: { kind: 'managed', version: '1.0.0' } });
+  assert.equal(getEnvironment(home, 'prod').instanceId, a.instanceId, '更新环境保留登记实例 id');
   const list = listRemoteEnvironments(home);
   assert.equal(list.length, 2);
   assert.equal(list[0].hasToken, true);
+  assert.equal(list[0].enabled, true);
   assert.equal('token' in list[0], false);
+  assert.equal(list[0].instanceId, a.instanceId);
+  updateEnvironment(home, 'prod', { enabled: false });
+  assert.equal(listRemoteEnvironments(home).find((env) => env.id === 'prod').enabled, false);
+  updateEnvironment(home, 'prod', { enabled: true });
   assert.equal(getEnvironment(home, 'prod').token, 'a'.repeat(24));
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(home, 'environments.json')).mode & 0o077, 0);
   assert.throws(() => addEnvironment(home, { name: 'x', host: 'h', id: 'local' }), /非法环境 id/);
   assert.throws(() => addEnvironment(home, { name: 'x', host: '-oProxyCommand=bad' }), /非法 SSH/);
+  const oldInstanceId = a.instanceId;
   assert.equal(removeEnvironment(home, 'prod'), true);
   assert.equal(getEnvironment(home, 'prod'), null);
+  const readded = addEnvironment(home, { id: 'prod', name: 'prod', host: 'other-box' });
+  assert.match(readded.instanceId, /^[0-9a-f]{16}$/);
+  assert.notEqual(readded.instanceId, oldInstanceId, '同 id 重建是新的登记实例，不能复用旧快照');
+  assert.equal(removeEnvironment(home, 'prod'), true);
 });
 
 test('packYamRuntime 打出的 tar.gz 可解压并运行 --version', () => {
@@ -402,6 +416,7 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   const added = await request('/hub/api/environments', { method: 'POST', body: { name: 'prod', host: 'prod-host' } });
   assert.equal(added.res.status, 200);
   assert.equal(added.data.environment.id, 'prod');
+  assert.equal(added.data.environment.enabled, true);
   assert.equal('token' in added.data.environment, false);
   assert.equal(added.data.environment.hasToken, false);
 
@@ -504,6 +519,41 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(sse.status, 200);
   assert.match(sse.contentType || '', /text\/event-stream/);
 
+  const openSse = (pathname, cookieHeader) =>
+    new Promise((resolve) => {
+      import('node:http').then(({ default: http }) => {
+        const req = http.get(
+          `${base}${pathname}?t=${encodeURIComponent(token)}`,
+          { headers: { 'x-yam-token': token, cookie: cookieHeader } },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            const done = () => {
+              req.destroy();
+              resolve({ status: res.statusCode, contentType: res.headers['content-type'], body });
+            };
+            res.on('data', (chunk) => {
+              body += chunk;
+              if (body.includes('yam')) done();
+            });
+          },
+        );
+        req.on('error', () => resolve({ status: 0, error: true }));
+        setTimeout(() => {
+          req.destroy();
+          resolve({ status: 0, timeout: true });
+        }, 5000).unref?.();
+      });
+    });
+  const [localSse, remoteSse] = await Promise.all([
+    openSse('/api/env/local/events', 'yam-env=local'),
+    openSse('/api/env/prod/events', 'yam-env=local'),
+  ]);
+  assert.equal(localSse.status, 200, JSON.stringify(localSse));
+  assert.match(localSse.contentType || '', /text\/event-stream/);
+  assert.equal(remoteSse.status, 200, JSON.stringify(remoteSse));
+  assert.match(remoteSse.contentType || '', /text\/event-stream/);
+
   const updateCheck = await request('/api/update', { cookie });
   assert.equal(updateCheck.res.status, 200);
   assert.equal(updateCheck.data.available, false);
@@ -548,6 +598,13 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(stopped.data.environment.serviceKind, null);
   assert.equal(stopped.data.environment.remotePort, null);
 
+  const stoppedProxy = await request('/api/env/prod/state?full=*', { cookie });
+  assert.equal(stoppedProxy.res.status, 502, '停止后的环境不应被代理请求偷偷自动拉起');
+  assert.equal(stoppedProxy.data.code, 'ENV_UNAVAILABLE');
+  const stillStopped = await request('/hub/api/environments');
+  assert.equal(stillStopped.data.environments.find((e) => e.id === 'prod')?.status, 'disconnected');
+
+  updateEnvironment(localHome, 'prod', { enabled: true });
   const origConnect = remote.driver.connect;
   remote.driver.connect = async () => {
     throw new Error('模拟切换连接失败');
@@ -567,10 +624,899 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(autoSelected.data.environment.status, 'ready');
   assert.ok(autoSelected.setCookies.some((c) => c.startsWith('yam-env=prod')));
 
+  const disconnected = await request('/hub/api/disconnect', { method: 'POST', body: { id: 'prod' } });
+  assert.equal(disconnected.res.status, 200, JSON.stringify(disconnected.data));
+  assert.equal(disconnected.data.environment.status, 'disconnected');
+  assert.equal(disconnected.data.environment.enabled, false);
+
+  const disabledSelect = await request('/hub/api/select', {
+    method: 'POST',
+    body: { id: 'prod', noDefaultEnv: true },
+    cookie: 'yam-env=local',
+  });
+  assert.equal(disabledSelect.res.status, 200, JSON.stringify(disabledSelect.data));
+  assert.equal(disabledSelect.data.activeId, 'prod');
+  assert.equal(disabledSelect.data.environment.status, 'disconnected', '已断开环境切换时不应自动连接');
+  assert.equal(disabledSelect.data.environment.enabled, false);
+  const stillDisabled = await request('/hub/api/environments');
+  assert.equal(stillDisabled.data.environments.find((e) => e.id === 'prod')?.status, 'disconnected');
+
+  const autoConnectGone = await request('/hub/api/auto-connect', { method: 'POST', body: { id: 'prod', enabled: false } });
+  assert.equal(autoConnectGone.res.status, 404, '自动连接开关接口已移除');
+
+  const reconnected = await request('/hub/api/connect', { method: 'POST', body: { id: 'prod' } });
+  assert.equal(reconnected.res.status, 200, JSON.stringify(reconnected.data));
+  assert.equal(reconnected.data.environment.status, 'ready');
+  assert.equal(reconnected.data.environment.enabled, true);
+
   const removed = await request('/hub/api/environments/prod', { method: 'DELETE' });
   assert.equal(removed.res.status, 200);
   const finalList = await request('/hub/api/environments');
   assert.equal(finalList.data.environments.length, 1);
+});
+
+test('web server：代理剥离本机 token 查询参数，hub 复用 SSE 按 envId 转发', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-web-proxy-token-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const remoteToken = 'remote-secret-token-654321';
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({ url: req.url, token: req.headers['x-yam-token'] || '', headers: req.headers });
+    if (req.url.startsWith('/api/events')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      res.write('data: {"type":"ping","envMarker":"remote"}\n\n');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, url: req.url, token: req.headers['x-yam-token'] }));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstream.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => upstream.close(() => resolve())) });
+  const localView = () => ({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: yamVersion(), localVersion: yamVersion(), versionMismatch: false });
+  const remoteView = () => ({ id: 'prod', name: 'prod', kind: 'ssh', host: 'prod-box', enabled: true, status: 'ready', version: yamVersion(), localVersion: yamVersion(), versionMismatch: false });
+  const fakeHub = {
+    version: yamVersion(),
+    list() {
+      return { activeId: null, localVersion: yamVersion(), environments: [localView(), remoteView()] };
+    },
+    get(id) {
+      if (id === 'local') return localView();
+      if (id === 'prod') return remoteView();
+      return null;
+    },
+    add() { throw new Error('not used'); },
+    async remove() { throw new Error('not used'); },
+    async connect() { throw new Error('not used'); },
+    async disconnect() { throw new Error('not used'); },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async check() { return { ok: true, checks: [] }; },
+    async logs() { return ''; },
+    async obtainTarget(id) {
+      if (id === 'prod') return { ok: true, baseUrl: `http://127.0.0.1:${upstreamPort}/`, token: remoteToken, localPort: upstreamPort };
+      return { ok: false, error: 'not found', code: 'ENV_NOT_FOUND' };
+    },
+    readyTarget(id) {
+      if (id === 'local') return { ok: true, local: true };
+      if (id === 'prod') return { ok: true, baseUrl: `http://127.0.0.1:${upstreamPort}/`, token: remoteToken, localPort: upstreamPort };
+      return null;
+    },
+    async closeAll() {},
+  };
+  const srv = await serveRaw({
+    home,
+    port: 0,
+    pi: process.execPath,
+    sessionRoot: path.join(root, 'sessions'),
+    handleSignals: false,
+    quiet: true,
+    beatMs: 40,
+    environmentHub: fakeHub,
+  });
+  testServices.push({ cleanup: async () => { try { await srv.disconnect(); } catch {} } });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const localToken = srv.token;
+  const headers = { 'x-yam-token': localToken };
+  const res = await fetch(`${base}/api/env/prod/state?full=*&t=${encodeURIComponent(localToken)}`, { headers });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.url, '/api/state?full=*', '代理不把本机 t 查询参数转发给远端');
+  assert.equal(data.token, remoteToken, '远端只收到自己的 token 认证头');
+  assert.equal(seen.some((r) => r.url.includes(localToken)), false);
+  assert.equal(seen.some((r) => r.token === localToken), false);
+  assert.equal(seen.some((r) => Object.values(r.headers).some((v) => String(v).includes(localToken))), false);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  timer.unref?.();
+  const muxRes = await fetch(`${base}/api/env/local/mux/events?envs=local,prod&t=${encodeURIComponent(localToken)}`, {
+    headers,
+    signal: controller.signal,
+  }).catch(() => null);
+  assert.ok(muxRes && muxRes.status === 200, '复用 SSE 可建立');
+  const reader = muxRes.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (!text.includes('envMarker') || !text.includes('"envId":"*"')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+  }
+  assert.match(text, /"envId":"prod"/);
+  assert.match(text, /"envMarker":"remote"/);
+  assert.match(text, /"envId":"\*"/);
+  assert.match(text, /"type":"heartbeat"/);
+  assert.match(text, /"envId":"local"[^\n]*__mux_stream_ready/);
+  assert.match(text, /"envId":"prod"[^\n]*__mux_stream_ready/);
+  const remoteEvents = seen.filter((r) => r.url === '/api/events');
+  assert.ok(remoteEvents.length >= 1);
+  assert.ok(remoteEvents.every((r) => r.token === remoteToken && !r.url.includes('t=')), '复用流连接远端也不携带本机 token');
+});
+
+test('hub：stop 过渡态阻止代理/并发连接；closeAll 让在途连接失效不建隧道', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-race-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = 'd'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && req.headers['x-yam-token'] === token) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  const connectResult = () => ({
+    token,
+    remotePort: 18082,
+    serviceKind: 'managed',
+    version: yamVersion(),
+    runtimePath: '/tmp/fake',
+    pid: 6001,
+    checks: [],
+  });
+  let connectCalls = 0;
+  let stopRelease = null;
+  let stopStartedResolve = null;
+  const stopStarted = new Promise((resolve) => {
+    stopStartedResolve = resolve;
+  });
+  const driver = {
+    async connect() {
+      connectCalls += 1;
+      return connectResult();
+    },
+    async update() { throw new Error('not used'); },
+    async stop() {
+      stopStartedResolve?.();
+      return new Promise((resolve) => {
+        stopRelease = resolve;
+      });
+    },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  let ensureCalls = 0;
+  let closeAllCalls = 0;
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key) {
+      ensureCalls += 1;
+      const entry = { key, localPort: healthPort, remotePort: 18082, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() {
+      closeAllCalls += 1;
+      this.entries.clear();
+    },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'prod-box' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+  const stopPromise = hub.stop('prod');
+  await stopStarted;
+  const duringStop = await hub.obtainTarget('prod');
+  assert.equal(duringStop.ok, false);
+  assert.equal(duringStop.code, 'ENV_BUSY');
+  await assert.rejects(() => hub.connect('prod'), (err) => err.code === 'ENV_BUSY');
+  stopRelease({ stopped: true });
+  const stopped = await stopPromise;
+  assert.equal(stopped.environment.enabled, false);
+  assert.equal(connectCalls, 1, 'stop 期间没有被代理请求重新拉起连接');
+  await hub.closeAll();
+
+  let releaseConnect;
+  let connectStartedResolve = null;
+  const connectStarted = new Promise((resolve) => {
+    connectStartedResolve = resolve;
+  });
+  const driver2 = {
+    async connect() {
+      connectStartedResolve();
+      return new Promise((resolve) => {
+        releaseConnect = () => resolve(connectResult());
+      });
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  let ensureCalls2 = 0;
+  const tunnel2 = {
+    entries: new Map(),
+    async ensure(key) {
+      ensureCalls2 += 1;
+      throw new Error('关闭后不应再建立隧道');
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub2 = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver: driver2,
+    tunnel: tunnel2,
+  });
+  const connectPromise = hub2.connect('prod');
+  await connectStarted;
+  const closePromise = hub2.closeAll();
+  releaseConnect();
+  await assert.rejects(() => connectPromise, (err) => err.code === 'ENV_CLOSED');
+  await closePromise;
+  assert.equal(ensureCalls2, 0, '关闭后在途连接不能继续创建 SSH 隧道');
+  assert.equal(hub2.readyTarget('prod'), null);
+  assert.ok(closeAllCalls >= 1);
+});
+
+test('remote-tunnel：健康探测响应中途中断也会结算', async () => {
+  const httpMod = await import('node:http');
+  const server = httpMod.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"ok":');
+    setTimeout(() => {
+      try {
+        res.socket.destroy();
+      } catch {}
+    }, 20);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const started = Date.now();
+  const result = await httpProbeHealth(`http://127.0.0.1:${port}/`, 'token', 2000);
+  assert.equal(result, null);
+  assert.ok(Date.now() - started < 1500, '响应中断后应立即结算，而不是等到超时/挂住');
+  await new Promise((resolve) => server.close(() => resolve()));
+});
+
+test('hub：同名环境被 CLI 替换后丢弃旧隧道与旧凭证', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-reuse-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const tokenA = 'a'.repeat(24);
+  const tokenB = 'b'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && [tokenA, tokenB].includes(req.headers['x-yam-token'])) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  const driverHosts = [];
+  const driver = {
+    async connect(env) {
+      driverHosts.push(env.host);
+      return {
+        token: env.host === 'host-b' ? tokenB : tokenA,
+        remotePort: 18083,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7001,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { return { stopped: true }; },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const ensureTokens = [];
+  let closeCalls = 0;
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort, opts = {}) {
+      ensureTokens.push(opts.token);
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) {
+      closeCalls += 1;
+      this.entries.delete(key);
+    },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  const oldEnv = hub.add({ name: 'prod', host: 'host-a' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+  const oldInstance = hub.get('prod').instanceId;
+  assert.ok(tunnel.get('prod'));
+  // 模拟另一个进程用 CLI 删除并重建同名环境
+  removeEnvironment(home, 'prod');
+  addEnvironment(home, { id: 'prod', name: 'prod', host: 'host-b' });
+  const replaced = hub.get('prod');
+  assert.notEqual(replaced.instanceId, oldInstance);
+  assert.equal(replaced.status, 'disconnected', '同名新登记不能沿用旧 ready 状态');
+  assert.equal(hub.readyTarget('prod'), null);
+  assert.equal(tunnel.get('prod'), null, '旧隧道应被 hub 主动关闭');
+  assert.ok(closeCalls >= 1);
+  const target = await hub.obtainTarget('prod');
+  assert.equal(target.ok, true);
+  assert.equal(target.token, tokenB, '新请求只能使用新登记主机的 token');
+  assert.equal(driverHosts.at(-1), 'host-b');
+  assert.equal(ensureTokens.at(-1), tokenB);
+  assert.equal(ensureTokens.includes(tokenA), true);
+  await hub.closeAll();
+});
+
+test('hub：ready 健康探测登记为在途任务，disconnect 可取消且不写回 enabled', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-probe-race-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = 'e'.repeat(24);
+  let gate = null;
+  let probeStartedResolve = null;
+  let probeStarted = null;
+  const healthServer = http.createServer(async (req, res) => {
+    if (req.url !== '/api/health' || req.headers['x-yam-token'] !== token) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'no' }));
+      return;
+    }
+    if (gate) {
+      probeStartedResolve?.();
+      await gate;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let connectCalls = 0;
+  const driver = {
+    async connect() {
+      connectCalls += 1;
+      return {
+        token,
+        remotePort: 18084,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7002,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { return { stopped: true }; },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort) {
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'prod-box' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+  assert.equal(connectCalls, 1);
+  let release;
+  gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  probeStarted = new Promise((resolve) => {
+    probeStartedResolve = resolve;
+  });
+  const probeConnect = hub.connect('prod');
+  await probeStarted;
+  const disconnectPromise = hub.disconnect('prod');
+  release();
+  await assert.rejects(() => probeConnect, (err) => err.code === 'ENV_CANCELLED');
+  const disconnected = await disconnectPromise;
+  assert.equal(disconnected.enabled, false, '慢探测成功不能把已断开环境重新启用');
+  assert.equal(disconnected.status, 'disconnected');
+  assert.equal(connectCalls, 1, '探测取消后不能再调用 remoteDriver.connect');
+  assert.equal(tunnel.get('prod'), null);
+  gate = null;
+  await hub.closeAll();
+});
+
+test('hub：stop 在途时 remove/add 同 id 不会被旧 stop 污染新登记', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-stop-remove-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const tokenA = '1'.repeat(24);
+  const tokenB = '2'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && [tokenA, tokenB].includes(req.headers['x-yam-token'])) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let stopRelease = null;
+  let stopStartedResolve = null;
+  const stopStarted = new Promise((resolve) => {
+    stopStartedResolve = resolve;
+  });
+  const driver = {
+    async connect(env) {
+      return {
+        token: env.host === 'new-host' ? tokenB : tokenA,
+        remotePort: 18085,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7003,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() {
+      stopStartedResolve?.();
+      return new Promise((resolve) => {
+        stopRelease = resolve;
+      });
+    },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort) {
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'old-host' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+  const stopPromise = hub.stop('prod');
+  await stopStarted;
+  const removePromise = hub.remove('prod');
+  stopRelease({ stopped: true });
+  await stopPromise;
+  await removePromise;
+  assert.equal(getEnvironment(home, 'prod'), null);
+  hub.add({ id: 'prod', name: 'prod', host: 'new-host' });
+  const connected = await hub.connect('prod');
+  assert.equal(connected.enabled, true, '旧 stop 不能把新登记禁用');
+  assert.equal(getEnvironment(home, 'prod').token, tokenB, '旧 stop 不能清空新登记 service/token');
+  assert.ok(getEnvironment(home, 'prod').service);
+  assert.ok(tunnel.get('prod'));
+  await hub.closeAll();
+});
+
+test('hub：旧 stop 迟到收尾不会释放新实例 stop 的 stopping 锁', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-stop-lock-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const tokenA = '6'.repeat(24);
+  const tokenB = '7'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && [tokenA, tokenB].includes(req.headers['x-yam-token'])) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  const stopCalls = [];
+  const driver = {
+    async connect(env) {
+      return {
+        token: env.host === 'host-b' ? tokenB : tokenA,
+        remotePort: 18088,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7007,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop(env) {
+      return new Promise((resolve) => {
+        stopCalls.push({ host: env.host, release: () => resolve({ stopped: true }) });
+      });
+    },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort) {
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'host-a' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+
+  const stopA = hub.stop('prod');
+  for (let i = 0; i < 100 && stopCalls.length < 1; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(stopCalls.length, 1);
+  assert.equal(stopCalls[0].host, 'host-a');
+
+  // 同名环境下换成 B，并在旧 stop 还没返回时开始 B 的 stop。
+  removeEnvironment(home, 'prod');
+  addEnvironment(home, { id: 'prod', name: 'prod', host: 'host-b' });
+  const connectedB = await hub.connect('prod');
+  assert.equal(connectedB.status, 'ready');
+  const stopB = hub.stop('prod');
+  for (let i = 0; i < 100 && stopCalls.length < 2; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(stopCalls.length, 2);
+  assert.equal(stopCalls[1].host, 'host-b');
+
+  stopCalls[0].release();
+  await stopA;
+  const busyProbe = await Promise.race([
+    hub.connect('prod').then(() => ({ ok: true }), (err) => ({ code: err.code })),
+    new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 200)),
+  ]);
+  assert.deepEqual(busyProbe, { code: 'ENV_BUSY' }, '旧 stop 收尾不能放掉 B 的 stopping 锁');
+
+  stopCalls[1].release();
+  const stoppedB = await stopB;
+  assert.equal(stoppedB.environment.status, 'disconnected');
+  assert.equal(stoppedB.environment.enabled, false);
+  await hub.closeAll();
+});
+
+test('hub：closeAll 回收持锁操作的 stopping，失败重启后可重新连接', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-close-release-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = '8'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && req.headers['x-yam-token'] === token) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let stopRelease = null;
+  let stopStartedResolve = null;
+  const stopStarted = new Promise((resolve) => {
+    stopStartedResolve = resolve;
+  });
+  let connectCalls = 0;
+  const driver = {
+    async connect() {
+      connectCalls += 1;
+      return {
+        token,
+        remotePort: 18089,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7008,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() {
+      stopStartedResolve?.();
+      return new Promise((resolve) => {
+        stopRelease = resolve;
+      });
+    },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort) {
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'host-close' });
+  await hub.connect('prod');
+  assert.equal(hub.get('prod').status, 'ready');
+  const stopPromise = hub.stop('prod');
+  await stopStarted;
+  const closePromise = hub.closeAll();
+  stopRelease({ stopped: true });
+  await stopPromise;
+  await closePromise;
+
+  // 模拟失败重启：同一个 hub 重新开启自动连接，然后手动显式连接。
+  await hub.startAutoConnect();
+  const probe = await Promise.race([
+    hub.connect('prod').then((env) => ({ status: env?.status, code: null }), (err) => ({ status: null, code: err.code || err.message })),
+    new Promise((resolve) => setTimeout(() => resolve({ status: null, code: 'TIMEOUT' }), 1000)),
+  ]);
+  assert.equal(probe.code, null, 'closeAll 后不能残留 ENV_BUSY');
+  assert.equal(probe.status, 'ready');
+  assert.equal(hub.readyTarget('prod')?.ok, true);
+  assert.ok(connectCalls >= 2, '失败重启后自动/显式连接应重新调用远端 driver.connect');
+  await hub.closeAll();
+});
+
+test('hub：同名环境在途连接交错不会被旧任务写入/探测新实例', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-interleave-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const tokenA = '3'.repeat(24);
+  const tokenB = '4'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && [tokenA, tokenB].includes(req.headers['x-yam-token'])) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let releaseA;
+  let aStartedResolve = null;
+  const aStarted = new Promise((resolve) => {
+    aStartedResolve = resolve;
+  });
+  const driver = {
+    async connect(env) {
+      if (env.host === 'host-a') {
+        aStartedResolve?.();
+        return new Promise((resolve) => {
+          releaseA = () => resolve({
+            token: tokenA,
+            remotePort: 18086,
+            serviceKind: 'managed',
+            version: yamVersion(),
+            runtimePath: '/tmp/fake',
+            pid: 7004,
+            checks: [],
+          });
+        });
+      }
+      return {
+        token: tokenB,
+        remotePort: 18086,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7005,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { return { stopped: true }; },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnelTokens = [];
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort, opts = {}) {
+      tunnelTokens.push(opts.token);
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'host-a' });
+  const aPromise = hub.connect('prod');
+  await aStarted;
+  // CLI 删除 A、登记 B，并让 hub 列表观察到 A 缺失（旧 state 被删除）
+  removeEnvironment(home, 'prod');
+  addEnvironment(home, { id: 'prod', name: 'prod', host: 'host-b' });
+  hub.list();
+  const bResult = await hub.connect('prod');
+  assert.equal(bResult.status, 'ready');
+  releaseA();
+  await assert.rejects(() => aPromise, (err) => err.code === 'ENV_CANCELLED' || err.code === 'ENV_REMOVED');
+  const after = hub.get('prod');
+  assert.equal(after.status, 'ready');
+  assert.equal(after.instanceId, getEnvironment(home, 'prod').instanceId);
+  assert.equal(getEnvironment(home, 'prod').token, tokenB, '旧 A 结果不能写入新 B 登记');
+  assert.deepEqual(tunnelTokens, [tokenB], '只用 B 的 token 建立/探测隧道');
+  await hub.closeAll();
+});
+
+test('hub：external stop 拒绝后不残留 rejected connecting，后续连接仍可用', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-external-stop-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = '5'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && req.headers['x-yam-token'] === token) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let connects = 0;
+  const driver = {
+    async connect() {
+      connects += 1;
+      return {
+        token,
+        remotePort: 18087,
+        serviceKind: 'external',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 7006,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('should not be called for external'); },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key, target, remotePort) {
+      const entry = { key, localPort: healthPort, remotePort, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+  });
+  hub.add({ name: 'prod', host: 'host-ext' });
+  await hub.connect('prod');
+  await assert.rejects(() => hub.stop('prod'), (err) => err.code === 'ENV_EXTERNAL_SERVICE');
+  assert.equal(hub.get('prod').status, 'ready');
+  assert.ok(hub.readyTarget('prod'), 'external stop 拒绝后 readyTarget 仍可用');
+  const again = await hub.connect('prod');
+  assert.equal(again.status, 'ready');
+  assert.equal(connects, 1, '后续连接复用可用隧道，不返回已拒绝的旧任务');
+  await hub.closeAll();
 });
 
 test('CLI：yam env 管理命令与 yam --env 远程命令透传', async (t) => {
@@ -698,6 +1644,14 @@ test('CLI：yam env 管理命令与 yam --env 远程命令透传', async (t) => 
   const stopOut = collect();
   assert.equal(await envCommand({ home, runner: remote.runner, args: ['stop', 'prod'], values: {}, out: (l) => stopOut.write(`${l}\n`) }), 0);
   assert.match(stopOut.text(), /已停止远程 yam/);
+  assert.equal(getEnvironment(home, 'prod').enabled, false, 'CLI 停止后禁用环境，避免下次启动又拉起服务');
+
+  const reconnectOut = collect();
+  assert.equal(await envCommand({ home, runner: remote.runner, args: ['connect', 'prod'], values: {}, out: (l) => reconnectOut.write(`${l}\n`) }), 0);
+  assert.equal(getEnvironment(home, 'prod').enabled, true, 'CLI 显式连接重新启用环境');
+  const stopAgainOut = collect();
+  assert.equal(await envCommand({ home, runner: remote.runner, args: ['stop', 'prod'], values: {}, out: (l) => stopAgainOut.write(`${l}\n`) }), 0);
+  assert.equal(getEnvironment(home, 'prod').enabled, false);
 
   const rmOut = collect();
   assert.equal(await envCommand({ home, runner: remote.runner, args: ['rm', 'prod'], values: {}, out: (l) => rmOut.write(`${l}\n`) }), 0);
@@ -821,6 +1775,73 @@ test('remote-tunnel：假 ssh 转发建立、复用、关闭', async () => {
   assert.equal(manager.get('prod'), null);
 });
 
+test('remote-tunnel：非主动退出会通知 onExit，主动 close 不通知', async () => {
+  let resolveExit;
+  let exits = 0;
+  let killCalls = 0;
+  const server = net.createServer((sock) => sock.end());
+  const manager = createTunnelManager({
+    spawnTunnel: (target, { localPort }) => {
+      server.listen(localPort, '127.0.0.1');
+      return {
+        pid: process.pid,
+        exited: new Promise((resolve) => {
+          resolveExit = resolve;
+        }),
+        stderr: () => '',
+        kill() {
+          killCalls += 1;
+        },
+      };
+    },
+    probeHealth: async () => ({ ok: true }),
+    readinessTimeoutMs: 2000,
+    onExit: () => {
+      exits += 1;
+    },
+  });
+  const entry = await manager.ensure('prod', { destination: 'prod' }, 7777, { token: 'x' });
+  assert.ok(entry.ready);
+  resolveExit({ code: 255, stderr: 'connection reset' });
+  await waitFor(() => exits === 1, { timeoutMs: 1000, label: '隧道意外退出通知 hub' });
+  assert.equal(manager.get('prod'), null);
+  await new Promise((resolve) => server.close(resolve));
+
+  let resolveExit2;
+  let exits2 = 0;
+  const server2 = net.createServer((sock) => sock.end());
+  const manager2 = createTunnelManager({
+    spawnTunnel: (target, { localPort }) => {
+      server2.listen(localPort, '127.0.0.1');
+      let done = false;
+      return {
+        pid: process.pid,
+        exited: new Promise((resolve) => {
+          resolveExit2 = resolve;
+        }),
+        stderr: () => '',
+        kill() {
+          killCalls += 1;
+          if (done) return;
+          done = true;
+          resolveExit2({ code: 0 });
+        },
+      };
+    },
+    probeHealth: async () => ({ ok: true }),
+    readinessTimeoutMs: 2000,
+    onExit: () => {
+      exits2 += 1;
+    },
+  });
+  await manager2.ensure('prod', { destination: 'prod' }, 7777, { token: 'x' });
+  await manager2.close('prod');
+  await sleep(20);
+  await new Promise((resolve) => server2.close(resolve));
+  assert.equal(exits2, 0, '主动关闭不触发意外退出重连');
+  assert.equal(killCalls, 1);
+});
+
 test('hub：预检失败时保留 checks、环境状态为 error，obtainTarget 返回明确错误', async () => {
   const root = tmp('yam-env-hub-fail-');
   testRoots.add(root);
@@ -830,8 +1851,10 @@ test('hub：预检失败时保留 checks、环境状态为 error，obtainTarget 
     { id: 'node', label: 'Node.js >= 22', status: 'ok', message: 'Node 24' },
     { id: 'pi', label: 'Pi 已安装', status: 'fail', message: '远程主机找不到 pi' },
   ];
+  let connectCalls = 0;
   const driver = {
     async connect() {
+      connectCalls += 1;
       throw new RemoteEnvError('远程主机找不到 pi', { checks, code: 'ENV_PRECHECK_FAILED' });
     },
     async update() {
@@ -868,8 +1891,13 @@ test('hub：预检失败时保留 checks、环境状态为 error，obtainTarget 
   assert.equal(target.ok, false);
   assert.equal(target.code, 'ENV_PRECHECK_FAILED');
   assert.ok(target.checks.some((c) => c.status === 'fail'));
+  assert.equal(connectCalls, 1, '退避期间代理请求不绕过等待再次连接');
+  const target2 = await hub.obtainTarget('bad');
+  assert.equal(target2.ok, false);
+  assert.equal(connectCalls, 1);
   const checked = await hub.check('bad');
   assert.equal(checked.ok, false);
+  await hub.closeAll();
 });
 
 test('CLI bin：--version 与 yam env add --no-connect / ls --json', () => {
@@ -1149,4 +2177,143 @@ test('hub：持久化/缓存 serviceKind 不一致时 update 不关闭可用隧�
   assert.equal(after.serviceKind, 'external');
   assert.ok(tunnel.get('prod'), '更新发现外部服务后应恢复隧道');
   assert.equal(connectCalls, 2);
+});
+
+
+test('hub：enabled 环境启动自动连接/重连；断开/停止后不再自动连接', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-auto-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = 'c'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && req.headers['x-yam-token'] === token) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, instance: 'fake', version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let attempts = 0;
+  let stopCalls = 0;
+  let alwaysFail = false;
+  const driver = {
+    async connect() {
+      attempts += 1;
+      if (attempts === 1 || alwaysFail) throw new Error('模拟首次启动离线');
+      return {
+        token,
+        remotePort: 18081,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 5252,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { stopCalls += 1; return { stopped: true }; },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key) {
+      const entry = { key, localPort: healthPort, remotePort: 18081, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+    autoConnectRetryMs: 20,
+    autoConnectMaxRetryMs: 80,
+  });
+  const added = hub.add({ name: 'prod', host: 'prod-box' });
+  assert.equal(added.enabled, true, '新环境默认 enabled');
+  await hub.startAutoConnect();
+  await waitFor(() => hub.get('prod').status === 'ready' && attempts === 2, {
+    timeoutMs: 2000,
+    label: '首次启动连接失败后退避重试成功',
+  });
+  assert.equal(hub.get('prod').enabled, true);
+  assert.ok(tunnel.get('prod'));
+
+  const disconnected = await hub.disconnect('prod');
+  assert.equal(disconnected.enabled, false, '断开后环境变为 disabled');
+  assert.equal(disconnected.status, 'disconnected');
+  assert.equal(tunnel.get('prod'), null, '断开只关闭本地隧道');
+  assert.equal(stopCalls, 0, '断开不停止远程 yam 服务');
+  assert.equal(attempts, 2);
+  const blockedTarget = await hub.obtainTarget('prod');
+  assert.equal(blockedTarget.ok, false);
+  assert.equal(blockedTarget.code, 'ENV_UNAVAILABLE');
+  assert.equal(attempts, 2, 'disabled 环境的代理请求不会尝试重新连接');
+  await hub.closeAll();
+
+  const hub2 = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+    autoConnectRetryMs: 20,
+    autoConnectMaxRetryMs: 80,
+  });
+  await hub2.startAutoConnect();
+  await sleep(80);
+  assert.equal(attempts, 2, 'disabled 环境启动时不会自动连接');
+  assert.equal(hub2.get('prod').status, 'disconnected');
+
+  const connected = await hub2.connect('prod');
+  assert.equal(connected.enabled, true, '显式连接会重新启用环境');
+  assert.equal(connected.status, 'ready');
+  assert.equal(attempts, 3);
+  assert.ok(tunnel.get('prod'));
+
+  const disc2 = await hub2.disconnect('prod');
+  assert.equal(disc2.enabled, false);
+  assert.equal(disc2.status, 'disconnected');
+
+  alwaysFail = true;
+  await assert.rejects(() => hub2.connect('prod'), /模拟首次启动离线/);
+  await waitFor(() => hub2.get('prod').status === 'error' && hub2.get('prod').autoRetrying === true, {
+    timeoutMs: 2000,
+    label: '显式连接失败后进入自动重试',
+  });
+  assert.equal(hub2.get('prod').enabled, true, '显式连接失败也会保持 enabled 并继续自动重试');
+  assert.equal(attempts, 4);
+  const stoppedRetry = await hub2.disconnect('prod');
+  assert.equal(stoppedRetry.enabled, false);
+  assert.equal(stoppedRetry.status, 'disconnected');
+  assert.equal(stoppedRetry.autoRetrying, false);
+  await sleep(120);
+  assert.equal(attempts, 4, '断开后取消后续自动重试');
+
+  alwaysFail = false;
+  await hub2.connect('prod');
+  await waitFor(() => hub2.get('prod').status === 'ready', { timeoutMs: 2000, label: '再次连接成功' });
+  assert.equal(attempts, 5);
+  assert.ok(tunnel.get('prod'));
+
+  const stopped = await hub2.stop('prod');
+  assert.equal(stopped.environment.status, 'disconnected');
+  assert.equal(stopped.environment.enabled, false, '停止远程服务后环境保持 disabled');
+  assert.equal(stopCalls, 1);
+  assert.equal(getEnvironment(home, 'prod').service, null);
+  assert.equal(getEnvironment(home, 'prod').enabled, false);
+  await hub2.closeAll();
+  await hub.closeAll();
 });

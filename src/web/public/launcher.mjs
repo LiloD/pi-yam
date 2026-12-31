@@ -8,18 +8,31 @@ function samePath(a, b) {
   return x === y;
 }
 
+function launcherSessionKey(envId, wsId, file) {
+  const env = envId || 'local';
+  return env === 'local' ? `${wsId}\n${file}` : `${env}\u0000${wsId}\n${file}`;
+}
+
 export function launcherRowsFromState(
   workspaces = [],
-  { currentWs = null, currentSession = null, unreadOf = null } = {},
+  { currentEnv = 'local', currentWs = null, currentSession = null, unreadOf = null } = {},
 ) {
   const rows = [];
   for (const ws of workspaces || []) {
+    const envId = ws?.envId || 'local';
+    const envLabel = ws?.envLabel || (envId === 'local' ? '本机' : envId);
+    const stale = Boolean(ws?.stale);
+    const cachedAt = Number(ws?.cachedAt) || 0;
     for (const s of ws?.sessions?.items || []) {
       if (!s?.attached) continue;
       const at = Number(s.at || s.sentAt || s.mtime || 0);
-      const key = `${ws.id}\n${s.file}`;
+      const key = launcherSessionKey(envId, ws.id, s.file);
       rows.push({
         key,
+        envId,
+        envLabel,
+        stale,
+        cachedAt,
         wsId: ws.id,
         wsLabel: ws.name || ws.id,
         wsDir: ws.dir || '',
@@ -37,8 +50,8 @@ export function launcherRowsFromState(
         streaming: Boolean(s.streaming),
         subagentRunning: Math.max(0, Number(s.subagentRunning) || 0),
         color: s.color || null,
-        unread: typeof unreadOf === 'function' ? Boolean(unreadOf(s)) : Boolean(s.unread),
-        current: currentWs === ws.id && samePath(currentSession, s.file),
+        unread: typeof unreadOf === 'function' ? Boolean(unreadOf(s, ws)) : Boolean(s.unread),
+        current: (currentEnv || 'local') === envId && currentWs === ws.id && samePath(currentSession, s.file),
       });
     }
   }
@@ -47,7 +60,9 @@ export function launcherRowsFromState(
       Number(b.unread) - Number(a.unread) ||
       b.at - a.at ||
       Number(b.current) - Number(a.current) ||
-      a.title.localeCompare(b.title),
+      a.title.localeCompare(b.title) ||
+      String(a.envId || 'local').localeCompare(String(b.envId || 'local')) ||
+      a.key.localeCompare(b.key),
   );
   return rows;
 }
@@ -60,7 +75,7 @@ export function filterLauncherRows(rows = [], query = '') {
     .filter(Boolean);
   if (!tokens.length) return (rows || []).slice();
   return (rows || []).filter((row) => {
-    const hay = [row.title, row.preview, row.wsLabel, row.wsId, row.role, row.file, row.sessionId]
+    const hay = [row.title, row.preview, row.wsLabel, row.wsId, row.role, row.file, row.sessionId, row.envId, row.envLabel]
       .filter((value) => value !== null && value !== undefined)
       .join('\n')
       .toLowerCase();

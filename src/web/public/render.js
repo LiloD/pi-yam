@@ -1051,6 +1051,13 @@ function runningDot() {
 }
 
 export function sessionDotOf(s, { busy = null } = {}) {
+  if (s?.envStale) {
+    return {
+      cls: '',
+      delay: '',
+      title: '环境未连接 · 显示上次同步状态',
+    };
+  }
   const main = busy == null ? Boolean(s?.streaming) : Boolean(busy);
   const sub = Math.max(0, Math.floor(Number(s?.subagentRunning) || 0));
   if (main) {
