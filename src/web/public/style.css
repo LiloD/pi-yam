@@ -5416,7 +5416,7 @@ body,
   margin-top: 6px;
 }
 
-/* 「Tree」会话树 tab（只读视图，口径见 src/web/session-tree.mjs） */
+/* 「Tree」会话树 tab（口径见 src/web/session-tree.mjs） */
 .st {
   display: flex;
   flex-direction: column;

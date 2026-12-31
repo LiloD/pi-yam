@@ -2312,6 +2312,7 @@ function resetEnvironmentClient(targetId) {
   closeEnvironmentsModal();
   closeSideMore();
   closeRowMenu();
+  closeTreeMenu();
   closeColorPicker();
   closeNewSessionMenu();
   closeInboxNewMenu();
@@ -2323,6 +2324,7 @@ function resetEnvironmentClient(targetId) {
     '#launcher-overlay',
     '#env-overlay',
     '#row-menu',
+    '#tree-node-menu',
     '#color-pop',
     '#new-session-menu',
     '#new-session-model-menu',

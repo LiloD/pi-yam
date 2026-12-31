@@ -2222,6 +2222,22 @@ test('web：POST /api/ws/:id/fork 按用户消息前缀快照生成新会话，�
   assert.equal(eNode.at(-1).type, 'session_info');
   assert.equal(eNode.at(-1).parentId, 'm2');
   assert.equal(fs.readFileSync(file, 'utf8'), original, '节点 fork 也不动源会话文件');
+  const danglingAssistant = assistantLine('da1', 'du1', '我先读一下', 2000);
+  danglingAssistant.message.stopReason = 'toolUse';
+  danglingAssistant.message.content.push({ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} });
+  const danglingFile = writeSession(
+    sessionsRoot,
+    w1,
+    [
+      { type: 'session', version: 3, id: 's-dangling', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      userLine('du1', null, '帮我跑一下', 1000),
+      danglingAssistant,
+    ],
+    'dangling-fork',
+  );
+  const danglingFork = await post('/api/ws/w1/fork', { session: danglingFile, entryId: 'da1', atEntry: true });
+  assert.equal(danglingFork.status, 400, '悬空 toolUse 节点不能作为 atEntry fork 点');
+  assert.match((await danglingFork.json()).error, /未完成的工具调用/);
   const noTarget = await post('/api/ws/w1/fork', { session: file, forkAt: 123 });
   assert.equal(noTarget.status, 400, '找不到目标用户消息');
   const filesBeforeFork = fs.readdirSync(path.dirname(file)).sort();
