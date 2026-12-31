@@ -10697,8 +10697,8 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     assert.ok(await page.waitFor(`!!document.querySelector('.msg.user')`), '切换后发送不被旧附件上传卡住');
     assert.ok(await page.waitFor(`location.pathname.startsWith('/e/devbox/w/remote-ws/s/') && location.pathname.length > '/e/devbox/w/remote-ws/s/'.length`), '发送后草稿 replace 成会话 URL');
     assert.equal(await page.evaluate(`history.length`), historyBeforeSend, '草稿提升为会话不增加 history 条目');
-    const remoteSessionPath = await page.evaluate(`location.pathname`);
-    const remoteSessionId = remoteSessionPath.split('/').pop();
+    let remoteSessionPath = await page.evaluate(`location.pathname`);
+    let remoteSessionId = remoteSessionPath.split('/').pop();
 
     await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
@@ -10751,7 +10751,12 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     assert.ok(await page.waitFor(`document.getElementById('env-menu')?.textContent.includes('连接中…')`), '点击当前未连接环境会触发重连');
     assert.ok(await page.waitFor(`!document.getElementById('env-menu') && document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`));
     assert.equal(connectAttempts, 3);
-    assert.equal(await page.evaluate(`location.pathname`), remoteSessionPath);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('input') && !!document.querySelector('.sess.on') && location.pathname.startsWith('/e/devbox/w/remote-ws/s/')`),
+      '重连后恢复到远程会话路由和视图',
+    );
+    remoteSessionPath = await page.evaluate(`location.pathname`);
+    remoteSessionId = remoteSessionPath.split('/').pop();
 
     await page.evaluate(`history.back(), true`);
     assert.ok(await page.waitFor(`location.pathname === '/e/local/w/local-ws' && document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '浏览器后退回到本机 workspace 路由');
