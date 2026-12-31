@@ -108,6 +108,16 @@ export function applySessionTreeBuffer(state, buf) {
   return used;
 }
 
+export function sessionTreeHasNode(snapshot, id) {
+  const stack = Array.isArray(snapshot?.roots) ? [...snapshot.roots] : [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node?.id === id) return true;
+    if (Array.isArray(node?.children)) stack.push(...node.children);
+  }
+  return false;
+}
+
 export function sessionTreeSnapshot(state) {
   const copies = new Map();
   const roots = [];

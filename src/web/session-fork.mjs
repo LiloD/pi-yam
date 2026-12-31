@@ -118,11 +118,13 @@ export function planFork(buf, opts = {}) {
   const activeUsers = chain.filter((rec) => isUserEntry(rec.obj));
 
   let target = null;
+  let included = null;
   if (opts.entryId != null && opts.entryId !== '') {
     const rec = byId.get(String(opts.entryId));
     if (!rec) throw forkError('找不到这条记录', 400);
-    if (!isUserEntry(rec.obj)) throw forkError('fork 点必须是用户消息', 400);
-    target = rec;
+    if (isUserEntry(rec.obj)) target = rec;
+    else if (opts.atEntry === true) included = rec;
+    else throw forkError('fork 点必须是用户消息', 400);
   } else if (opts.userIndex != null && opts.userIndex !== '') {
     const n = Number(opts.userIndex);
     if (!Number.isInteger(n) || n < 1) throw forkError('非法 userIndex', 400);
@@ -152,9 +154,14 @@ export function planFork(buf, opts = {}) {
     if (!target) throw forkError('这个会话还没有用户消息，无法 fork', 400);
   }
 
-  // fork 点到父节点那一行为止；父节点若是悬空的 assistant(toolUse)，再往上回退，避免半截工具调用
-  let parent = null;
-  {
+  let prefix = [];
+  let lastKeptId = null;
+  if (included) {
+    prefix = lines.slice(1, included.line + 1);
+    lastKeptId = entryIdOf(included.obj);
+  } else {
+    // fork 点到父节点那一行为止；父节点若是悬空的 assistant(toolUse)，再往上回退，避免半截工具调用
+    let parent = null;
     const seen = new Set();
     let parentId = target.obj.parentId ?? null;
     while (parentId != null) {
@@ -169,10 +176,9 @@ export function planFork(buf, opts = {}) {
       parent = rec;
       break;
     }
+    prefix = parent ? lines.slice(1, parent.line + 1) : [];
+    lastKeptId = parent ? entryIdOf(parent.obj) : null;
   }
-
-  const prefix = parent ? lines.slice(1, parent.line + 1) : [];
-  const lastKeptId = parent ? entryIdOf(parent.obj) : null;
 
   const nowIso = opts.now || new Date().toISOString();
   const newId = opts.newId || crypto.randomUUID();
@@ -197,8 +203,8 @@ export function planFork(buf, opts = {}) {
     content,
     sessionId: newId,
     name,
-    text: contentText(target.obj.message?.content),
-    targetEntryId: target.obj.id,
+    text: included ? '' : contentText(target.obj.message?.content),
+    targetEntryId: (included ?? target).obj.id,
     parentEntryId: lastKeptId,
     timestamp: nowIso,
   };

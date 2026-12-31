@@ -28,7 +28,7 @@ import { MAX_BYTES, dirFor, storedName, safeName, insideStore, removeFile, mimeO
 import { sessionPreviewOf, setAttachmentRoot } from './public/render.js';
 
 import { foldEntries, withoutImageData, slimTranscript } from './timeline.mjs';
-import { applySessionTreeBuffer, consumedLineBytes, createSessionTree, sessionTreeSnapshot } from './session-tree.mjs';
+import { applySessionTreeBuffer, consumedLineBytes, createSessionTree, sessionTreeHasNode, sessionTreeSnapshot } from './session-tree.mjs';
 import { forkSessionFile, forkSessionNameFromMessage } from './session-fork.mjs';
 import { planBrief, planFromMessage, planPoints } from '../plan.mjs';
 import { planMetrics } from '../plan-metrics.mjs';
@@ -2568,6 +2568,7 @@ export async function serve({
           try {
             fork = forkSessionFile(real, {
               entryId,
+              atEntry: body.atEntry === true,
               forkAt,
               userIndex,
               title: sessionTitle(real),
@@ -2614,6 +2615,49 @@ export async function serve({
             sessionFile: a?.sessionFile || fork.sessionFile,
             key: forkedAgent.key,
             disposition: d?.disposition || 'handled',
+          });
+        }
+
+        if (req.method === 'POST' && action === 'session-tree-label') {
+          const body = await readRequestBody(req).catch(() => ({}));
+          const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+          if (!/^[A-Za-z0-9._-]{1,128}$/.test(entryId)) return json(400, { error: '非法节点 id' });
+          if (!body.session) return json(400, { error: '缺少 session 参数' });
+          if (typeof body.label !== 'string') return json(400, { error: '缺少 label 参数' });
+          const label = body.label.replace(/[\r\n\t]+/g, ' ').trim();
+          if ([...label].length > 40) return json(400, { error: '标签最多 40 个字' });
+          let real;
+          try {
+            real = sessionPathOf(wsDir(id), body.session);
+          } catch (err) {
+            return json(400, { error: err.message });
+          }
+          const before = sessionTreeOfReal(real);
+          if (!before) return json(404, { error: '读不了会话文件' });
+          if (!sessionTreeHasNode(before.snapshot, entryId)) return json(400, { error: '节点不存在' });
+          let agent;
+          try {
+            agent = await startAgent(id, { session: real, snapshot: false });
+          } catch (err) {
+            return json(err.status || 500, { error: err.message });
+          }
+          let d;
+          const command = label ? `/yam-label ${entryId} ${label}` : `/yam-label ${entryId}`;
+          try {
+            d = await hub.prompt(agent.key, command);
+          } catch (err) {
+            return json(500, { error: err.message, key: agent.key, sessionFile: agent.sessionFile || real });
+          }
+          const a = (await hub.status(agent.key).catch(() => null)) || agent;
+          const after = sessionTreeOfReal(real) || before;
+          return json(200, {
+            key: agent.key,
+            sessionFile: a?.sessionFile || agent.sessionFile || real,
+            disposition: d?.disposition || 'handled',
+            changed: after.version !== before.version,
+            file: real,
+            version: after.version,
+            ...after.snapshot,
           });
         }
 

@@ -9900,6 +9900,43 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       '当前 leaf 是最后一条助手回复',
     );
 
+    const rowBg = (id) =>
+      page.evaluate(`getComputedStyle(document.querySelector('#pane-tree [data-node="${id}"] > .st-row')).backgroundColor`);
+    assert.equal(await page.evaluate(`document.querySelector('#pane-tree .st-selected')?.dataset.node`), 'm6', '进 Tree tab 默认选中当前 leaf');
+    assert.equal(await rowBg('m1'), 'rgba(0, 0, 0, 0)', 'C 方案只给 leaf 底色，active 祖先行不染色');
+    assert.notEqual(await rowBg('m6'), 'rgba(0, 0, 0, 0)', '当前 leaf 行有底色');
+    const dots = await page.evaluate(`(() => {
+      const style = (id) => getComputedStyle(document.querySelector('#pane-tree [data-node="' + id + '"] .st-dot'));
+      return { active: style('m1').boxShadow, leaf: style('m6').boxShadow };
+    })()`);
+    assert.notEqual(dots.active, 'none', 'active 路径圆点有光环');
+    assert.ok(dots.leaf.length > dots.active.length, 'leaf 圆点光环更强');
+
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))`);
+    assert.ok(await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm5'`), 'ArrowUp 选中上一条可见节点');
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m6"].st-leaf')`), true, '移动选中不改变当前 leaf');
+    const selectedBg = await rowBg('m5');
+    const leafBg = await rowBg('m6');
+    assert.notEqual(selectedBg, 'rgba(0, 0, 0, 0)', '选中行有背景色');
+    assert.notEqual(selectedBg, leafBg, '选中行和 leaf 行的背景色不同');
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))`);
+    assert.ok(await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm6'`), 'ArrowDown 选中下一条可见节点');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m6"].st-selected.st-leaf')`),
+      '选中正好是 leaf 时两个状态叠加',
+    );
+    assert.notEqual(await rowBg('m6'), leafBg, '选中+leaf 背景比普通 leaf 更亮');
+
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat'`,
+      ),
+      'Enter 等同点击选中的节点',
+    );
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m4"]')`), '回到 Tree tab');
+
     await page.evaluate(`document.querySelector('#pane-tree [data-node="m4"]').click(), true`);
     assert.ok(
       await page.waitFor(
@@ -10006,6 +10043,20 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     assert.equal(branch.m5, branch.n1, '同级分支头左对齐');
     assert.ok(branch.m5 - branch.m4 >= 24, '分支头比父节点缩进足够明显（至少 24px）');
     assert.ok(branch.m6 - branch.m5 >= 18, '分支续链比分支头再缩进一层（Pi TUI 布局）');
+    const lineHeights = await page.evaluate(`(() => {
+      const style = (id, sel) => getComputedStyle(document.querySelector('#pane-tree [data-node="' + id + '"] ' + sel), '::after').height;
+      return { active: style('n1', '.st-col-end'), inactive: style('m5', '.st-col-tee') };
+    })()`);
+    assert.equal(lineHeights.active, '2px', 'active 路径连线加粗到 2px');
+    assert.equal(lineHeights.inactive, '1px', '旧分支连线保持 1px');
+    const stem = await page.evaluate(`(() => {
+      const col = document.querySelector('#pane-tree [data-node="m5"] .st-col-tee');
+      return { vertical: getComputedStyle(col, '::before').backgroundColor, stub: getComputedStyle(col, '::after').backgroundColor };
+    })()`);
+    assert.match(stem.vertical, /138, 173, 255/, '当前分支主干经过旁支行时竖线也保持亮蓝');
+    assert.match(stem.stub, /170, 185, 205/, '旁支自己的横向短线保持灰色');
+    const gutterStem = await page.evaluate(`getComputedStyle(document.querySelector('#pane-tree [data-node="m6"] .st-col-gutter'), '::before').backgroundColor`);
+    assert.match(gutterStem, /138, 173, 255/, '旁支后代行上的主干竖线也保持亮蓝');
 
     const activePane = `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`;
     assert.equal(
@@ -10061,6 +10112,114 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       await page.waitFor(`document.getElementById('pane-tree')?.innerText.includes('写到一半的消息')`),
       '整行落盘后 Tree 自动刷新',
     );
+
+    const rowCenter = await page.evaluate(`(() => {
+      const r = document.querySelector('#pane-tree [data-node="m5"] .st-row').getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    await page.move(rowCenter.x, rowCenter.y);
+    assert.ok(
+      await page.waitFor(
+        `getComputedStyle(document.querySelector('#pane-tree [data-node="m5"] .st-time')).opacity === '0' &&
+          getComputedStyle(document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn')).opacity === '1'`,
+      ),
+      '悬停节点行时日期隐藏、⋯ 操作按钮出现',
+    );
+
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tree-node-menu')`), '点 ⋯ 打开节点操作菜单');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#tree-node-menu [data-tree-action]')].map((b) => b.dataset.treeAction)`),
+      ['goto', 'fork', 'set-label'],
+      '节点操作包含跳转、fork、标签',
+    );
+    await page.evaluate(`document.querySelector('#tree-node-menu [data-tree-action="set-label"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal .modal-input')`), '标签操作打开标签输入框');
+    await page.evaluate(`(() => {
+      const el = document.querySelector('.modal .modal-input');
+      el.value = '分支 B 起点';
+      document.querySelector('.modal button.primary').click();
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree [data-node="m5"] .st-label')?.textContent === '分支 B 起点'`),
+      '保存后节点上立即显示标签',
+    );
+    assert.equal(await page.evaluate(activePane), 'tree', '菜单设置标签不能触发切分支跳转');
+    const labelLine = lastLine();
+    assert.equal(labelLine.type, 'label');
+    assert.equal(labelLine.targetId, 'm5');
+    assert.equal(labelLine.label, '分支 B 起点');
+    assert.equal(
+      await page.evaluate(`document.getElementById('session-tree-labels-only')?.textContent`),
+      '只看标签 1',
+    );
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('#tree-node-menu [data-tree-action="clear-label"]')`),
+      '已有标签时菜单多出清除标签',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#tree-node-menu [data-tree-action]')].map((b) => b.dataset.treeAction)`),
+      ['goto', 'fork', 'edit-label', 'clear-label'],
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+    assert.ok(await page.waitFor(`!document.querySelector('#tree-node-menu')`), 'Esc 关闭节点菜单');
+
+    await page.evaluate(`document.getElementById('session-tree-labels-only').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('session-tree-labels-only')?.getAttribute('aria-pressed') === 'true' &&
+          !!document.querySelector('#pane-tree [data-node="m5"]') &&
+          !document.querySelector('#pane-tree [data-node="n1"]') &&
+          !document.querySelector('#pane-tree [data-node="m6"]')`,
+      ),
+      '只看标签时保留标签节点及其祖先路径，隐藏其它旁支',
+    );
+    assert.ok(await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m1"]')`), '祖先路径仍在');
+    await page.evaluate(`document.getElementById('session-tree-labels-only').click(), true`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('session-tree-labels-only').getAttribute('aria-pressed').includes('true') && !!document.querySelector('#pane-tree [data-node="n1"]')`),
+      '关掉筛选恢复整棵树',
+    );
+
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"] .st-label').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.modal .modal-input')?.value === '分支 B 起点'`), '点已有标签可编辑');
+    await page.evaluate(`(() => {
+      const el = document.querySelector('.modal .modal-input');
+      el.value = '';
+      document.querySelector('.modal button.primary').click();
+    })()`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('#pane-tree [data-node="m5"] .st-label')`),
+      '留空保存即清除标签',
+    );
+    const clearedLine = lastLine();
+    assert.equal(clearedLine.type, 'label');
+    assert.equal(clearedLine.targetId, 'm5');
+    assert.equal('label' in clearedLine, false);
+
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m4"] .st-menu-btn').click(), true`);
+    await page.evaluate(`document.querySelector('#tree-node-menu [data-tree-action="goto"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'chat' &&
+          document.getElementById('timeline')?.innerText.includes('已经定位到原因了') &&
+          !document.getElementById('timeline')?.innerText.includes('再确认一下')`,
+      ),
+      '节点菜单里的跳转与点节点行为一致',
+    );
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m5"]')`), '回到 Tree tab');
+
+    const filesBeforeFork = fs.readdirSync(path.dirname(file)).length;
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn').click(), true`);
+    await page.evaluate(`document.querySelector('#tree-node-menu [data-tree-action="fork"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.toast')?.textContent.includes('已从该节点 fork')`),
+      '节点菜单里的 fork 创建并打开新会话',
+    );
+    assert.equal(fs.readdirSync(path.dirname(file)).length, filesBeforeFork + 1, '多出一个新会话文件');
+    assert.equal(await page.evaluate(`document.getElementById('input')?.value`), '再确认一下', '用户消息节点 fork 后把原文预填回输入框');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

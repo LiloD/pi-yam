@@ -59,6 +59,7 @@ if (process.env.FAKE_PI_ENV_FILE) {
 }
 
 let gotoSeq = 0;
+let labelSeq = 0;
 
 function sessionFileEntries() {
   try {
@@ -508,6 +509,43 @@ function handle(cmd) {
             notifyType: 'info',
           });
         }
+        respond();
+        return;
+      }
+
+      if (/^\/yam-label(\s|$)/.test(String(cmd.message))) {
+        const rest = String(cmd.message).replace(/^\/yam-label\s*/, '').trim();
+        const split = rest.search(/\s/);
+        const targetId = split < 0 ? rest : rest.slice(0, split);
+        const label = split < 0 ? '' : rest.slice(split).trim();
+        const respond = () => out({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } });
+        if (!sessionFile || !targetId) {
+          respond();
+          return;
+        }
+        const entries = sessionFileEntries();
+        const entry = entries.find((e) => e.id === targetId && e.type !== 'session');
+        if (!entry) {
+          out({
+            type: 'extension_ui_request',
+            id: `label-err-${++labelSeq}`,
+            method: 'notify',
+            message: `节点不存在：${targetId}`,
+            notifyType: 'error',
+          });
+          respond();
+          return;
+        }
+        const leafId = entries.filter((e) => e.type !== 'session' && e.id).at(-1)?.id ?? null;
+        const labelEntry = {
+          type: 'label',
+          id: `label${++labelSeq}`,
+          parentId: leafId,
+          timestamp: new Date().toISOString(),
+          targetId,
+          ...(label ? { label } : {}),
+        };
+        fs.appendFileSync(sessionFile, `${JSON.stringify(labelEntry)}\n`, 'utf8');
         respond();
         return;
       }

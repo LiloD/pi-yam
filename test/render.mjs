@@ -55,6 +55,7 @@ import {
   planStripHtml,
   planMetricsHtml,
   sessionTreeHtml,
+  sessionTreeLabelCount,
   waitingStripHtml,
 } from '../src/web/public/render.js';
 import { briefOfToolCall } from '../src/web/public/messages.mjs';
@@ -2934,8 +2935,8 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
   });
   assert.match(html, /data-node="u1"[^>]*data-depth="0"/);
   assert.match(html, /data-node="a1"[^>]*data-depth="0"/, '单链一路保持在同一层，不越缩越深');
-  assert.match(html, /data-node="b1"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-tee"><\/span><\/span>/);
-  assert.match(html, /data-node="b2"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-end"><\/span><\/span>/);
+  assert.match(html, /data-node="b1"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-tee st-col-vert-active"><\/span><\/span>/);
+  assert.match(html, /data-node="b2"[^>]*data-depth="1"[^>]*><div class="st-row"><span class="st-prefix"[^>]*><span class="st-col st-col-end st-col-vert-active"><\/span><\/span>/);
   assert.match(html, /data-node="d"[^>]*data-depth="2"/, '分支的第一代续链再缩进一层（对齐 Pi TUI）');
   const rowSeg = (id) => html.match(new RegExp(`data-node="${id}"[^>]*><div class="st-row">(.*?)<span class="st-dot"`))?.[1] || '';
   assert.equal(rowSeg('u1').includes('st-prefix'), false, '根链不缩进');
@@ -2947,6 +2948,7 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
   assert.equal(/data-tree-fold="b1"/.test(rowSeg('b1')), false, '叶子节点不显示折叠按钮');
   assert.match(rowSeg('b1'), /st-fold-slot/, '不可折叠行也保留折叠槽位，保证同层对齐');
   assert.match(rowSeg('b2'), /data-tree-fold="b2"/, '分支头有子节点可折叠');
+  assert.match(rowSeg('b1'), /st-col-tee st-col-vert-active/, '当前分支经过的竖线在非 active 旁支行上也标成亮线');
   assert.equal(/data-tree-fold="d"/.test(rowSeg('d')), false);
 
   assert.match(html, /&lt;b&gt;用户&lt;\/b&gt;/);
@@ -2954,10 +2956,21 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
   assert.match(html, /<span class="st-badge">用户<\/span>/);
   assert.match(html, /<span class="st-badge">助手<\/span>/);
   assert.match(html, /<span class="st-badge">压缩<\/span>/);
-  assert.match(html, /<span class="st-label">起点<\/span>/);
+  assert.match(html, /<button type="button" class="st-label" data-tree-label="u1" data-label="起点"[^>]*>起点<\/button>/);
+  assert.equal(html.includes('st-label-add'), false, '加标签入口收进节点操作菜单');
+  assert.match(
+    html,
+    /<span class="st-right">(?:<span class="st-time">[^<]*<\/span>)?<button type="button" class="st-menu-btn" data-tree-menu="a1"[^>]*aria-expanded="false">⋯<\/button><\/span>/,
+    '节点行尾是时间 + 悬停显示的 ⋯ 操作按钮',
+  );
   assert.match(html, /答&lt;案&gt;/);
   assert.equal((html.match(/st-active/g) || []).length, 4, '只有当前分支路径上的节点是 active');
   assert.equal((html.match(/st-current/g) || []).length, 1, '当前 leaf 只标一个');
+  const selected = sessionTreeHtml(
+    { leafId: 'u1', roots: [{ id: 'u1', type: 'user', preview: '选中', ts: 0, active: true, children: [] }] },
+    { selectedId: 'u1' },
+  );
+  assert.match(selected, /class="st-node st-user st-active st-leaf st-selected st-gotoable"/, '选中项和当前 leaf 可以叠在同一行');
   assert.match(html, /data-node="u1"[^>]*data-goto="u1"/, '用户消息节点可点击切分支');
   assert.match(html, /title="点击切到这条消息之前/, '用户节点的说明写明会切到消息之前');
   assert.match(html, /data-node="a1"[^>]*title="点击切到这条分支"[^>]*data-goto="a1"/);
@@ -2981,9 +2994,51 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
   assert.match(special, /data-node="bs"[^>]*data-goto="bs"/, 'branch_summary 也是 entry，可切过去');
   assert.match(special, /data-node="u9"[^>]*data-goto="u9"/);
 
-  const readonly = sessionTreeHtml({ leafId: 'u1', roots: [{ id: 'u1', type: 'user', preview: '只读', ts: 0, active: true, children: [] }] }, { canSwitch: false });
+  const readonly = sessionTreeHtml(
+    {
+      leafId: 'u1',
+      roots: [{ id: 'u1', type: 'user', preview: '只读', ts: 0, active: true, label: '已有标签', children: [] }],
+    },
+    { canSwitch: false },
+  );
   assert.equal(/data-goto=/.test(readonly), false, '只读视图（子代理）不绑定切换');
   assert.match(readonly, /title="不能切换分支"/);
+  assert.match(readonly, /<span class="st-label">已有标签<\/span>/, '只读视图只展示标签');
+  assert.equal(/data-tree-label/.test(readonly), false, '只读视图不能编辑标签');
+  assert.equal(/data-tree-menu/.test(readonly), false, '只读视图不显示节点操作菜单');
+
+  assert.equal(sessionTreeLabelCount({ roots: [{ id: 'a', label: 'x', children: [{ id: 'b', label: 'y', children: [] }] }] }), 2);
+  const filtered = sessionTreeHtml(
+    {
+      leafId: 'a',
+      roots: [
+        {
+          id: 'a',
+          type: 'user',
+          preview: '根',
+          ts: 0,
+          active: true,
+          children: [
+            { id: 'b', type: 'assistant', preview: '无标签', ts: 0, active: true, children: [] },
+            {
+              id: 'c',
+              type: 'user',
+              preview: '分叉',
+              ts: 0,
+              active: false,
+              children: [{ id: 'd', type: 'assistant', preview: '带标签', ts: 0, active: false, label: '复查', children: [] }],
+            },
+          ],
+        },
+      ],
+    },
+    { labelsOnly: true },
+  );
+  assert.match(filtered, /data-node="a"/, '保留标签节点的祖先路径');
+  assert.match(filtered, /data-node="c"/);
+  assert.match(filtered, /data-node="d"/);
+  assert.equal(filtered.includes('data-node="b"'), false, '不带标签的旁支隐藏');
+  assert.match(sessionTreeHtml({ roots: [{ id: 'a', type: 'user', preview: '根', ts: 0, active: true, children: [] }] }, { labelsOnly: true }), /还没有节点带标签/);
 
   let deep = { id: 'leaf', type: 'assistant', preview: '很深的分支', ts: 0, active: true, children: [] };
   for (let i = 0; i < 10; i++) {
