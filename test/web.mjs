@@ -2211,6 +2211,9 @@ test('web：POST /api/ws/:id/fork 按用户消息前缀快照生成新会话，�
   const notUser = await post('/api/ws/w1/fork', { session: file, entryId: 'm2' });
   assert.equal(notUser.status, 400, '默认入口仍要求 fork 点是用户消息');
   assert.match((await notUser.json()).error, /fork 点必须是用户消息/);
+  const userAtEntry = await post('/api/ws/w1/fork', { session: file, entryId: 'm3', atEntry: true });
+  assert.equal(userAtEntry.status, 400, '用户消息节点不能带 atEntry: true');
+  assert.match((await userAtEntry.json()).error, /不能带 atEntry/);
   const atAssistant = await (await post('/api/ws/w1/fork', { session: file, entryId: 'm2', atEntry: true })).json();
   assert.ok(atAssistant.sessionFile && atAssistant.sessionFile !== file, 'Tree 节点菜单可以从助手节点 fork');
   assert.equal(atAssistant.text, '', '包含目标节点的 fork 不预填用户原文');

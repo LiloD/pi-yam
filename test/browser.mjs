@@ -9926,6 +9926,12 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       '选中正好是 leaf 时两个状态叠加',
     );
     assert.notEqual(await rowBg('m6'), leafBg, '选中+leaf 背景比普通 leaf 更亮');
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', ctrlKey: true }))`);
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-tree .st-selected')?.dataset.node`),
+      'm6',
+      '带修饰键的方向键不移动树选中项',
+    );
 
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))`);
     assert.ok(
@@ -10162,6 +10168,21 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       await page.evaluate(`[...document.querySelectorAll('#tree-node-menu [data-tree-action]')].map((b) => b.dataset.treeAction)`),
       ['goto', 'fork', 'edit-label', 'clear-label'],
     );
+    await page.evaluate(`document.getElementById('session-tree-labels-only').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `!document.querySelector('#tree-node-menu') && document.getElementById('session-tree-labels-only')?.getAttribute('aria-pressed') === 'true'`,
+      ),
+      'Tree pane 重渲染时节点菜单自动关闭',
+    );
+    await page.evaluate(`document.getElementById('session-tree-labels-only').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('session-tree-labels-only')?.getAttribute('aria-pressed') === 'false' && !!document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn')`,
+      ),
+    );
+    await page.evaluate(`document.querySelector('#pane-tree [data-node="m5"] .st-menu-btn').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#tree-node-menu')`));
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
     assert.ok(await page.waitFor(`!document.querySelector('#tree-node-menu')`), 'Esc 关闭节点菜单');
 

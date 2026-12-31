@@ -11202,6 +11202,7 @@ function paneScroller(el) {
 function renderPane() {
   const chat = document.querySelector('.pane[data-pane="chat"]');
   if (!chat) return;
+  if (treeMenuCleanup) closeTreeMenu();
   const onTimeline = S.pane.tab === 'chat' || S.pane.tab === 'subagents';
   if (!onTimeline) hideQuoteMenu();
   const panes = {
@@ -11705,11 +11706,12 @@ function openTreeMenu(entryId, anchor) {
     if (!b) return;
     e.stopPropagation();
     const action = b.dataset.treeAction;
+    const current = findTreeNode(S.pane.treeData?.roots, entryId) ?? node;
     closeTreeMenu();
-    if (action === 'goto') return void gotoTreeNode(node.id);
-    if (action === 'fork') return void forkTreeNode(node);
-    if (action === 'clear-label') return void saveTreeLabel(node.id, node.label || '', '');
-    return void editTreeLabel(node.id, node.label || '');
+    if (action === 'goto') return void gotoTreeNode(current.id);
+    if (action === 'fork') return void forkTreeNode(current);
+    if (action === 'clear-label') return void saveTreeLabel(current.id, current.label || '', '');
+    return void editTreeLabel(current.id, current.label || '');
   });
 
   const onDown = (e) => {
@@ -11831,14 +11833,17 @@ function moveTreeSelection(delta) {
   const next = ids[Math.max(0, Math.min(ids.length - 1, index + delta))];
   if (!next || next === S.pane.treeSelected) return false;
   S.pane.treeSelected = next;
-  renderPane();
-  document.querySelector(`#pane-tree [data-node="${CSS.escape(next)}"]`)?.scrollIntoView({ block: 'nearest' });
+  for (const el of document.querySelectorAll('#pane-tree .st-node.st-selected')) el.classList.remove('st-selected');
+  const row = document.querySelector(`#pane-tree [data-node="${CSS.escape(next)}"]`);
+  row?.classList.add('st-selected');
+  row?.scrollIntoView({ block: 'nearest' });
   return true;
 }
 
 function wireTreeKeys() {
   document.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.isComposing) return;
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
     if (S.view.kind !== 'ws' || S.view.subagent || S.pane.tab !== 'tree' || !S.pane.treeData) return;
     const blockers = document.querySelectorAll(
       '.modal, .ext-ui-modal, .settings-panel, .env-panel, .launcher-panel, .qview-panel, #tree-node-menu, #row-menu',
@@ -11846,17 +11851,19 @@ function wireTreeKeys() {
     if ([...blockers].some((el) => el.getClientRects().length > 0)) return;
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest('input, textarea, select, [contenteditable="true"], #ws-list')) return;
+    const interactive = target?.closest('button, a, [role="tab"], [role="menuitem"], [role="button"]');
+    const treeRow = target?.closest('#pane-tree [data-node]');
+    if (interactive && interactive !== treeRow) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (moveTreeSelection(e.key === 'ArrowDown' ? 1 : -1)) {
         e.preventDefault();
-        const active = document.activeElement;
-        if (active instanceof HTMLElement && active !== document.body) active.blur();
+        if (treeRow) {
+          document.querySelector(`#pane-tree [data-node="${CSS.escape(S.pane.treeSelected)}"]`)?.focus({ preventScroll: true });
+        }
       }
       return;
     }
-    if (e.key !== 'Enter') return;
-    if (target?.closest('button, a, [role="button"], [role="menuitem"]')) return;
-    if (!S.pane.treeSelected) return;
+    if (e.key !== 'Enter' || interactive || !S.pane.treeSelected) return;
     e.preventDefault();
     void gotoTreeNode(S.pane.treeSelected);
   });

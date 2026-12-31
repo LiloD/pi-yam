@@ -135,8 +135,26 @@ test('session-fork：atEntry 可以包含普通助手节点，但不能停在悬
     () => planFork(dangling, { entryId: 'a1', atEntry: true, title: 'x', newId: 'n1', now: NOW }),
     /未完成的工具调用/,
   );
+  assert.throws(
+    () => planFork(dangling, { entryId: 'u1', atEntry: true, title: 'x', newId: 'n1', now: NOW }),
+    /不能带 atEntry/,
+  );
+  const compaction = {
+    type: 'compaction',
+    id: 'cp1',
+    parentId: 'a1',
+    timestamp: new Date(BASE_TS + 3).toISOString(),
+    summary: '压缩',
+    firstKeptEntryId: 'u1',
+    tokensBefore: 100,
+  };
+  assert.throws(
+    () => planFork(Buffer.from(sessionLines([u1, a1, compaction])), { entryId: 'cp1', atEntry: true, title: 'x', newId: 'n3', now: NOW }),
+    /未完成的工具调用/,
+    'include 非消息节点时也要检查前缀最后一条 message',
+  );
 
-  const a2 = assistantEntry('a2', 'u1', '普通回答', BASE_TS + 3);
+  const a2 = assistantEntry('a2', 'u1', '普通回答', BASE_TS + 4);
   const plan = planFork(Buffer.from(sessionLines([u1, a2])), {
     entryId: 'a2',
     atEntry: true,

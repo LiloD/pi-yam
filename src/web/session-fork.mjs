@@ -122,11 +122,11 @@ export function planFork(buf, opts = {}) {
   if (opts.entryId != null && opts.entryId !== '') {
     const rec = byId.get(String(opts.entryId));
     if (!rec) throw forkError('找不到这条记录', 400);
-    if (isUserEntry(rec.obj)) target = rec;
-    else if (opts.atEntry === true) {
-      if (isDanglingToolUse(rec.obj)) throw forkError('这条消息带着未完成的工具调用，不能作为 fork 点', 400);
-      included = rec;
-    } else throw forkError('fork 点必须是用户消息', 400);
+    if (isUserEntry(rec.obj)) {
+      if (opts.atEntry === true) throw forkError('用户消息节点不能带 atEntry: true（默认 fork 到这条消息之前）', 400);
+      target = rec;
+    } else if (opts.atEntry === true) included = rec;
+    else throw forkError('fork 点必须是用户消息', 400);
   } else if (opts.userIndex != null && opts.userIndex !== '') {
     const n = Number(opts.userIndex);
     if (!Number.isInteger(n) || n < 1) throw forkError('非法 userIndex', 400);
@@ -159,6 +159,12 @@ export function planFork(buf, opts = {}) {
   let prefix = [];
   let lastKeptId = null;
   if (included) {
+    for (let i = included.line; i >= 1; i--) {
+      const obj = records[i]?.obj;
+      if (obj?.type !== 'message') continue;
+      if (isDanglingToolUse(obj)) throw forkError('这条消息带着未完成的工具调用，不能作为 fork 点', 400);
+      break;
+    }
     prefix = lines.slice(1, included.line + 1);
     lastKeptId = entryIdOf(included.obj);
   } else {

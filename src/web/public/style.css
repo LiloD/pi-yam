@@ -5566,8 +5566,8 @@ body,
   white-space: nowrap;
   transition: opacity 0.12s ease;
 }
-.st-node:hover > .st-row .st-time,
-.st-node:focus-within > .st-row .st-time {
+.st-node.st-gotoable:hover > .st-row .st-time,
+.st-node.st-gotoable:focus-within > .st-row .st-time {
   opacity: 0;
 }
 .st-menu-btn {
@@ -5589,7 +5589,8 @@ body,
   line-height: 1;
   opacity: 0;
 }
-.st-node:hover .st-menu-btn,
+.st-node.st-gotoable:hover .st-menu-btn,
+.st-node.st-gotoable:focus-within .st-menu-btn,
 .st-node .st-menu-btn:focus-visible,
 .st-node .st-menu-btn[aria-expanded='true'] {
   opacity: 1;
