@@ -136,7 +136,7 @@ test('扩展：agent mailbox 消息作为 yam-msg 投递，走 followUp + trigge
         assert.equal(message.display, true);
         assert.match(message.content, new RegExp(`^<yam_msg from="worker" id="${ev.id}" label="subagent done">\\n`));
         assert.match(message.content, /子 agent 完成/);
-        assert.match(message.content, /\n<yam_msg_data>\n\{\n  "kind": "subagent-settled",\n  "id": "sub-1"\n\}\n<\/yam_msg_data>\n<\/yam_msg>/);
+        assert.match(message.content, /\n<yam_msg_data>\n\{"kind":"subagent-settled","id":"sub-1"\}\n<\/yam_msg_data>\n<\/yam_msg>/);
         assert.equal(message.details.msgId, ev.id);
         assert.equal(message.details.from.agent, 'worker');
         assert.equal(message.details.data.kind, 'subagent-settled');

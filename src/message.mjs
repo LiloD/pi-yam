@@ -117,7 +117,7 @@ function formatOne(ev) {
   if (ev.attention) attrs.attention = 'true';
   const body = [escapeTagText(String(ev.text ?? ''))];
   if (ev.data !== null && ev.data !== undefined) {
-    body.push('', tagBlock('yam_msg_data', {}, escapeTagText(JSON.stringify(ev.data, null, 2))));
+    body.push('', tagBlock('yam_msg_data', {}, escapeTagText(JSON.stringify(ev.data))));
   }
   return tagBlock('yam_msg', attrs, body.join('\n'));
 }
