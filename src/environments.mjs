@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJsonAtomic } from './fsutil.mjs';
@@ -41,10 +42,12 @@ function normalizeEnvironment(raw) {
   const localPortRaw = Number(raw.localPort);
   const localPort = Number.isInteger(localPortRaw) && localPortRaw > 0 && localPortRaw < 65536 ? localPortRaw : null;
   const token = typeof raw.token === 'string' && raw.token ? raw.token : null;
+  const instanceId = typeof raw.instanceId === 'string' && /^[a-z0-9_-]{1,64}$/i.test(raw.instanceId) ? raw.instanceId : null;
   // enabled 是环境的期望连接状态（启动自动连接/失败重连）；兼容旧版 autoConnect 字段。
   const enabled = raw.enabled !== undefined ? raw.enabled !== false : raw.autoConnect !== false;
   return {
     id,
+    instanceId,
     name,
     kind: 'ssh',
     host,
@@ -110,6 +113,8 @@ export function addEnvironment(home, input) {
   const now = new Date().toISOString();
   const env = normalizeEnvironment({
     id,
+    // 环境 id 删除后可以被重新使用；快照缓存用它区分是不是同一台主机。
+    instanceId: crypto.randomBytes(8).toString('hex'),
     name: input?.name || host,
     host,
     remoteHome: input?.remoteHome,

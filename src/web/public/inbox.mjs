@@ -594,7 +594,7 @@ function parseJsonObject(raw) {
     const value = JSON.parse(raw || 'null');
     return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -615,41 +615,144 @@ export function migrateLegacyEnvInboxStorage(envIds = [], base = null) {
   const ids = [...new Set((envIds || []).map((id) => normalizeEnvId(id)).filter((id) => id !== 'local'))];
   if (!ids.length) return { migrated: false };
   let changed = false;
+  const removeKeys = (keys) => {
+    for (const key of keys) {
+      try {
+        store.removeItem(key);
+      } catch {}
+    }
+  };
   const specs = [
     ['yam-inbox-pins', 'pins'],
     ['yam-inbox-orders', 'orders'],
     ['yam-inbox-manual', 'manual'],
   ];
-  for (const [key, kind] of specs) {
-    let target = null;
+  for (const [key] of specs) {
+    let existedRaw = null;
+    try {
+      existedRaw = store.getItem(key);
+    } catch {}
+    const existing = existedRaw == null ? null : parseJsonObject(existedRaw);
+    let target = existing ? { ...existing } : null;
+    let moved = false;
+    const legacyKeys = [];
     for (const envId of ids) {
       const legacyKey = `yam-env:${envId}:${key}`;
       let raw = null;
       try {
         raw = store.getItem(legacyKey);
-      } catch {
-        raw = null;
-      }
+      } catch {}
       if (!raw) continue;
       const legacy = parseJsonObject(raw);
       if (!legacy) continue;
-      if (!target) {
-        const existing = parseJsonObject(store.getItem(key));
-        target = existing && typeof existing === 'object' ? { ...existing } : {};
-      }
-      let moved = false;
+      target = target || {};
+      legacyKeys.push(legacyKey);
       for (const [sessionKey, value] of Object.entries(legacy)) {
         const composite = legacyCompositeKey(envId, sessionKey);
         if (!Object.prototype.hasOwnProperty.call(target, composite)) {
           target[composite] = value;
-          changed = true;
           moved = true;
         }
       }
-      if (moved) store.setItem(key, JSON.stringify(target));
+    }
+    if (!legacyKeys.length) continue;
+    if (moved) {
       try {
-        store.removeItem(legacyKey);
-      } catch {}
+        store.setItem(key, JSON.stringify(target || {}));
+        changed = true;
+        removeKeys(legacyKeys);
+      } catch {
+        // 写入失败时保留旧 key 供下次重试。
+      }
+    } else if (existing) {
+      removeKeys(legacyKeys);
+    }
+  }
+
+  const globalShelvesKey = 'yam-inbox-shelves';
+  const globalScopeKey = 'yam-inbox-scope';
+  let shelvesRaw = null;
+  let scopeRaw = null;
+  try {
+    shelvesRaw = store.getItem(globalShelvesKey);
+    scopeRaw = store.getItem(globalScopeKey);
+  } catch {}
+  const existingShelves = shelvesRaw == null ? null : parseJsonObject(shelvesRaw);
+  const existingScope = scopeRaw == null ? null : parseJsonObject(scopeRaw);
+  let shelves = existingShelves ? { ...existingShelves } : null;
+  let shelvesTouched = false;
+  const legacyShelvesKeys = [];
+  const keepGlobalScope = existingScope !== null;
+  let scopeWorkspaces = Array.isArray(existingScope?.workspaces) ? [...existingScope.workspaces] : null;
+  let scopeRoles = Array.isArray(existingScope?.roles) ? [...existingScope.roles] : null;
+  let scopeTouched = false;
+  const legacyScopeKeys = [];
+  for (const envId of ids) {
+    const legacyShelvesKey = `yam-env:${envId}:yam-inbox-shelves`;
+    const rawShelves = store.getItem(legacyShelvesKey);
+    if (rawShelves && !existingShelves) {
+      const legacy = parseJsonObject(rawShelves);
+      if (legacy) {
+        shelves = shelves || {};
+        legacyShelvesKeys.push(legacyShelvesKey);
+        for (const name of ['working', 'settled', 'archived']) {
+          if (legacy[name] === true && shelves[name] !== true) {
+            shelves[name] = true;
+            shelvesTouched = true;
+          }
+        }
+      }
+    } else if (rawShelves && existingShelves) {
+      legacyShelvesKeys.push(legacyShelvesKey);
+    }
+
+    const legacyScopeKey = `yam-env:${envId}:yam-inbox-scope`;
+    const rawScope = store.getItem(legacyScopeKey);
+    if (rawScope && !keepGlobalScope) {
+      const legacy = parseJsonObject(rawScope);
+      if (legacy) {
+        legacyScopeKeys.push(legacyScopeKey);
+        if (Array.isArray(legacy.workspaces)) {
+          const converted = legacy.workspaces
+            .filter((id) => typeof id === 'string' && id)
+            .map((id) => (id.includes('\u0000') ? id : `${envId}\u0000${id}`));
+          scopeWorkspaces = [...new Set([...(scopeWorkspaces || []), ...converted])];
+          scopeTouched = true;
+        }
+        if (Array.isArray(legacy.roles)) {
+          const roles = legacy.roles.filter((role) => typeof role === 'string' && role);
+          scopeRoles = [...new Set([...(scopeRoles || []), ...roles])];
+          scopeTouched = true;
+        }
+      }
+    } else if (rawScope && keepGlobalScope) {
+      legacyScopeKeys.push(legacyScopeKey);
+    }
+  }
+  if (legacyShelvesKeys.length) {
+    if (existingShelves) {
+      removeKeys(legacyShelvesKeys);
+    } else if (shelvesTouched || shelves) {
+      try {
+        store.setItem(globalShelvesKey, JSON.stringify(shelves || {}));
+        changed = true;
+        removeKeys(legacyShelvesKeys);
+      } catch {
+        // 写入失败时保留旧 key 供下次重试。
+      }
+    }
+  }
+  if (legacyScopeKeys.length) {
+    if (keepGlobalScope) {
+      removeKeys(legacyScopeKeys);
+    } else if (scopeTouched) {
+      try {
+        store.setItem(globalScopeKey, JSON.stringify({ workspaces: scopeWorkspaces, roles: scopeRoles }));
+        changed = true;
+        removeKeys(legacyScopeKeys);
+      } catch {
+        // 写入失败时保留旧 key 供下次重试。
+      }
     }
   }
   return { migrated: changed };

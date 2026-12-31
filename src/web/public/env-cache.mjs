@@ -73,8 +73,9 @@ export function sanitizeEnvSnapshotState(state) {
   };
 }
 
-export async function loadEnvSnapshot(envId) {
+export async function loadEnvSnapshot(envId, instanceId = null) {
   const id = normalizeEnvId(envId);
+  const expectedInstance = typeof instanceId === 'string' && instanceId ? instanceId : null;
   const db = await openDb();
   if (!db) return null;
   try {
@@ -82,6 +83,11 @@ export async function loadEnvSnapshot(envId) {
     const raw = await requestPromise(tx.objectStore(STORE).get(id));
     if (!raw || typeof raw !== 'object') return null;
     if (raw.version !== SNAPSHOT_VERSION || normalizeEnvId(raw.envId) !== id) return null;
+    if (expectedInstance && raw.instanceId !== expectedInstance) {
+      void deleteEnvSnapshot(id);
+      return null;
+    }
+    if (!expectedInstance && raw.instanceId) return null;
     const state = sanitizeEnvSnapshotState(raw.state);
     if (!state) return null;
     return {
@@ -93,7 +99,7 @@ export async function loadEnvSnapshot(envId) {
   }
 }
 
-export async function saveEnvSnapshot(envId, state, savedAt = Date.now()) {
+export async function saveEnvSnapshot(envId, state, savedAt = Date.now(), instanceId = null) {
   const id = normalizeEnvId(envId);
   const clean = sanitizeEnvSnapshotState(state);
   if (!clean) return false;
@@ -105,6 +111,7 @@ export async function saveEnvSnapshot(envId, state, savedAt = Date.now()) {
       {
         version: SNAPSHOT_VERSION,
         envId: id,
+        instanceId: typeof instanceId === 'string' && instanceId ? instanceId : null,
         savedAt: Number(savedAt) || Date.now(),
         state: clean,
       },
@@ -136,6 +143,21 @@ export async function deleteEnvSnapshot(envId) {
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function pruneEnvSnapshots(validEnvIds = []) {
+  const valid = new Set((validEnvIds || []).map((id) => normalizeEnvId(id)));
+  const db = await openDb();
+  if (!db) return 0;
+  try {
+    const tx = db.transaction(STORE, 'readonly');
+    const keys = await requestPromise(tx.objectStore(STORE).getAllKeys());
+    const stale = keys.filter((key) => !valid.has(normalizeEnvId(key)));
+    for (const key of stale) await deleteEnvSnapshot(key);
+    return stale.length;
+  } catch {
+    return 0;
   }
 }
 

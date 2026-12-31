@@ -11035,6 +11035,18 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
       }
       return { ok: false, error: '未连接', code: 'ENV_UNAVAILABLE', status: 'disconnected' };
     },
+    readyTarget(id) {
+      if (id === 'local') return { ok: true, local: true };
+      if (id === 'devbox' && remoteEnv.enabled !== false && remoteEnv.status === 'ready') {
+        return {
+          ok: true,
+          baseUrl: `http://127.0.0.1:${remoteSrv.port}/`,
+          token: remoteSrv.token,
+          localPort: remoteSrv.port,
+        };
+      }
+      return null;
+    },
     async closeAll() {},
   };
   const localSrv = await serve({
@@ -11121,9 +11133,13 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     assert.equal(calls.connect.offline || 0, 0, '离线环境不会被自动连接');
     assert.equal(calls.obtain.offline || 0, 0, '离线环境不会被自动取数');
     const esUrls = await page.evaluate(`window.__esCreated`);
-    assert.ok(esUrls.some((u) => u.includes('/api/env/local/events')), '本机 SSE 已建立');
-    assert.ok(esUrls.some((u) => u.includes('/api/env/devbox/events')), '远程 SSE 已建立');
-    assert.equal(esUrls.some((u) => u.includes('/api/env/offline/')), false, '离线环境不建立 SSE');
+    assert.ok(esUrls.length >= 1 && esUrls.every((u) => u.includes('/api/env/local/mux/events')), '浏览器只建立一条 hub 复用 SSE');
+    const muxUrls = esUrls.map((u) => new URL(u, localUrl));
+    const latestEnvs = muxUrls[muxUrls.length - 1].searchParams.get('envs') || '';
+    assert.ok(
+      latestEnvs.split(',').includes('local') && latestEnvs.split(',').includes('devbox') && !latestEnvs.split(',').includes('offline'),
+      '复用 SSE 只订阅在线环境（本机 + devbox），不订阅离线环境',
+    );
     assert.equal(await page.evaluate(`document.querySelectorAll('#env-filter [data-env-filter-id]').length`), 3, '环境筛选面板列出全部环境');
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#env-filter [data-env-filter-id]')].every((el) => el.checked)`), true, '默认全选环境');
 
@@ -11133,6 +11149,34 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     assert.ok(await page.waitFor(`!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '折叠 Env 后隐藏其 workspace');
     await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '展开 Env 恢复 workspace');
+    // 远程 workspace 折叠 key 经过 HTML 属性后仍可命中
+    const remoteWsToggle = await page.evaluate(`(() => {
+      const el = document.querySelector('[data-env-group="devbox"] [data-block] [data-toggle]');
+      if (!el) return null;
+      el.click();
+      return el.dataset.toggle;
+    })()`);
+    assert.ok(remoteWsToggle && !remoteWsToggle.includes('\uFFFD'), '远程 workspace key 在 DOM 中不被替换字符破坏');
+    assert.ok(await page.waitFor(`!document.querySelector('[data-env-group="devbox"] [data-sess-file]')`), '点击远程 workspace 折叠箭头可收起会话');
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-block] [data-toggle]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-sess-file]')`), '再次点击远程 workspace 折叠箭头可展开');
+    // 折叠 Env 时搜索命中应临时展开显示
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '再次折叠 devbox Env');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('inbox-search-input');
+      el.value = '远程会话';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('.side-summary').length === 1 && !!document.querySelector('[data-env-group="devbox"] [data-sess-file]')`),
+      '搜索命中时折叠的 Env 临时展开，不只剩计数',
+    );
+    await page.evaluate(`document.getElementById('btn-inbox-search-clear').click(), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-search-input').value && !document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '清空搜索恢复折叠偏好');
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '展开 devbox 恢复后续测试');
 
     // Inbox 视图：跨环境混排 + 环境标签 + 跨环境拖拽排序
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
@@ -11269,6 +11313,17 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     const launcherTags = await page.evaluate(`[...document.querySelectorAll('.launcher-row')].map((row) => row.querySelector('.launcher-tag.env')?.textContent || '')`);
     assert.deepEqual(launcherTags.sort(), ['devbox', '本机'], 'launcher 多环境每行显示环境名');
     await page.evaluate(`(() => {
+      const row = [...document.querySelectorAll('.launcher-row')].find((el) => el.textContent.includes('远程会话'));
+      row.click();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('launcher-overlay') && location.pathname.startsWith('/e/devbox/w/shared/s/') && !!document.getElementById('input')`),
+      '鼠标点击远程 launcher 行可直接打开（不依赖键盘使用内存 key）',
+    );
+    assert.equal(await pressLauncher(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '重新打开 launcher');
+    await page.evaluate(`(() => {
       const el = document.getElementById('launcher-input');
       el.value = 'devbox';
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -11283,6 +11338,52 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     );
     assert.ok(await page.waitFor(`document.title === 'yam'`), '打开未读会话后清除未读标题');
     assert.deepEqual(await page.evaluate(`({ created: window.__esCreated.slice(), closed: window.__esClosed.slice() })`), esSnapshot, '跨环境切换焦点不重建或关闭 SSE');
+
+    // 取消勾选当前会话所在环境时，侧栏仍保留当前会话这一行（单独渲染，不受原 Env 折叠/单环境布局影响）
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '先折叠当前会话所在 Env');
+    await page.evaluate(`(() => {
+      for (const id of ['devbox', 'offline']) {
+        const el = document.querySelector('#env-filter [data-env-filter-id="' + id + '"]');
+        if (el.checked) el.click();
+      }
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 1`), '只勾选本机环境');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-current-extra="1"] [data-sess-file="${remoteFile}"]')`),
+      'Workspace 侧栏单独保留当前会话行（即使原 Env 折叠/未勾选）',
+    );
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-sess-file="${localFile}"]') && document.querySelectorAll('.side-env-group').length === 0`),
+      '仅勾选单环境时 Workspace 不出现 Env 分组',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-current-extra="1"] .sess-env').length`), 1, '例外行标明所属环境');
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.inbox-current-extra [data-env-id="devbox"][data-sess-file="${remoteFile}"]')`),
+      'Inbox 侧栏单独保留当前会话行',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('.inbox-current-extra .sess-env').length`), 1, 'Inbox 例外行标明所属环境');
+    assert.ok(
+      await page.evaluate(`!!document.querySelector('.inbox-row[data-env-id="local"]')`),
+      '本机 Inbox 行仍然显示',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('.inbox-row[data-env-id="local"] .sess-env').length`),
+      0,
+      '仅勾选单环境时普通 Inbox 行不显示环境标签',
+    );
+    await page.evaluate(`document.getElementById('btn-side-workspace').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.ws-block')`), '切回 Workspace 视图');
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-all]').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 3`), '恢复环境全选');
+    await page.evaluate(`(() => {
+      const g = document.querySelector('[data-env-group="devbox"]');
+      if (g?.classList.contains('collapsed')) g.querySelector('[data-env-toggle="devbox"]').click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '恢复 devbox 展开');
 
     // 离线缓存：每个环境的状态快照写入 IndexedDB；web/连接断开后先展示上次目录并标注缓存
     const cachedKeysExpr = `new Promise((resolve) => {
@@ -11368,6 +11469,34 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     await sleep(200);
     const obtainDevboxBeforeAuto = calls.obtain.devbox || 0;
     assert.equal(obtainDevboxBeforeAuto, 0, '离线重连等待期间不主动请求 devbox API');
+    // 轮询期间打开添加表单，输入值/焦点不被重绘清空
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-manage]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('env-add-toggle')`), '打开环境面板');
+    await page.evaluate(`document.getElementById('env-add-toggle').click(), true`);
+    assert.ok(await page.waitFor(`!!document.getElementById('env-add-form')`), '展开添加表单');
+    await page.evaluate(`(() => {
+      const form = document.getElementById('env-add-form');
+      form.querySelector('[name="name"]').value = 'draft-name';
+      const host = form.querySelector('[name="host"]');
+      host.value = 'draft-host';
+      host.focus();
+      return true;
+    })()`);
+    await sleep(1800);
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const form = document.getElementById('env-add-form');
+        return form ? {
+          name: form.querySelector('[name="name"]').value,
+          host: form.querySelector('[name="host"]').value,
+          focused: document.activeElement?.name === 'host',
+        } : null;
+      })()`),
+      { name: 'draft-name', host: 'draft-host', focused: true },
+      '环境轮询刷新不会清空正在填写的添加表单',
+    );
+    await page.evaluate(`document.getElementById('env-overlay').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('env-overlay')`), '关闭环境面板');
     assert.equal(
       await page.evaluate(`document.querySelectorAll('.side-env-group[data-env-group="devbox"] .sess-dot.on, .side-env-group[data-env-group="devbox"] .sess-dot.running, .side-env-group[data-env-group="devbox"] .sess-dot.waiting').length`),
       0,
@@ -11387,6 +11516,14 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
       '环境自动重连成功后替换为实时状态，无需手动点击连接',
     );
     assert.ok((calls.obtain.devbox || 0) > obtainDevboxBeforeAuto, '自动重连后重新拉取实时 state');
+
+    // Env 折叠偏好刷新后能读回（修复初始化 TDZ 导致吞掉 ReferenceError）
+    await page.evaluate(`localStorage.setItem('yam-env-collapsed', JSON.stringify(['devbox']))`);
+    await page.navigate(`${localUrl}/?t=${localSrv.token}`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.side-env-group[data-env-group="devbox"].collapsed') && !document.querySelector('.side-env-group[data-env-group="devbox"] [data-ws="shared"]')`),
+      'Env 折叠状态刷新后从 localStorage 读回',
+    );
   } finally {
     if (page) await page.close();
     await localSrv.disconnect().catch(() => {});
@@ -11395,5 +11532,740 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     await stopAgentd(remote.home).catch(() => {});
     try { removeDirSync(local.base); } catch {}
     try { removeDirSync(remote.base); } catch {}
+  }
+});
+
+test('web：冷启动直接打开远程深链接时首次绑定 instanceId 不删除离线快照（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const localView = () => ({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: '0.1.0', localVersion: '0.1.0', versionMismatch: false });
+  const prodEnv = {
+    id: 'prod',
+    instanceId: 'inst-cold',
+    name: 'prod',
+    kind: 'ssh',
+    host: 'prod-box',
+    remoteHome: '~/.yam',
+    port: 7777,
+    status: 'disconnected',
+    lastError: null,
+    checks: null,
+    version: null,
+    localVersion: '0.1.0',
+    versionMismatch: false,
+    serviceKind: null,
+    remotePort: null,
+    localPort: null,
+    runtimePath: null,
+    connectedAt: null,
+    enabled: true,
+    autoRetrying: true,
+    hasToken: false,
+  };
+  const fakeHub = {
+    version: '0.1.0',
+    list() {
+      return { activeId: null, localVersion: '0.1.0', environments: [localView(), { ...prodEnv }] };
+    },
+    get(id) {
+      if (id === 'local') return localView();
+      if (id === 'prod') return { ...prodEnv };
+      return null;
+    },
+    add() { throw new Error('not used'); },
+    async remove() { throw new Error('not used'); },
+    async connect() { throw new Error('offline 不应被自动连接'); },
+    async disconnect() { throw new Error('not used'); },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async check() { return { ok: false, checks: [] }; },
+    async logs() { return { id: 'prod', logs: '' }; },
+    async obtainTarget(id) {
+      if (id === 'local') return { ok: true, local: true };
+      return { ok: false, error: '环境未连接', code: 'ENV_UNAVAILABLE', status: 'disconnected' };
+    },
+    readyTarget(id) {
+      return id === 'local' ? { ok: true, local: true } : null;
+    },
+    async closeAll() {},
+  };
+  const localSrv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: path.join(base, 'pi-sessions'),
+    handleSignals: false,
+    quiet: true,
+    environmentHub: fakeHub,
+  });
+
+  let page;
+  try {
+    const localUrl = `http://127.0.0.1:${localSrv.port}`;
+    page = await openBrowser({ tag: 'cold-snapshot', width: 1100, height: 800, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const seed = new Promise((resolve) => {
+          const req = indexedDB.open('yam-env-cache', 1);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains('snapshots')) req.result.createObjectStore('snapshots');
+          };
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction('snapshots', 'readwrite');
+            tx.objectStore('snapshots').put({
+              version: 1,
+              envId: 'prod',
+              instanceId: 'inst-cold',
+              savedAt: Date.now(),
+              state: {
+                roles: [],
+                workspaces: [{ id: 'cached-ws', name: '缓存 workspace', sessions: { items: [], activity: [] } }],
+              },
+            }, 'prod');
+            tx.oncomplete = () => { db.close(); window.__snapshotSeeded = true; resolve(true); };
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+          };
+          req.onerror = () => resolve(false);
+        });
+        window.__seedPromise = seed;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const url = String(input);
+          if (url.includes('/hub/api/environments')) {
+            await seed;
+            if (!window.__hubDelayed) {
+              window.__hubDelayed = true;
+              await new Promise((resolve) => setTimeout(resolve, 300));
+            }
+          }
+          return origFetch(input, init);
+        };
+      })();`,
+    });
+    await page.navigate(`${localUrl}/e/prod/w/cached-ws?t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`window.__snapshotSeeded === true`), '测试快照已写入 IndexedDB');
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.side-env-group[data-env-group="prod"] [data-ws="cached-ws"]')`),
+      'hub 列表到达后，首次绑定真实 instanceId 仍展示离线缓存目录',
+    );
+    const snapshot = await page.evaluate(`new Promise((resolve) => {
+      const req = indexedDB.open('yam-env-cache', 1);
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('snapshots', 'readonly');
+        const g = tx.objectStore('snapshots').get('prod');
+        g.onsuccess = () => { const v = g.result || null; db.close(); resolve(v ? { instanceId: v.instanceId, ws: v.state?.workspaces?.[0]?.id || null } : null); };
+        g.onerror = () => { db.close(); resolve(null); };
+      };
+      req.onerror = () => resolve(null);
+    })`);
+    assert.deepEqual(snapshot, { instanceId: 'inst-cold', ws: 'cached-ws' }, '首次身份绑定不能删除或覆盖离线快照');
+  } finally {
+    if (page) await page.close();
+    await localSrv.disconnect().catch(() => {});
+    try { removeDirSync(base); } catch {}
+  }
+});
+
+async function makeMultiEnvRouteRaceFixture() {
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const localView = () => ({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: '0.1.0', localVersion: '0.1.0', versionMismatch: false });
+  const devboxEnv = {
+    id: 'devbox',
+    instanceId: 'inst-dev',
+    name: 'devbox',
+    kind: 'ssh',
+    host: 'devbox',
+    remoteHome: '~/.yam',
+    port: 7777,
+    status: 'ready',
+    lastError: null,
+    checks: null,
+    version: '0.1.0',
+    localVersion: '0.1.0',
+    versionMismatch: false,
+    serviceKind: 'managed',
+    remotePort: 7777,
+    localPort: 7777,
+    runtimePath: null,
+    connectedAt: new Date().toISOString(),
+    enabled: true,
+    hasToken: true,
+  };
+  let exposeDevbox = false;
+  let hubListCalls = 0;
+  const fakeHub = {
+    version: '0.1.0',
+    list() {
+      hubListCalls += 1;
+      return {
+        activeId: null,
+        localVersion: '0.1.0',
+        environments: [localView(), ...(exposeDevbox ? [{ ...devboxEnv }] : [])],
+      };
+    },
+    get(id) {
+      if (id === 'local') return localView();
+      if (id === 'devbox' && exposeDevbox) return { ...devboxEnv };
+      return null;
+    },
+    add() { throw new Error('not used'); },
+    async remove() { throw new Error('not used'); },
+    async connect(id) {
+      if (id === 'local') return localView();
+      throw new Error('not used');
+    },
+    async disconnect() { throw new Error('not used'); },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async check() { return { ok: true, checks: [] }; },
+    async logs() { return { id, logs: '' }; },
+    async obtainTarget(id) {
+      if (id === 'local') return { ok: true, local: true };
+      return { ok: false, error: 'not used', code: 'ENV_UNAVAILABLE', status: 'disconnected' };
+    },
+    readyTarget(id) {
+      return id === 'local' ? { ok: true, local: true } : null;
+    },
+    async closeAll() {},
+  };
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+    environmentHub: fakeHub,
+  });
+  const url = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = async (p, body) => {
+    const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const data = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(data));
+    return data;
+  };
+  await post('/api/workspaces', { role: 'dev', id: 'w1' });
+  return {
+    base,
+    home,
+    srv,
+    url,
+    post,
+    setExposeDevbox(value) { exposeDevbox = Boolean(value); },
+    getHubListCalls() { return hubListCalls; },
+  };
+}
+
+async function installMultiEnvRaceHooks(page) {
+  await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: `(() => {
+      window.__muxReady = false;
+      window.__hubCount = 0;
+      window.__fullCount = 0;
+      window.__holdFull = false;
+      window.__stateHeld = false;
+      window.__releaseFull = null;
+      window.__lastEs = null;
+      const OrigES = window.EventSource;
+      window.EventSource = class extends OrigES {
+        constructor(url, cfg) {
+          super(url, cfg);
+          window.__lastEs = this;
+        }
+        set onmessage(fn) {
+          super.onmessage = (ev) => {
+            try {
+              const payload = JSON.parse(ev.data);
+              if (payload?.envId === 'local' && payload?.event?.type === '__mux_stream_ready') window.__muxReady = true;
+              if (payload?.envId === 'local' && payload?.event?.type === '__mux_stream_closed') window.__muxReady = false;
+            } catch {}
+            fn(ev);
+          };
+        }
+        get onmessage() {
+          return super.onmessage;
+        }
+      };
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = String(input);
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (method === 'GET' && url.includes('/hub/api/environments')) window.__hubCount += 1;
+        if (method === 'GET' && url.includes('/api/env/local/state') && url.includes('full=*')) {
+          window.__fullCount += 1;
+          const res = await origFetch(input, init);
+          if (window.__holdFull && !window.__stateHeld) {
+            window.__stateHeld = true;
+            const text = await res.text();
+            await new Promise((resolve) => { window.__releaseFull = resolve; });
+            return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+          }
+          return res;
+        }
+        return origFetch(input, init);
+      };
+    })();`,
+  });
+}
+
+test('web：路由首份 full 等流期间 mux 重建，恢复后仍继续打开原路由（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+  const fx = await makeMultiEnvRouteRaceFixture();
+  let page;
+  try {
+    page = await openBrowser({ tag: 'route-mux-rebuild', width: 1100, height: 800, dpr: 1 });
+    await installMultiEnvRaceHooks(page);
+    await page.navigate(`${fx.url}/?t=${fx.srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '初始 state 已加载');
+    assert.ok(await page.waitFor(`window.__muxReady === true`), '初始事件流已 ready');
+    assert.ok(await page.evaluate(`window.__holdFull = true, true`));
+    await page.evaluate(`history.pushState({}, '', '/e/local/w/w2'); window.dispatchEvent(new PopStateEvent('popstate')); true`);
+    assert.ok(await page.waitFor(`window.__stateHeld === true`), '路由的首份 full 请求已挂起');
+    const heldFullCount = await page.evaluate(`window.__fullCount`);
+    await fx.post('/api/workspaces', { role: 'dev', id: 'w2' });
+    const hubCallsBefore = fx.getHubListCalls();
+    fx.setExposeDevbox(true);
+    const hubCallsBeforePage = await page.evaluate(`window.__hubCount`);
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-manage]')?.click(), true`);
+    assert.ok(
+      await page.waitFor(`window.__hubCount > ${hubCallsBeforePage}`),
+      '新环境上线触发 hub 列表刷新和 mux 重建',
+    );
+    assert.ok(fx.getHubListCalls() > hubCallsBefore);
+    await sleep(80);
+    await page.evaluate(`window.__releaseFull(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
+      '旧 full 被流换代拒绝后，路由应重试并打开新 workspace',
+    );
+    assert.ok((await page.evaluate(`window.__fullCount`)) > heldFullCount, '路由应重新发起本代 full 请求');
+  } finally {
+    if (page) await page.close();
+    await fx.srv.disconnect().catch(() => {});
+    await stopAgentd(fx.home).catch(() => {});
+    try { removeDirSync(fx.base); } catch {}
+  }
+});
+
+test('web：纯 SSE 断流事件推进 connGen，失联前 full 不能覆盖新 workspace（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+  const fx = await makeMultiEnvRouteRaceFixture();
+  let page;
+  try {
+    page = await openBrowser({ tag: 'sse-loss-gen', width: 1100, height: 800, dpr: 1 });
+    await installMultiEnvRaceHooks(page);
+    await page.navigate(`${fx.url}/?t=${fx.srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '初始 state 已加载');
+    assert.ok(await page.waitFor(`window.__muxReady === true`), '初始事件流已 ready');
+    assert.ok(await page.evaluate(`window.__holdFull = true, true`));
+    await page.evaluate(`history.pushState({}, '', '/e/local/w/w2'); window.dispatchEvent(new PopStateEvent('popstate')); true`);
+    assert.ok(await page.waitFor(`window.__stateHeld === true`), '路由的首份 full 请求已挂起');
+    await fx.post('/api/workspaces', { role: 'dev', id: 'w2' });
+    await page.evaluate(`(() => {
+      window.__lastEs.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ envId: 'local', event: { type: '__mux_stream_closed' } }),
+      }));
+      return true;
+    })()`);
+    await sleep(50);
+    await page.evaluate(`window.__releaseFull(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
+      '纯 SSE closed 必须推进 connGen，旧 full 被丢弃后重试打开路由',
+    );
+  } finally {
+    if (page) await page.close();
+    await fx.srv.disconnect().catch(() => {});
+    await stopAgentd(fx.home).catch(() => {});
+    try { removeDirSync(fx.base); } catch {}
+  }
+});
+
+test('web：旧 full 晚到不丢新 row 刚加入的 workspace（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => {
+      const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+      const data = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(data));
+      return data;
+    };
+    await post('/api/workspaces', { role: 'dev', id: 'w1' });
+
+    page = await openBrowser({ tag: 'full-row-workspace', width: 1100, height: 800, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__muxReady = false;
+        window.__holdFull = false;
+        window.__stateHeld = false;
+        window.__releaseFull = null;
+        window.__rowCount = 0;
+        const OrigES = window.EventSource;
+        window.EventSource = class extends OrigES {
+          set onmessage(fn) {
+            super.onmessage = (ev) => {
+              try {
+                const p = JSON.parse(ev.data);
+                if (p?.envId === 'local' && p?.event?.type === '__mux_stream_ready') window.__muxReady = true;
+              } catch {}
+              fn(ev);
+            };
+          }
+          get onmessage() {
+            return super.onmessage;
+          }
+        };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const url = String(input);
+          const method = String(init?.method || 'GET').toUpperCase();
+          if (method === 'GET' && url.includes('/api/env/local/state')) {
+            if (url.includes('full=*')) {
+              const res = await origFetch(input, init);
+              if (window.__holdFull && !window.__stateHeld) {
+                window.__stateHeld = true;
+                const text = await res.text();
+                await new Promise((resolve) => { window.__releaseFull = resolve; });
+                return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+              }
+              return res;
+            }
+            if (url.includes('ws=w2') && url.includes('all=1')) window.__rowCount += 1;
+          }
+          return origFetch(input, init);
+        };
+      })();`,
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]') && window.__muxReady === true`), '初始 state 和 SSE 就绪');
+    await page.evaluate(`window.__holdFull = true, true`);
+    // 此时 w2 还不存在，挂起的旧 full 响应里不会有 w2。
+    await page.evaluate(`history.pushState({}, '', '/e/local/w/w2'); window.dispatchEvent(new PopStateEvent('popstate')); true`);
+    assert.ok(await page.waitFor(`window.__stateHeld === true`), '旧 full 请求已挂起');
+    await post('/api/workspaces', { role: 'dev', id: 'w2' });
+    srv.hub.onEvent({ ws: 'w2', key: 'w2::race', sessionFile: '', startedAt: 999, type: 'agent_settled' });
+    assert.ok(await page.waitFor(`window.__rowCount > 0 && !!document.querySelector('[data-ws="w2"]')`), '新 row 先返回并加入侧栏');
+    await page.evaluate(`window.__releaseFull(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
+      '旧 full 晚到后仍保留新 row 的 workspace，路由继续打开',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.disconnect().catch(() => {});
+    await stopAgentd(home).catch(() => {});
+    try { removeDirSync(base); } catch {}
+  }
+});
+
+test('web：连续两次 mux 重建会排队补同步，第二次不被在途第一次吞掉（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => {
+      const res = await fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+      const data = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(data));
+      return data;
+    };
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const sessionFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: '补同步测试问题' }] },
+      { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '补同步测试回答' }] },
+    ], 'resync', 's-resync');
+
+    page = await openBrowser({ tag: 'resync-queue', width: 1100, height: 800, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__muxReady = false;
+        window.__armResync = false;
+        window.__wsDetailCount = 0;
+        window.__resyncHeld = false;
+        window.__releaseResync = null;
+        window.__lastEs = null;
+        const OrigES = window.EventSource;
+        window.EventSource = class extends OrigES {
+          constructor(url, cfg) {
+            super(url, cfg);
+            window.__lastEs = this;
+          }
+          set onmessage(fn) {
+            super.onmessage = (ev) => {
+              try {
+                const p = JSON.parse(ev.data);
+                if (p?.envId === 'local' && p?.event?.type === '__mux_stream_ready') window.__muxReady = true;
+              } catch {}
+              fn(ev);
+            };
+          }
+          get onmessage() {
+            return super.onmessage;
+          }
+        };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const url = String(input);
+          const method = String(init?.method || 'GET').toUpperCase();
+          if (method === 'GET' && window.__armResync && /\\/api\\/env\\/local\\/ws\\/w1(?:\\?|$)/.test(url)) {
+            window.__wsDetailCount += 1;
+            const res = await origFetch(input, init);
+            if (!window.__resyncHeld) {
+              window.__resyncHeld = true;
+              const text = await res.text();
+              await new Promise((resolve) => { window.__releaseResync = resolve; });
+              return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+            }
+            return res;
+          }
+          return origFetch(input, init);
+        };
+      })();`,
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file=${JSON.stringify(sessionFile)}]')`), '侧栏列出会话');
+    await page.evaluate(`document.querySelector('[data-sess-file=${JSON.stringify(sessionFile)}]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('补同步测试回答') && window.__muxReady === true`),
+      '会话和事件流已就绪',
+    );
+    await page.evaluate(`window.__armResync = true, true`);
+    const fireClosed = () => page.evaluate(`(() => {
+      window.__lastEs.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ envId: 'local', event: { type: '__mux_stream_closed' } }),
+      }));
+      return true;
+    })()`);
+    const fireReady = () => page.evaluate(`(() => {
+      window.__lastEs.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ envId: 'local', event: { type: '__mux_stream_ready' } }),
+      }));
+      return true;
+    })()`);
+    await fireClosed();
+    await fireReady();
+    assert.ok(await page.waitFor(`window.__resyncHeld === true`), '第一次重建触发补同步并挂起');
+    await fireClosed();
+    await fireReady();
+    assert.ok(await page.waitFor(`window.__wsDetailCount === 1`), '第二次重建发生时第一次补同步仍在途');
+    await page.evaluate(`window.__releaseResync(), true`);
+    assert.ok(
+      await page.waitFor(`window.__wsDetailCount >= 2`, { tries: 120 }),
+      '第一次补同步结束后必须再排队执行第二次补同步',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.disconnect().catch(() => {});
+    await stopAgentd(home).catch(() => {});
+    try { removeDirSync(base); } catch {}
+  }
+});
+
+test('web：离开子代理后第二次等待流就绪期间同环境切会话，不发送新会话草稿（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = async (p, body) => {
+      const res = await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(data));
+      return data;
+    };
+    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
+    const mainFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: '主会话的问题' }] },
+      { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '主会话的回答' }] },
+    ], 'main', 's-main');
+    const secondFile = writeSession(sessionsRoot, created.workspace, [
+      { role: 'user', timestamp: 3, content: [{ type: 'text', text: '第二会话的问题' }] },
+      { role: 'assistant', timestamp: 4, content: [{ type: 'text', text: '第二会话的回答' }] },
+    ], 'second', 's-second');
+    const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
+    const worker = createSubagent({
+      home,
+      workspace: 'w1',
+      parent: { agent: 'main', sessionId: 's-main', sessionFile: mainFile },
+      tree: 'session:s-main',
+      prompt: '做点事',
+      name: 'worker',
+      role: 'dev',
+      description: '做点小事',
+      pi: FAKE,
+      limits,
+    });
+    const subFile = path.join(worker.entry.sessionDir, '2026-01-01T00-00-00-000Z_sub-1.jsonl');
+    fs.mkdirSync(worker.entry.sessionDir, { recursive: true });
+    fs.writeFileSync(
+      subFile,
+      [
+        { type: 'session', version: 3, id: 'sub-s1', timestamp: '2026-01-01T00:00:00.000Z', cwd: created.workspace },
+        { type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', timestamp: 1, content: [{ type: 'text', text: '子代理任务' }] } },
+        { type: 'message', id: 'm2', parentId: 'm1', timestamp: '2026-01-01T00:00:02.000Z', message: { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '子代理回答' }] } },
+      ].map((x) => JSON.stringify(x)).join('\n') + '\n',
+    );
+    updateSubagent(home, 'w1', worker.entry.id, (e) => ({
+      ...e,
+      status: 'done',
+      sessionId: 'sub-s1',
+      sessionFile: subFile,
+      result: '子代理回答',
+      lastAnswer: '子代理回答',
+    }));
+
+    page = await openBrowser({ tag: 'send-switch-race', width: 1100, height: 800, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__muxReady = false;
+        window.__lastEs = null;
+        window.__raceSend = false;
+        window.__raceLost = false;
+        window.__raceScheduled = false;
+        window.__raceReadyDispatched = false;
+        window.__secondDraftSet = false;
+        window.__promptPosts = [];
+        const OrigES = window.EventSource;
+        window.EventSource = class extends OrigES {
+          constructor(url, cfg) {
+            super(url, cfg);
+            window.__lastEs = this;
+          }
+          set onmessage(fn) {
+            super.onmessage = (ev) => {
+              try {
+                const p = JSON.parse(ev.data);
+                if (p?.envId === 'local' && p?.event?.type === '__mux_stream_ready') window.__muxReady = true;
+              } catch {}
+              fn(ev);
+            };
+          }
+          get onmessage() {
+            return super.onmessage;
+          }
+        };
+        const origFetch = window.fetch.bind(window);
+        const secondFile = ${JSON.stringify(secondFile)};
+        const fireClosed = () => {
+          window.__lastEs?.dispatchEvent(new MessageEvent('message', {
+            data: JSON.stringify({ envId: 'local', event: { type: '__mux_stream_closed' } }),
+          }));
+        };
+        const fireReady = () => {
+          window.__raceReadyDispatched = true;
+          window.__lastEs?.dispatchEvent(new MessageEvent('message', {
+            data: JSON.stringify({ envId: 'local', event: { type: '__mux_stream_ready' } }),
+          }));
+        };
+        window.fetch = async (input, init) => {
+          const url = String(input);
+          const method = String(init?.method || 'GET').toUpperCase();
+          if (method === 'POST' && url.includes('/prompt')) {
+            window.__promptPosts.push({ url, body: String(init?.body || '') });
+          }
+          if (method === 'GET' && window.__raceSend && !window.__raceLost && /\\/api\\/env\\/local\\/ws\\/w1(?:\\?|$)/.test(url)) {
+            window.__raceLost = true;
+            fireClosed();
+            return origFetch(input, init);
+          }
+          if (method === 'GET' && window.__raceLost && !window.__raceScheduled && /\\/api\\/env\\/local\\/ws\\/w1\\/subagents/.test(url)) {
+            window.__raceScheduled = true;
+            const res = await origFetch(input, init);
+            setTimeout(() => {
+              const row = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === secondFile);
+              row?.click();
+              const trySetDraft = () => {
+                const current = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === secondFile);
+                const input = document.getElementById('input');
+                if (current?.classList.contains('on') && input) {
+                  input.value = '第二会话未提交草稿';
+                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                  window.__secondDraftSet = true;
+                  setTimeout(fireReady, 60);
+                } else {
+                  setTimeout(trySetDraft, 20);
+                }
+              };
+              trySetDraft();
+            }, 25);
+            return res;
+          }
+          return origFetch(input, init);
+        };
+      })();`,
+    });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file=${JSON.stringify(mainFile)}]')`), '侧栏列出主会话');
+    await page.evaluate(`document.querySelector('[data-sess-file=${JSON.stringify(mainFile)}]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') && window.__muxReady === true`), '主会话和事件流就绪');
+    assert.ok(await page.waitFor(`!!document.getElementById('tab-subagents')`), '主会话有子代理 tab');
+    await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子代理回答')`), '进入子代理只读视图');
+    await page.evaluate(`(() => {
+      const input = document.getElementById('input');
+      input.value = '发给主会话的消息';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__raceSend = true;
+      document.getElementById('btn-send').click();
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`window.__secondDraftSet === true && window.__raceReadyDispatched === true`, { tries: 120 }), '第二次等待期间切到第二会话并恢复流');
+    await sleep(500);
+    const promptPosts = await page.evaluate(`window.__promptPosts`);
+    assert.deepEqual(promptPosts, [], '切会话后应取消发送，不能把第二会话草稿发出去');
+    assert.equal(await page.evaluate(`document.getElementById('input')?.value`), '第二会话未提交草稿', '第二会话编辑器内容不被清空或改写');
+  } finally {
+    if (page) await page.close();
+    await srv.disconnect().catch(() => {});
+    await stopAgentd(home).catch(() => {});
+    try { removeDirSync(base); } catch {}
   }
 });

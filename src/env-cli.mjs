@@ -27,6 +27,7 @@ function summarizeEnv(env) {
 function saveService(home, env, res) {
   return updateEnvironment(home, env.id, {
     token: res.token,
+    enabled: true,
     service: {
       kind: res.serviceKind || 'managed',
       version: res.version || null,
@@ -139,7 +140,11 @@ export async function envCommand({ home, args = [], values = {}, runner = create
     const env = resolve();
     try {
       const res = await remoteDriver.stop(env);
-      updateEnvironment(home, env.id, { service: null, localPort: null });
+      updateEnvironment(home, env.id, {
+        service: null,
+        localPort: null,
+        ...(res.reason === 'external' ? {} : { enabled: false }),
+      });
       if (res.stopped) out(`已停止远程 yam（pid ${res.pid ?? '-'}）`);
       else out(res.reason === 'external' ? '远程 yam 是外部服务，未停止' : '远程 yam 没有在运行');
       return 0;

@@ -7,6 +7,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function httpProbeHealth(baseUrl, token, timeoutMs = 2000) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
     try {
       const url = new URL('/api/health', baseUrl);
       const req = http.get(
@@ -20,28 +26,38 @@ export function httpProbeHealth(baseUrl, token, timeoutMs = 2000) {
         (res) => {
           let body = '';
           res.setEncoding('utf8');
+          const failed = () => finish(null);
+          res.on('aborted', failed);
+          res.on('error', failed);
+          res.on('close', () => {
+            if (!res.complete) failed();
+          });
           res.on('data', (chunk) => {
             body += chunk;
-            if (body.length > 65536) req.destroy();
+            if (body.length > 65536) {
+              req.destroy();
+              failed();
+            }
           });
           res.on('end', () => {
-            if (res.statusCode !== 200) return resolve(null);
+            if (settled) return;
+            if (res.statusCode !== 200) return finish(null);
             try {
               const data = JSON.parse(body);
-              resolve(data && data.ok ? data : null);
+              finish(data && data.ok ? data : null);
             } catch {
-              resolve(null);
+              finish(null);
             }
           });
         },
       );
       req.on('timeout', () => {
         req.destroy();
-        resolve(null);
+        finish(null);
       });
-      req.on('error', () => resolve(null));
+      req.on('error', () => finish(null));
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -125,12 +141,14 @@ export function createTunnelManager({
   probeHealth = httpProbeHealth,
   readinessTimeoutMs = 20_000,
   logger = console,
+  onExit = null,
 } = {}) {
   const entries = new Map();
 
   async function close(key) {
     const entry = entries.get(key);
     if (!entry) return;
+    entry.closing = true;
     entries.delete(key);
     try {
       entry.handle?.kill?.();
@@ -151,16 +169,21 @@ export function createTunnelManager({
     return entry;
   }
 
-  async function ensure(key, target, remotePort, { preferredLocalPort = null, token = null, monitorPid = null } = {}) {
+  async function ensure(key, target, remotePort, { preferredLocalPort = null, token = null, monitorPid = null, isCurrent = null } = {}) {
+    const stillCurrent = () => (typeof isCurrent === 'function' ? Boolean(isCurrent()) : true);
+    const cancelled = () => new Error('SSH 隧道建立已取消：环境登记已变化');
+    if (!stillCurrent()) throw cancelled();
     const existing = get(key);
     if (existing && existing.remotePort === remotePort) {
       const health = await probeHealth(existing.baseUrl, token, 2500);
+      if (!stillCurrent()) throw cancelled();
       if (health) return existing;
       await close(key);
     } else if (existing) {
       await close(key);
     }
     const localPort = await reserveLocalPort(preferredLocalPort);
+    if (!stillCurrent()) throw cancelled();
     const handle = spawnTunnel(target, { localPort, remotePort, monitorPid });
     const entry = {
       key,
@@ -172,15 +195,33 @@ export function createTunnelManager({
       stderr: () => handle.stderr?.() || '',
     };
     entries.set(key, entry);
+    const closeEntry = async () => {
+      entry.closing = true;
+      if (entries.get(key) === entry) entries.delete(key);
+      try {
+        entry.handle?.kill?.();
+      } catch {}
+    };
     let exitedInfo = null;
     Promise.resolve(handle.exited).then((info) => {
       exitedInfo = info;
       entry.closed = true;
       if (entries.get(key) === entry) entries.delete(key);
+      if (entry.ready && !entry.closing && typeof onExit === 'function') {
+        try {
+          onExit(key, { entry, info });
+        } catch (err) {
+          logger?.error?.(`SSH 隧道退出回调失败: ${err?.message || err}`);
+        }
+      }
     });
     const deadline = Date.now() + readinessTimeoutMs;
     let lastError = null;
     while (Date.now() < deadline) {
+      if (!stillCurrent()) {
+        await closeEntry();
+        throw cancelled();
+      }
       if (entry.closed && exitedInfo) {
         const stderr = exitedInfo.stderr || '';
         lastError = exitedInfo.error
@@ -192,12 +233,20 @@ export function createTunnelManager({
       }
       if (await tcpOpen(localPort)) {
         const health = await probeHealth(entry.baseUrl, token, 2500);
-        if (health) return entry;
+        if (!stillCurrent()) {
+          await closeEntry();
+          throw cancelled();
+        }
+        if (health) {
+          entry.ready = true;
+          return entry;
+        }
         lastError = '本地隧道已建立，但远程 yam 健康检查没有通过';
       }
       await sleep(200);
     }
-    await close(key);
+    await closeEntry();
+    if (!stillCurrent()) throw cancelled();
     const detail = entry.stderr();
     throw new Error(`建立 SSH 隧道失败（本地 ${localPort} → 远程 127.0.0.1:${remotePort}）：${lastError || '超时'}${detail ? `\n${detail.trim()}` : ''}`);
   }

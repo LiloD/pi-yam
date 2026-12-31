@@ -20,6 +20,8 @@ import {
   planInboxDrop,
   readInboxOrders,
   readInboxManual,
+  readInboxScope,
+  readInboxShelves,
   readPins,
 } from '../src/web/public/inbox.mjs';
 import { launcherRowsFromState, filterLauncherRows } from '../src/web/public/launcher.mjs';
@@ -165,15 +167,21 @@ test('多环境 Inbox：旧按环境命名空间的顺序迁移到统一存储',
   storage.setItem('yam-env:devbox:yam-inbox-pins', JSON.stringify({ [remoteKey]: 'm' }));
   storage.setItem('yam-env:devbox:yam-inbox-orders', JSON.stringify({ [remoteKey]: { shelf: 'active', rank: 123, at: 456 } }));
   storage.setItem('yam-env:devbox:yam-inbox-manual', JSON.stringify({ [remoteKey]: { state: 'settled', at: 789 } }));
+  storage.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ settled: true, archived: true }));
+  storage.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: ['dev'] }));
   migrateLegacyEnvInboxStorage(['local', 'devbox'], storage);
   const composite = `devbox\u0000${remoteKey}`;
   assert.equal(readPins(storage)[localKey], 'n');
   assert.equal(readPins(storage)[composite], 'm');
   assert.equal(readInboxOrders(storage)[composite].rank, 123);
   assert.equal(readInboxManual(storage)[composite].state, 'settled');
+  assert.deepEqual(readInboxShelves(storage), { working: false, settled: true, archived: true });
+  assert.deepEqual(readInboxScope(storage), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-pins'), null, '迁移后清掉旧 key，避免重复迁移');
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-orders'), null);
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-manual'), null);
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-shelves'), null);
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-scope'), null);
 });
 
 test('多环境 launcher：复合 key、环境标签、当前会话与搜索', () => {
@@ -231,6 +239,50 @@ test('多环境 launcher：复合 key、环境标签、当前会话与搜索', (
   );
 });
 
+
+test('多环境 Inbox：全局 shelves/scope 已存在时优先保留全局值并清理旧 key', () => {
+  const storage = fakeStorage();
+  storage.setItem('yam-inbox-shelves', JSON.stringify({ working: true }));
+  storage.setItem('yam-inbox-scope', JSON.stringify({ workspaces: null, roles: ['dev'] }));
+  storage.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ settled: true }));
+  storage.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: null }));
+  migrateLegacyEnvInboxStorage(['devbox'], storage);
+  assert.deepEqual(readInboxShelves(storage), { working: true, settled: false, archived: false });
+  assert.deepEqual(readInboxScope(storage), { workspaces: null, roles: ['dev'] });
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-shelves'), null);
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-scope'), null);
+});
+
+test('多环境 Inbox：迁移写入失败时保留旧 key，损坏的全局 JSON 不阻止迁移', () => {
+  const storage = fakeStorage();
+  storage.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ settled: true }));
+  storage.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: ['dev'] }));
+  const origSet = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === 'yam-inbox-shelves' || key === 'yam-inbox-scope') throw new Error('quota');
+    return origSet(key, value);
+  };
+  migrateLegacyEnvInboxStorage(['devbox'], storage);
+  assert.ok(storage.getItem('yam-env:devbox:yam-inbox-shelves'), '写入失败不能删除旧 shelves');
+  assert.ok(storage.getItem('yam-env:devbox:yam-inbox-scope'), '写入失败不能删除旧 scope');
+  storage.setItem = origSet;
+  migrateLegacyEnvInboxStorage(['devbox'], storage);
+  assert.deepEqual(readInboxShelves(storage), { working: false, settled: true, archived: false });
+  assert.deepEqual(readInboxScope(storage), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-shelves'), null);
+  assert.equal(storage.getItem('yam-env:devbox:yam-inbox-scope'), null);
+
+  const corrupt = fakeStorage();
+  corrupt.setItem('yam-inbox-shelves', '{bad json');
+  corrupt.setItem('yam-inbox-scope', 'not-json');
+  corrupt.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ archived: true }));
+  corrupt.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: ['dev'] }));
+  migrateLegacyEnvInboxStorage(['devbox'], corrupt);
+  assert.deepEqual(readInboxShelves(corrupt), { working: false, settled: false, archived: true });
+  assert.deepEqual(readInboxScope(corrupt), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
+  assert.equal(corrupt.getItem('yam-env:devbox:yam-inbox-shelves'), null);
+  assert.equal(corrupt.getItem('yam-env:devbox:yam-inbox-scope'), null);
+});
 
 test('env-cache：只缓存 sidebar shell 需要的字段，坏数据不落盘', () => {
   assert.equal(sanitizeEnvSnapshotState(null), null);

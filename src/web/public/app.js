@@ -117,7 +117,7 @@ import { readLastView, writeLastView, clearLastView, resolveLastView } from './l
 import { envStorage, getActiveEnvId, setActiveEnvId } from './env-storage.mjs';
 import { buildRoute, parseRoute, readTabQuery, tabSearch } from './routes.mjs';
 import { normalizeEnvId } from './scope.mjs';
-import { loadEnvSnapshot, saveEnvSnapshot, deleteEnvSnapshot } from './env-cache.mjs';
+import { loadEnvSnapshot, saveEnvSnapshot, deleteEnvSnapshot, pruneEnvSnapshots } from './env-cache.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 import { countUnread, paintTabBadge } from './tab-badge.mjs';
 import { langOf, isImage } from './file-kind.mjs';
@@ -272,7 +272,13 @@ function aggregateWorkspaces({ markedOnly = false } = {}) {
   return markedOnly ? filterMarkedWorkspaces(out) : out;
 }
 
-function fullInboxView(now = Date.now(), workspaces = aggregateWorkspaces()) {
+function interactionWorkspaces() {
+  const base = aggregateWorkspaces();
+  const extra = currentSidebarExtraWorkspace();
+  return extra ? [...base, extra.ws] : base;
+}
+
+function fullInboxView(now = Date.now(), workspaces = interactionWorkspaces()) {
   return buildInboxView({
     workspaces,
     seen: S.seen,
@@ -718,6 +724,8 @@ const initialRoute = parseRoute(typeof location !== 'undefined' ? location.pathn
 const initialEnvId = setActiveEnvId(initialRoute?.envId || (typeof window !== 'undefined' ? window.__YAM_ENV_ID__ : '') || 'local');
 setRenderEnvId(initialEnvId);
 
+const ENV_COLLAPSED_KEY = 'yam-env-collapsed';
+
 const S = {
   seen: readSeen(envStorage(initialEnvId)),
   envFilterExcluded: readEnvFilterExcluded(),
@@ -994,8 +1002,6 @@ function apiForEnv(envId, path, opts = {}) {
   return id === S.envId ? api(path, opts) : envFetch(id, path, opts);
 }
 
-const ENV_COLLAPSED_KEY = 'yam-env-collapsed';
-
 function readEnvCollapsed() {
   try {
     const raw = JSON.parse(localStorage.getItem(ENV_COLLAPSED_KEY) || '[]');
@@ -1017,16 +1023,26 @@ function ensureEnvRuntime(envId) {
   const id = normalizeEnvId(envId);
   let rt = envRuntimes.get(id);
   if (!rt) {
+    const isLocal = id === 'local';
+    const initialEnv = isLocal || typeof envConfigOf !== 'function' ? null : envConfigOf(id);
     rt = {
       envId: id,
       state: null,
       seen: id === S.envId && S.seen ? S.seen : readSeen(envStorage(id)),
-      es: null,
-      sseEpoch: 0,
       lastEventAt: Date.now(),
       hadError: false,
+      streamReady: false,
+      // null 对远程环境也可能是合法身份（旧登记没有 instanceId）；用 instanceKnown 区分“尚未拿到 hub 列表”和“已确认实例”。
+      instanceKnown: isLocal || Boolean(initialEnv),
+      instanceId: initialEnv?.instanceId || null,
       resyncing: null,
       refreshSeq: 0,
+      stateReqSeq: 0,
+      lastFullSeq: 0,
+      rowApplied: new Map(),
+      rowOverlays: new Map(),
+      connGen: 0,
+      stateVersion: 0,
       refreshTimer: 0,
       refreshPromise: null,
       refreshQueued: false,
@@ -1094,7 +1110,7 @@ function envRuntimeIsLive(envId) {
   const id = normalizeEnvId(envId);
   if (!envIdConnected(id)) return false;
   const rt = envRuntimes.get(id);
-  return Boolean(rt && rt.state && !rt.fromCache);
+  return Boolean(rt && rt.state && !rt.fromCache && !rt.hadError && rt.streamReady);
 }
 
 function envWriteGuard(envId, action = '操作') {
@@ -1119,7 +1135,8 @@ function envOpenGuard(envId, _what = '打开会话') {
 
 function workspaceDomKey(envId, wsId) {
   const env = normalizeEnvId(envId);
-  return env === 'local' ? String(wsId || '') : `${env}\u0000${wsId || ''}`;
+  // DOM dataset / HTML 属性不能保存 U+0000（会被解析成 U+FFFD），这里用可逆编码。
+  return env === 'local' ? String(wsId || '') : `${encodeURIComponent(env)}:${encodeURIComponent(String(wsId || ''))}`;
 }
 
 function visibleEnvSelection() {
@@ -1142,13 +1159,18 @@ function trackSeenForRuntime(rt) {
   return dirty;
 }
 
+function envInstanceIdOf(envId) {
+  const env = typeof envConfigOf === 'function' ? envConfigOf(envId) : null;
+  return env?.instanceId || null;
+}
+
 function scheduleEnvSnapshotSave(envId) {
   const rt = ensureEnvRuntime(envId);
   clearTimeout(rt.snapshotTimer);
   rt.snapshotTimer = setTimeout(() => {
     rt.snapshotTimer = 0;
-    if (!rt.state || rt.fromCache || !envIdConnected(rt.envId)) return;
-    void saveEnvSnapshot(rt.envId, rt.state, Date.now());
+    if (!rt.state || rt.fromCache || !envIdConnected(rt.envId) || !rt.instanceKnown) return;
+    void saveEnvSnapshot(rt.envId, rt.state, Date.now(), rt.instanceId || envInstanceIdOf(rt.envId));
   }, 200);
 }
 
@@ -1156,11 +1178,14 @@ async function hydrateCachedEnvState(envId) {
   const id = normalizeEnvId(envId);
   const rt = ensureEnvRuntime(id);
   if (rt.cacheLoaded) return;
+  // hub 列表还没到时远程实例身份未知，先不读写快照；绑定真实 instanceId 后再按身份校验加载。
+  if (!rt.instanceKnown) return;
   rt.cacheLoaded = true;
   if (rt.state && !rt.fromCache) return;
-  const cached = await loadEnvSnapshot(id);
+  const expectedInstance = rt.instanceId || envInstanceIdOf(id) || null;
+  const cached = await loadEnvSnapshot(id, expectedInstance);
   if (!cached) return;
-  if (!envRuntimes.has(id)) return;
+  if (envRuntimes.get(id) !== rt || !rt.instanceKnown || (rt.instanceId || null) !== expectedInstance) return;
   if (rt.state && !rt.fromCache) return;
   rt.state = {
     ...cached.state,
@@ -1184,6 +1209,7 @@ function applyRuntimeState(next, envId = S.envId, meta = {}) {
     workspaces: applyOrder(next.workspaces || [], readOrder(envStorage(id))),
   };
   rt.state = ordered;
+  rt.stateVersion = (rt.stateVersion || 0) + 1;
   if (meta.cached) {
     rt.fromCache = true;
     rt.cachedAt = Number(meta.cachedAt) || rt.cachedAt || Date.now();
@@ -1212,6 +1238,49 @@ function applyRuntimeState(next, envId = S.envId, meta = {}) {
   return ordered;
 }
 
+function applyFullRuntimeState(next, envId, seq) {
+  const rt = ensureEnvRuntime(envId);
+  let merged = next;
+  const overlays = rt.rowOverlays instanceof Map ? [...rt.rowOverlays.entries()] : [];
+  if (overlays.length) {
+    const workspaces = (next.workspaces || []).slice();
+    let changed = false;
+    for (const [wsId, entry] of overlays) {
+      if (entry.seq > seq) {
+        const index = workspaces.findIndex((w) => w.id === wsId);
+        if (index >= 0) {
+          workspaces[index] = entry.row;
+        } else {
+          // 旧 full 发出后新建的 workspace 只存在于更新 row 中，不能在旧 full 到达时丢掉。
+          workspaces.push(entry.row);
+        }
+        changed = true;
+      }
+    }
+    if (changed) merged = { ...next, workspaces };
+  }
+  rt.lastFullSeq = Math.max(rt.lastFullSeq || 0, seq);
+  if (rt.rowOverlays instanceof Map) {
+    for (const [wsId, entry] of [...rt.rowOverlays.entries()]) {
+      if (entry.seq <= seq) rt.rowOverlays.delete(wsId);
+    }
+  }
+  return applyRuntimeState(merged, envId);
+}
+
+function applyRowRuntimeState(next, envId, wsId, seq) {
+  if (!S.state || S.envId !== envId) return false;
+  const rt = ensureEnvRuntime(envId);
+  const row = (next.workspaces || []).find((w) => w.id === wsId) || (next.workspaces || [])[0];
+  if (!row) return false;
+  if (!(rt.rowApplied instanceof Map)) rt.rowApplied = new Map();
+  if (!(rt.rowOverlays instanceof Map)) rt.rowOverlays = new Map();
+  rt.rowApplied.set(wsId, seq);
+  rt.rowOverlays.set(wsId, { seq, row });
+  mergeStateRows(next);
+  return true;
+}
+
 async function refreshRuntimeState(envId) {
   const id = normalizeEnvId(envId);
   const rt = ensureEnvRuntime(id);
@@ -1220,20 +1289,29 @@ async function refreshRuntimeState(envId) {
     rt.refreshQueued = true;
     return rt.refreshPromise;
   }
-  const seq = ++rt.refreshSeq;
+  const seq = (rt.refreshSeq = ++rt.stateReqSeq);
+  const connGen = rt.connGen || 0;
   const job = (async () => {
     try {
       const next = await envFetch(id, '/api/state?full=*&archived=1');
-      if (seq < rt.refreshSeq) return rt.state;
+      if (
+        seq !== rt.refreshSeq ||
+        envRuntimes.get(id) !== rt ||
+        !envIdConnected(id) ||
+        (rt.connGen || 0) !== connGen
+      ) {
+        return rt.state;
+      }
       rt.error = null;
-      return applyRuntimeState(next, id);
+      return applyFullRuntimeState(next, id, seq);
     } catch (err) {
       if (rt.envId !== S.envId) {
         rt.error = err?.message || String(err);
       }
       return rt.state;
     } finally {
-      rt.refreshPromise = null;
+      if (rt.refreshPromise === job) rt.refreshPromise = null;
+      if (rt.statePromise === job) rt.statePromise = null;
       if (rt.refreshQueued) {
         rt.refreshQueued = false;
         void refreshRuntimeState(id);
@@ -1241,6 +1319,7 @@ async function refreshRuntimeState(envId) {
     }
   })();
   rt.refreshPromise = job;
+  rt.statePromise = job;
   return job;
 }
 
@@ -1250,21 +1329,6 @@ function scheduleRuntimeStateRefresh(rt, delay = 80) {
     rt.refreshTimer = 0;
     void refreshRuntimeState(rt.envId);
   }, delay);
-}
-
-function closeRuntimeSse(rt) {
-  if (!rt) return;
-  rt.sseEpoch += 1;
-  const es = rt.es;
-  rt.es = null;
-  if (es) {
-    es.onopen = null;
-    es.onmessage = null;
-    es.onerror = null;
-    try {
-      es.close();
-    } catch {}
-  }
 }
 
 const BG_STATE_EVENTS = new Set([
@@ -1282,59 +1346,145 @@ function onBackgroundEnvEvent(rt, ev) {
   if (BG_STATE_EVENTS.has(ev.type)) scheduleRuntimeStateRefresh(rt);
 }
 
-function ensureRuntimeSse(envId, { reconnectOnError = true } = {}) {
-  const id = normalizeEnvId(envId);
-  const rt = ensureEnvRuntime(id);
-  if (!envIdConnected(id)) return null;
-  if (rt.es && rt.es.readyState !== 2 && !(reconnectOnError && rt.hadError)) return rt.es;
-  closeRuntimeSse(rt);
-  const epoch = rt.sseEpoch;
-  const es = new EventSource(envApiPath(id, `/api/events?t=${encodeURIComponent(S.token)}`));
-  const current = () => rt.sseEpoch === epoch && rt.es === es;
+let muxStream = null;
+let muxEpoch = 0;
+let streamHubRefreshTimer = 0;
+
+// 所有“流失效”路径都走这里：只有真正从 ready 掉线时才推进 connGen，
+// 从而让断流前发出的 full/row 请求全部失效，且同一代只失效一次。
+function markRuntimeStreamLost(rt) {
+  if (!rt) return false;
+  const wasReady = Boolean(rt.streamReady);
+  rt.streamReady = false;
+  if (wasReady) rt.connGen = (rt.connGen || 0) + 1;
+  rt.hadError = true;
+  if (rt.envId === S.envId) {
+    S.streaming = false;
+    hadError = true;
+  }
+  return wasReady;
+}
+
+function closeMuxStream() {
+  const m = muxStream;
+  muxStream = null;
+  if (!m) return;
+  for (const id of m.ids) {
+    const rt = envRuntimes.get(id);
+    if (!rt) continue;
+    markRuntimeStreamLost(rt);
+  }
+  if (S.es === m.es) S.es = null;
+  const es = m.es;
+  if (es) {
+    es.onopen = null;
+    es.onmessage = null;
+    es.onerror = null;
+    try {
+      es.close();
+    } catch {}
+  }
+}
+
+function scheduleHubRefreshAfterStreamError() {
+  if (streamHubRefreshTimer) return;
+  streamHubRefreshTimer = setTimeout(() => {
+    streamHubRefreshTimer = 0;
+    void loadHubEnvironments();
+  }, 250);
+}
+
+function readyEnvIds() {
+  const { envs } = visibleEnvSelection();
+  const ids = [];
+  for (const env of envs) {
+    const id = normalizeEnvId(env.id);
+    if (id === 'local' || envIsConnected(env)) ids.push(id);
+  }
+  if (!ids.includes('local')) ids.unshift('local');
+  return ids;
+}
+
+function ensureMuxStream(envIds = readyEnvIds()) {
+  const ids = [...new Set((envIds || []).map((id) => normalizeEnvId(id)))];
+  if (!ids.length || !ids.includes('local')) ids.unshift('local');
+  const key = ids.join(',');
+  if (muxStream && muxStream.key === key && muxStream.es && muxStream.es.readyState !== 2) return muxStream.es;
+  closeMuxStream();
+  const epoch = ++muxEpoch;
+  const es = new EventSource(envApiPath('local', `/api/mux/events?envs=${encodeURIComponent(key)}&t=${encodeURIComponent(S.token)}`));
+  const m = { es, key, ids, epoch, lastAt: Date.now() };
+  muxStream = m;
+  S.es = es;
+  for (const id of ids) ensureEnvRuntime(id).streamReady = false;
+  const current = () => muxStream === m && muxEpoch === epoch;
   es.onmessage = (ev) => {
     if (!current()) return;
-    rt.lastEventAt = Date.now();
-    let data;
+    let payload;
     try {
-      data = JSON.parse(ev.data);
+      payload = JSON.parse(ev.data);
     } catch {
       return;
     }
-    if (data?.type === 'heartbeat') return;
-    if (id === S.envId) {
-      lastEventAt = rt.lastEventAt;
-      onEvent(data);
+    const now = Date.now();
+    m.lastAt = now;
+    const rawEnvId = payload?.envId;
+    const event = payload?.event;
+    if (rawEnvId === '*') {
+      for (const id of m.ids) ensureEnvRuntime(id).lastEventAt = now;
+      if (m.ids.includes(S.envId)) lastEventAt = now;
+      return;
+    }
+    const envId = normalizeEnvId(rawEnvId || 'local');
+    const rt = ensureEnvRuntime(envId);
+    rt.lastEventAt = now;
+    if (!event || event.type === 'heartbeat') {
+      if (envId === S.envId) lastEventAt = now;
+      return;
+    }
+    if (event.type === '__mux_stream_ready') {
+      rt.streamReady = true;
+      const wasError = rt.hadError;
+      rt.hadError = false;
+      if (envId === S.envId) {
+        hadError = false;
+        lastEventAt = now;
+        if (wasError) resyncFromServer();
+      } else if (wasError) {
+        scheduleRuntimeStateRefresh(rt, 0);
+      }
+      return;
+    }
+    if (event.type === '__mux_stream_closed') {
+      markRuntimeStreamLost(rt);
+      scheduleHubRefreshAfterStreamError();
+      return;
+    }
+    if (envId === S.envId) {
+      lastEventAt = now;
+      onEvent(event);
     } else {
-      onBackgroundEnvEvent(rt, data);
+      onBackgroundEnvEvent(rt, event);
     }
   };
   es.onerror = () => {
     if (!current()) return;
-    rt.hadError = true;
-    if (id === S.envId) {
-      S.streaming = false;
-      hadError = true;
+    for (const id of m.ids) {
+      const rt = ensureEnvRuntime(id);
+      markRuntimeStreamLost(rt);
     }
+    scheduleHubRefreshAfterStreamError();
   };
   es.onopen = () => {
     if (!current()) return;
-    rt.lastEventAt = Date.now();
-    if (!rt.hadError) return;
-    rt.hadError = false;
-    if (id === S.envId) {
-      hadError = false;
-      resyncFromServer();
-    } else {
-      scheduleRuntimeStateRefresh(rt, 0);
-    }
+    S.es = es;
   };
-  rt.es = es;
-  rt.error = null;
   return es;
 }
 
 function reconcileEnvRuntimes() {
   const { envs } = visibleEnvSelection();
+  const ids = [];
   for (const env of envs) {
     const id = normalizeEnvId(env.id);
     void hydrateCachedEnvState(id);
@@ -1342,20 +1492,31 @@ function reconcileEnvRuntimes() {
     if (!ready) {
       const rt = envRuntimes.get(id);
       if (rt) {
-        closeRuntimeSse(rt);
+        const wasReady = rt.wasReady;
+        const hadStream = Boolean(rt.streamReady);
         rt.wasReady = false;
         rt.hadError = false;
+        rt.streamReady = false;
+        rt.refreshSeq = ++rt.stateReqSeq;
+        if (wasReady || hadStream || (rt.state && !rt.fromCache)) {
+          rt.connGen = (rt.connGen || 0) + 1;
+        }
+        if (rt.state && !rt.fromCache) {
+          rt.fromCache = true;
+          rt.cachedAt = rt.cachedAt || Date.now();
+        }
       }
       continue;
     }
     const rt = ensureEnvRuntime(id);
     const newlyReady = !rt.wasReady;
     rt.wasReady = true;
-    ensureRuntimeSse(id);
+    ids.push(id);
     if (!rt.state || newlyReady || rt.fromCache) {
       void refreshRuntimeState(id);
     }
   }
+  ensureMuxStream(ids);
 }
 
 const SESSION_CACHE_MAX = 5;
@@ -1683,6 +1844,18 @@ function scheduleHubStatusRefresh() {
 
 let envMigrationDone = false;
 
+function dropEnvRuntime(id, rt) {
+  if (rt) {
+    clearTimeout(rt.snapshotTimer);
+    clearTimeout(rt.refreshTimer);
+    rt.refreshSeq = (rt.refreshSeq || 0) + 1;
+    rt.refreshPromise = null;
+    rt.statePromise = null;
+  }
+  envRuntimes.delete(id);
+  void deleteEnvSnapshot(id);
+}
+
 async function loadHubEnvironments() {
   const epoch = S.envEpoch;
   try {
@@ -1704,16 +1877,52 @@ async function loadHubEnvironments() {
       S.pins = readPins();
       S.inboxOrders = readInboxOrders();
       S.inboxManual = readInboxManual();
+      S.inboxShelves = readInboxShelves();
+      S.inboxScope = readInboxScope();
     }
-    reconcileEnvRuntimes();
     const keep = new Set(ids);
+    const envById = new Map(envConfigs().map((env) => [env.id, env]));
+    let runtimeInvalidated = false;
+    let resetCurrent = false;
     for (const [id, rt] of [...envRuntimes.entries()]) {
-      if (keep.has(id)) continue;
-      clearTimeout(rt.snapshotTimer);
-      closeRuntimeSse(rt);
-      envRuntimes.delete(id);
-      void deleteEnvSnapshot(id);
+      if (!keep.has(id)) {
+        const wasCurrent = S.envId === id;
+        dropEnvRuntime(id, rt);
+        runtimeInvalidated = true;
+        if (wasCurrent) {
+          resetEnvironmentClient('local');
+          try {
+            writeRouteRef({ envId: 'local', wsId: null }, { replace: true });
+          } catch {}
+          if (document.getElementById('main')) renderEmpty();
+          const localRt = ensureEnvRuntime('local');
+          localRt.wasReady = false;
+          localRt.cacheLoaded = false;
+          resetCurrent = true;
+        }
+        continue;
+      }
+      const nextInstance = id === 'local' ? null : (envById.get(id)?.instanceId || null);
+      if (!rt.instanceKnown) {
+        // 首次拿到 hub 列表：把“未知身份”绑定为真实实例，不能当成替换而删掉有效离线快照。
+        rt.instanceKnown = true;
+        rt.instanceId = nextInstance;
+        rt.cacheLoaded = false;
+        continue;
+      }
+      if (rt.instanceId !== nextInstance) {
+        dropEnvRuntime(id, rt);
+        runtimeInvalidated = true;
+        if (S.envId === id) {
+          resetEnvironmentClient(id);
+          if (document.getElementById('main')) renderEmpty();
+          resetCurrent = true;
+        }
+      }
     }
+    if (runtimeInvalidated) closeMuxStream();
+    void pruneEnvSnapshots(ids);
+    reconcileEnvRuntimes();
     applyEnvStatus();
     scheduleHubStatusRefresh();
     if (S.hub.open) renderEnvironmentsModal();
@@ -1721,6 +1930,7 @@ async function loadHubEnvironments() {
       renderSidebar();
       syncLauncherIfOpen();
     }
+    if (resetCurrent) void refresh();
     return data;
   } catch {
     if (epoch === S.envEpoch) {
@@ -1811,6 +2021,17 @@ function renderEnvironmentsModal() {
     overlay.className = 'env-overlay';
     document.body.appendChild(overlay);
   }
+  const oldForm = overlay.querySelector('#env-add-form');
+  const oldBody = overlay.querySelector('.env-body');
+  const bodyScrollTop = oldBody ? oldBody.scrollTop : null;
+  const formState = oldForm
+    ? {
+        values: Object.fromEntries([...oldForm.querySelectorAll('[name]')].map((el) => [el.name, el.value])),
+        focus: document.activeElement instanceof HTMLElement && oldForm.contains(document.activeElement) && document.activeElement.name ? document.activeElement.name : null,
+        start: document.activeElement instanceof HTMLInputElement ? document.activeElement.selectionStart : null,
+        end: document.activeElement instanceof HTMLInputElement ? document.activeElement.selectionEnd : null,
+      }
+    : null;
   const rows = S.hub.environments.length
     ? S.hub.environments.map(envRowHtml).join('')
     : envRowHtml({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: S.hub.localVersion });
@@ -1836,6 +2057,25 @@ function renderEnvironmentsModal() {
         </div>
       </div>
     </div>`;
+  if (formState && S.hub.addOpen) {
+    const nextForm = overlay.querySelector('#env-add-form');
+    if (nextForm) {
+      for (const [name, value] of Object.entries(formState.values)) {
+        const input = nextForm.querySelector(`[name="${name}"]`);
+        if (input && value) input.value = value;
+      }
+      if (formState.focus) {
+        const input = nextForm.querySelector(`[name="${formState.focus}"]`);
+        input?.focus?.();
+        if (input && formState.start != null && typeof input.setSelectionRange === 'function') {
+          try {
+            input.setSelectionRange(formState.start, formState.end ?? formState.start);
+          } catch {}
+        }
+      }
+    }
+  }
+  if (bodyScrollTop != null && overlay.querySelector('.env-body')) overlay.querySelector('.env-body').scrollTop = bodyScrollTop;
   overlay.onclick = async (e) => {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest('[data-env-close]')) {
@@ -1919,7 +2159,7 @@ function renderEnvironmentsModal() {
       }
     };
   }
-  if (S.hub.open) overlay.querySelector('.env-panel')?.focus?.();
+  if (S.hub.open && !overlay.contains(document.activeElement)) overlay.querySelector('.env-panel')?.focus?.();
 }
 
 async function runEnvAction(action, id) {
@@ -1956,8 +2196,16 @@ async function runEnvAction(action, id) {
       if (action === 'connect' || action === 'disconnect' || action === 'update' || action === 'stop') {
         const rt = envRuntimes.get(normalizeEnvId(id));
         if (rt) {
-          closeRuntimeSse(rt);
+          if (rt.state) {
+            rt.fromCache = true;
+            rt.cachedAt = rt.cachedAt || Date.now();
+          }
           rt.wasReady = false;
+          rt.hadError = false;
+          rt.streamReady = false;
+          rt.refreshSeq = ++rt.stateReqSeq;
+          rt.connGen = (rt.connGen || 0) + 1;
+          closeMuxStream();
         }
       }
       if ((action === 'disconnect' || action === 'stop') && normalizeEnvId(id) === S.envId) {
@@ -1990,6 +2238,7 @@ function closeEnvironmentsModal() {
 }
 
 function pruneCurrentEnvDrafts() {
+  if (!envRuntimeIsLive(S.envId)) return;
   for (const { key, paths } of pruneDrafts()) {
     const wsId = key.split('\n')[0];
     for (const p of paths) {
@@ -2098,6 +2347,7 @@ function resetEnvironmentClient(targetId) {
   lastEventAt = Date.now();
   hadError = false;
   resyncing = null;
+  resyncQueued = false;
 
   setActiveEnvId(targetId);
   setRenderEnvId(targetId);
@@ -2448,6 +2698,19 @@ function renderRouteError(message) {
   });
 }
 
+async function refreshForRoute(navToken, envId, rt) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (!navCurrent(navToken)) return false;
+    const gen = rt.connGen || 0;
+    const ok = await refresh({ navToken });
+    if (!navCurrent(navToken)) return false;
+    if (ok) return true;
+    if (S.envId !== envId || envRuntimes.get(envId) !== rt) return false;
+    if ((rt.connGen || 0) === gen) return false;
+  }
+  return false;
+}
+
 async function applyRoute(route) {
   if (!route) return;
   const token = beginNav('route');
@@ -2479,7 +2742,9 @@ async function applyRoute(route) {
     );
     const needRefresh = !S.state || (route.wsId && !wsKnown);
     if (needRefresh) {
-      const refreshed = await refresh({ navToken: token });
+      const routeEnvId = S.envId;
+      const routeRt = ensureEnvRuntime(routeEnvId);
+      const refreshed = await refreshForRoute(token, routeEnvId, routeRt);
       if (stale()) return;
       if (!refreshed) return;
     }
@@ -2800,6 +3065,7 @@ function init() {
   void startInitialRoute();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
+    void loadHubEnvironments();
     const onlyWs = S.view.kind === 'ws' ? S.view.id : undefined;
     refreshSidebarOnly(onlyWs);
     const { selected } = visibleEnvSelection();
@@ -2822,7 +3088,8 @@ function init() {
 
 function checkLive() {
   const rt = ensureEnvRuntime(S.envId);
-  if (Date.now() - (rt.lastEventAt || 0) < STALE_MS) return;
+  const last = muxStream?.lastAt || rt.lastEventAt || 0;
+  if (Date.now() - last < STALE_MS) return;
   const gap = ensureLive();
 
   if (S.streaming || S.live || S.pendingConnect || S.autoConnecting || gap >= RESYNC_MS) resyncFromServer();
@@ -3059,20 +3326,25 @@ const RESYNC_MS = 5 * 60_000;
 let hadError = false;
 
 function connect() {
+  ensureMuxStream(readyEnvIds());
   const rt = ensureEnvRuntime(S.envId);
-  const es = ensureRuntimeSse(S.envId, { reconnectOnError: true });
-  S.es = es || rt.es;
-  lastEventAt = rt.lastEventAt || Date.now();
+  S.es = muxStream?.es || null;
+  lastEventAt = muxStream?.lastAt || rt.lastEventAt || Date.now();
   hadError = rt.hadError;
 }
 
 function ensureLive() {
   const rt = ensureEnvRuntime(S.envId);
-  const gap = Date.now() - (rt.lastEventAt || 0);
+  const last = muxStream?.lastAt || rt.lastEventAt || 0;
+  const gap = Date.now() - last;
   if (gap < STALE_MS) return 0;
-  closeRuntimeSse(rt);
-  const es = ensureRuntimeSse(S.envId, { reconnectOnError: false });
-  S.es = es;
+  // closeMuxStream 会先按当前 streamReady 推进 connGen，再标记 hadError；
+  // 不能提前清掉 streamReady，否则超时重建会漏掉代际失效。
+  closeMuxStream();
+  if (S.envId) hadError = true;
+  ensureMuxStream(readyEnvIds());
+  S.es = muxStream?.es || null;
+  if (muxStream) muxStream.lastAt = Date.now();
   rt.lastEventAt = Date.now();
   lastEventAt = rt.lastEventAt;
   return gap;
@@ -3080,20 +3352,39 @@ function ensureLive() {
 
 async function ensureLiveOpen({ timeout = 3000 } = {}) {
   ensureLive();
-  const rt = ensureEnvRuntime(S.envId);
-  S.es = rt.es;
+  if (!muxStream) connect();
   const started = Date.now();
-  while (rt.es?.readyState !== EventSource.OPEN) {
+  while (muxStream?.es?.readyState !== EventSource.OPEN || !ensureEnvRuntime(S.envId).streamReady) {
     if (Date.now() - started >= timeout) return false;
     await new Promise((r) => setTimeout(r, 25));
   }
+  S.es = muxStream?.es || null;
   return true;
 }
 
 let resyncing = null;
+let resyncQueued = false;
 function resyncFromServer() {
-  if (!resyncing) resyncing = doResync().finally(() => (resyncing = null));
-  return resyncing;
+  if (resyncing) {
+    resyncQueued = true;
+    return resyncing;
+  }
+  let job;
+  job = (async () => {
+    try {
+      do {
+        resyncQueued = false;
+        await doResync();
+      } while (resyncQueued && resyncing === job);
+    } finally {
+      if (resyncing === job) {
+        resyncing = null;
+        if (resyncQueued) resyncFromServer();
+      }
+    }
+  })();
+  resyncing = job;
+  return job;
 }
 
 async function doResync() {
@@ -3147,40 +3438,77 @@ function sidebarStateParams(onlyWsParam) {
 
 async function refresh(opts = {}) {
   const seq = ++stateRequestSeq;
+  const envId = S.envId;
+  const rt = ensureEnvRuntime(envId);
+  const rtSeq = (rt.refreshSeq = ++rt.stateReqSeq);
+  const connGen = rt.connGen || 0;
   const navToken = opts.navToken ?? null;
   const staleNav = () => navToken != null && !navCurrent(navToken);
+  const sameRuntime = () =>
+    S.envId === envId && envRuntimes.get(envId) === rt && (rt.connGen || 0) === connGen;
+  let job;
+  const stateStamp = rt.stateVersion || 0;
+  const fetchJob = (async () => {
+    try {
+      const params = new URLSearchParams();
+      params.set('full', '*');
+      if (inboxSideMode()) params.set('archived', '1');
+      const qs = params.toString();
+      const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+      if (staleNav() || !sameRuntime()) return false;
+      if (rtSeq !== rt.refreshSeq || rtSeq < (rt.lastFullSeq || 0)) {
+        const pending = rt.statePromise && rt.statePromise !== job ? rt.statePromise : null;
+        if (pending) await pending.catch(() => {});
+        if (staleNav() || !sameRuntime()) return false;
+        if ((rt.stateVersion || 0) === stateStamp) {
+          applyFullRuntimeState(next, envId, rtSeq);
+        }
+        return true;
+      }
+      applyFullRuntimeState(next, envId, rtSeq);
+      return true;
+    } catch (err) {
+      if (
+        staleNav() ||
+        !sameRuntime() ||
+        rtSeq !== rt.refreshSeq ||
+        (navToken == null && seq !== stateRequestSeq)
+      ) {
+        return false;
+      }
+      const msg = err.message || String(err);
+      // 手动清空 DOM 时必须同步失效侧栏缓存，否则缓存快照随后 renderSidebar 会因签名相同而跳过重绘。
+      const wsList = document.getElementById('ws-list');
+      if (wsList) wsList.innerHTML = '';
+      S.sideHtml.ws = '';
+      const roleList = document.getElementById('role-list');
+      if (roleList) roleList.innerHTML = '';
+      S.sideHtml.roles = '';
+      const main = document.getElementById('main');
+      const errorHtml = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
+      if (main) main.innerHTML = errorHtml;
+      else app.innerHTML = errorHtml;
+      document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
+      void loadHubEnvironments();
+      return false;
+    }
+  })();
+  job = fetchJob;
+  rt.statePromise = job;
+  let ok = false;
   try {
-    const params = new URLSearchParams();
-    params.set('full', '*');
-    if (inboxSideMode()) params.set('archived', '1');
-    const qs = params.toString();
-    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
-    if (staleNav()) return false;
-    if (seq < fullStateSeq) return true;
-    fullStateSeq = seq;
-    applyState(next);
-
-    const wsIds = (S.state?.workspaces || []).map((w) => w.id);
-    if (wsIds.length) pruneMarks(wsIds);
-    renderSidebar();
-    if (S.hub.activeId !== 'local') void loadHubEnvironments();
-    if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
-    return true;
-  } catch (err) {
-    if (staleNav() || (navToken == null && seq !== stateRequestSeq)) return false;
-    const msg = err.message || String(err);
-    const wsList = document.getElementById('ws-list');
-    if (wsList) wsList.innerHTML = '';
-    const roleList = document.getElementById('role-list');
-    if (roleList) roleList.innerHTML = '';
-    const main = document.getElementById('main');
-    const errorHtml = `<div class="empty env-load-error"><div>${esc(msg)}</div><div class="env-load-actions"><button type="button" id="env-error-open">管理环境 / 重新连接</button></div></div>`;
-    if (main) main.innerHTML = errorHtml;
-    else app.innerHTML = errorHtml;
-    document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
-    void loadHubEnvironments();
-    return false;
+    ok = await job;
+  } finally {
+    if (rt.statePromise === job) rt.statePromise = null;
   }
+  if (!ok || !sameRuntime()) return ok;
+  pruneCurrentEnvDrafts();
+  const wsIds = (S.state?.workspaces || []).map((w) => w.id);
+  if (wsIds.length) pruneMarks(wsIds);
+  renderSidebar();
+  if (S.hub.activeId !== 'local') void loadHubEnvironments();
+  if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
+  return true;
 }
 
 async function restoreLastView() {
@@ -3212,7 +3540,7 @@ function rememberView(subagent = S.view.subagent || null) {
 }
 
 function mergeStateRows(next) {
-  if (!S.state) return applyState(next);
+  if (!S.state) return S.state;
   const ws = (S.state.workspaces || []).slice();
   for (const row of next.workspaces || []) {
     const i = ws.findIndex((w) => w.id === row.id);
@@ -3223,27 +3551,60 @@ function mergeStateRows(next) {
 }
 
 async function refreshSidebarOnly(onlyWsParam) {
-  const seq = ++stateRequestSeq;
-  try {
-    const { onlyWs, params } = sidebarStateParams(onlyWsParam);
-    const qs = params.toString();
-    const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
-    if (onlyWs) {
-      if (seq < fullStateSeq) return;
-      if (seq < (rowStateSeq.get(onlyWs) || 0)) return;
-      rowStateSeq.set(onlyWs, seq);
-      mergeStateRows(next);
-    } else {
-      if (seq < fullStateSeq) return;
-      fullStateSeq = seq;
-      applyState(next);
+  ++stateRequestSeq;
+  const envId = S.envId;
+  const rt = ensureEnvRuntime(envId);
+  const { onlyWs, params } = sidebarStateParams(onlyWsParam);
+  const isRow = Boolean(onlyWs);
+  const reqSeq = ++rt.stateReqSeq;
+  const rtSeq = isRow ? null : (rt.refreshSeq = reqSeq);
+  const connGen = rt.connGen || 0;
+  const stateStamp = rt.stateVersion || 0;
+  const sameRuntime = () =>
+    S.envId === envId && envRuntimes.get(envId) === rt && (rt.connGen || 0) === connGen;
+  const qs = params.toString();
+  let job;
+  job = (async () => {
+    try {
+      const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
+      if (!sameRuntime()) return false;
+      if (isRow) {
+        if (reqSeq < (rt.lastFullSeq || 0)) return false;
+        if (reqSeq < ((rt.rowApplied instanceof Map ? rt.rowApplied.get(onlyWs) : 0) || 0)) return false;
+        if (!S.state) {
+          if (!rt.refreshPromise) void refreshRuntimeState(envId);
+          return false;
+        }
+        return applyRowRuntimeState(next, envId, onlyWs, reqSeq);
+      }
+      if (rtSeq !== rt.refreshSeq || rtSeq < (rt.lastFullSeq || 0)) {
+        const pending = rt.statePromise && rt.statePromise !== job ? rt.statePromise : null;
+        if (pending) await pending.catch(() => {});
+        if (!sameRuntime()) return false;
+        if ((rt.stateVersion || 0) === stateStamp) {
+          applyFullRuntimeState(next, envId, rtSeq);
+        }
+        return true;
+      }
+      applyFullRuntimeState(next, envId, rtSeq);
+      return true;
+    } catch {
+      return false;
     }
-    renderSidebar();
-    await catchUpAttach();
-    await refreshTranscriptIfIdle();
+  })();
+  if (!isRow) rt.statePromise = job;
+  let ok = false;
+  try {
+    ok = await job;
+  } finally {
+    if (!isRow && rt.statePromise === job) rt.statePromise = null;
+  }
+  if (!ok || !sameRuntime()) return;
+  renderSidebar();
+  await catchUpAttach();
+  await refreshTranscriptIfIdle();
 
-    if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
-  } catch {}
+  if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
 }
 
 async function refreshTranscriptIfIdle() {
@@ -3300,7 +3661,7 @@ function sameSessionBase(a, b) {
 }
 
 function currentViewSig() {
-  return `${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
+  return `${S.envId || ''}\u0000${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
 }
 
 function resetViewFlags({ preserveMain = false } = {}) {
@@ -3727,8 +4088,16 @@ async function connectEnvFromSidebar(envId) {
     await hubRequest('/hub/api/connect', { method: 'POST', body: JSON.stringify({ id, force: true }) });
     const rt = envRuntimes.get(id);
     if (rt) {
-      closeRuntimeSse(rt);
+      if (rt.state) {
+        rt.fromCache = true;
+        rt.cachedAt = rt.cachedAt || Date.now();
+      }
       rt.wasReady = false;
+      rt.hadError = false;
+      rt.streamReady = false;
+      rt.refreshSeq = ++rt.stateReqSeq;
+      rt.connGen = (rt.connGen || 0) + 1;
+      closeMuxStream();
     }
   } catch (err) {
     S.hub.error = err.message || String(err);
@@ -3927,8 +4296,8 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn, showEnv = false) {
       </label>
       ${options
         .map(
-          (o) => `<label class="side-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(o.id)}">
-        <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(o.id)}"${chosen(o.id) ? ' checked' : ''} />
+          (o) => `<label class="side-filter-opt" data-morph="inbox-filter-opt-${kind}:${esc(encodeURIComponent(o.id))}">
+        <input type="checkbox" data-filter-kind="${kind}" data-filter-id="${esc(encodeURIComponent(o.id))}"${chosen(o.id) ? ' checked' : ''} />
         <span class="side-filter-label">${esc(o.label)}</span>
         ${o.sub ? `<span class="side-filter-sub">${esc(o.sub)}</span>` : ''}
         <span class="side-filter-count">${o.count}</span>
@@ -3971,7 +4340,7 @@ function inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn, showEnv = false) {
   </div>`;
 }
 
-function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false, showEnv = false } = {}) {
+function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false, showEnv = false, extra = null } = {}) {
   const onEnv = S.envId;
   const onWs = S.view.kind === 'ws' ? S.view.id : null;
   const current = onWs ? S.view.session : null;
@@ -4006,12 +4375,50 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
   const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(sourceWs, scope, scopeAll, scopeOn, showEnv) : '';
   const fixed = `${head}${bar}${panel}`;
   const query = S.sideQuery.trim();
+  let extraRowHtml = '';
+  if (extra?.ws) {
+    const extraSession = extra.ws.sessions?.items?.[0];
+    const extraWs = { ...extra.ws, envId: extra.envId, envLabel: envLabelOf(extra.envId) };
+    let extraRow = null;
+    if (extraSession) {
+      const interaction = fullInboxView(now);
+      const extraKey = inboxSessionKey(extra.ws.id, extraSession.file, extra.envId);
+      for (const shelf of ['pinned', 'active', 'working', 'settled', 'archived']) {
+        const found = (interaction[shelf] || []).find((row) => row.key === extraKey);
+        if (found) {
+          extraRow = found;
+          break;
+        }
+      }
+    }
+    if (
+      extraRow &&
+      (!query || matchesSessionQuery(extraWs, extraRow, query)) &&
+      (!markedOnly || validColor(extraRow.color))
+    ) {
+      const here = onEnv === extra.envId && onWs === extra.ws.id && current != null && sameLoose(current, extraRow.file);
+      const busy = Boolean(extraRow.streaming || (here && S.streaming));
+      extraRowHtml = `<div class="inbox-current-extra">${inboxSessHtml(
+        extra.envId,
+        extra.ws.id,
+        extraRow,
+        {
+          current: here ? extraRow.file : null,
+          busy,
+          flat: true,
+          pinned: Boolean(extraRow.pinned),
+          tag: extraRow.shelf === 'settled' ? '已沉淀' : null,
+          showEnv: true,
+        },
+      )}</div>`;
+    }
+  }
   if (query) {
     const results = inboxSearchResults(view, query);
     const rows = results
       .map((r) => rowHtml(r, { tag: r.shelf === 'settled' ? '已沉淀' : null }))
       .join('');
-    return sideFrameHtml(fixed, sideSearchResultsHtml(query, results.length, rows));
+    return sideFrameHtml(fixed, sideSearchResultsHtml(query, results.length + (extraRowHtml ? 1 : 0), extraRowHtml + rows));
   }
   const shelves = S.inboxShelves;
   const shelfOpen = (name) => shelves[name] === true;
@@ -4064,6 +4471,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
   return sideFrameHtml(
     fixed,
     `
+      ${extraRowHtml}
       ${view.pinned.map((r) => rowHtml(r)).join('')}
       ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
       ${activeMore}${activeLess}
@@ -4088,7 +4496,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
             archivedRows.map((r) => rowHtml(r)).join('')
           : ''
       }
-      ${empty ? emptyHtml : ''}
+      ${empty && !extraRowHtml ? emptyHtml : ''}
     `,
   );
 }
@@ -4181,13 +4589,36 @@ function renderEnvFilterPanel(selection = visibleEnvSelection()) {
   if (manage) manage.onclick = () => void openEnvironmentsModal();
 }
 
+function currentSidebarExtraWorkspace() {
+  if (S.view.kind !== 'ws' || !S.view.session) return null;
+  const envId = normalizeEnvId(S.envId);
+  const { selected } = visibleEnvSelection();
+  if (selected.includes(envId)) return null;
+  const rt = ensureEnvRuntime(envId);
+  if (!rt.state) return null;
+  const w = runtimeWorkspaces(envId).find((item) => item.id === S.view.id);
+  if (!w) return null;
+  const sessions = [...(w.sessions?.items || []), ...(w.sessions?.activity || [])];
+  const session = sessions.find((s) => sameLoose(s.file, S.view.session));
+  if (!session) return null;
+  return {
+    envId,
+    ws: {
+      ...w,
+      sessions: { ...(w.sessions || {}), count: 1, items: [session], activity: [] },
+    },
+  };
+}
+
 function renderSidebar() {
   paintTab();
   if (S.wsDragging || S.inboxDragging) return;
   let wsChanged = false;
   const selection = visibleEnvSelection();
+  const extra = currentSidebarExtraWorkspace();
   const showEnv = selection.selected.length > 1;
   const ws = aggregateWorkspaces();
+  const displayWs = extra ? [...ws, extra.ws] : ws;
   const roles = S.state?.roles || [];
   const markedMode = S.sideMode === 'marked';
   const inboxMode = S.sideMode === 'inbox';
@@ -4211,7 +4642,7 @@ function renderSidebar() {
     title="workspace 视图" aria-pressed="${!inboxSideMode()}" aria-label="workspace 视图"><span class="workspace-ico" aria-hidden="true">${ICON_WORKSPACE}</span></button>`;
 
   if (!S.expandedKnown) S.expandedKnown = new Set();
-  for (const w of ws) {
+  for (const w of displayWs) {
     const key = workspaceDomKey(w.envId, w.id);
     if (!S.expandedKnown.has(key)) {
       S.expandedKnown.add(key);
@@ -4219,12 +4650,12 @@ function renderSidebar() {
     }
   }
 
-  const allFolded = S.allFolded && ws.length > 0;
-  const wsStats = new Map(ws.map((w) => [workspaceDomKey(w.envId, w.id), statsOfWorkspace(w, w.seen)]));
+  const allFolded = S.allFolded && displayWs.length > 0;
+  const wsStats = new Map(displayWs.map((w) => [workspaceDomKey(w.envId, w.id), statsOfWorkspace(w, w.seen)]));
   const actions = `${workspaceBtn}${inboxBtn}${modeBtn}`;
 
   if (inboxSideMode()) {
-    if (selection.selected.length === 0) {
+    if (selection.selected.length === 0 && !extra) {
       wsChanged = setSideHtml(
         'ws',
         'ws-list',
@@ -4241,6 +4672,7 @@ function renderSidebar() {
           label: markedMode ? 'marked 视图' : 'inbox 视图',
           markedOnly: markedMode,
           showEnv,
+          extra,
         }),
       );
     }
@@ -4249,8 +4681,9 @@ function renderSidebar() {
     const { scope, scopeAll, scopeOn } = sideScopeState(ws);
     const panel = S.inboxFilterOpen ? inboxFilterPanelHtml(ws, scope, scopeAll, scopeOn, showEnv) : '';
     const scopedWs = scopeOn ? ws.filter((w) => matchesInboxScope(scope, w)) : ws;
+    const itemWs = extra ? [...scopedWs, extra.ws] : scopedWs;
     const itemsByWs = new Map(
-      scopedWs.map((w) => {
+      itemWs.map((w) => {
         const key = workspaceDomKey(w.envId, w.id);
         const all = withUnread((w.sessions?.items || []).filter((s) => !s.archived), w.envId, w.seen);
         return [key, q ? all.filter((s) => matchesSessionQuery(w, s, q)) : all];
@@ -4263,26 +4696,26 @@ function renderSidebar() {
       ? visibleWs.reduce((n, w) => n + itemsByWs.get(workspaceDomKey(w.envId, w.id)).length, 0)
       : 0;
 
-    const renderWsBlock = (w) => {
+    const renderWsBlock = (w, { forceExpanded = false, extraBlock = false } = {}) => {
       const envId = normalizeEnvId(w.envId);
       const wsKey = workspaceDomKey(envId, w.id);
       const onWs = envId === S.envId && S.view.kind === 'ws' && S.view.id === w.id;
       const active = onWs && !S.view.session;
-      const expanded = q || S.expanded.has(wsKey);
+      const expanded = forceExpanded || q || S.expanded.has(wsKey);
       const onlyAttached = S.attachedOnly.has(wsKey);
       const current = onWs ? S.view.session : null;
       const all = itemsByWs.get(wsKey) || [];
       const items = sessionRows(all, { onlyAttached, current, limit: q ? all.length : 8, keepUnread: !q });
       const more = q || onlyAttached ? 0 : Math.max(0, (w.sessions?.count || 0) - items.length);
       const label = workspaceLabelOf(w);
-      return `<div class="ws-block" data-block="${esc(wsKey)}" data-env-id="${esc(envId)}">
+      return `<div class="ws-block${extraBlock ? ' ws-block-extra' : ''}" data-block="${esc(wsKey)}" data-ws-id="${esc(w.id)}" data-env-id="${esc(envId)}"${extraBlock ? ' data-current-extra="1"' : ''}>
         <div class="item ${active ? 'active' : ''}" data-env-id="${esc(envId)}" data-ws="${esc(w.id)}">
-          <span class="id"${w.name ? ` title="${esc(w.id)}"` : ''}>${esc(label)}</span>
+          <span class="id"${w.name ? ` title="${esc(w.id)}"` : ''}>${extraBlock ? `<span class="sess-env">${esc(envLabelOf(envId))}</span> ` : ''}${esc(label)}</span>
           ${wsBadgesHtml(wsStats.get(wsKey))}
           <button type="button" class="ws-row-new" data-new-sess-env="${esc(envId)}" data-new-sess-ws="${esc(w.id)}"
             title="在 ${esc(label)} 新建会话" aria-label="在 ${esc(label)} 新建会话">+</button>
-          <span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(wsKey)}"
-            title="${expanded ? '收起' : '展开'}"></span>
+          ${extraBlock ? '' : `<span class="caret ${expanded ? 'open' : ''}" data-toggle="${esc(wsKey)}"
+            title="${expanded ? '收起' : '展开'}"></span>`}
         </div>
         ${
           expanded
@@ -4330,7 +4763,7 @@ function renderSidebar() {
         return `${banner}${blocks || (scopeOn ? sideFilterEmptyHtml() : '<div class="item"><span class="sub">（空）</span></div>')}`;
       }
       if (q && !blocks) return '';
-      const collapsed = S.envCollapsed.has(envId);
+      const collapsed = !q && S.envCollapsed.has(envId);
       const stats = hasViewState ? runtimeStatsOf(envId) : { unread: 0, running: 0 };
       const stateText = connecting ? '连接中…' : retrying ? '重连中…' : '';
       const head = `<div class="side-env-head" data-env-toggle="${esc(envId)}" title="${esc(envLabelOf(envId))}">
@@ -4362,13 +4795,23 @@ function renderSidebar() {
       return `<div class="side-env-group${collapsed ? ' collapsed' : ''}" data-env-group="${esc(envId)}">${head}${body}</div>`;
     };
     const groupsHtml = selection.selected.map(renderEnvSection).join('');
+    const extraKey = extra ? workspaceDomKey(extra.envId, extra.ws.id) : null;
+    const extraItems = extraKey ? itemsByWs.get(extraKey) || [] : [];
+    const showExtra = Boolean(extra && (!q || extraItems.length > 0));
+    const extraHtml = showExtra ? renderWsBlock(extra.ws, { forceExpanded: true, extraBlock: true }) : '';
     let body;
-    if (selection.selected.length === 0) {
+    if (selection.selected.length === 0 && !extra) {
       body = '<div class="item"><span class="sub">未选择环境</span></div>';
     } else if (q) {
-      body = sideSearchResultsHtml(q, matchedCount, groupsHtml);
+      body = sideSearchResultsHtml(q, matchedCount + (showExtra ? extraItems.length : 0), extraHtml + groupsHtml);
     } else {
-      body = groupsHtml || (scopeOn ? sideFilterEmptyHtml() : '<div class="item"><span class="sub">（空）</span></div>');
+      const selectedEmpty = selection.selected.length === 0
+        ? ''
+        : scopeOn
+          ? sideFilterEmptyHtml()
+          : '<div class="item"><span class="sub">（空）</span></div>';
+      body = extraHtml + (groupsHtml || selectedEmpty);
+      if (!body) body = '<div class="item"><span class="sub">未选择环境</span></div>';
     }
     wsChanged = setSideHtml(
       'ws',
@@ -5426,7 +5869,7 @@ function wireSidebarToolbar() {
     el.onchange = () => toggleInboxScopeAll(el.dataset.filterAll, el.checked);
   }
   for (const el of document.querySelectorAll('[data-filter-kind]')) {
-    el.onchange = () => toggleInboxScopeId(el.dataset.filterKind, el.dataset.filterId, el.checked);
+    el.onchange = () => toggleInboxScopeId(el.dataset.filterKind, decodeURIComponent(el.dataset.filterId), el.checked);
   }
   for (const btn of document.querySelectorAll('#btn-inbox-filter-clear, #btn-inbox-empty-clear')) {
     btn.onclick = (e) => {
@@ -5859,7 +6302,7 @@ function wireWsDrag() {
       S.wsDragEndAt = Date.now() + 200;
       if (commit) {
         const next = reorder(
-          d.blocks.map((b) => b.dataset.block),
+          d.blocks.map((b) => b.dataset.wsId),
           d.from,
           d.ins,
         );
@@ -6998,7 +7441,7 @@ function launcherRowHtml(row, index, selected) {
   const bits = [meta, row.at ? ago(row.at) : '', row.messages ? `${row.messages} 条消息` : ''].filter(Boolean);
   const dotTitle = `${dot.title}${row.unread ? ' · 有新消息没看' : ''}`;
   return `<div class="sess launcher-row${selected ? ' on' : ''}${row.unread ? ' unread' : ''}${colorClassOf(color)}" role="option" aria-selected="${selected}"
-    data-launcher-key="${esc(row.key)}" data-launcher-index="${index}">
+    data-launcher-index="${index}">
     <span class="dot sess-dot launcher-dot${dot.cls ? ` ${dot.cls}` : ''}"${delay} title="${esc(dotTitle)}"></span>
     <div class="launcher-row-main">
       <div class="launcher-row-title">
@@ -7188,11 +7631,14 @@ function launcherOverlay() {
   input.addEventListener('keydown', onLauncherKeyDown);
   const list = overlay.querySelector('#launcher-list');
   list.addEventListener('click', (e) => {
-    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
-    if (el) chooseLauncherKey(el.dataset.launcherKey);
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-index]') : null;
+    if (!el) return;
+    const index = Number(el.dataset.launcherIndex);
+    const row = Number.isInteger(index) && index >= 0 ? S.launcher.filtered[index] : null;
+    if (row) chooseLauncherKey(row.key);
   });
   list.addEventListener('mousemove', (e) => {
-    const el = e.target instanceof Element ? e.target.closest('[data-launcher-key]') : null;
+    const el = e.target instanceof Element ? e.target.closest('[data-launcher-index]') : null;
     if (!el) return;
     const index = Number(el.dataset.launcherIndex);
     if (!Number.isInteger(index) || index < 0 || index >= S.launcher.filtered.length || index === S.launcher.index) return;
@@ -7236,13 +7682,20 @@ function scheduleLauncherTranscript(row) {
   }
   const key = row.key;
   const entry = S.launcher.transcripts[key];
-  if (entry && !entry.error) {
+  if (entry && !entry.error && !entry.offline) {
     if (S.launcher.transcriptPendingKey !== key) cancelLauncherTranscript();
     return;
   }
   if (entry?.error) {
     cancelLauncherTranscript();
     return;
+  }
+  if (entry?.offline) {
+    if (!envIdConnected(row.envId)) {
+      cancelLauncherTranscript();
+      return;
+    }
+    delete S.launcher.transcripts[key];
   }
   if (S.launcher.transcriptPendingKey === key || S.launcher.transcriptLoading.has(key)) return;
   cancelLauncherTranscript();
@@ -7260,11 +7713,11 @@ async function loadLauncherTranscript(row) {
   const key = row.key;
   const store = S.launcher.transcripts;
   const loading = S.launcher.transcriptLoading;
-  if (store[key] && !store[key].error) return;
+  if (store[key] && !store[key].error && !store[key].offline) return;
   if (loading.has(key)) return;
   if (!envIdConnected(row.envId)) {
-    // 离线缓存只展示已有预览；真正打开该会话时再由 openSessionInEnv 触发连接。
-    store[key] = { messages: [] };
+    // 离线缓存只展示已有预览；环境恢复后重新拉取，不能把这个占位当成已加载缓存。
+    store[key] = { messages: [], offline: true };
     if (S.launcher.open && S.launcher.transcripts === store && S.launcher.selectedKey === key) paintLauncher();
     return;
   }
@@ -12465,6 +12918,9 @@ function clearComposerForCommand() {
 
 async function runYamCommand(hit) {
   if (S.view.kind !== 'ws' || !S.view.id) return;
+  const envId = S.envId;
+  const envEpoch = S.envEpoch;
+  const sameEnv = () => S.envId === envId && S.envEpoch === envEpoch;
   const ws = S.view.id;
   if (S.view.subagent) {
     showExtensionNotice('子代理只读视图里不能执行这个命令', 'warning');
@@ -12516,6 +12972,7 @@ async function runYamCommand(hit) {
       return;
     }
     await selectSession(r.sessionFile);
+    if (!sameEnv()) return;
     if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent || !sameLoose(S.view.session, r.sessionFile)) return;
     if (prompt) {
       await refreshSidebarOnly(ws);
@@ -12528,6 +12985,7 @@ async function runYamCommand(hit) {
       showExtensionNotice(`已 fork 到新会话：${r.name}（原会话不受影响）`, 'info');
     }
   } catch (err) {
+    if (!sameEnv()) return;
     const sameView = currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && !S.view.subagent;
     if (!sameView) {
       if (draft.length || quotes.length || atts.length) {
@@ -12589,6 +13047,12 @@ async function send() {
   }
   const initialMessage = composeMessage(readEditor(), S.quotes, S.atts);
   if (!initialMessage) return;
+  const sendEnvId = S.envId;
+  const sendEpoch = S.envEpoch;
+  const sendStartSig = currentViewSig();
+  const sameSendContext = () => S.envId === sendEnvId && S.envEpoch === sendEpoch;
+  if (!envRuntimeIsLive(S.envId)) await ensureLiveOpen();
+  if (!sameSendContext() || currentViewSig() !== sendStartSig) return;
   if (!envRuntimeIsLive(S.envId)) {
     envWriteGuard(S.envId, '发送消息');
     return;
@@ -12603,8 +13067,16 @@ async function send() {
     const ws0 = S.view.id;
     const session0 = S.view.session || null;
     await leaveSubagent();
-    if (S.view.kind !== 'ws' || S.view.subagent || S.view.id !== ws0) return;
+    if (!sameSendContext() || S.view.kind !== 'ws' || S.view.subagent || S.view.id !== ws0) return;
     if (session0 ? !sameLoose(S.view.session, session0) : Boolean(S.view.session)) return;
+  }
+  if (!sameSendContext()) return;
+  const readySig = currentViewSig();
+  if (!envRuntimeIsLive(S.envId)) await ensureLiveOpen();
+  if (!sameSendContext() || currentViewSig() !== readySig || S.view.kind !== 'ws' || !S.view.id) return;
+  if (!envRuntimeIsLive(S.envId)) {
+    envWriteGuard(S.envId, '发送消息');
+    return;
   }
   if (S.pane.tab !== 'chat') setPaneTab('chat');
 
@@ -12650,8 +13122,6 @@ async function send() {
   S.sending = true;
   try {
 
-    await ensureLiveOpen();
-
     const selectedModel = !S.view.session
       ? !S.agentKey &&
         S.selectedModelExplicit &&
@@ -12673,9 +13143,9 @@ async function send() {
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
-    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-      refreshSidebarOnly(ws);
-      scheduleSubagents();
+    if (currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      if (sameSendContext()) refreshSidebarOnly(ws);
+      if (sameSendContext()) scheduleSubagents();
       return;
     }
     if (r?.disposition === 'handled') {
@@ -12697,8 +13167,8 @@ async function send() {
     if (fromOverview && r.sessionFile) {
       const nextSig = currentViewSig();
       S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
-      if (currentViewSig() !== nextSig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-        refreshSidebarOnly(ws);
+      if (currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+        if (sameSendContext()) refreshSidebarOnly(ws);
         return;
       }
       syncRouteForView({ replace: true });
@@ -12710,6 +13180,7 @@ async function send() {
     refreshSidebarOnly(ws);
     scheduleSubagents();
   } catch (err) {
+    if (!sameSendContext()) return;
     if (currentViewSig() !== sig) {
       if (draft.length || atts.length) {
         writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
