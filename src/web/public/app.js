@@ -43,6 +43,7 @@ import {
   wrapSpacedImagePaths,
   setAttachmentRoot,
   setImageToken,
+  setRenderEnvId,
   sessionPreviewOf,
   planStripHtml,
   planMetricsHtml,
@@ -101,6 +102,9 @@ import {
 } from './inbox.mjs';
 import { readOrder, writeOrder, applyOrder, dropIndex, shiftOf, reorder } from './ws-order.mjs';
 import { readLastView, writeLastView, clearLastView, resolveLastView } from './last-view.mjs';
+import { envStorage, getActiveEnvId, setActiveEnvId } from './env-storage.mjs';
+import { buildRoute, parseRoute, readTabQuery, tabSearch } from './routes.mjs';
+import { normalizeEnvId } from './scope.mjs';
 import { shouldNotify, previewOf, titleOf, showNotification, askPermission } from './notify.mjs';
 import { countUnread, paintTabBadge } from './tab-badge.mjs';
 import { langOf, isImage } from './file-kind.mjs';
@@ -628,10 +632,14 @@ function markSessionSeen(file) {
   }
 }
 
+const initialRoute = parseRoute(typeof location !== 'undefined' ? location.pathname : '');
+const initialEnvId = setActiveEnvId(initialRoute?.envId || (typeof window !== 'undefined' ? window.__YAM_ENV_ID__ : '') || 'local');
+setRenderEnvId(initialEnvId);
+
 const S = {
   seen: readSeen(),
 
-  envId: typeof window.__YAM_ENV_ID__ === 'string' ? window.__YAM_ENV_ID__ : 'local',
+  envId: initialEnvId,
   envEpoch: 0,
   apiAbort: new AbortController(),
 
@@ -709,7 +717,7 @@ const S = {
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
-  hub: { activeId: typeof window.__YAM_ENV_ID__ === 'string' ? window.__YAM_ENV_ID__ : 'local', environments: [], localVersion: null, sshHosts: [], open: false, busy: '', switching: '', menuOpen: false, error: null, logs: {}, addOpen: false },
+  hub: { activeId: initialEnvId, environments: [], localVersion: null, sshHosts: [], open: false, busy: '', switching: '', menuOpen: false, error: null, logs: {}, addOpen: false },
   models: null,
   modelsDefault: null,
   modelsDefaultWs: null,
@@ -825,7 +833,13 @@ function combineAbortSignals(a, b) {
 
 const staleApiResult = () => new Promise(() => {});
 
-async function api(path, opts = {}) {
+function envApiPath(envId, path) {
+  if (typeof path !== 'string' || !path.startsWith('/api/')) return path;
+  if (path.startsWith('/api/env/')) return path;
+  return `/api/env/${encodeURIComponent(normalizeEnvId(envId))}${path.slice(4)}`;
+}
+
+async function envApi(envId, path, opts = {}) {
   const epoch = S.envEpoch;
   const headers = { 'x-yam-token': S.token || '' };
   if (opts.body) headers['content-type'] = 'application/json';
@@ -833,7 +847,7 @@ async function api(path, opts = {}) {
   const signal = combineAbortSignals(userSignal, S.apiAbort?.signal);
   let res;
   try {
-    res = await fetch(path, { ...rest, headers, signal });
+    res = await fetch(envApiPath(envId, path), { ...rest, headers, signal });
   } catch (err) {
     if (epoch !== S.envEpoch) return staleApiResult();
     throw err;
@@ -850,6 +864,10 @@ async function api(path, opts = {}) {
     throw err;
   }
   return data;
+}
+
+async function api(path, opts = {}) {
+  return envApi(S.envId, path, opts);
 }
 
 const SESSION_CACHE_MAX = 5;
@@ -1001,7 +1019,7 @@ function imgAlt(el, failed = false) {
   let where = el.getAttribute('src') || '';
   try {
     const u = new URL(where, location.href);
-    if (u.pathname.endsWith('/api/file')) where = u.searchParams.get('path') || where;
+    if (/\/api\/(?:env\/[^/]+\/)?file$/.test(u.pathname)) where = u.searchParams.get('path') || where;
   } catch {}
   const text = alt || where;
   const span = document.createElement('span');
@@ -1275,7 +1293,7 @@ async function loadHubEnvironments() {
   try {
     const data = await hubRequest('/hub/api/environments');
     if (epoch !== S.envEpoch) return null;
-    S.hub.activeId = data.activeId || 'local';
+    S.hub.activeId = S.envId || 'local';
     S.hub.environments = data.environments || [];
     S.hub.localVersion = data.localVersion || null;
     S.hub.sshHosts = Array.isArray(data.sshHosts) ? data.sshHosts : [];
@@ -1556,6 +1574,62 @@ function pruneCurrentEnvDrafts() {
   }
 }
 
+const envClientCaches = new Map();
+
+function envCacheOf(envId) {
+  const id = normalizeEnvId(envId);
+  let cache = envClientCaches.get(id);
+  if (!cache) {
+    cache = {};
+    envClientCaches.set(id, cache);
+  }
+  return cache;
+}
+
+function stashEnvClientCache() {
+  const c = envCacheOf(S.envId);
+  c.state = S.state;
+  c.models = S.models;
+  c.modelsDefault = S.modelsDefault;
+  c.modelsDefaultWs = S.modelsDefaultWs;
+  c.selectedModel = S.selectedModel;
+  c.selectedModelExplicit = S.selectedModelExplicit;
+  c.transcriptCache = S.transcriptCache;
+  c.snapshotCache = S.snapshotCache;
+  c.settingsData = S.settings?.data || null;
+  c.launcherShortcut = S.launcherShortcut;
+  c.launcherWidth = S.launcherWidth;
+  c.watched = S.watched || {};
+  c.expanded = new Set(S.expanded || []);
+  c.attachedOnly = new Set(S.attachedOnly || []);
+  c.allFolded = Boolean(S.allFolded);
+}
+
+function restoreEnvClientCache(envId) {
+  const c = envClientCaches.get(normalizeEnvId(envId));
+  if (!c) return false;
+  if (c.state) {
+    applyState(c.state);
+    renderSidebar();
+  }
+  S.models = c.models || null;
+  S.modelsDefault = c.modelsDefault || null;
+  S.modelsDefaultWs = c.modelsDefaultWs || null;
+  S.selectedModel = c.selectedModel || null;
+  S.selectedModelExplicit = Boolean(c.selectedModelExplicit);
+  S.transcriptCache = c.transcriptCache || new Map();
+  S.snapshotCache = c.snapshotCache || new Map();
+  if (S.settings && c.settingsData) S.settings.data = c.settingsData;
+  if (c.launcherShortcut) S.launcherShortcut = c.launcherShortcut;
+  applyLauncherWidth(c.launcherWidth ?? 86);
+  paintLauncherShortcut();
+  S.watched = c.watched || {};
+  S.expanded = c.expanded ? new Set(c.expanded) : new Set();
+  S.attachedOnly = c.attachedOnly ? new Set(c.attachedOnly) : new Set();
+  S.allFolded = Boolean(c.allFolded);
+  return Boolean(c.state);
+}
+
 function resetEnvironmentClient(targetId) {
   closeSettings();
   closeLauncher({ restoreFocus: false });
@@ -1626,7 +1700,8 @@ function resetEnvironmentClient(targetId) {
   hadError = false;
   resyncing = null;
 
-  if (typeof window.__yamSetEnvStorage === 'function') window.__yamSetEnvStorage(targetId);
+  setActiveEnvId(targetId);
+  setRenderEnvId(targetId);
   S.envId = targetId;
 
   S.state = null;
@@ -1711,7 +1786,7 @@ function resetEnvironmentClient(targetId) {
   S.rolesOpen = false;
   S.wsDragging = false;
   S.wsDragEndAt = 0;
-  S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
+  S.inputH = Number(envStorage().getItem('yam-input-h')) || 0;
   S.follow = true;
   S.draft = [];
   S.quotes = [];
@@ -1829,51 +1904,318 @@ function resetEnvironmentClient(targetId) {
   if (roleList) roleList.innerHTML = '';
   const main = document.getElementById('main');
   if (main) main.innerHTML = '<div class="empty">正在切换环境…</div>';
+  restoreEnvClientCache(targetId);
 }
 
-async function switchEnvironment(targetId) {
-  if (!targetId || S.hub.switching) return false;
+let navSeq = 0;
+let activeNav = null;
+let activeRouteNav = null;
+
+function beginNav(kind = 'manual') {
+  const token = { id: ++navSeq, kind, cancelled: false };
+  if (activeNav) activeNav.cancelled = true;
+  activeNav = token;
+  activeRouteNav = kind === 'route' ? token : null;
+  return token;
+}
+
+function cancelActiveNav() {
+  navSeq += 1;
+  if (activeNav) activeNav.cancelled = true;
+  if (activeRouteNav) activeRouteNav.cancelled = true;
+  activeNav = null;
+  activeRouteNav = null;
+}
+
+function navCurrent(token) {
+  return Boolean(token) && activeNav === token && !token.cancelled;
+}
+
+function basenameOfPath(file) {
+  return String(file || '').split(/[\\/]/).pop() || '';
+}
+
+function sessionUrlIdOfFile(wsId, file) {
+  const lists = [
+    ...(S.detail?.sessionsList || []),
+    ...((S.state?.workspaces || []).find((w) => w.id === wsId)?.sessions?.items || []),
+  ];
+  const hit = lists.find((item) => sameLoose(item?.file, file));
+  if (hit && typeof hit.id === 'string' && hit.id) return hit.id;
+  const base = basenameOfPath(file).replace(/\.jsonl$/i, '');
+  const uuid = base.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+  return uuid ? uuid[1] : base;
+}
+
+function routeRefForView() {
+  if (S.view.kind !== 'ws' || !S.view.id) {
+    return { envId: S.envId, wsId: null, session: null, newPage: false };
+  }
+  const base = { envId: S.envId, wsId: S.view.id, session: null, newPage: false };
+  if (S.view.newPage && !S.view.session) return { ...base, newPage: true };
+  if (S.view.session) return { ...base, session: sessionUrlIdOfFile(S.view.id, S.view.session) };
+  return base;
+}
+
+function writeRouteRef(ref, { replace = false } = {}) {
+  const next = buildRoute(ref || { envId: S.envId });
+  const url = new URL(location.href);
+  if (url.pathname === next) return;
+  url.pathname = next;
+  url.search = tabSearch(url.search, null);
+  if (replace) history.replaceState(null, '', url);
+  else history.pushState(null, '', url);
+}
+
+function requestedTabFromUrl() {
+  const q = readTabQuery(location.search);
+  return q.present ? q.tab : null;
+}
+
+function syncTabQuery(tab = S.pane.tab) {
+  const next = tabSearch(location.search, tab);
+  if (location.search === next) return;
+  const url = new URL(location.href);
+  url.search = next;
+  history.replaceState(null, '', url);
+}
+
+function syncRouteForView({ replace = false } = {}) {
+  writeRouteRef(routeRefForView(), { replace });
+}
+
+async function resolveSessionByUrlId(wsId, sessionId) {
+  const findIn = (list) =>
+    (list || []).find((item) => {
+      if (!item?.file) return false;
+      const id = typeof item.id === 'string' && item.id ? item.id : basenameOfPath(item.file).replace(/\.jsonl$/i, '');
+      return id === sessionId || basenameOfPath(item.file).replace(/\.jsonl$/i, '') === sessionId;
+    }) || null;
+  const asResult = (hit) => (hit ? { file: hit.file, archived: Boolean(hit.archived) } : null);
+  const ws = (S.state?.workspaces || []).find((w) => w.id === wsId);
+  const hit = findIn(ws?.sessions?.items) || findIn(ws?.sessions?.activity);
+  if (hit) return asResult(hit);
+  try {
+    const all = await api(`/api/ws/${encodeURIComponent(wsId)}/sessions?all=1&archived=1`);
+    return asResult(findIn(all?.items));
+  } catch {}
+  return null;
+}
+
+function renderRouteError(message) {
+  const main = document.getElementById('main');
+  if (!main) return;
+  main.innerHTML = `<div class="empty env-load-error"><div>${esc(message)}</div><div class="env-load-actions"><button type="button" id="route-error-home">回到当前环境</button></div></div>`;
+  document.getElementById('route-error-home')?.addEventListener('click', () => {
+    const ref = { envId: S.envId, wsId: null, session: null, newPage: false };
+    writeRouteRef(ref, { replace: false });
+    void applyRoute(ref);
+  });
+}
+
+async function applyRoute(route) {
+  if (!route) return;
+  const token = beginNav('route');
+  const requestedTab = requestedTabFromUrl();
+  const stale = () => !navCurrent(token);
+  try {
+    const envChanged = route.envId !== S.envId;
+    if (envChanged) {
+      const ok = await switchEnvironment(route.envId, { fromRoute: true, navToken: token });
+      if (!ok) {
+        if (!stale()) renderRouteError(S.hub.error || `环境不可用：${route.envId}`);
+        return;
+      }
+      if (stale()) return;
+    }
+    if (!S.es) connect();
+    const wsKnown = Boolean(
+      route.wsId && (S.state?.workspaces || []).some((w) => w.id === route.wsId),
+    );
+    const needRefresh = envChanged || !S.state || (route.wsId && !wsKnown);
+    if (needRefresh) {
+      const refreshed = await refresh({ navToken: token });
+      if (stale()) return;
+      if (!refreshed) return;
+    }
+    if (!S.models) void loadModels();
+    void loadUiSettings();
+    if (route.envId !== S.envId) return;
+    if (!route.wsId) {
+      saveDraftNow();
+      rememberView();
+      S.view = { kind: 'empty' };
+      renderEmpty();
+      renderSidebar();
+      syncTabQuery('chat');
+      return;
+    }
+    if (!(S.state?.workspaces || []).some((w) => w.id === route.wsId)) {
+      renderRouteError(`没有这个 workspace：${route.wsId}`);
+      return;
+    }
+    if (route.newPage) {
+      await openNewSessionPage(route.wsId, { fromRoute: true, navToken: token, replaceRoute: true, tab: requestedTab });
+      return;
+    }
+    if (!route.session) {
+      await selectWorkspace(route.wsId, null, null, {
+        fromRoute: true,
+        navToken: token,
+        replaceRoute: true,
+        tab: requestedTab,
+      });
+      return;
+    }
+    const resolved = await resolveSessionByUrlId(route.wsId, route.session);
+    if (stale()) return;
+    if (!resolved?.file) {
+      renderRouteError(`会话不存在：${route.session}`);
+      return;
+    }
+    let autoConnect = !resolved.archived;
+    if (autoConnect) {
+      try {
+        const status = await api(
+          `/api/ws/${encodeURIComponent(route.wsId)}/session-archived?session=${encodeURIComponent(resolved.file)}`,
+        );
+        if (status?.archived) autoConnect = false;
+      } catch {}
+      if (stale()) return;
+    }
+    await selectWorkspace(route.wsId, resolved.file, null, {
+      fromRoute: true,
+      navToken: token,
+      replaceRoute: true,
+      autoConnect,
+      tab: requestedTab,
+    });
+  } finally {
+    if (activeRouteNav === token) activeRouteNav = null;
+    if (activeNav === token) activeNav = null;
+  }
+}
+
+async function handleRoutePop() {
+  const route = parseRoute(location.pathname);
+  if (!route) {
+    cancelActiveNav();
+    saveDraftNow();
+    rememberView();
+    S.view = { kind: 'empty' };
+    renderEmpty();
+    renderSidebar();
+    return;
+  }
+  await applyRoute(route);
+}
+
+let activeEnvSwitchPromise = null;
+let activeEnvSwitchTarget = '';
+
+async function switchEnvironment(targetId, opts = {}) {
+  targetId = normalizeEnvId(targetId);
+  if (!targetId) return false;
   const target = S.hub.environments.find((env) => env.id === targetId);
   if (targetId === S.hub.activeId && (targetId === 'local' || envIsConnected(target))) {
     closeEnvMenu();
+    if (!opts.fromRoute && targetId === S.envId) syncRouteForView();
     return true;
   }
   if (!target && targetId !== 'local') return false;
+  let token = opts.navToken || null;
+  if (!opts.fromRoute) token = beginNav('manual');
+  if (!token) token = beginNav('route');
+  const stale = () => !navCurrent(token);
+  if (stale()) return false;
+  for (let tries = 0; S.hub.switching && tries < 8; tries += 1) {
+    if (!opts.fromRoute || !activeEnvSwitchPromise) return false;
+    await activeEnvSwitchPromise;
+    if (stale()) return false;
+  }
+  if (S.hub.switching || stale()) return false;
+  const clearStaleSwitch = () => {
+    if (!stale()) return false;
+    if (S.hub.switching === targetId) {
+      S.hub.switching = '';
+      S.hub.busy = '';
+      applyEnvChip();
+      renderEnvMenu();
+      if (S.hub.open) renderEnvironmentsModal();
+    }
+    return true;
+  };
+  const previousEnvId = S.envId;
   S.hub.switching = targetId;
   S.hub.busy = `select:${targetId}`;
   S.hub.error = null;
   applyEnvChip();
   renderEnvMenu();
   if (S.hub.open) renderEnvironmentsModal();
-  let selected = null;
+  activeEnvSwitchTarget = targetId;
+  let resolveSwitch = () => {};
+  activeEnvSwitchPromise = new Promise((resolve) => {
+    resolveSwitch = resolve;
+  });
   try {
-    selected = await hubRequest('/hub/api/select', { method: 'POST', body: JSON.stringify({ id: targetId }) });
-  } catch (err) {
-    S.hub.switching = '';
-    S.hub.busy = '';
-    S.hub.error = err.message || String(err);
-    await loadHubEnvironments();
-    renderEnvMenu();
-    if (S.hub.open) renderEnvironmentsModal();
-    return false;
-  }
+    let selected = null;
+    try {
+      selected = await hubRequest('/hub/api/select', {
+        method: 'POST',
+        body: JSON.stringify({ id: targetId, ...(opts.fromRoute ? { noDefaultEnv: true } : {}) }),
+      });
+    } catch (err) {
+      if (clearStaleSwitch()) return false;
+      S.hub.switching = '';
+      S.hub.busy = '';
+      S.hub.error = err.message || String(err);
+      await loadHubEnvironments();
+      renderEnvMenu();
+      if (S.hub.open) renderEnvironmentsModal();
+      return false;
+    }
+    if (clearStaleSwitch()) return false;
 
-  if (selected?.environment) {
-    S.hub.environments = S.hub.environments.map((env) =>
-      env.id === targetId ? { ...env, ...selected.environment, status: envIsConnected(selected.environment) ? 'ready' : selected.environment.status || env.status } : env,
-    );
+    if (selected?.environment) {
+      S.hub.environments = S.hub.environments.map((env) =>
+        env.id === targetId ? { ...env, ...selected.environment, status: envIsConnected(selected.environment) ? 'ready' : selected.environment.status || env.status } : env,
+      );
+    }
+    saveDraftNow();
+    rememberView();
+    stashEnvClientCache();
+    resetEnvironmentClient(targetId);
+    void loadHubEnvironments();
+    connect();
+    if (!opts.fromRoute && targetId !== previousEnvId) {
+      writeRouteRef({ envId: targetId, wsId: null }, { replace: false });
+    }
+    if (opts.fromRoute) {
+      pruneCurrentEnvDrafts();
+      return true;
+    }
+    await refresh();
+    void loadModels();
+    void loadUiSettings();
+    void refreshUpdateBadge();
+    pruneCurrentEnvDrafts();
+    return true;
+  } finally {
+    if (activeEnvSwitchTarget === targetId) {
+      activeEnvSwitchTarget = '';
+      activeEnvSwitchPromise = null;
+    }
+    resolveSwitch();
   }
-  saveDraftNow();
-  rememberView();
-  resetEnvironmentClient(targetId);
-  void loadHubEnvironments();
-  connect();
-  void refresh();
-  void loadModels();
-  void loadUiSettings();
-  void refreshUpdateBadge();
-  pruneCurrentEnvDrafts();
-  return true;
+}
+
+async function startInitialRoute() {
+  const route = parseRoute(location.pathname);
+  if (!route) {
+    await refresh();
+    return;
+  }
+  await applyRoute(route);
 }
 
 function init() {
@@ -1885,11 +2227,7 @@ function init() {
     url.searchParams.delete('t');
     history.replaceState(null, '', url);
   }
-  if (!S.token) {
-    app.innerHTML = '<div class="empty">缺少 token。<br>从 `yam web` 打印的那个 URL 进入。</div>';
-    return;
-  }
-
+  S.token = S.token || '';
   setImageToken(S.token);
 
 
@@ -1961,7 +2299,7 @@ function init() {
   wireInboxDrag();
   wireSidebarKeys();
   wireInboxScrollFade();
-  S.inputH = Number(localStorage.getItem('yam-input-h')) || 0;
+  S.inputH = Number(envStorage().getItem('yam-input-h')) || 0;
   pruneCurrentEnvDrafts();
 
   window.addEventListener('storage', (e) => {
@@ -1995,8 +2333,10 @@ function init() {
     if (Date.now() - updateCheckedAt > 60_000) void refreshUpdateBadge();
   });
   connect();
-  refresh();
-  void loadModels();
+  window.addEventListener('popstate', () => {
+    void handleRoutePop();
+  });
+  void startInitialRoute();
   setInterval(() => {
     if (document.visibilityState === 'hidden') return;
     const onlyWs = S.view.kind === 'ws' ? S.view.id : undefined;
@@ -2121,6 +2461,7 @@ async function runUpdate(btn) {
   updateBusy = true;
   btn.disabled = true;
   btn.textContent = '更新中…';
+  const updateEnvId = S.envId;
   let res;
   try {
     res = await api('/api/update', { method: 'POST', signal: AbortSignal.timeout(600_000) });
@@ -2129,7 +2470,7 @@ async function runUpdate(btn) {
     if (timedOut) {
       btn.textContent = '重启中…';
       showExtensionNotice('更新耗时较长，继续等待服务重启…');
-      await waitForRestart(updateInstance, 60_000);
+      await waitForRestart(updateInstance, 60_000, updateEnvId);
       return;
     }
     updateBusy = false;
@@ -2145,17 +2486,17 @@ async function runUpdate(btn) {
   }
   btn.textContent = '重启中…';
   showExtensionNotice(res.updated ? '已更新代码，正在重启…' : res.stale ? '源码已更新，正在重启…' : '已是最新，正在重启…');
-  await waitForRestart(res.instance);
+  await waitForRestart(res.instance, 40_000, updateEnvId);
 }
 
-async function waitForRestart(instance, timeoutMs = 40_000) {
+async function waitForRestart(instance, timeoutMs = 40_000, envId = S.envId) {
   const deadline = Date.now() + timeoutMs;
   let authError = false;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 300));
     if (Date.now() >= deadline) break;
     try {
-      const res = await fetch('/api/health', {
+      const res = await fetch(envApiPath(envId, '/api/health'), {
         headers: { 'x-yam-token': S.token || '' },
         signal: AbortSignal.timeout(2000),
       });
@@ -2250,8 +2591,20 @@ const RESYNC_MS = 5 * 60_000;
 let hadError = false;
 
 function connect() {
-  const es = new EventSource(`/api/events?t=${encodeURIComponent(S.token)}`);
+  const old = S.es;
+  if (old) {
+    old.onopen = null;
+    old.onmessage = null;
+    old.onerror = null;
+    try {
+      old.close();
+    } catch {}
+  }
+  const epoch = S.envEpoch;
+  const es = new EventSource(envApiPath(S.envId, `/api/events?t=${encodeURIComponent(S.token)}`));
+  const current = () => epoch === S.envEpoch && S.es === es;
   es.onmessage = (ev) => {
+    if (!current()) return;
     lastEventAt = Date.now();
     let data;
     try {
@@ -2264,12 +2617,13 @@ function connect() {
     onEvent(data);
   };
   es.onerror = () => {
-
+    if (!current()) return;
     S.streaming = false;
 
     hadError = true;
   };
   es.onopen = () => {
+    if (!current()) return;
     lastEventAt = Date.now();
 
     if (!hadError) return;
@@ -2362,15 +2716,18 @@ function sidebarStateParams(onlyWsParam) {
   return { onlyWs, params };
 }
 
-async function refresh() {
+async function refresh(opts = {}) {
   const seq = ++stateRequestSeq;
+  const navToken = opts.navToken ?? null;
+  const staleNav = () => navToken != null && !navCurrent(navToken);
   try {
     const params = new URLSearchParams();
     params.set('full', '*');
     if (inboxSideMode()) params.set('archived', '1');
     const qs = params.toString();
     const next = await api(`/api/state${qs ? `?${qs}` : ''}`);
-    if (seq < fullStateSeq) return;
+    if (staleNav()) return false;
+    if (seq < fullStateSeq) return true;
     fullStateSeq = seq;
     applyState(next);
 
@@ -2378,8 +2735,10 @@ async function refresh() {
     if (wsIds.length) pruneMarks(wsIds);
     renderSidebar();
     if (S.hub.activeId !== 'local') void loadHubEnvironments();
-    if (S.view.kind === 'empty') await restoreLastView();
+    if (S.view.kind === 'empty' && !activeRouteNav) await restoreLastView();
+    return true;
   } catch (err) {
+    if (staleNav() || (navToken == null && seq !== stateRequestSeq)) return false;
     const msg = err.message || String(err);
     const wsList = document.getElementById('ws-list');
     if (wsList) wsList.innerHTML = '';
@@ -2391,6 +2750,7 @@ async function refresh() {
     else app.innerHTML = errorHtml;
     document.getElementById('env-error-open')?.addEventListener('click', () => void openEnvironmentsModal());
     void loadHubEnvironments();
+    return false;
   }
 }
 
@@ -2400,13 +2760,16 @@ async function restoreLastView() {
   if (!target) {
     if (saved) clearLastView();
     renderEmpty();
+    if (!activeRouteNav && !parseRoute(location.pathname)) {
+      writeRouteRef({ envId: S.envId, wsId: null }, { replace: true });
+    }
     return;
   }
   if (target.newPage) {
-    await openNewSessionPage(target.ws);
+    await openNewSessionPage(target.ws, { replaceRoute: true });
     return;
   }
-  await selectWorkspace(target.ws, target.session, target.subagent);
+  await selectWorkspace(target.ws, target.session, target.subagent, { replaceRoute: true });
 }
 
 function rememberView(subagent = S.view.subagent || null) {
@@ -2533,7 +2896,7 @@ function resetViewFlags({ preserveMain = false } = {}) {
 }
 
 function restoreSideWidth() {
-  const w = Number(localStorage.getItem('yam-side-w'));
+  const w = Number(envStorage().getItem('yam-side-w'));
 
   const max = Math.max(180, window.innerWidth - 420);
   if (w >= 180) document.documentElement.style.setProperty('--side-w', `${Math.min(w, max)}px`);
@@ -2569,7 +2932,7 @@ function wireResizer() {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('dragging');
-    localStorage.setItem('yam-side-w', String(Math.round(side.getBoundingClientRect().width)));
+    envStorage().setItem('yam-side-w', String(Math.round(side.getBoundingClientRect().width)));
   };
   bar.addEventListener('pointerup', stop);
   bar.addEventListener('pointercancel', stop);
@@ -2788,7 +3151,7 @@ const SIDE_MODE_KEY = 'yam-side-mode';
 
 function readSideMode() {
   try {
-    const mode = localStorage.getItem(SIDE_MODE_KEY);
+    const mode = envStorage().getItem(SIDE_MODE_KEY);
     return mode === 'marked' || mode === 'inbox' ? mode : 'workspaces';
   } catch {
     return 'workspaces';
@@ -2797,7 +3160,7 @@ function readSideMode() {
 
 function saveSideMode(mode) {
   try {
-    localStorage.setItem(SIDE_MODE_KEY, mode);
+    envStorage().setItem(SIDE_MODE_KEY, mode);
   } catch {}
 }
 
@@ -3565,7 +3928,7 @@ function ensureSelectedModel() {
   }
   let saved = '';
   try {
-    saved = localStorage.getItem(NEW_SESSION_MODEL_KEY) || '';
+    saved = envStorage().getItem(NEW_SESSION_MODEL_KEY) || '';
   } catch {}
   if (saved && list.some((m) => modelKeyOf(m) === saved)) {
     S.selectedModel = saved;
@@ -3616,7 +3979,7 @@ function sessionModelStoreKey(ws, session) {
 }
 function readSessionModelMap() {
   try {
-    const raw = JSON.parse(localStorage.getItem(SESSION_MODELS_KEY) || '{}');
+    const raw = JSON.parse(envStorage().getItem(SESSION_MODELS_KEY) || '{}');
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   } catch {
     return {};
@@ -3632,7 +3995,7 @@ function setSessionModelOverride(ws, session, key) {
     const k = sessionModelStoreKey(ws, session);
     if (key) map[k] = key;
     else delete map[k];
-    localStorage.setItem(SESSION_MODELS_KEY, JSON.stringify(map));
+    envStorage().setItem(SESSION_MODELS_KEY, JSON.stringify(map));
   } catch {}
 }
 function sessionModelInfo() {
@@ -3684,7 +4047,7 @@ async function changeSessionModel(key) {
     S.selectedModel = key;
     S.selectedModelExplicit = true;
     try {
-      localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
+      envStorage().setItem(NEW_SESSION_MODEL_KEY, key);
     } catch {}
     paintNewSessionModelButton();
     paintSessionModelButton();
@@ -3853,7 +4216,7 @@ function toggleNewSessionModelMenu(anchor, opts = {}) {
     S.selectedModel = key;
     S.selectedModelExplicit = true;
     try {
-      localStorage.setItem(NEW_SESSION_MODEL_KEY, key);
+      envStorage().setItem(NEW_SESSION_MODEL_KEY, key);
     } catch {}
     paintNewSessionModelButton();
     paintSessionModelButton();
@@ -4723,6 +5086,7 @@ function renderEmpty() {
 let workspaceDetailSeq = 0;
 
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
+  const navToken = opts.navToken || (opts.fromRoute ? null : beginNav('manual'));
   const detailSeq = ++workspaceDetailSeq;
   let autoConnectTarget = null;
   endEditQuietly();
@@ -4738,12 +5102,14 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     subagent: null,
     ...(isNewPage ? { newPage: true } : {}),
   };
+  if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
   if (isNewPage) {
     S.pane.tab = 'chat';
     savePaneMemo();
   }
   const sig = currentViewSig();
-  const stale = () => detailSeq !== workspaceDetailSeq || currentViewSig() !== sig;
+  const stale = () =>
+    detailSeq !== workspaceDetailSeq || currentViewSig() !== sig || (navToken != null && !navCurrent(navToken));
   rememberView(subagent);
   S.detail = null;
   S.messages = [];
@@ -4770,7 +5136,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   clearToolBodies();
   S.expanded.add(id);
 
-  resetPane(id, session || null);
+  resetPane(id, session || null, { tab: opts.tab || null });
   renderSidebar();
   renderWorkspaceShell(true);
 
@@ -4781,6 +5147,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
 
     const target = session || null;
     S.view.session = target;
+    syncRouteForView({ replace: true });
     const attached = (S.detail.agents || []).find((a) => sameLoose(a.sessionFile, target)) || null;
     if (!S.agentKey && attached) S.agentKey = attached.key;
     if (target) {
@@ -4815,9 +5182,12 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   if (isNewPage) {
     if (opts.openPicker) openNewSessionWorkspacePicker();
     else document.getElementById('input')?.focus();
+    syncTabQuery('chat');
     return;
   }
+  applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
+  syncTabQuery(S.pane.tab);
   if (autoConnectTarget && !subagent) void connectAgent({ auto: true });
 }
 
@@ -4934,12 +5304,15 @@ async function openSession(wsId, file, opts = {}) {
 }
 
 async function selectSession(file, opts = {}) {
+  if (!opts.fromRoute) beginNav('manual');
   endEditQuietly();
   saveDraftNow();
 
   if (S.view.kind === 'ws' && sameLoose(S.view.session, file) && S.agentKey && !S.view.subagent) {
     S.view.fresh = false;
     rememberView();
+    if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
+    syncTabQuery(S.pane.tab);
     return;
   }
   const wsId = S.view.id;
@@ -4947,6 +5320,7 @@ async function selectSession(file, opts = {}) {
   S.view.fresh = false;
   S.view.newPage = false;
   S.view.subagent = null;
+  if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
   const sig = currentViewSig();
   rememberView();
   S.transcriptVersion = null;
@@ -4974,6 +5348,7 @@ async function selectSession(file, opts = {}) {
     const detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
     if (currentViewSig() !== sig) return;
     S.detail = detail;
+    syncRouteForView({ replace: true });
   } catch {}
   if (currentViewSig() !== sig) return;
   const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file)) || null;
@@ -5002,10 +5377,12 @@ async function selectSession(file, opts = {}) {
   await loadSubagents({ quiet: true });
   if (currentViewSig() !== sig) return;
 
-  resetPane(S.view.id, file, { keepWatches: true });
+  resetPane(S.view.id, file, { keepWatches: true, tab: opts.tab || null });
   renderSidebar();
   renderWorkspaceShell(false);
+  applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
+  syncTabQuery(S.pane.tab);
   if (autoConnectTarget) void connectAgent({ auto: true });
 }
 
@@ -5300,6 +5677,7 @@ async function selectSubagent(id) {
   S.view.fresh = false;
   rememberView();
   S.pane.tab = 'subagents';
+  syncTabQuery('subagents');
   S.pane.subagent = id;
   S.pane.planMetrics = null;
   S.pane.planMetricsError = null;
@@ -5396,6 +5774,7 @@ async function leaveSubagent({ tab = 'chat' } = {}) {
   renderSidebar();
   renderWorkspaceShell(false);
   ensurePaneLoaded();
+  syncTabQuery(S.pane.tab);
 }
 function tickSubagents() {
   if (S.view.kind !== 'ws' || !S.view.session) return;
@@ -5456,6 +5835,7 @@ async function connectAgent({ auto = false } = {}) {
       S.view.session = a.sessionFile;
       S.view.fresh = false;
       rememberView();
+      syncRouteForView({ replace: true });
     }
     const concurrentSend = auto && (S.pendingConnect || S.sending);
     if (messagesGen === startGen && !concurrentSend) {
@@ -6947,6 +7327,7 @@ async function deleteWorkspace() {
   S.subTranscriptVersion = null;
   await refresh();
   renderEmpty();
+  syncRouteForView({ replace: true });
 }
 
 function sumCost(messages) {
@@ -7910,7 +8291,7 @@ async function uploadAttachment(where, file) {
   else q.set('draft', where.draftKey);
   let res;
   try {
-    res = await fetch(`/api/ws/${encodeURIComponent(where.wsId)}/attachment?${q}`, {
+    res = await fetch(envApiPath(S.envId, `/api/ws/${encodeURIComponent(where.wsId)}/attachment?${q}`), {
       method: 'POST',
       headers: { 'x-yam-token': S.token || '' },
       body: file,
@@ -8319,13 +8700,13 @@ function wireGrip(ta) {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('row-dragging');
-    localStorage.setItem('yam-input-h', String(S.inputH || 0));
+    envStorage().setItem('yam-input-h', String(S.inputH || 0));
   };
   grip.addEventListener('pointerup', stop);
   grip.addEventListener('pointercancel', stop);
   grip.addEventListener('dblclick', () => {
     S.inputH = 0;
-    localStorage.removeItem('yam-input-h');
+    envStorage().removeItem('yam-input-h');
     applyInputH(ta.closest('.composer'));
   });
 }
@@ -8444,6 +8825,7 @@ function updateWorkspaceChromeInPlace() {
   if (!tabs.includes(S.pane.tab)) {
     S.pane.tab = 'chat';
     savePaneMemo();
+    syncTabQuery('chat');
     tabs = visibleTabs();
   }
   const head = main.querySelector(':scope > .head');
@@ -9141,7 +9523,7 @@ function tabsKeyOf(tabs, running = currentSubagentRunning()) {
 
 function readPaneMemo() {
   try {
-    const v = JSON.parse(localStorage.getItem(PANE_MEMO_KEY) || '{}');
+    const v = JSON.parse(envStorage().getItem(PANE_MEMO_KEY) || '{}');
     return v && typeof v === 'object' ? v : {};
   } catch {
     return {};
@@ -9166,7 +9548,7 @@ function savePaneMemo() {
   const keys = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
   for (const k of keys.slice(100)) delete all[k];
   try {
-    localStorage.setItem(PANE_MEMO_KEY, JSON.stringify(all));
+    envStorage().setItem(PANE_MEMO_KEY, JSON.stringify(all));
   } catch {}
 }
 
@@ -9181,7 +9563,7 @@ function forgetPaneMemo(id, session = null) {
   }
   if (!dirty) return;
   try {
-    localStorage.setItem(PANE_MEMO_KEY, JSON.stringify(all));
+    envStorage().setItem(PANE_MEMO_KEY, JSON.stringify(all));
   } catch {}
 }
 
@@ -9268,6 +9650,7 @@ function syncTabs() {
   if (!tabs.includes(S.pane.tab)) {
     S.pane.tab = 'chat';
     savePaneMemo();
+    syncTabQuery('chat');
     activeChanged = true;
   }
   if (key !== tabsKey) {
@@ -9285,6 +9668,15 @@ function syncTabs() {
   if (activeChanged) renderPane();
 }
 
+function applyRequestedTab(tab) {
+  if (!tab || tab === S.pane.tab || !visibleTabs().includes(tab)) return;
+  S.pane.tab = tab;
+  savePaneMemo();
+  renderPane();
+  ensurePaneLoaded();
+  if (tab === 'subagents') ensureSubagentSelected();
+}
+
 function setPaneTab(tab) {
   if (!visibleTabs().includes(tab) || S.pane.tab === tab) return;
 
@@ -9297,12 +9689,14 @@ function setPaneTab(tab) {
     S.pane.subagent = S.view.subagent;
     S.pane.tab = tab;
     savePaneMemo();
+    syncTabQuery(tab);
     leaveSubagent({ tab }).catch(() => {});
     return;
   }
 
   S.pane.tab = tab;
   savePaneMemo();
+  syncTabQuery(tab);
   if (prevTab === 'subagents') paintTimeline();
   paintSubagentChrome();
   renderPane();
@@ -11350,6 +11744,7 @@ async function send() {
       S.view.fresh = false;
       S.view.newPage = false;
       rememberView();
+      syncRouteForView({ replace: true });
     }
     S.banner = null;
     if (fromOverview && r.sessionFile) {
@@ -11359,6 +11754,7 @@ async function send() {
         refreshSidebarOnly(ws);
         return;
       }
+      syncRouteForView({ replace: true });
       if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
     } else {
       paintHead();

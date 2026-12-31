@@ -42,6 +42,7 @@ import {
   queuedHtml,
   setAttachmentRoot,
   setImageToken,
+  setRenderEnvId,
   attachmentUrl,
   imageBlockIndexes,
   sessionImageUrl,
@@ -3070,4 +3071,28 @@ test('render：折叠节点会隐藏整棵后代，按钮在 + / − 间切换',
   assert.match(allFolded, /data-tree-fold="u1"[^>]*aria-expanded="false"[^>]*>\+</);
   assert.equal(allFolded.includes('data-node="a1"'), false, '折叠根节点隐藏整棵树后续');
   assert.equal(allFolded.includes('data-node="b1"'), false);
+});
+
+test('render：设置环境后资源 URL 带 /api/env/:envId 前缀', () => {
+  setImageToken('');
+  setRenderEnvId('prod');
+  try {
+    assert.equal(attachmentUrl('/x/y.png'), '/api/env/prod/attachment?path=%2Fx%2Fy.png');
+    assert.equal(markdownImageUrl('/tmp/a.png'), '/api/env/prod/file?path=%2Ftmp%2Fa.png');
+    assert.equal(markdownLinkUrl('/tmp/a.html'), '/api/env/prod/file//tmp/a.html');
+    assert.equal(
+      sessionImageUrl({ ws: 'w1', session: 's/1', message: { role: 'assistant', timestamp: 1 }, block: 0 }),
+      '/api/env/prod/ws/w1/session-image?role=assistant&ts=1&block=0&session=s%2F1',
+    );
+    assert.equal(
+      sessionTextPath({ ws: 'w1', session: 's/1', message: { role: 'assistant', timestamp: 1 }, block: 0 }),
+      '/api/env/prod/ws/w1/session-text?role=assistant&ts=1&block=0&session=s%2F1',
+    );
+    assert.equal(
+      markdownImageUrl('/api/attachment?path=%2Fx.png'),
+      '/api/env/prod/attachment?path=%2Fx.png',
+    );
+  } finally {
+    setRenderEnvId('');
+  }
 });

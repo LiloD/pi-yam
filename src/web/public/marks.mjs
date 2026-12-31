@@ -1,3 +1,4 @@
+import { envStorage } from './env-storage.mjs';
 
 export const MARKS_PREFIX = 'yam-marks:';
 const PREFIX = MARKS_PREFIX;
@@ -88,7 +89,7 @@ export function nextMarkId(list) {
 
 function defaultStorage() {
   try {
-    return globalThis.localStorage || null;
+    return envStorage();
   } catch {
     return null;
   }

@@ -423,6 +423,19 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.ok(envCookie && envCookie.includes('yam-env=prod'));
   const cookie = 'yam-env=prod';
 
+  const transientSelect = await request('/hub/api/select', {
+    method: 'POST',
+    body: { id: 'prod', noDefaultEnv: true },
+    cookie: 'yam-env=local',
+  });
+  assert.equal(transientSelect.res.status, 200);
+  assert.equal(
+    transientSelect.setCookies.some((c) => c.startsWith('yam-env=')),
+    false,
+    '历史导航预选环境不应改写默认 yam-env cookie',
+  );
+  assert.ok(transientSelect.setCookies.some((c) => c.startsWith('yam-file=') && c.includes('/api/env/prod/file')));
+
   const state = await request('/api/state?full=*', { cookie });
   assert.equal(state.res.status, 200, JSON.stringify(state.data));
   assert.ok(state.data.roles.some((r) => r.name === 'dev'));
@@ -433,13 +446,35 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
 
   const indexRemote = await fetch(`${base}/?t=${encodeURIComponent(token)}`, { headers: { cookie } });
   const htmlRemote = await indexRemote.text();
-  assert.match(htmlRemote, /yam-env:prod:/);
-  assert.match(htmlRemote, /__YAM_STORAGE_PREFIX__ = pref/);
-  assert.match(htmlRemote, /__yamSetEnvStorage/);
+  assert.match(htmlRemote, /__YAM_ENV_ID__ = "prod"/);
+  assert.match(htmlRemote, /__YAM_STORAGE_PREFIX__ = "yam-env:prod:"/);
   const indexLocal = await fetch(`${base}/?t=${encodeURIComponent(token)}`, { headers: { cookie: 'yam-env=local' } });
   const htmlLocal = await indexLocal.text();
   assert.doesNotMatch(htmlLocal, /yam-env:prod:/);
-  assert.match(htmlLocal, /__yamSetEnvStorage/);
+  assert.match(htmlLocal, /__YAM_ENV_ID__ = "local"/);
+
+  const explicitRemote = await request('/api/env/prod/state?full=*', { cookie: 'yam-env=local' });
+  assert.equal(explicitRemote.res.status, 200, JSON.stringify(explicitRemote.data));
+  assert.ok(explicitRemote.data.workspaces.some((w) => w.id === 'remote-ws'));
+  const explicitLocal = await request('/api/env/local/state?full=*', { cookie });
+  assert.equal(explicitLocal.res.status, 200, JSON.stringify(explicitLocal.data));
+  assert.equal(explicitLocal.data.workspaces.some((w) => w.id === 'remote-ws'), false);
+  const unknownEnv = await request('/api/env/nope/state', { cookie });
+  assert.equal(unknownEnv.res.status, 404);
+  assert.equal(unknownEnv.data.code, 'ENV_NOT_FOUND');
+  const remoteSessions = await request('/api/env/prod/ws/remote-ws/sessions?all=1&archived=1', { cookie: 'yam-env=local' });
+  assert.equal(remoteSessions.res.status, 200, JSON.stringify(remoteSessions.data));
+  assert.ok(Array.isArray(remoteSessions.data.items));
+
+  const routePage = await fetch(`${base}/e/prod/w/remote-ws/s/missing?t=${encodeURIComponent(token)}`, {
+    headers: { cookie: 'yam-env=local' },
+  });
+  const routeHtml = await routePage.text();
+  assert.equal(routePage.status, 200);
+  assert.match(routeHtml, /__YAM_ENV_ID__ = "prod"/);
+  const routeCookies = routePage.headers.getSetCookie ? routePage.headers.getSetCookie() : [];
+  assert.ok(routeCookies.some((c) => c.startsWith('yam-env=prod;')));
+  assert.ok(routeCookies.some((c) => c.startsWith('yam-file=')));
 
   const sse = await new Promise((resolve, reject) => {
     import('node:http').then(({ default: http }) => {

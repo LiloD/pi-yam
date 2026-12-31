@@ -274,11 +274,12 @@ async function startTimelineObserver(page) {
 }
 
 function resourceRoute(url) {
-  const parts = url.pathname.split('/').filter(Boolean);
+  let parts = url.pathname.split('/').filter(Boolean);
+  if (parts[0] === 'api' && parts[1] === 'env' && parts[2] && parts[3]) parts = ['api', ...parts.slice(3)];
   if (parts[1] === 'state') return url.searchParams.has('ws') ? '/api/state?ws' : '/api/state';
   if (parts[1] === 'ws' && parts[2]) return `/api/ws/:id${parts[3] ? `/${parts[3]}` : ''}`;
   if (parts[1] === 'workspaces') return parts[2] ? '/api/workspaces/:id' : '/api/workspaces';
-  return url.pathname;
+  return '/' + parts.join('/');
 }
 
 async function browserPerf(page, origin) {
@@ -305,8 +306,8 @@ async function browserPerf(page, origin) {
   const metrics = Object.fromEntries(metricsRaw.metrics.map((item) => [item.name, item.value]));
   const api = raw.resources.filter((resource) => {
     if (!resource.name.startsWith(`${origin}/api/`)) return false;
-    const path = new URL(resource.name).pathname;
-    return path !== '/api/update' && path !== '/api/health';
+    const path = resourceRoute(new URL(resource.name));
+    return path !== '/api/update' && path !== '/api/health' && path !== '/api/env/:id/update' && path !== '/api/env/:id/health';
   });
   const byPath = {};
   for (const resource of api) {

@@ -1567,9 +1567,20 @@ export function displayNameOf(file) {
 }
 
 let IMG_TOKEN = '';
+let API_ENV = '';
 
 export function setImageToken(token) {
   IMG_TOKEN = String(token || '');
+}
+
+export function setRenderEnvId(envId) {
+  API_ENV = String(envId || '').trim();
+}
+
+function apiEnvPath(path) {
+  if (!API_ENV || typeof path !== 'string' || !path.startsWith('/api/')) return path;
+  if (path.startsWith('/api/env/')) return path;
+  return `/api/env/${encodeURIComponent(API_ENV)}${path.slice(4)}`;
 }
 
 function withToken(url) {
@@ -1578,7 +1589,7 @@ function withToken(url) {
 }
 
 export function attachmentUrl(file) {
-  return withToken(`/api/attachment?path=${encodeURIComponent(file)}`);
+  return withToken(apiEnvPath(`/api/attachment?path=${encodeURIComponent(file)}`));
 }
 
 export function imageBlockIndexes(message) {
@@ -1604,12 +1615,12 @@ function locQuery({ session, subagent, message, block }) {
 
 export function sessionImageUrl({ ws, session, subagent, message, block }) {
   if (!ws || (!session && !subagent)) return null;
-  return withToken(`/api/ws/${encodeURIComponent(ws)}/session-image?${locQuery({ session, subagent, message, block })}`);
+  return withToken(apiEnvPath(`/api/ws/${encodeURIComponent(ws)}/session-image?${locQuery({ session, subagent, message, block })}`));
 }
 
 export function sessionTextPath({ ws, session, subagent, message, block }) {
   if (!ws || (!session && !subagent)) return null;
-  return `/api/ws/${encodeURIComponent(ws)}/session-text?${locQuery({ session, subagent, message, block })}`;
+  return apiEnvPath(`/api/ws/${encodeURIComponent(ws)}/session-text?${locQuery({ session, subagent, message, block })}`);
 }
 
 const CODE_LINK = /^(?:https?:\/\/|www\.)[^\s<>"']+$/i;
@@ -1626,7 +1637,7 @@ export function codeLinkHref(text) {
 export function filePathUrl(file) {
   const p = String(file ?? '').replace(/\\/g, '/');
   if (!p) return null;
-  return `/api/file/${p.split('/').map(encodeURIComponent).join('/')}`;
+  return apiEnvPath(`/api/file/${p.split('/').map(encodeURIComponent).join('/')}`);
 }
 
 export function autolinkPrefix(text) {
@@ -1646,7 +1657,7 @@ export function markdownImageUrl(dest, cwd) {
   const raw = String(dest ?? '').trim();
   if (!raw) return null;
 
-  if (raw.startsWith('/api/')) return withToken(raw);
+  if (raw.startsWith('/api/')) return withToken(apiEnvPath(raw));
 
   const cut = raw.search(/[?#]/);
   let p;
@@ -1670,7 +1681,7 @@ export function markdownImageUrl(dest, cwd) {
       p = `${base}/${p}`;
     }
   }
-  return withToken(`/api/file?path=${encodeURIComponent(p)}`);
+  return withToken(apiEnvPath(`/api/file?path=${encodeURIComponent(p)}`));
 }
 
 export function fileLinkPath(dest, cwd) {

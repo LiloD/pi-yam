@@ -4379,7 +4379,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
       const key = ${JSON.stringify(started.key)};
       window.fetch = async (url, opts) => {
         const res = await orig(url, opts);
-        if (String(url).includes('/api/ws/w1/start') && opts && opts.method === 'POST') {
+        if (String(url).includes('/ws/w1/start') && opts && opts.method === 'POST') {
           const text = await res.text();
           await orig('/api/ws/w1/prompt', {
             method: 'POST',
@@ -5580,7 +5580,7 @@ test('web：重启后 health 返回 401 时提示 token 校验失败（真浏览
       const orig = window.fetch;
       window.fetch = (input, init) => {
         const u = typeof input === 'string' ? input : input.url;
-        if (u.includes('/api/health')) {
+        if (u.includes('/api/health') || u.includes('/api/env/local/health')) {
           return Promise.resolve(new Response(JSON.stringify({ error: 'unauthorized' }), {
             status: 401,
             headers: { 'content-type': 'application/json' },
@@ -6894,8 +6894,8 @@ test('web：对话里的本地文件路径可点，html 原型能打开、脚本
     const encodedIndex = index.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
     assert.deepEqual(
       hrefs.map((h) => h.replace(/\?.*$/, '')),
-      hrefs.map(() => `/api/file/${encodedIndex}`),
-      '本地路径走路径式 /api/file/<路径>，URL 里不带凭证',
+      hrefs.map(() => `/api/env/local/file/${encodedIndex}`),
+      '本地路径走路径式 /api/env/local/file/<路径>，URL 里不带凭证',
     );
     assert.equal(
       await page.evaluate(`[...document.querySelectorAll('#timeline .md a')].every((a) => a.target === '_blank' && a.rel === 'noreferrer')`),
@@ -10615,6 +10615,8 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     const remoteH = { 'x-yam-token': remoteSrv.token, 'content-type': 'application/json' };
     const localWs = await fetch(`${localUrl}/api/workspaces`, { method: 'POST', headers: localH, body: JSON.stringify({ role: 'dev', id: 'local-ws' }) });
     assert.equal(localWs.status, 200);
+    const secondLocalWs = await fetch(`${localUrl}/api/workspaces`, { method: 'POST', headers: localH, body: JSON.stringify({ role: 'dev', id: 'second-local' }) });
+    assert.equal(secondLocalWs.status, 200);
     const remoteWs = await fetch(`http://127.0.0.1:${remoteSrv.port}/api/workspaces`, {
       method: 'POST',
       headers: remoteH,
@@ -10633,6 +10635,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     })(), true`);
     await page.evaluate(`document.querySelector('[data-ws="local-ws"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入本机 workspace');
+    assert.equal(await page.evaluate(`location.pathname`), '/e/local/w/local-ws', '打开 workspace 写入 URL');
     await page.evaluate(`(() => {
       window.__uploadStarted = false;
       window.__releaseUpload = null;
@@ -10678,10 +10681,12 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     await sleep(150);
     const remoteDraftKeys = await page.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('yam-env:devbox:yam-draft:'))`);
     assert.deepEqual(remoteDraftKeys, [], '旧环境上传完成的附件不能写进新环境草稿');
-    assert.equal(await page.evaluate(`localStorage.getItem('yam-switch-test')`), null, '远程使用独立 localStorage 命名空间');
-    await page.evaluate(`localStorage.setItem('yam-switch-test', 'remote-value'), true`);
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-env:devbox:yam-switch-test')`), null, '远程使用独立 localStorage 命名空间');
+    await page.evaluate(`localStorage.setItem('yam-env:devbox:yam-switch-test', 'remote-value'), true`);
     await page.evaluate(`document.querySelector('[data-ws="remote-ws"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入远程 workspace');
+    assert.equal(await page.evaluate(`location.pathname`), '/e/devbox/w/remote-ws');
+    const historyBeforeSend = await page.evaluate(`history.length`);
     await page.evaluate(`(() => {
       const el = document.getElementById('input');
       el.value = 'ping';
@@ -10690,6 +10695,10 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
       return true;
     })()`);
     assert.ok(await page.waitFor(`!!document.querySelector('.msg.user')`), '切换后发送不被旧附件上传卡住');
+    assert.ok(await page.waitFor(`location.pathname.startsWith('/e/devbox/w/remote-ws/s/') && location.pathname.length > '/e/devbox/w/remote-ws/s/'.length`), '发送后草稿 replace 成会话 URL');
+    assert.equal(await page.evaluate(`history.length`), historyBeforeSend, '草稿提升为会话不增加 history 条目');
+    const remoteSessionPath = await page.evaluate(`location.pathname`);
+    const remoteSessionId = remoteSessionPath.split('/').pop();
 
     await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
@@ -10702,8 +10711,24 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
       ['本机', '已连接', false],
       ['devbox', '已连接', true],
     ]);
+    await page.evaluate(`(() => {
+      const prev = window.fetch;
+      window.__releaseLocalState = null;
+      window.fetch = async (url, opts) => {
+        const u = typeof url === 'string' ? url : String(url?.url || url);
+        if (u.includes('/api/env/local/state')) {
+          return await new Promise((resolve, reject) => {
+            window.__releaseLocalState = () => prev(url, opts).then(resolve, reject);
+          });
+        }
+        return prev(url, opts);
+      };
+      return true;
+    })()`);
     await page.evaluate(`document.querySelector('#env-menu [data-env-pick="local"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '原地切回本机');
+    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '原地切回本机先用按环境缓存展示');
+    await page.evaluate(`window.__releaseLocalState && window.__releaseLocalState(), window.fetch = window.__origFetch, true`);
+    await sleep(120);
     assert.equal(await page.evaluate(`window.__switchMarker`), 'stay');
     assert.equal(await page.evaluate(`localStorage.getItem('yam-switch-test')`), 'local-value');
 
@@ -10711,7 +10736,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
     await page.evaluate(`document.querySelector('#env-menu [data-env-pick="devbox"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`));
-    assert.equal(await page.evaluate(`localStorage.getItem('yam-switch-test')`), 'remote-value');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-env:devbox:yam-switch-test')`), 'remote-value');
     assert.equal(connectAttempts, 2, '已连接的环境来回切不再重新建连');
 
     const stopStatus = await page.evaluate(`fetch('/hub/api/stop', {
@@ -10726,7 +10751,59 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     assert.ok(await page.waitFor(`document.getElementById('env-menu')?.textContent.includes('连接中…')`), '点击当前未连接环境会触发重连');
     assert.ok(await page.waitFor(`!document.getElementById('env-menu') && document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`));
     assert.equal(connectAttempts, 3);
-    assert.deepEqual(await page.evaluate(`window.__switchErrors`), [], '切换和重连过程中不能有页面异常或未处理 rejection');
+    assert.equal(await page.evaluate(`location.pathname`), remoteSessionPath);
+
+    await page.evaluate(`history.back(), true`);
+    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/local-ws' && document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '浏览器后退回到本机 workspace 路由');
+    await page.evaluate(`history.forward(), true`);
+    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`), '浏览器前进回到远程会话路由');
+
+    assert.deepEqual(await page.evaluate(`window.__switchErrors`), [], '切换和历史导航过程中不能有页面异常或未处理 rejection');
+    await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}?t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('env-chip-name').textContent === 'devbox'`), '深链接可直接打开远程会话');
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '深链接恢复会话视图');
+    assert.equal(await page.evaluate(`document.querySelector('.sess.on')?.dataset.sessWs || ''`), 'remote-ws', '深链接选中对应会话');
+    assert.equal(connectAttempts, 3, '深链接复用已连接环境');
+    assert.equal(await page.evaluate(`document.querySelector('.env-load-error') ? document.querySelector('.env-load-error').textContent : ''`), '');
+
+    await page.evaluate(`sessionStorage.removeItem('yam-token'), true`);
+    await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}`);
+    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === 'devbox' && !!document.getElementById('input') && !document.querySelector('.env-load-error')`), '已登录 cookie 的无 ?t= 深链接在新标签页可打开');
+    assert.equal(await page.evaluate(`sessionStorage.getItem('yam-token')`), null, 'cookie 鉴权不会把 token 塞回链接或 sessionStorage');
+
+    const historyBeforeTab = await page.evaluate(`history.length`);
+    await page.evaluate(`document.querySelector('[data-pane="plan"]').click(), true`);
+    assert.ok(await page.waitFor(`location.search === '?tab=plan' && document.getElementById('tab-plan')?.classList.contains('on')`), '切 tab 写入 ?tab= 查询参数');
+    assert.equal(await page.evaluate(`history.length`), historyBeforeTab, '切 tab 用 replaceState 不增加 history 条目');
+    await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}?tab=tree&t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`location.search === '?tab=tree' && document.getElementById('tab-tree')?.classList.contains('on')`), '深链接 ?tab=tree 打开 Tree tab');
+    await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}?tab=marks&t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`location.search === '' && document.getElementById('tab-chat')?.classList.contains('on')`), '不可见或非法 tab 回退 chat 并清掉查询参数');
+
+    await page.navigate(`${localUrl}/e/local/w/second-local?t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/second-local' && !!document.getElementById('input')`));
+    await page.evaluate(`document.querySelector('[data-ws="local-ws"]').click(), true`);
+    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/local-ws' && document.getElementById('main')?.dataset.wsId === 'local-ws'`));
+    await page.evaluate(`document.querySelector('[data-ws="second-local"]').click(), true`);
+    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/second-local' && document.getElementById('main')?.dataset.wsId === 'second-local'`));
+    await page.evaluate(`(() => {
+      const orig = window.__origFetch || window.fetch;
+      window.__stateFetches = 0;
+      window.__origFetch = window.fetch;
+      window.fetch = (input, init) => {
+        const u = typeof input === 'string' ? input : input.url;
+        if (u.includes('/api/env/local/state')) window.__stateFetches += 1;
+        return orig(input, init);
+      };
+    })()`);
+    await page.evaluate(`history.back(), true`);
+    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/local-ws' && document.getElementById('main')?.dataset.wsId === 'local-ws' && !!document.getElementById('input')`), '同环境后退到已知 workspace');
+    await sleep(120);
+    assert.equal(await page.evaluate(`window.__stateFetches`), 0, '同环境已知 workspace 的历史导航不请求全量 state');
+    await page.evaluate(`window.fetch = window.__origFetch, true`);
+
+    await page.navigate(`${localUrl}/e/local/w/no-such-ws?t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`document.querySelector('.env-load-error')?.textContent.includes('没有这个 workspace')`), '不存在的 workspace 显示明确错误页');
   } finally {
     await page?.close();
     await localSrv.disconnect().catch(() => {});
