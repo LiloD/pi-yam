@@ -1,5 +1,7 @@
 const GOTO_COMMAND = 'yam-goto';
 const GOTO_ENTRY_TYPE = 'yam-session-tree-goto';
+const LABEL_COMMAND = 'yam-label';
+const LABEL_MAX = 40;
 
 function contentText(content) {
   if (typeof content === 'string') return content;
@@ -17,7 +19,37 @@ function editorTextOf(entry) {
   return null;
 }
 
+function normalizeLabel(raw) {
+  return String(raw ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+}
+
 export default function yamTreeExtension(pi) {
+  pi.registerCommand(LABEL_COMMAND, {
+    description: '给会话树节点设置/清除标签（Web Tree tab 使用）',
+    handler: async (args, ctx) => {
+      const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(String(args ?? '').trim());
+      const targetId = match?.[1] || '';
+      if (!targetId) {
+        ctx.ui.notify('缺少节点 id（用法：/yam-label <节点id> [标签]）', 'error');
+        return;
+      }
+      const label = normalizeLabel(match?.[2]);
+      if ([...label].length > LABEL_MAX) {
+        ctx.ui.notify(`标签最多 ${LABEL_MAX} 个字`, 'warning');
+        return;
+      }
+      if (!ctx.sessionManager.getEntry?.(targetId)) {
+        ctx.ui.notify(`节点不存在：${targetId}`, 'error');
+        return;
+      }
+      try {
+        pi.setLabel(targetId, label || undefined);
+      } catch (err) {
+        ctx.ui.notify(`设置标签失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    },
+  });
+
   pi.registerCommand(GOTO_COMMAND, {
     description: '切换当前会话的分支到指定节点（Web Tree tab 使用）',
     handler: async (args, ctx) => {

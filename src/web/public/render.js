@@ -2120,15 +2120,15 @@ function flattenSessionTree(roots, collapsed) {
   const stack = [];
   const isCollapsed = (id) => id != null && collapsed && collapsed.has(id);
   for (let i = roots.length - 1; i >= 0; i--) {
-    stack.push([roots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, i === roots.length - 1, [], multipleRoots, true, roots.length]);
+    stack.push([roots[i], multipleRoots ? 1 : 0, multipleRoots, multipleRoots, i === roots.length - 1, [], multipleRoots, true, roots.length, null]);
   }
   while (stack.length > 0) {
-    const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild, isRoot, siblings] = stack.pop();
+    const [node, indent, justBranched, showConnector, isLast, gutters, isVirtualRootChild, isRoot, siblings, parentId] = stack.pop();
     const children = Array.isArray(node.children) ? node.children : [];
     const multipleChildren = children.length > 1;
     const foldable = Boolean(node.id != null && children.length > 0 && (isRoot || siblings > 1 || multipleChildren));
     const folded = foldable && isCollapsed(node.id);
-    rows.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild, foldable, folded });
+    rows.push({ node, parentId, indent, showConnector, isLast, gutters, isVirtualRootChild, foldable, folded });
     if (folded) continue;
     let childIndent;
     if (multipleChildren) childIndent = indent + 1;
@@ -2149,10 +2149,32 @@ function flattenSessionTree(roots, collapsed) {
         false,
         false,
         children.length,
+        node.id ?? null,
       ]);
     }
   }
   return { rows, multipleRoots };
+}
+
+function markActiveConnectorCols(rows, multipleRoots) {
+  const indexById = new Map();
+  rows.forEach((row, index) => {
+    if (row.node.id != null) indexById.set(row.node.id, index);
+  });
+  const displayIndentOf = (row) => (multipleRoots ? Math.max(0, row.indent - 1) : row.indent);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row.node.active || row.parentId == null) continue;
+    const parentIndex = indexById.get(row.parentId);
+    if (parentIndex == null || parentIndex >= i) continue;
+    const childIndent = displayIndentOf(row);
+    if (childIndent <= displayIndentOf(rows[parentIndex])) continue;
+    const col = childIndent - 1;
+    for (let j = parentIndex + 1; j <= i; j++) {
+      if (!rows[j].activeCols) rows[j].activeCols = new Set();
+      rows[j].activeCols.add(col);
+    }
+  }
 }
 
 function treePrefixHtml(row, multipleRoots) {
@@ -2162,11 +2184,16 @@ function treePrefixHtml(row, multipleRoots) {
   const from = Math.max(0, displayIndent - TREE_INDENT_MAX);
   const cells = [];
   for (let level = from; level < displayIndent; level++) {
+    const active = Boolean(row.activeCols?.has(level));
     const gutter = row.gutters.find((g) => g.position === level);
     if (gutter) {
-      cells.push(`<span class="st-col ${gutter.show ? 'st-col-gutter' : 'st-col-empty'}"></span>`);
+      cells.push(
+        `<span class="st-col ${gutter.show ? 'st-col-gutter' : 'st-col-empty'}${gutter.show && active ? ' st-col-vert-active' : ''}"></span>`,
+      );
     } else if (connector && level === displayIndent - 1) {
-      cells.push(`<span class="st-col ${row.isLast ? 'st-col-end' : 'st-col-tee'}"></span>`);
+      cells.push(
+        `<span class="st-col ${row.isLast ? 'st-col-end' : 'st-col-tee'}${active ? ' st-col-vert-active' : ''}"></span>`,
+      );
     } else {
       cells.push('<span class="st-col st-col-empty"></span>');
     }
@@ -2174,7 +2201,34 @@ function treePrefixHtml(row, multipleRoots) {
   return `<span class="st-prefix" aria-hidden="true">${cells.join('')}</span>`;
 }
 
-function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots) {
+export function sessionTreeLabelCount(tree) {
+  let count = 0;
+  const stack = Array.isArray(tree?.roots) ? [...tree.roots] : [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node?.label) count += 1;
+    if (Array.isArray(node?.children)) stack.push(...node.children);
+  }
+  return count;
+}
+
+function labeledOnlyTree(roots) {
+  const keep = (node) => {
+    if (!node) return null;
+    const children = (Array.isArray(node.children) ? node.children : []).map(keep).filter(Boolean);
+    if (!node.label && !children.length) return null;
+    return { ...node, children };
+  };
+  return roots.map(keep).filter(Boolean);
+}
+
+function sessionTreeLabelHtml(node, canSwitch) {
+  if (!node.label) return '';
+  if (!canSwitch || node.id == null) return `<span class="st-label">${esc(node.label)}</span>`;
+  return `<button type="button" class="st-label" data-tree-label="${esc(node.id)}" data-label="${esc(node.label)}" title="编辑标签" aria-label="编辑标签：${esc(node.label)}">${esc(node.label)}</button>`;
+}
+
+function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots, selectedId) {
   const { node } = row;
   const badge = TREE_BADGES[node.type] || '节点';
   const prefix = treePrefixHtml(row, multipleRoots);
@@ -2187,13 +2241,18 @@ function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots) {
     `st-${node.type}`,
     node.active ? 'st-active' : '',
     node.id === leafId ? 'st-leaf' : '',
+    node.id != null && node.id === selectedId ? 'st-selected' : '',
+    node.label ? 'st-labeled' : '',
     gotoable ? 'st-gotoable' : '',
   ]
     .filter(Boolean)
     .join(' ');
-  const label = node.label ? `<span class="st-label">${esc(node.label)}</span>` : '';
+  const label = sessionTreeLabelHtml(node, canSwitch);
   const current = node.id === leafId ? '<span class="st-current">当前</span>' : '';
   const time = node.ts ? `<span class="st-time">${esc(ago(node.ts))}</span>` : '';
+  const right = gotoable
+    ? `<span class="st-right">${time}<button type="button" class="st-menu-btn" data-tree-menu="${esc(node.id)}" title="节点操作" aria-label="节点操作" aria-haspopup="menu" aria-expanded="false">⋯</button></span>`
+    : time;
   const text = node.preview
     ? `<span class="st-text" title="${esc(node.preview)}">${esc(node.preview)}</span>`
     : '<span class="st-text"><span class="st-empty">（无文本）</span></span>';
@@ -2203,17 +2262,20 @@ function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots) {
       : '点击切到这条分支'
     : '不能切换分支';
   const go = gotoable ? ` data-goto="${esc(node.id)}" role="button" tabindex="0"` : '';
-  return `<div class="${cls}" data-node="${esc(node.id ?? '')}" data-depth="${row.indent}" title="${esc(tip)}"${go}><div class="st-row">${prefix}${fold}<span class="st-dot" aria-hidden="true"></span><span class="st-badge">${esc(badge)}</span>${label}${text}${current}${time}</div></div>`;
+  return `<div class="${cls}" data-node="${esc(node.id ?? '')}" data-depth="${row.indent}" title="${esc(tip)}"${go}><div class="st-row">${prefix}${fold}<span class="st-dot" aria-hidden="true"></span><span class="st-badge">${esc(badge)}</span>${label}${text}${current}${right}</div></div>`;
 }
 
 // 「Tree」会话树 tab 的 HTML：服务端按 entry 树折叠掉中间消息后的视图（口径见 src/web/session-tree.mjs）。
 // 布局对齐 Pi TUI 的 /tree：分叉子节点带 ├/└ 连接线并缩进，分支后代再缩进一层；线性链保持平铺。
-export function sessionTreeHtml(tree, { canSwitch = true, collapsed = null } = {}) {
-  const roots = Array.isArray(tree?.roots) ? tree.roots : [];
-  if (!roots.length) return '<div class="st"><div class="st-empty">这个会话还没有可展示的节点</div></div>';
+export function sessionTreeHtml(tree, { canSwitch = true, collapsed = null, labelsOnly = false, selectedId = null } = {}) {
+  const allRoots = Array.isArray(tree?.roots) ? tree.roots : [];
+  if (!allRoots.length) return '<div class="st"><div class="st-empty">这个会话还没有可展示的节点</div></div>';
+  const roots = labelsOnly ? labeledOnlyTree(allRoots) : allRoots;
+  if (!roots.length) return '<div class="st"><div class="st-empty">还没有节点带标签</div></div>';
   const { rows, multipleRoots } = flattenSessionTree(roots, collapsed);
+  markActiveConnectorCols(rows, multipleRoots);
   const leafId = tree.leafId ?? null;
-  return `<div class="st">${rows.map((row) => sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots)).join('')}</div>`;
+  return `<div class="st">${rows.map((row) => sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots, selectedId)).join('')}</div>`;
 }
 
 export function sessionRows(items = [], { onlyAttached = false, current = null, limit = 8, keepUnread = false } = {}) {

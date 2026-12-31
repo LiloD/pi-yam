@@ -5416,7 +5416,7 @@ body,
   margin-top: 6px;
 }
 
-/* 「Tree」会话树 tab（只读视图，口径见 src/web/session-tree.mjs） */
+/* 「Tree」会话树 tab（口径见 src/web/session-tree.mjs） */
 .st {
   display: flex;
   flex-direction: column;
@@ -5508,11 +5508,26 @@ body,
 .st-node.st-active > .st-row .st-col-end::before,
 .st-node.st-active > .st-row .st-col-tee::after,
 .st-node.st-active > .st-row .st-col-end::after {
-  background: rgba(122, 162, 247, 0.6);
+  background: rgba(138, 173, 255, 0.95);
+  box-shadow: 0 0 6px rgba(122, 162, 247, 0.55);
+}
+.st-node.st-active > .st-row .st-col-gutter::before,
+.st-node.st-active > .st-row .st-col-tee::before,
+.st-node.st-active > .st-row .st-col-end::before {
+  width: 2px;
+}
+.st-node.st-active > .st-row .st-col-tee::after,
+.st-node.st-active > .st-row .st-col-end::after {
+  height: 2px;
+}
+.st-node > .st-row .st-col-vert-active::before {
+  width: 2px;
+  background: rgba(138, 173, 255, 0.95);
+  box-shadow: 0 0 6px rgba(122, 162, 247, 0.55);
 }
 .st-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--line);
   flex: none;
@@ -5534,11 +5549,57 @@ body,
   white-space: nowrap;
   color: var(--dim);
 }
+.st-right {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  position: relative;
+  min-width: 20px;
+  height: 18px;
+}
 .st-time {
   flex: none;
   font-size: 11px;
   color: var(--dim);
   opacity: 0.75;
+  white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+.st-node.st-gotoable:hover > .st-row .st-time,
+.st-node.st-gotoable:focus-within > .st-row .st-time {
+  opacity: 0;
+}
+.st-menu-btn {
+  position: absolute;
+  right: -2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0;
+}
+.st-node.st-gotoable:hover .st-menu-btn,
+.st-node.st-gotoable:focus-within .st-menu-btn,
+.st-node .st-menu-btn:focus-visible,
+.st-node .st-menu-btn[aria-expanded='true'] {
+  opacity: 1;
+}
+.st-node .st-menu-btn:hover,
+.st-node .st-menu-btn[aria-expanded='true'] {
+  color: var(--text);
+  border-color: var(--line);
+  background: var(--bg-3);
 }
 .st-current {
   flex: none;
@@ -5547,12 +5608,32 @@ body,
 }
 .st-label {
   flex: none;
-  max-width: 160px;
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11px;
+  line-height: 16px;
   color: var(--warn);
+}
+button.st-label {
+  padding: 0 6px;
+  border: 1px solid rgba(255, 200, 100, 0.45);
+  border-radius: 999px;
+  background: rgba(255, 200, 100, 0.08);
+  cursor: pointer;
+}
+button.st-label:hover {
+  border-color: var(--warn);
+  background: rgba(255, 200, 100, 0.16);
+}
+.st-node.st-labeled > .st-row .st-text {
+  color: var(--text);
+}
+#session-tree-labels-only[aria-pressed='true'] {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(122, 162, 247, 0.14);
 }
 .st-node.st-user .st-badge {
   color: var(--accent);
@@ -5561,14 +5642,18 @@ body,
 .st-node.st-user .st-text {
   color: var(--text);
 }
-.st-node.st-active > .st-row {
-  background: rgba(122, 162, 247, 0.08);
-}
 .st-node.st-active > .st-row .st-dot {
   background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(122, 162, 247, 0.18), 0 0 8px rgba(122, 162, 247, 0.55);
 }
-.st-node.st-active > .st-row .st-text {
+.st-node.st-leaf > .st-row {
+  background: rgba(122, 162, 247, 0.14);
+}
+.st-node.st-leaf > .st-row .st-text {
   color: var(--text);
+}
+.st-node.st-leaf > .st-row .st-dot {
+  box-shadow: 0 0 0 4px rgba(122, 162, 247, 0.26), 0 0 12px rgba(122, 162, 247, 0.75);
 }
 .st-node.st-compaction .st-text,
 .st-node.st-branch_summary .st-text {
@@ -5580,6 +5665,21 @@ body,
 }
 .st-node.st-gotoable > .st-row:hover {
   background: rgba(150, 150, 150, 0.08);
+}
+.st-node.st-leaf > .st-row:hover {
+  background: rgba(122, 162, 247, 0.18);
+}
+.st-node.st-selected > .st-row {
+  background: rgba(150, 150, 150, 0.14);
+}
+.st-node.st-selected.st-leaf > .st-row {
+  background: rgba(122, 162, 247, 0.24);
+}
+.st-node.st-selected > .st-row:hover {
+  background: rgba(150, 150, 150, 0.18);
+}
+.st-node.st-selected.st-leaf > .st-row:hover {
+  background: rgba(122, 162, 247, 0.28);
 }
 .st-node.st-gotoable:focus-visible {
   outline: 2px solid var(--accent);

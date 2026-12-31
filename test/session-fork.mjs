@@ -126,6 +126,48 @@ test('session-fork：工具循环中（当前 leaf 是 toolResult / 悬空 toolU
   assert.deepEqual(parseLines(plan2.content).slice(1, -1).map((e) => e.id), ['u1']);
 });
 
+test('session-fork：atEntry 可以包含普通助手节点，但不能停在悬空 assistant(toolUse)', () => {
+  const u1 = userEntry('u1', null, '帮我跑一下', BASE_TS + 1);
+  const a1 = assistantEntry('a1', 'u1', '我先读一下', BASE_TS + 2, 'toolUse');
+  const dangling = Buffer.from(sessionLines([u1, a1]));
+
+  assert.throws(
+    () => planFork(dangling, { entryId: 'a1', atEntry: true, title: 'x', newId: 'n1', now: NOW }),
+    /未完成的工具调用/,
+  );
+  assert.throws(
+    () => planFork(dangling, { entryId: 'u1', atEntry: true, title: 'x', newId: 'n1', now: NOW }),
+    /不能带 atEntry/,
+  );
+  const compaction = {
+    type: 'compaction',
+    id: 'cp1',
+    parentId: 'a1',
+    timestamp: new Date(BASE_TS + 3).toISOString(),
+    summary: '压缩',
+    firstKeptEntryId: 'u1',
+    tokensBefore: 100,
+  };
+  assert.throws(
+    () => planFork(Buffer.from(sessionLines([u1, a1, compaction])), { entryId: 'cp1', atEntry: true, title: 'x', newId: 'n3', now: NOW }),
+    /未完成的工具调用/,
+    'include 非消息节点时也要检查前缀最后一条 message',
+  );
+
+  const a2 = assistantEntry('a2', 'u1', '普通回答', BASE_TS + 4);
+  const plan = planFork(Buffer.from(sessionLines([u1, a2])), {
+    entryId: 'a2',
+    atEntry: true,
+    title: 'x',
+    newId: 'n2',
+    now: NOW,
+  });
+  const entries = parseLines(plan.content);
+  assert.deepEqual(entries.slice(1, -1).map((e) => e.id), ['u1', 'a2'], 'atEntry 保留目标节点本身');
+  assert.equal(plan.parentEntryId, 'a2');
+  assert.equal(plan.text, '');
+});
+
 test('session-fork：保留分支/标签/压缩等条目原样（前缀自洽），leaf 按父节点行截取', () => {
   const u1 = userEntry('u1', null, '起点', BASE_TS + 1);
   const a1 = assistantEntry('a1', 'u1', '回答一', BASE_TS + 2);

@@ -48,6 +48,7 @@ import {
   planStripHtml,
   planMetricsHtml,
   sessionTreeHtml,
+  sessionTreeLabelCount,
   waitingStripHtml,
 } from './render.js';
 import { planStats, extendPlanHistory, extendPlanScan, planHistoryFromState, planPointsFromScan } from './plan.mjs';
@@ -460,6 +461,18 @@ function applyInboxPlan(plan) {
   if (revealsSettled) revealSettledShelf();
   else if (plan.kind === 'settle' && (settledHoldTimer || settledFoldAnim)) startSettledHold();
   return true;
+}
+
+let treeMenuCleanup = null;
+function closeTreeMenu() {
+  if (treeMenuCleanup) {
+    treeMenuCleanup();
+    treeMenuCleanup = null;
+  }
+  document.getElementById('tree-node-menu')?.remove();
+  for (const el of document.querySelectorAll('[data-tree-menu][aria-expanded="true"]')) {
+    el.setAttribute('aria-expanded', 'false');
+  }
 }
 
 let rowMenuCleanup = null;
@@ -906,6 +919,8 @@ const S = {
     treeLoading: false,
     treeError: null,
     treeCollapsed: new Set(),
+    treeLabelsOnly: false,
+    treeSelected: null,
   },
 };
 
@@ -2297,6 +2312,7 @@ function resetEnvironmentClient(targetId) {
   closeEnvironmentsModal();
   closeSideMore();
   closeRowMenu();
+  closeTreeMenu();
   closeColorPicker();
   closeNewSessionMenu();
   closeInboxNewMenu();
@@ -2308,6 +2324,7 @@ function resetEnvironmentClient(targetId) {
     '#launcher-overlay',
     '#env-overlay',
     '#row-menu',
+    '#tree-node-menu',
     '#color-pop',
     '#new-session-menu',
     '#new-session-model-menu',
@@ -2499,6 +2516,8 @@ function resetEnvironmentClient(targetId) {
     treeLoading: false,
     treeError: null,
     treeCollapsed: new Set(),
+    treeLabelsOnly: false,
+    treeSelected: null,
   };
 
   stateRequestSeq = 0;
@@ -2529,6 +2548,7 @@ function resetEnvironmentClient(targetId) {
   marksWritable = true;
   draftWarnings.clear();
   rowMenuCleanup = null;
+  treeMenuCleanup = null;
   colorPopCleanup = null;
   newSessMenuCleanup = null;
   newSessModelCleanup = null;
@@ -3024,6 +3044,7 @@ function init() {
   wireWsDrag();
   wireInboxDrag();
   wireSidebarKeys();
+  wireTreeKeys();
   wireInboxScrollFade();
   S.inputH = readGlobalUiSize(INPUT_H_KEY);
   pruneCurrentEnvDrafts();
@@ -6953,6 +6974,8 @@ async function selectSubagent(id) {
   S.pane.treeData = null;
   S.pane.treeError = null;
   S.pane.treeCollapsed = new Set();
+  S.pane.treeLabelsOnly = false;
+  S.pane.treeSelected = null;
   savePaneMemo();
   S.messages = [];
   S.live = null;
@@ -7198,7 +7221,7 @@ async function newSession() {
   if (S.view.kind === 'ws' && S.view.id) await openNewSessionPage(S.view.id);
 }
 
-function openModal({ title, body = '', html = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null }) {
+function openModal({ title, body = '', html = '', value = null, placeholder = '', okText = '确定', cancelText = '取消', dangerText = null, maxLength = null }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'modal';
@@ -7212,7 +7235,7 @@ function openModal({ title, body = '', html = '', value = null, placeholder = ''
         ${
           value === null
             ? ''
-            : `<input class="modal-input" value="${esc(value)}" placeholder="${esc(placeholder)}"
+            : `<input class="modal-input" value="${esc(value)}" placeholder="${esc(placeholder)}"${maxLength ? ` maxlength="${Number(maxLength)}"` : ''}
                 autocomplete="off" spellcheck="false" />`
         }
         <div class="modal-actions">
@@ -10994,6 +11017,8 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
     treeLoading: false,
     treeError: null,
     treeCollapsed: new Set(),
+    treeLabelsOnly: false,
+    treeSelected: null,
   };
   if (!sameWsWatch) lastWatchPollAt = 0;
   lastPlanMetricsPollAt = 0;
@@ -11177,6 +11202,7 @@ function paneScroller(el) {
 function renderPane() {
   const chat = document.querySelector('.pane[data-pane="chat"]');
   if (!chat) return;
+  if (treeMenuCleanup) closeTreeMenu();
   const onTimeline = S.pane.tab === 'chat' || S.pane.tab === 'subagents';
   if (!onTimeline) hideQuoteMenu();
   const panes = {
@@ -11573,21 +11599,30 @@ function tickPlanMetrics() {
 function renderSessionTreeView() {
   const noSession = !S.view.session;
   const data = S.pane.treeData;
-  const base = S.view.subagent ? '这个会话的分支树 · 只读（子代理视图里不能切分支）' : '这个会话的分支树 · 点击节点切换当前分支';
+  const base = S.view.subagent ? '这个会话的分支树 · 只读（子代理视图里不能切分支）' : '这个会话的分支树 · 点击节点切换当前分支 · 节点可加标签便于定位';
   const tip = data?.total ? `${base} · ${data.total} 个节点` : base;
+  const labelCount = data ? sessionTreeLabelCount(data) : 0;
+  const labelsOnly = Boolean(S.pane.treeLabelsOnly);
   const bar = paneBar(
     `<span class="watch-tip">${esc(tip)}</span>`,
-    `<button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading || noSession ? ' disabled' : ''}>↻</button>`,
+    `<button class="mini" id="session-tree-labels-only" aria-pressed="${labelsOnly}" title="只显示带标签的节点和它们的路径">只看标签${labelCount ? ` ${labelCount}` : ''}</button><button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading || noSession ? ' disabled' : ''}>↻</button>`,
   );
   const notice = S.pane.treeError ? `<div class="banner">${esc(S.pane.treeError)}</div>` : '';
   if (noSession) return `${bar}${notice}<div class="empty">这个 workspace 还没选中会话，点开一条会话后再看它的树</div>`;
   if (!data) return `${bar}${notice}${S.pane.treeError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
-  return `${bar}${notice}<div class="pane-body">${sessionTreeHtml(data, { canSwitch: !S.view.subagent, collapsed: S.pane.treeCollapsed })}</div>`;
+  return `${bar}${notice}<div class="pane-body">${sessionTreeHtml(data, { canSwitch: !S.view.subagent, collapsed: S.pane.treeCollapsed, labelsOnly, selectedId: S.pane.treeSelected })}</div>`;
 }
 
 function wireSessionTree(el) {
   const btn = el.querySelector('#session-tree-refresh');
   if (btn) btn.onclick = () => loadSessionTree();
+  const labelsOnlyBtn = el.querySelector('#session-tree-labels-only');
+  if (labelsOnlyBtn) {
+    labelsOnlyBtn.onclick = () => {
+      S.pane.treeLabelsOnly = !S.pane.treeLabelsOnly;
+      if (S.pane.tab === 'tree') renderPane();
+    };
+  }
   for (const row of el.querySelectorAll('[data-goto]')) {
     const go = () => gotoTreeNode(row.dataset.goto);
     row.onclick = go;
@@ -11604,6 +11639,174 @@ function wireSessionTree(el) {
       toggleTreeFold(btn.dataset.treeFold);
     };
   }
+  for (const btn of el.querySelectorAll('[data-tree-label]')) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      editTreeLabel(btn.dataset.treeLabel, btn.dataset.label || '');
+    };
+  }
+  for (const btn of el.querySelectorAll('[data-tree-menu]')) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openTreeMenu(btn.dataset.treeMenu, btn);
+    };
+  }
+}
+
+function findTreeNode(roots, id) {
+  const stack = Array.isArray(roots) ? [...roots] : [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node?.id === id) return node;
+    if (Array.isArray(node?.children)) stack.push(...node.children);
+  }
+  return null;
+}
+
+function openTreeMenu(entryId, anchor) {
+  if (!entryId || !anchor) return;
+  const existing = document.getElementById('tree-node-menu');
+  if (existing && existing.dataset.anchor === entryId && existing.dataset.source === (anchor.id || '')) {
+    closeTreeMenu();
+    return;
+  }
+  closeTreeMenu();
+  closeRowMenu();
+  closeColorPicker();
+  const node = findTreeNode(S.pane.treeData?.roots, entryId);
+  if (!node) return;
+  const items = [
+    ['goto', '跳转到这里'],
+    ['fork', 'Fork 到新会话'],
+    [node.label ? 'edit-label' : 'set-label', node.label ? '编辑标签…' : '设置标签…'],
+    ...(node.label ? [['clear-label', '清除标签']] : []),
+  ];
+  const menu = document.createElement('div');
+  menu.id = 'tree-node-menu';
+  menu.className = 'row-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '节点操作');
+  menu.dataset.anchor = entryId;
+  menu.dataset.source = anchor.id || '';
+  menu.innerHTML = items
+    .map(([action, label]) => `<button type="button" class="row-menu-item" role="menuitem" data-tree-action="${action}">${label}</button>`)
+    .join('');
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.right - mr.width, window.innerWidth - mr.width - 8));
+  let top = r.bottom + 4;
+  if (top + mr.height > window.innerHeight - 8) top = Math.max(8, r.top - mr.height - 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  anchor.setAttribute('aria-expanded', 'true');
+
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tree-action]');
+    if (!b) return;
+    e.stopPropagation();
+    const action = b.dataset.treeAction;
+    const current = findTreeNode(S.pane.treeData?.roots, entryId) ?? node;
+    closeTreeMenu();
+    if (action === 'goto') return void gotoTreeNode(current.id);
+    if (action === 'fork') return void forkTreeNode(current);
+    if (action === 'clear-label') return void saveTreeLabel(current.id, current.label || '', '');
+    return void editTreeLabel(current.id, current.label || '');
+  });
+
+  const onDown = (e) => {
+    if (menu.contains(e.target)) return;
+    if (anchor === e.target || anchor.contains(e.target)) return;
+    closeTreeMenu();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      closeTreeMenu();
+      anchor.focus?.();
+    }
+  };
+  const onResize = () => closeTreeMenu();
+  const onScroll = () => closeTreeMenu();
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('resize', onResize);
+  const scroller = document.querySelector('.pane[data-pane="tree"] .pane-body');
+  scroller?.addEventListener('scroll', onScroll, { passive: true });
+  treeMenuCleanup = () => {
+    document.removeEventListener('pointerdown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('resize', onResize);
+    scroller?.removeEventListener('scroll', onScroll);
+  };
+}
+
+async function editTreeLabel(entryId, currentLabel) {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  const res = await openModal({
+    title: '节点标签',
+    body: '标签会显示在会话树节点上，留空则清除（最多 40 个字）。',
+    value: currentLabel,
+    placeholder: '例如：起点 / 待复查',
+    okText: '保存',
+    maxLength: 40,
+  });
+  if (!res.ok) return;
+  const label = String(res.value ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+  if ([...label].length > 40) {
+    showExtensionNotice('标签最多 40 个字', 'warning');
+    return;
+  }
+  await saveTreeLabel(entryId, currentLabel, label);
+}
+
+async function saveTreeLabel(entryId, currentLabel, nextLabel) {
+  if (S.view.kind !== 'ws' || !S.view.session) return;
+  if (nextLabel === currentLabel) return;
+  const ws = S.view.id;
+  const session = S.view.session;
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/session-tree-label`, {
+      method: 'POST',
+      body: JSON.stringify({ session, entryId, label: nextLabel }),
+    });
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+    if (r && Array.isArray(r.roots)) {
+      S.pane.treeData = { file: r.file, pending: false, version: r.version, roots: r.roots, leafId: r.leafId, total: r.total };
+      S.pane.treeError = null;
+    }
+    if (S.pane.tab === 'tree') renderPane();
+  } catch (err) {
+    if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || '设置标签失败', 'error');
+  }
+}
+
+async function forkTreeNode(node) {
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent || !node?.id) return;
+  const ws = S.view.id;
+  const session = S.view.session;
+  const sig = currentViewSig();
+  try {
+    const r = await api(`/api/ws/${encodeURIComponent(ws)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify({ session, entryId: node.id, ...(node.type === 'user' ? {} : { atEntry: true }) }),
+    });
+    if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      refreshSidebarOnly(ws);
+      return;
+    }
+    await selectSession(r.sessionFile);
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent || !sameLoose(S.view.session, r.sessionFile)) return;
+    if (r.text) {
+      S.draft = [{ kind: 'text', text: r.text }];
+      renderEditor();
+      saveDraftNow();
+    }
+    await refreshSidebarOnly(ws);
+    showExtensionNotice(`已从该节点 fork 到新会话：${r.name}（原会话不受影响）`, 'info');
+  } catch (err) {
+    if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || 'fork 失败', 'error');
+    await refreshSidebarOnly(ws).catch(() => {});
+  }
 }
 
 function toggleTreeFold(id) {
@@ -11611,6 +11814,59 @@ function toggleTreeFold(id) {
   if (S.pane.treeCollapsed.has(id)) S.pane.treeCollapsed.delete(id);
   else S.pane.treeCollapsed.add(id);
   if (S.pane.tab === 'tree') renderPane();
+}
+
+function visibleTreeRows() {
+  return [...document.querySelectorAll('#pane-tree [data-node]')].filter((el) => el.dataset.node);
+}
+
+function moveTreeSelection(delta) {
+  if (S.view.kind !== 'ws' || S.view.subagent || S.pane.tab !== 'tree' || !S.pane.treeData) return false;
+  const rows = visibleTreeRows();
+  const ids = rows.map((el) => el.dataset.node);
+  if (!ids.length) return false;
+  let index = ids.indexOf(S.pane.treeSelected);
+  if (index < 0) {
+    const leafIndex = ids.indexOf(S.pane.treeData.leafId);
+    index = leafIndex >= 0 ? leafIndex : delta > 0 ? -1 : ids.length;
+  }
+  const next = ids[Math.max(0, Math.min(ids.length - 1, index + delta))];
+  if (!next || next === S.pane.treeSelected) return false;
+  S.pane.treeSelected = next;
+  for (const el of document.querySelectorAll('#pane-tree .st-node.st-selected')) el.classList.remove('st-selected');
+  const row = document.querySelector(`#pane-tree [data-node="${CSS.escape(next)}"]`);
+  row?.classList.add('st-selected');
+  row?.scrollIntoView({ block: 'nearest' });
+  return true;
+}
+
+function wireTreeKeys() {
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing) return;
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (S.view.kind !== 'ws' || S.view.subagent || S.pane.tab !== 'tree' || !S.pane.treeData) return;
+    const blockers = document.querySelectorAll(
+      '.modal, .ext-ui-modal, .settings-panel, .env-panel, .launcher-panel, .qview-panel, #tree-node-menu, #row-menu',
+    );
+    if ([...blockers].some((el) => el.getClientRects().length > 0)) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (target?.closest('input, textarea, select, [contenteditable="true"], #ws-list')) return;
+    const interactive = target?.closest('button, a, [role="tab"], [role="menuitem"], [role="button"]');
+    const treeRow = target?.closest('#pane-tree [data-node]');
+    if (interactive && interactive !== treeRow) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (moveTreeSelection(e.key === 'ArrowDown' ? 1 : -1)) {
+        e.preventDefault();
+        if (treeRow) {
+          document.querySelector(`#pane-tree [data-node="${CSS.escape(S.pane.treeSelected)}"]`)?.focus({ preventScroll: true });
+        }
+      }
+      return;
+    }
+    if (e.key !== 'Enter' || interactive || !S.pane.treeSelected) return;
+    e.preventDefault();
+    void gotoTreeNode(S.pane.treeSelected);
+  });
 }
 
 async function gotoTreeNode(entryId) {
@@ -11720,7 +11976,15 @@ async function loadSessionTree() {
     }
   }
   if (stale()) return;
-  if (changed && S.pane.tab === 'tree') renderPane();
+  let selectionChanged = false;
+  if (S.pane.treeData && (!S.pane.treeSelected || !findTreeNode(S.pane.treeData.roots, S.pane.treeSelected))) {
+    const next = S.pane.treeData.leafId ?? null;
+    if (next !== S.pane.treeSelected) {
+      S.pane.treeSelected = next;
+      selectionChanged = true;
+    }
+  }
+  if ((changed || selectionChanged) && S.pane.tab === 'tree') renderPane();
 }
 
 let sessionTreeTimer = null;

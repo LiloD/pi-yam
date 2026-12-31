@@ -2043,6 +2043,115 @@ test('web：POST /api/ws/:id/session-tree-goto 切换当前分支并落盘 leaf 
   assert.match((await cross.json()).error, /不是这个 workspace 的会话文件/);
 });
 
+test('web：POST /api/ws/:id/session-tree-label 给节点设置/清除标签并返回最新树', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body, headers = H) => fetch(baseUrl + p, { method: 'POST', headers, body: JSON.stringify(body) });
+  const get = (p) => fetch(baseUrl + p, { headers: H });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const userLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'user', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const assistantLine = (id, parentId, text, ts) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp: new Date(ts).toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text }], timestamp: ts },
+  });
+  const file = writeSession(
+    sessionsRoot,
+    w1,
+    [
+      { type: 'session', version: 3, id: 's-label', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      userLine('m1', null, '开始', 1000),
+      assistantLine('m2', 'm1', '回答一', 2000),
+      userLine('m3', 'm2', '分支 B', 3000),
+    ],
+    'label',
+  );
+  const treeUrl = `/api/ws/w1/session-tree?session=${encodeURIComponent(file)}`;
+  const lastLine = () => JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
+
+  assert.equal((await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: '起点' }, {})).status, 401);
+  assert.equal((await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'bad id', label: '起点' })).status, 400);
+  assert.equal((await post('/api/ws/w1/session-tree-label', { entryId: 'm1', label: '起点' })).status, 400);
+  assert.equal((await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1' })).status, 400);
+  assert.equal((await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: '长'.repeat(41) })).status, 400);
+  const before = fs.statSync(file).size;
+  assert.equal((await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'missing', label: '起点' })).status, 400);
+  assert.equal(fs.statSync(file).size, before, '节点不存在时不改文件');
+
+  const set = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: ' 起点\n要复查 ' })).json();
+  assert.equal(set.changed, true);
+  assert.equal(set.disposition, 'handled');
+  assert.equal(set.roots[0].label, '起点 要复查', '返回最新快照');
+  assert.equal(set.leafId, 'm3', '设置标签不改变当前 leaf');
+  let entry = lastLine();
+  assert.equal(entry.type, 'label');
+  assert.equal(entry.targetId, 'm1');
+  assert.equal(entry.parentId, 'm3');
+  assert.equal(entry.label, '起点 要复查');
+  let tree = await (await get(treeUrl)).json();
+  assert.equal(tree.roots[0].label, '起点 要复查');
+  assert.equal(tree.leafId, 'm3');
+
+  const second = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm3', label: '分支起点' })).json();
+  assert.equal(second.changed, true);
+  entry = lastLine();
+  assert.equal(entry.type, 'label');
+  assert.equal(entry.targetId, 'm3');
+  assert.equal(entry.parentId, 'label1', '后一条 label 接在上一条 label 之后');
+  tree = await (await get(treeUrl)).json();
+  assert.equal(tree.roots[0].label, '起点 要复查');
+  assert.equal(tree.roots[0].children[0].children[0].label, '分支起点');
+
+  const cleared = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: '' })).json();
+  assert.equal(cleared.changed, true);
+  entry = lastLine();
+  assert.equal(entry.type, 'label');
+  assert.equal(entry.targetId, 'm1');
+  assert.equal('label' in entry, false, '清除标签不写 label 字段');
+  tree = await (await get(treeUrl)).json();
+  assert.equal('label' in tree.roots[0], false, '快照里标签被清掉');
+  assert.equal(tree.roots[0].children[0].children[0].label, '分支起点');
+
+  const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
+  writeSession(
+    sessionsRoot,
+    w2,
+    [
+      { type: 'session', version: 3, id: 's-w2-label', timestamp: '2026-01-01T00:00:00.000Z', cwd: w2 },
+      userLine('w2m1', null, 'w2 会话', 1000),
+    ],
+    'label-w2',
+  );
+  const cross = await post('/api/ws/w2/session-tree-label', { session: file, entryId: 'm1', label: '越界' });
+  assert.equal(cross.status, 400, '别的 workspace 的会话文件不能打标签');
+  assert.match((await cross.json()).error, /不是这个 workspace 的会话文件/);
+});
+
 test('web：POST /api/ws/:id/fork 按用户消息前缀快照生成新会话，源会话与运行中的 agent 都不受影响', async (t) => {
   const { base: dir, home } = makeHome();
   const sessionsRoot = path.join(dir, 'pi-sessions');
@@ -2100,8 +2209,38 @@ test('web：POST /api/ws/:id/fork 按用户消息前缀快照生成新会话，�
   assert.equal((await post('/api/ws/w1/fork', {})).status, 400, '缺 session 要拒绝');
   assert.equal((await post('/api/ws/w1/fork', { session: file, entryId: 'bad id' })).status, 400, '非法节点 id 要拒绝');
   const notUser = await post('/api/ws/w1/fork', { session: file, entryId: 'm2' });
-  assert.equal(notUser.status, 400, '非用户消息不能当 fork 点');
+  assert.equal(notUser.status, 400, '默认入口仍要求 fork 点是用户消息');
   assert.match((await notUser.json()).error, /fork 点必须是用户消息/);
+  const userAtEntry = await post('/api/ws/w1/fork', { session: file, entryId: 'm3', atEntry: true });
+  assert.equal(userAtEntry.status, 400, '用户消息节点不能带 atEntry: true');
+  assert.match((await userAtEntry.json()).error, /不能带 atEntry/);
+  const atAssistant = await (await post('/api/ws/w1/fork', { session: file, entryId: 'm2', atEntry: true })).json();
+  assert.ok(atAssistant.sessionFile && atAssistant.sessionFile !== file, 'Tree 节点菜单可以从助手节点 fork');
+  assert.equal(atAssistant.text, '', '包含目标节点的 fork 不预填用户原文');
+  assert.equal(atAssistant.entryId, 'm2');
+  assert.equal(atAssistant.parentId, 'm2');
+  assert.equal(atAssistant.name, 'fork from - 第一问');
+  const eNode = linesOf(atAssistant.sessionFile);
+  assert.deepEqual(eNode.slice(1, -1).map((e) => e.id), ['m1', 'm2'], '包含目标节点本身及其祖先');
+  assert.equal(eNode.at(-1).type, 'session_info');
+  assert.equal(eNode.at(-1).parentId, 'm2');
+  assert.equal(fs.readFileSync(file, 'utf8'), original, '节点 fork 也不动源会话文件');
+  const danglingAssistant = assistantLine('da1', 'du1', '我先读一下', 2000);
+  danglingAssistant.message.stopReason = 'toolUse';
+  danglingAssistant.message.content.push({ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} });
+  const danglingFile = writeSession(
+    sessionsRoot,
+    w1,
+    [
+      { type: 'session', version: 3, id: 's-dangling', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 },
+      userLine('du1', null, '帮我跑一下', 1000),
+      danglingAssistant,
+    ],
+    'dangling-fork',
+  );
+  const danglingFork = await post('/api/ws/w1/fork', { session: danglingFile, entryId: 'da1', atEntry: true });
+  assert.equal(danglingFork.status, 400, '悬空 toolUse 节点不能作为 atEntry fork 点');
+  assert.match((await danglingFork.json()).error, /未完成的工具调用/);
   const noTarget = await post('/api/ws/w1/fork', { session: file, forkAt: 123 });
   assert.equal(noTarget.status, 400, '找不到目标用户消息');
   const filesBeforeFork = fs.readdirSync(path.dirname(file)).sort();

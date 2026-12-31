@@ -266,21 +266,27 @@ test('扩展：同一个事件 id 重复写两行只投递一次；ephemeral 会
     removeDirSync(root);
   }
 });
-function makeTreeCommand({ idle = true, leaf = 'old', navigate = null, appendError = null, entries = null, editor = '' } = {}) {
-  let command = null;
-  const calls = { append: [], notify: [], editor: [] };
+function makeTreeCommand({ idle = true, leaf = 'old', navigate = null, appendError = null, setLabelError = null, entries = null, editor = '' } = {}) {
+  const commands = new Map();
+  const calls = { append: [], notify: [], editor: [], label: [] };
   const state = { leaf, editor };
   const pi = {
     registerCommand(name, opts) {
-      command = { name, ...opts };
+      commands.set(name, { name, ...opts });
     },
     appendEntry(customType, data) {
       if (appendError) throw appendError;
       calls.append.push({ customType, data });
       state.leaf = 'marker';
     },
+    setLabel(entryId, label) {
+      if (setLabelError) throw setLabelError;
+      calls.label.push({ entryId, label });
+    },
   };
   yamTreeExtension(pi);
+  const command = commands.get('yam-goto');
+  const labelCommand = commands.get('yam-label');
   const ctx = {
     isIdle: () => idle,
     sessionManager: { getLeafId: () => state.leaf, getEntry: (id) => entries?.[id] },
@@ -301,12 +307,42 @@ function makeTreeCommand({ idle = true, leaf = 'old', navigate = null, appendErr
   };
   return {
     name: command.name,
+    commands,
     calls,
     state,
     ctx,
     run: (args) => command.handler(args, ctx),
+    runLabel: (args) => labelCommand.handler(args, ctx),
   };
 }
+
+test('yam-tree 扩展：yam-label 设置/清除标签、折叠空白并校验长度与节点', async () => {
+  const a = makeTreeCommand({ entries: { u1: { id: 'u1', type: 'message' } } });
+  assert.equal(a.commands.get('yam-label').name, 'yam-label');
+  await a.runLabel('u1 起点 复查');
+  assert.deepEqual(a.calls.label, [{ entryId: 'u1', label: '起点 复查' }]);
+  await a.runLabel('u1  第二行\n换行\t制表 ');
+  assert.deepEqual(a.calls.label[1], { entryId: 'u1', label: '第二行 换行 制表' });
+  await a.runLabel('u1');
+  assert.deepEqual(a.calls.label[2], { entryId: 'u1', label: undefined }, '空标签即清除');
+
+  await a.runLabel('');
+  assert.equal(a.calls.notify.at(-1).type, 'error');
+  assert.match(a.calls.notify.at(-1).message, /缺少节点 id（用法：\/yam-label <节点id> \[标签\]）/);
+  await a.runLabel(`u1 ${'长'.repeat(41)}`);
+  assert.equal(a.calls.notify.at(-1).type, 'warning');
+  assert.match(a.calls.notify.at(-1).message, /最多 40/);
+  assert.equal(a.calls.label.length, 3, '超长标签不落盘');
+  await a.runLabel('missing 标签');
+  assert.equal(a.calls.notify.at(-1).type, 'error');
+  assert.match(a.calls.notify.at(-1).message, /节点不存在/);
+  assert.equal(a.calls.label.length, 3);
+
+  const failed = makeTreeCommand({ entries: { u1: {} }, setLabelError: new Error('disk full') });
+  await failed.runLabel('u1 标签');
+  assert.equal(failed.calls.notify[0].type, 'error');
+  assert.match(failed.calls.notify[0].message, /disk full/);
+});
 
 test('yam-tree 扩展：缺 id / 非空闲时不切换分支，并提示原因', async () => {
   const a = makeTreeCommand();
