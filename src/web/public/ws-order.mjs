@@ -1,9 +1,10 @@
+import { envStorage } from './env-storage.mjs';
 
 const KEY = 'yam-ws-order';
 
 function defaultStorage() {
   try {
-    return globalThis.localStorage || null;
+    return envStorage();
   } catch {
     return null;
   }

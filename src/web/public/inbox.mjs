@@ -1,4 +1,5 @@
 import { isUnread } from './unread.mjs';
+import { envStorage } from './env-storage.mjs';
 import { isValidOrderKey, orderKeyBetween, topOrderKey } from './order-key.mjs';
 import { COLOR_BY_ID } from '../../session-colors.mjs';
 
@@ -20,7 +21,7 @@ const SHELF_NAMES = ['pinned', 'active', 'working', 'settled', 'archived'];
 
 function defaultStorage() {
   try {
-    return globalThis.localStorage || null;
+    return envStorage();
   } catch {
     return null;
   }

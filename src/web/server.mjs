@@ -452,12 +452,13 @@ export async function serve({
   });
   await connectAgentd();
 
-  function authorized(req, url) {
-    if (url.searchParams.get('t') === token) return true;
-    if (req.headers['x-yam-token'] === token) return true;
-    if (fileCookieOk(req, url)) return true;
+  function authKind(req, url) {
+    if (url.searchParams.get('t') === token) return 'primary';
+    if (req.headers['x-yam-token'] === token) return 'primary';
     const cookie = req.headers.cookie || '';
-    return cookie.split(';').some((c) => c.trim() === `yam=${token}`);
+    if (cookie.split(';').some((c) => c.trim() === `yam=${token}`)) return 'primary';
+    if (fileCookieOk(req, url)) return 'file';
+    return null;
   }
 
   function cookieList(req) {
@@ -489,10 +490,22 @@ export async function serve({
     else res.setHeader('Set-Cookie', [existing, value]);
   }
 
+  function envFileCookiePath(envId) {
+    const id = envId && envId !== LOCAL_ENV_ID ? envId : LOCAL_ENV_ID;
+    return `/api/env/${encodeURIComponent(id)}/file`;
+  }
+
+  function isFileApiPath(parts) {
+    if (parts[0] !== 'api') return false;
+    if (parts[1] === 'file') return true;
+    if (parts[1] === 'env' && parts[2] && parts[3] === 'file') return true;
+    return false;
+  }
+
   function fileCookieOk(req, url) {
     if (req.method !== 'GET') return false;
     const parts = url.pathname.split('/').filter(Boolean);
-    if (parts[0] !== 'api' || parts[1] !== 'file') return false;
+    if (!isFileApiPath(parts)) return false;
     return (req.headers.cookie || '').split(';').some((c) => c.trim() === `yam-file=${fileToken}`);
   }
 
@@ -2077,10 +2090,21 @@ export async function serve({
     return `/api/${parts[1] || ''}`;
   }
 
+  function routeEnvIdFromPath(pathname) {
+    const parts = String(pathname || '').split('/').filter(Boolean);
+    if (parts[0] !== 'e' || parts.length < 2) return null;
+    try {
+      return decodeURIComponent(parts[1]);
+    } catch {
+      return null;
+    }
+  }
+
   async function handle(req, res) {
     const started = onMetric ? performance.now() : 0;
-    const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
-    const parts = url.pathname.split('/').filter(Boolean);
+    let url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    let parts = url.pathname.split('/').filter(Boolean);
+    const routeEnv = routeEnvIdFromPath(url.pathname);
     const json = (code, obj) => {
       const body = typeof obj === 'string' ? obj : JSON.stringify(obj);
       metric?.('http', { method: req.method, path: metricRoute(url), status: code, bytes: Buffer.byteLength(body), ms: metricElapsed?.(started) });
@@ -2089,23 +2113,38 @@ export async function serve({
     };
 
     if (!sameOrigin(req)) return json(403, { error: '跨站请求被拒绝' });
-    if (!authorized(req, url)) {
+    const auth = authKind(req, url);
+    if (!auth) {
       return json(401, { error: '缺少 token。用启动时打印的那个 URL 打开。' });
     }
 
     const cookies = (req.headers.cookie || '').split(';').map((c) => c.trim());
     const setCookies = [];
-    if (!cookies.includes(`yam=${token}`)) setCookies.push(`yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    if (auth === 'primary' && !cookies.includes(`yam=${token}`)) {
+      setCookies.push(`yam=${token}; Path=/; HttpOnly; SameSite=Strict`);
+    }
+    const routeEnvValid = routeEnv && (routeEnv === LOCAL_ENV_ID || Boolean(envHub.get(routeEnv)));
+    if (routeEnv && req.method === 'GET' && routeEnvValid) {
+      setCookies.push(`yam-env=${encodeURIComponent(routeEnv)}; Path=/; HttpOnly; SameSite=Strict`);
+    }
+    if (routeEnv && req.method === 'GET' && parts[0] === 'e') {
+      parts = ['index.html'];
+      url.pathname = '/index.html';
+    }
     const shellName = parts[0] === 'api' ? null : parts.length === 0 ? 'index.html' : parts.join('/');
-    if (shellName === 'index.html' && !cookies.includes(`yam-file=${fileToken}`)) {
-      setCookies.push(`yam-file=${fileToken}; Path=/api/file; HttpOnly; SameSite=Lax`);
+    if (shellName === 'index.html') {
+      if (!cookies.includes(`yam-file=${fileToken}`)) {
+        setCookies.push(`yam-file=${fileToken}; Path=/api/file; HttpOnly; SameSite=Lax`);
+      }
+      const shellEnvId = routeEnvValid ? routeEnv : activeEnvironmentId(req);
+      setCookies.push(`yam-file=${fileToken}; Path=${envFileCookiePath(shellEnvId)}; HttpOnly; SameSite=Lax`);
     }
     if (setCookies.length) res.setHeader('Set-Cookie', setCookies);
 
     try {
 
       if (req.method === 'GET' && parts[0] !== 'api' && parts[0] !== 'hub') {
-        return sendFile(res, parts.length === 0 ? 'index.html' : parts.join('/'), activeEnvironmentId(req));
+        return sendFile(res, parts.length === 0 ? 'index.html' : parts.join('/'), routeEnvValid ? routeEnv : activeEnvironmentId(req));
       }
 
       if (parts[0] === 'hub' && parts[1] === 'api') {
@@ -2114,7 +2153,24 @@ export async function serve({
 
       if (parts[0] !== 'api') return json(404, { error: 'not found' });
 
-      const activeEnvId = activeEnvironmentId(req);
+      let explicitEnvId = null;
+      if (parts[1] === 'env' && parts[2]) {
+        let decoded;
+        try {
+          decoded = decodeURIComponent(parts[2]);
+        } catch {
+          return json(400, { error: '非法环境 id' });
+        }
+        if (!decoded) return json(400, { error: '缺少环境 id' });
+        if (decoded !== LOCAL_ENV_ID && !envHub.get(decoded)) {
+          return json(404, { error: `找不到环境: ${decoded}`, code: 'ENV_NOT_FOUND' });
+        }
+        explicitEnvId = decoded;
+        parts = ['api', ...parts.slice(3)];
+        url.pathname = '/' + parts.join('/');
+      }
+
+      const activeEnvId = explicitEnvId || activeEnvironmentId(req);
       if (activeEnvId !== LOCAL_ENV_ID) {
         return handleRemoteProxy(activeEnvId, req, res, url, json);
       }
@@ -2382,7 +2438,22 @@ export async function serve({
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) return json(400, { error: '非法 id' });
         const action = parts[3];
         if (req.method === 'GET' && !action) return json(200, await detail(id));
-        if (req.method === 'GET' && action === 'sessions') return json(200, listSessions(id));
+        if (req.method === 'GET' && action === 'sessions') {
+          const all = url.searchParams.get('all') === '1';
+          const archived = url.searchParams.get('archived') === '1';
+          return json(200, listSessions(id, all ? 0 : 30, { includeArchived: archived }));
+        }
+        if (req.method === 'GET' && action === 'session-archived') {
+          const file = url.searchParams.get('session');
+          if (!file) return json(400, { error: '缺少 session 参数' });
+          let real;
+          try {
+            real = sessionPathOf(wsDir(id), file);
+          } catch (err) {
+            return json(404, { error: err.message || '会话文件不存在' });
+          }
+          return json(200, { archived: isArchived(id, real) });
+        }
         if (req.method === 'GET' && action === 'subagents') {
           const agents = subagentRowsOf(id, { plan: true });
           return json(200, { ws: id, agents });
@@ -2942,48 +3013,8 @@ export async function serve({
   function storageNamespaceScript(envId) {
     const id = envId && envId !== LOCAL_ENV_ID ? envId : LOCAL_ENV_ID;
     const prefix = id === LOCAL_ENV_ID ? '' : `yam-env:${id}:`;
-    return `<script>(function(){
-  var pref = ${JSON.stringify(prefix)};
-  window.__YAM_ENV_ID__ = ${JSON.stringify(id)};
-  window.__YAM_STORAGE_PREFIX__ = pref;
-  window.__yamSetEnvStorage = function(nextId) {
-    var id = nextId || ${JSON.stringify(LOCAL_ENV_ID)};
-    pref = id === ${JSON.stringify(LOCAL_ENV_ID)} ? '' : 'yam-env:' + id + ':';
-    window.__YAM_ENV_ID__ = id;
-    window.__YAM_STORAGE_PREFIX__ = pref;
-  };
-  if (!window.localStorage) return;
-  var proto = Storage.prototype;
-  var getName = proto.getItem, setName = proto.setItem, removeName = proto.removeItem, keyName = proto.key, clearName = proto.clear;
-  var lengthDesc = Object.getOwnPropertyDescriptor(proto, 'length');
-  var isLocal = function (self) { return self === window.localStorage; };
-  var prefixedKeys = function (self) {
-    var out = [];
-    var n = lengthDesc.get.call(self);
-    for (var i = 0; i < n; i += 1) {
-      var raw = keyName.call(self, i);
-      if (raw && raw.indexOf(pref) === 0) out.push(raw);
-    }
-    return out;
-  };
-  proto.getItem = function (key) { return getName.call(this, isLocal(this) ? pref + String(key) : key); };
-  proto.setItem = function (key, value) { return setName.call(this, isLocal(this) ? pref + String(key) : key, value); };
-  proto.removeItem = function (key) { return removeName.call(this, isLocal(this) ? pref + String(key) : key); };
-  proto.clear = function () {
-    if (!isLocal(this)) return clearName.call(this);
-    prefixedKeys(this).forEach(function (raw) { removeName.call(this, raw); }, this);
-  };
-  proto.key = function (i) {
-    if (!isLocal(this)) return keyName.call(this, i);
-    var keys = prefixedKeys(this);
-    var raw = keys[Number(i)];
-    return raw == null ? null : raw.slice(pref.length);
-  };
-  Object.defineProperty(proto, 'length', {
-    configurable: true,
-    get: function () { return isLocal(this) ? prefixedKeys(this).length : lengthDesc.get.call(this); },
-  });
-})();</script>`;
+    return `<script>window.__YAM_ENV_ID__ = ${JSON.stringify(id)};
+window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
   }
 
   function sendFile(res, name, envId = LOCAL_ENV_ID) {
@@ -3072,7 +3103,13 @@ export async function serve({
       }
       const env = targetId === LOCAL_ENV_ID ? envHub.get(LOCAL_ENV_ID) : envHub.get(targetId);
       if (!env) return json(404, { error: `找不到环境: ${targetId}` });
-      appendSetCookie(res, `yam-env=${encodeURIComponent(targetId)}; Path=/; HttpOnly; SameSite=Strict`);
+      if (body?.noDefaultEnv !== true) {
+        appendSetCookie(res, `yam-env=${encodeURIComponent(targetId)}; Path=/; HttpOnly; SameSite=Strict`);
+      }
+      appendSetCookie(
+        res,
+        `yam-file=${fileToken}; Path=${envFileCookiePath(targetId)}; HttpOnly; SameSite=Lax`,
+      );
       return json(200, { activeId: targetId, environment: env });
     }
     if (sub === 'environments-action') {

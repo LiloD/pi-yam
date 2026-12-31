@@ -1350,6 +1350,8 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const archived = await post('/api/ws/w1/archive', { session: sessionFile });
   assert.equal(archived.status, 200);
   assert.equal(fs.existsSync(sessionFile), true, '归档不能删 pi 的会话文件');
+  const archivedInfo = await (await get(`/api/ws/w1/session-archived?session=${encodeURIComponent(sessionFile)}`)).json();
+  assert.equal(archivedInfo.archived, true, 'session-archived 能查询单条会话归档状态');
   assert.equal((await (await get('/api/ws/w1')).json()).sessionsList.some((s) => s.file === sessionFile), false);
   assert.equal((await (await get('/api/state')).json()).workspaces[0].sessions.items.some((s) => s.file === sessionFile), false);
 
@@ -1362,6 +1364,8 @@ test('web server：认证、创建、会话、transcript、越界与跨站', asy
   const unarchived = await post('/api/ws/w1/unarchive', { session: sessionFile });
   assert.equal(unarchived.status, 200);
   assert.equal((await unarchived.json()).archived, false);
+  const unarchivedInfo = await (await get(`/api/ws/w1/session-archived?session=${encodeURIComponent(sessionFile)}`)).json();
+  assert.equal(unarchivedInfo.archived, false);
   assert.ok(
     (await (await get('/api/state')).json()).workspaces[0].sessions.items.some((s) => s.file === sessionFile),
     '取消归档后会话回到列表',
@@ -2648,13 +2652,43 @@ test('web：/api/file/<路径> 给本地 html 原型用，支持相对链接，�
   assert.ok(fileCookie, '控制台页面要下发 yam-file cookie');
   assert.ok(setCookie.some((c) => String(c).startsWith(`yam=${srv.token};`)), '主 cookie 不能被顶掉');
   assert.match(setCookie.join('\n'), /yam-file=[^;]+; Path=\/api\/file; HttpOnly; SameSite=Lax/);
+  assert.match(setCookie.join('\n'), /yam-file=[^;]+; Path=\/api\/env\/local\/file; HttpOnly; SameSite=Lax/);
   assert.equal(fileCookie, `yam-file=${srv.fileToken}`);
+  const envFileUrl = `${base}/api/env/local/file/${index.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')}`;
+  const envFileFirst = await fetch(envFileUrl, { headers: { cookie: fileCookie }, redirect: 'manual' });
+  assert.equal(envFileFirst.status, 302, '环境限定的 /api/env/:envId/file 同样认 yam-file cookie');
+  assert.equal(
+    envFileFirst.headers.getSetCookie().some((c) => String(c).startsWith(`yam=${srv.token}`)),
+    false,
+    '环境文件重定向响应不能签发主控制台 cookie',
+  );
+  const envFileVersioned = new URL(envFileFirst.headers.get('location'), envFileUrl);
+  const envFileHtml = await fetch(envFileVersioned, { headers: { cookie: fileCookie } });
+  assert.equal(envFileHtml.status, 200);
+  assert.match(await envFileHtml.text(), /<h1>入口<\/h1>/);
+  assert.equal(
+    envFileHtml.headers.getSetCookie().some((c) => String(c).startsWith(`yam=${srv.token}`)),
+    false,
+    '环境文件响应不能签发主控制台 cookie',
+  );
+  const envFileNext = await fetch(new URL('next.html', envFileVersioned), { headers: { cookie: fileCookie } });
+  assert.equal(envFileNext.status, 200);
 
   const viaFileCookie = await fetch(urlOf(index), { headers: { cookie: fileCookie }, redirect: 'manual' });
   assert.equal(viaFileCookie.status, 302, 'yam-file cookie 能过 /api/file 鉴权');
+  assert.equal(
+    viaFileCookie.headers.getSetCookie().some((c) => String(c).startsWith(`yam=${srv.token}`)),
+    false,
+    '仅文件预览权限的响应不能签发主控制台 cookie',
+  );
   const viaHtml = await fetch(new URL(viaFileCookie.headers.get('location'), urlOf(index)), { headers: { cookie: fileCookie } });
   assert.equal(viaHtml.status, 200);
   assert.match(await viaHtml.text(), /<h1>入口<\/h1>/);
+  assert.equal(
+    viaHtml.headers.getSetCookie().some((c) => String(c).startsWith(`yam=${srv.token}`)),
+    false,
+    '文件内容响应也不能签发主控制台 cookie',
+  );
 
   assert.equal((await fetch(urlOf(index))).status, 401, '没 cookie 就 401');
   assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: fileCookie } })).status, 401, 'yam-file cookie 调不了其它接口');
