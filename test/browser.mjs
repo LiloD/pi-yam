@@ -4781,6 +4781,10 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
       '全局新建按钮打开可搜索的 workspace 选择器',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('#new-session-menu .new-sess-item').length`), 2);
+    assert.ok(
+      (await page.evaluate(`document.getElementById('new-sess-search-input').getBoundingClientRect().width`)) >= 320,
+      '搜索框足够宽',
+    );
     await page.evaluate(`(() => {
       const el = document.getElementById('new-sess-search-input');
       el.value = 'home';
