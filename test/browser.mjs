@@ -11351,17 +11351,17 @@ test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽�
     })()`);
     assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 1`), '只勾选本机环境');
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-current-extra="1"] [data-sess-file="${remoteFile}"]')`),
+      await page.waitFor(`[...document.querySelectorAll('[data-current-extra="1"] [data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(remoteFile)})`),
       'Workspace 侧栏单独保留当前会话行（即使原 Env 折叠/未勾选）',
     );
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-sess-file="${localFile}"]') && document.querySelectorAll('.side-env-group').length === 0`),
+      await page.waitFor(`[...document.querySelectorAll('[data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(localFile)}) && document.querySelectorAll('.side-env-group').length === 0`),
       '仅勾选单环境时 Workspace 不出现 Env 分组',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-current-extra="1"] .sess-env').length`), 1, '例外行标明所属环境');
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
     assert.ok(
-      await page.waitFor(`!!document.querySelector('.inbox-current-extra [data-env-id="devbox"][data-sess-file="${remoteFile}"]')`),
+      await page.waitFor(`[...document.querySelectorAll('.inbox-current-extra [data-env-id="devbox"][data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(remoteFile)})`),
       'Inbox 侧栏单独保留当前会话行',
     );
     assert.equal(await page.evaluate(`document.querySelectorAll('.inbox-current-extra .sess-env').length`), 1, 'Inbox 例外行标明所属环境');
@@ -12059,8 +12059,9 @@ test('web：连续两次 mux 重建会排队补同步，第二次不被在途第
       })();`,
     });
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file=${JSON.stringify(sessionFile)}]')`), '侧栏列出会话');
-    await page.evaluate(`document.querySelector('[data-sess-file=${JSON.stringify(sessionFile)}]').click(), true`);
+    const sessionRow = `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(sessionFile)})`;
+    assert.ok(await page.waitFor(`!!${sessionRow}`), '侧栏列出会话');
+    await page.evaluate(`${sessionRow}.click(), true`);
     assert.ok(
       await page.waitFor(`document.getElementById('timeline')?.innerText.includes('补同步测试回答') && window.__muxReady === true`),
       '会话和事件流已就绪',
@@ -12243,8 +12244,9 @@ test('web：离开子代理后第二次等待流就绪期间同环境切会话�
       })();`,
     });
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file=${JSON.stringify(mainFile)}]')`), '侧栏列出主会话');
-    await page.evaluate(`document.querySelector('[data-sess-file=${JSON.stringify(mainFile)}]').click(), true`);
+    const mainRow = `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(mainFile)})`;
+    assert.ok(await page.waitFor(`!!${mainRow}`), '侧栏列出主会话');
+    await page.evaluate(`${mainRow}.click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') && window.__muxReady === true`), '主会话和事件流就绪');
     assert.ok(await page.waitFor(`!!document.getElementById('tab-subagents')`), '主会话有子代理 tab');
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
