@@ -10401,9 +10401,11 @@ test('web：环境切换器与管理面板（真浏览器）', async (t) => {
     serviceKind: 'managed',
     remotePort: 17777,
     localPort: 17778,
+    enabled: true,
     hasToken: true,
   };
   let checksRefreshed = false;
+  const envModalCalls = { connect: 0, stop: 0, disconnect: 0 };
   const fakeHub = {
     version: '0.1.0',
     list() {
@@ -10423,9 +10425,25 @@ test('web：环境切换器与管理面板（真浏览器）', async (t) => {
     },
     add() { throw new Error('not used'); },
     async remove() { throw new Error('not used'); },
-    async connect() { return remoteEnv; },
+    async connect() {
+      envModalCalls.connect += 1;
+      remoteEnv.enabled = true;
+      remoteEnv.status = 'ready';
+      return { ...remoteEnv };
+    },
+    async disconnect() {
+      envModalCalls.disconnect += 1;
+      remoteEnv.enabled = false;
+      remoteEnv.status = 'disconnected';
+      return { ...remoteEnv };
+    },
     async update() { throw new Error('not used'); },
-    async stop() { throw new Error('not used'); },
+    async stop() {
+      envModalCalls.stop += 1;
+      remoteEnv.status = 'disconnected';
+      remoteEnv.enabled = false;
+      return { stopped: true, environment: { ...remoteEnv } };
+    },
     async check() {
       checksRefreshed = true;
       return { ok: true, checks: [{ id: 'node', label: 'Node.js >= 22', status: 'ok', message: 'Node 24 · 已检查' }] };
@@ -10450,25 +10468,17 @@ test('web：环境切换器与管理面板（真浏览器）', async (t) => {
     const url = `http://127.0.0.1:${srv.port}`;
     page = await openBrowser({ tag: 'env-ui', width: 1100, height: 850, dpr: 2 });
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.getElementById('btn-env-switch')`), '侧栏有环境切换按钮');
-    assert.equal(await page.evaluate(`document.getElementById('env-chip-name').textContent`), '本机');
-    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`), '点击后打开环境下拉');
-    const menuRows = await page.evaluate(`[...document.querySelectorAll('#env-menu .env-menu-item')].map((el) => ({
-      name: el.querySelector('.env-menu-name')?.textContent,
-      status: el.querySelector('.env-menu-status')?.textContent,
-      active: el.classList.contains('active'),
-    }))`);
-    assert.deepEqual(
-      menuRows.map((r) => [r.name, r.status, r.active]),
-      [
-        ['本机', '已连接', true],
-        ['prod-box', '已连接', false],
-      ],
-      '下拉只显示主机名和连接状态',
+    assert.ok(
+      await page.waitFor(`!document.getElementById('btn-env-switch') && !!document.getElementById('env-filter')`),
+      '顶部整环境切换已移除，由侧栏环境筛选/会话切换代替',
     );
-    assert.equal(await page.evaluate(`document.getElementById('env-menu').textContent.includes('版本不一致')`), false);
-    await page.evaluate(`document.querySelector('#env-menu [data-env-manage]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('env-filter')?.textContent.includes('production') && document.getElementById('env-filter')?.textContent.includes('在线')`,
+      ),
+      '环境筛选面板显示环境与连接状态',
+    );
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-manage]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('env-overlay')`), '管理环境入口打开环境面板');
     const modal = await page.evaluate(`(() => {
       const panel = document.getElementById('env-overlay');
@@ -10481,6 +10491,8 @@ test('web：环境切换器与管理面板（真浏览器）', async (t) => {
         hasCheck: panel.textContent.includes('Pi 登录状态'),
         hasLogsBtn: !!panel.querySelector('[data-env-logs="prod"]'),
         hasCheckBtn: !!panel.querySelector('[data-env-check="prod"]'),
+        hasDisconnectBtn: !!panel.querySelector('[data-env-disconnect="prod"]'),
+        hasAutoBtn: !!panel.querySelector('[data-env-auto="prod"]'),
       };
     })()`);
     assert.equal(modal.rows, 2);
@@ -10490,11 +10502,48 @@ test('web：环境切换器与管理面板（真浏览器）', async (t) => {
     assert.equal(modal.hasCheck, true);
     assert.equal(modal.hasLogsBtn, true);
     assert.equal(modal.hasCheckBtn, true);
+    assert.equal(modal.hasDisconnectBtn, true, '环境面板有断开操作');
+    assert.equal(modal.hasAutoBtn, false, '环境面板不再有自动连接开关');
 
     await page.evaluate(`document.querySelector('[data-env-check="prod"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('env-overlay').textContent.includes('已检查')`), '检查结果会刷新到面板里');
     await page.evaluate(`document.querySelector('[data-env-logs="prod"]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('env-overlay').textContent.includes('remote log line')`), '日志会显示到面板里');
+
+    await page.evaluate(`document.querySelector('[data-env-disconnect="prod"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('env-overlay').textContent.includes('disconnected') && !document.querySelector('[data-env-disconnect="prod"]') && !!document.querySelector('[data-env-connect="prod"]')`),
+      '断开后状态变为未连接，只保留连接按钮',
+    );
+    assert.deepEqual(envModalCalls, { connect: 0, stop: 0, disconnect: 1 }, '断开不触发远程服务停止或重连');
+
+    // 停止确认框必须盖在环境面板之上，不能点完没反应、关掉环境面板才看到确认框
+    await page.evaluate(`document.querySelector('[data-env-stop="prod"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.modal .modal-card')`), '点停止弹出确认框');
+    const stopDialog = await page.evaluate(`(() => {
+      const modal = document.querySelector('.modal');
+      const card = modal?.querySelector('.modal-card');
+      const ok = modal?.querySelector('.modal-actions .primary');
+      if (!modal || !card || !ok) return null;
+      const r = ok.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {
+        modalZ: Number(getComputedStyle(modal).zIndex) || 0,
+        envZ: Number(getComputedStyle(document.getElementById('env-overlay')).zIndex) || 0,
+        topIsOk: top === ok || ok.contains(top),
+        title: modal.textContent,
+      };
+    })()`);
+    assert.ok(stopDialog && stopDialog.modalZ > stopDialog.envZ, '停止确认框 z-index 高于环境面板');
+    assert.equal(stopDialog.topIsOk, true, '停止确认框的确定按钮在环境面板之上可点击');
+    assert.ok(stopDialog.title.includes('停止远程服务'));
+    await page.evaluate(`document.querySelector('.modal .modal-actions .primary').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('env-overlay') && document.getElementById('env-overlay').textContent.includes('disconnected') && !document.querySelector('.modal')`),
+      '点确定后停止生效且环境面板仍在并刷新状态',
+    );
+    await sleep(150);
+    assert.equal(envModalCalls.stop, 1);
 
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('env-overlay')`), 'Esc 关闭面板');
@@ -10544,6 +10593,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     localPort: null,
     runtimePath: null,
     connectedAt: null,
+    enabled: true,
     hasToken: true,
   };
   let connectAttempts = 0;
@@ -10574,6 +10624,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
         throw err;
       }
       remoteEnv.status = 'ready';
+      remoteEnv.enabled = true;
       remoteEnv.version = '0.1.0';
       remoteEnv.connectedAt = new Date().toISOString();
       remoteEnv.lastError = null;
@@ -10583,6 +10634,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     async stop(id) {
       if (id === 'devbox') {
         remoteEnv.status = 'disconnected';
+        remoteEnv.enabled = false;
         remoteEnv.lastError = null;
         return { stopped: true, environment: { ...remoteEnv } };
       }
@@ -10623,11 +10675,28 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
       body: JSON.stringify({ role: 'dev', id: 'remote-ws' }),
     });
     assert.equal(remoteWs.status, 200);
+    writeSession(
+      localSessions,
+      path.join(local.home, 'workspaces', 'local-ws'),
+      [
+        { role: 'user', content: [{ type: 'text', text: '本机会话' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '本机回复' }] },
+      ],
+      'local-one',
+      's-local',
+    );
 
     page = await openBrowser({ tag: 'env-switch', width: 1100, height: 850, dpr: 1 });
+    const openEnvModal = async () => {
+      if (await page.evaluate(`!!document.getElementById('env-overlay')`)) return;
+      await page.evaluate(`document.getElementById('btn-side-more').click(), true`);
+      assert.ok(await page.waitFor(`!!document.getElementById('btn-open-environments')`));
+      await page.evaluate(`document.getElementById('btn-open-environments').click(), true`);
+      assert.ok(await page.waitFor(`!!document.getElementById('env-overlay')`));
+    };
     await page.navigate(`${localUrl}/?t=${localSrv.token}`);
     assert.ok(await page.waitFor(`document.body.textContent.includes('local-ws')`), '先显示本机 workspace');
-    assert.equal(await page.evaluate(`document.getElementById('env-chip-name').textContent`), '本机');
+    assert.equal(await page.evaluate(`!!document.getElementById('btn-env-switch')`), false, '不再有顶部整环境切换');
     await page.evaluate(`(() => {
       window.__switchErrors = [];
       window.addEventListener('error', (e) => window.__switchErrors.push(String(e.message || e.error)));
@@ -10659,24 +10728,39 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     })()`);
     assert.ok(await page.waitFor(`window.__uploadStarted === true`), '附件上传已开始');
 
-    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
     await page.evaluate(`window.__switchMarker = 'stay', localStorage.setItem('yam-switch-test', 'local-value'), true`);
 
     failNext = true;
-    await page.evaluate(`document.querySelector('#env-menu [data-env-pick="devbox"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-menu')?.textContent.includes('模拟连接失败')`), '连接失败在下拉里报错');
-    assert.equal(await page.evaluate(`document.getElementById('env-chip-name').textContent`), '本机');
+    await openEnvModal();
+    await page.evaluate(`document.querySelector('#env-overlay [data-env-connect="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('env-overlay')?.textContent.includes('模拟连接失败')`), '连接失败在环境面板里报错');
+    assert.equal(await page.evaluate(`location.pathname`), '/e/local/w/local-ws');
     assert.equal(await page.evaluate(`window.__switchMarker`), 'stay');
     assert.equal(await page.evaluate(`localStorage.getItem('yam-switch-test')`), 'local-value');
     assert.ok(await page.evaluate(`document.body.textContent.includes('local-ws')`), '失败后仍留在本机');
     assert.equal(connectAttempts, 1);
+    assert.equal(await page.evaluate(`!!document.querySelector('#env-overlay [data-env-select]')`), false, '环境面板不再有切换按钮');
 
-    await page.evaluate(`document.querySelector('#env-menu [data-env-pick="devbox"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-menu')?.textContent.includes('连接中…')`), '切换未连接环境时显示连接中');
-    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === 'devbox' && !document.getElementById('env-menu')`), '连接成功后原地切到远程');
+    await page.evaluate(`document.querySelector('#env-overlay [data-env-connect="devbox"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#env-overlay [data-env-id="devbox"]')?.textContent.includes('ready') && !document.querySelector('#env-overlay [data-env-connect="devbox"]')`),
+      '连接成功后环境面板显示 ready',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('env-overlay')`), '关闭环境面板');
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-id="devbox"][data-ws="remote-ws"]')`), '远程 workspace 出现在聚合侧栏');
+    await page.evaluate(`document.querySelector('[data-env-id="devbox"][data-ws="remote-ws"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`location.pathname.startsWith('/e/devbox') && document.getElementById('main')?.dataset.wsId === 'remote-ws' && !!document.getElementById('input')`),
+      '点击侧栏远程 workspace 原地切到远程',
+    );
     assert.equal(await page.evaluate(`window.__switchMarker`), 'stay', '切换不刷新页面');
-    assert.ok(await page.waitFor(`document.body.textContent.includes('remote-ws') && !document.body.textContent.includes('local-ws')`), '展示远程 workspace');
+    assert.ok(
+      await page.waitFor(
+        `document.body.textContent.includes('remote-ws') && document.querySelector('[data-env-group="devbox"]')?.textContent.includes('remote-ws')`,
+      ),
+      '聚合侧栏展示远程 workspace，切环境后旧环境仍保留',
+    );
     await page.evaluate(`window.__releaseUpload && window.__releaseUpload(), true`);
     await sleep(150);
     const remoteDraftKeys = await page.evaluate(`Object.keys(localStorage).filter((k) => k.startsWith('yam-env:devbox:yam-draft:'))`);
@@ -10700,43 +10784,64 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     let remoteSessionPath = await page.evaluate(`location.pathname`);
     let remoteSessionId = remoteSessionPath.split('/').pop();
 
-    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
-    const menuRows = await page.evaluate(`[...document.querySelectorAll('#env-menu .env-menu-item')].map((el) => [
-      el.querySelector('.env-menu-name')?.textContent,
-      el.querySelector('.env-menu-status')?.textContent,
-      el.classList.contains('active'),
-    ])`);
-    assert.deepEqual(menuRows, [
-      ['本机', '已连接', false],
-      ['devbox', '已连接', true],
-    ]);
-    await page.evaluate(`(() => {
-      const prev = window.fetch;
-      window.__releaseLocalState = null;
-      window.fetch = async (url, opts) => {
-        const u = typeof url === 'string' ? url : String(url?.url || url);
-        if (u.includes('/api/env/local/state')) {
-          return await new Promise((resolve, reject) => {
-            window.__releaseLocalState = () => prev(url, opts).then(resolve, reject);
-          });
-        }
-        return prev(url, opts);
-      };
-      return true;
-    })()`);
-    await page.evaluate(`document.querySelector('#env-menu [data-env-pick="local"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '原地切回本机先用按环境缓存展示');
-    await page.evaluate(`window.__releaseLocalState && window.__releaseLocalState(), window.fetch = window.__origFetch, true`);
+    // 侧栏视图模式与 launcher 尺寸/快捷键也是全局 UI 偏好，不随环境切换
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-side-inbox')?.classList.contains('cur')`), '切到 Inbox 视图');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-side-mode')`), 'inbox', '侧栏视图模式保存在全局 localStorage');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-env:devbox:yam-side-mode')`), null, '侧栏视图模式不按环境隔离');
+    await page.evaluate(`localStorage.setItem('yam-launcher-width', '64'), localStorage.setItem('yam-launcher-shortcut', 'Alt+Shift+L'), true`);
+
+    // 侧栏宽度是全局 UI 偏好：在远程环境拖宽后切回本机宽度应保持一致
+    const resizerBox = await page.evaluate(`(() => { const r = document.getElementById('resizer').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: resizerBox.x, y: resizerBox.y, button: 'left', clickCount: 1 });
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: resizerBox.x + 70, y: resizerBox.y, button: 'left', buttons: 1 });
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: resizerBox.x + 70, y: resizerBox.y, button: 'left', clickCount: 1 });
+    assert.ok(await page.waitFor(`Math.abs(document.getElementById('side').getBoundingClientRect().width - 330) <= 2`), '拖拽调整侧栏宽度');
+    const resizedSideWidth = await page.evaluate(`Math.round(document.getElementById('side').getBoundingClientRect().width)`);
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-side-w')`), String(resizedSideWidth), '侧栏宽度保存在全局 localStorage');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-env:devbox:yam-side-w')`), null, '侧栏宽度不按环境隔离存储');
+
+    await page.evaluate(`document.querySelector('[data-env-id="local"][data-sess-file]')?.click(), true`);
+    assert.ok(await page.waitFor(`location.pathname.startsWith('/e/local') && document.getElementById('main')?.dataset.wsId === 'local-ws' && !!document.getElementById('input')`), '点击侧栏本机会话原地切回本机');
+    const localSessionPath = await page.evaluate(`location.pathname`);
+    assert.equal(
+      await page.evaluate(`Math.round(document.getElementById('side').getBoundingClientRect().width)`),
+      resizedSideWidth,
+      '切到本机后侧栏宽度保持不变',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-side-inbox')?.classList.contains('cur')`),
+      '切到本机后侧栏保持同一视图模式（Inbox）',
+    );
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--launcher-width').trim()`),
+      '64',
+      '切到本机后 launcher 宽度沿用全局 UI 偏好',
+    );
+    await sleep(160);
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--launcher-width').trim()`),
+      '64',
+      '服务端默认设置不会覆盖已保存的全局 launcher 宽度',
+    );
+    await page.evaluate(`document.getElementById('btn-side-workspace').click(), true`);
     await sleep(120);
     assert.equal(await page.evaluate(`window.__switchMarker`), 'stay');
     assert.equal(await page.evaluate(`localStorage.getItem('yam-switch-test')`), 'local-value');
 
-    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('env-menu')`));
-    await page.evaluate(`document.querySelector('#env-menu [data-env-pick="devbox"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`));
+    await page.evaluate(`document.querySelector('[data-env-id="devbox"][data-sess-file]')?.click(), true`);
+    assert.ok(await page.waitFor(`location.pathname.startsWith('/e/devbox/w/remote-ws/s/') && document.getElementById('main')?.dataset.wsId === 'remote-ws' && !!document.getElementById('input')`));
     assert.equal(await page.evaluate(`localStorage.getItem('yam-env:devbox:yam-switch-test')`), 'remote-value');
+    assert.equal(
+      await page.evaluate(`Math.round(document.getElementById('side').getBoundingClientRect().width)`),
+      resizedSideWidth,
+      '再切回 devbox 后侧栏宽度仍保持不变',
+    );
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--launcher-width').trim()`),
+      '64',
+      '再切回 devbox 后 launcher 宽度仍保持不变',
+    );
     assert.equal(connectAttempts, 2, '已连接的环境来回切不再重新建连');
 
     const stopStatus = await page.evaluate(`fetch('/hub/api/stop', {
@@ -10745,11 +10850,18 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
       body: JSON.stringify({ id: 'devbox' }),
     }).then((r) => r.status)`);
     assert.equal(stopStatus, 200);
-    await page.evaluate(`document.getElementById('btn-env-switch').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#env-menu [data-env-pick="devbox"] .env-menu-status')?.textContent === '未连接'`));
-    await page.evaluate(`document.querySelector('#env-menu [data-env-pick="devbox"]').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('env-menu')?.textContent.includes('连接中…')`), '点击当前未连接环境会触发重连');
-    assert.ok(await page.waitFor(`!document.getElementById('env-menu') && document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`));
+    await openEnvModal();
+    assert.ok(
+      await page.waitFor(`document.querySelector('#env-overlay [data-env-id="devbox"]')?.textContent.includes('disconnected')`),
+      '停止后环境面板显示未连接',
+    );
+    await page.evaluate(`document.querySelector('#env-overlay [data-env-connect="devbox"]').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#env-filter [data-env-filter-row="devbox"] .env-filter-meta')?.textContent.includes('在线')`),
+      '点击连接后远程环境恢复在线',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('env-overlay')`), '关闭环境面板');
     assert.equal(connectAttempts, 3);
     assert.ok(
       await page.waitFor(`!!document.getElementById('input') && !!document.querySelector('.sess.on') && location.pathname.startsWith('/e/devbox/w/remote-ws/s/')`),
@@ -10759,13 +10871,13 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     remoteSessionId = remoteSessionPath.split('/').pop();
 
     await page.evaluate(`history.back(), true`);
-    assert.ok(await page.waitFor(`location.pathname === '/e/local/w/local-ws' && document.getElementById('env-chip-name').textContent === '本机' && document.body.textContent.includes('local-ws')`), '浏览器后退回到本机 workspace 路由');
+    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(localSessionPath)} && document.getElementById('main')?.dataset.wsId === 'local-ws' && !!document.getElementById('input')`), '浏览器后退回到本机会话路由');
     await page.evaluate(`history.forward(), true`);
-    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('env-chip-name').textContent === 'devbox' && document.body.textContent.includes('remote-ws')`), '浏览器前进回到远程会话路由');
+    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('main')?.dataset.wsId === 'remote-ws' && !!document.getElementById('input')`), '浏览器前进回到远程会话路由');
 
     assert.deepEqual(await page.evaluate(`window.__switchErrors`), [], '切换和历史导航过程中不能有页面异常或未处理 rejection');
     await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}?t=${localSrv.token}`);
-    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('env-chip-name').textContent === 'devbox'`), '深链接可直接打开远程会话');
+    assert.ok(await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && document.getElementById('main')?.dataset.wsId === 'remote-ws'`), '深链接可直接打开远程会话');
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '深链接恢复会话视图');
     assert.equal(await page.evaluate(`document.querySelector('.sess.on')?.dataset.sessWs || ''`), 'remote-ws', '深链接选中对应会话');
     assert.equal(connectAttempts, 3, '深链接复用已连接环境');
@@ -10773,7 +10885,7 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
 
     await page.evaluate(`sessionStorage.removeItem('yam-token'), true`);
     await page.navigate(`${localUrl}/e/devbox/w/remote-ws/s/${encodeURIComponent(remoteSessionId)}`);
-    assert.ok(await page.waitFor(`document.getElementById('env-chip-name').textContent === 'devbox' && !!document.getElementById('input') && !document.querySelector('.env-load-error')`), '已登录 cookie 的无 ?t= 深链接在新标签页可打开');
+    assert.ok(await page.waitFor(`document.getElementById('main')?.dataset.wsId === 'remote-ws' && !!document.getElementById('input') && !document.querySelector('.env-load-error')`), '已登录 cookie 的无 ?t= 深链接在新标签页可打开');
     assert.equal(await page.evaluate(`sessionStorage.getItem('yam-token')`), null, 'cookie 鉴权不会把 token 塞回链接或 sessionStorage');
 
     const historyBeforeTab = await page.evaluate(`history.length`);
@@ -10811,6 +10923,472 @@ test('web：环境下拉切换未连接自动连接且原地切换不刷新（�
     assert.ok(await page.waitFor(`document.querySelector('.env-load-error')?.textContent.includes('没有这个 workspace')`), '不存在的 workspace 显示明确错误页');
   } finally {
     await page?.close();
+    await localSrv.disconnect().catch(() => {});
+    await remoteSrv.disconnect().catch(() => {});
+    await stopAgentd(local.home).catch(() => {});
+    await stopAgentd(remote.home).catch(() => {});
+    try { removeDirSync(local.base); } catch {}
+    try { removeDirSync(remote.base); } catch {}
+  }
+});
+
+test('web：多环境同时在线：聚合侧栏、Inbox 跨环境混排拖拽、筛选、后台 SSE 与 launcher（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const local = makeHome();
+  const remote = makeHome();
+  const localSessions = path.join(local.base, 'pi-sessions');
+  const remoteSessions = path.join(remote.base, 'pi-sessions');
+  const remoteSrv = await serve({
+    home: remote.home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: remoteSessions,
+    handleSignals: false,
+    quiet: true,
+  });
+  const localView = () => ({ id: 'local', name: '本机', kind: 'local', status: 'ready', version: '0.1.0', localVersion: '0.1.0', versionMismatch: false });
+  const remoteEnv = {
+    id: 'devbox',
+    name: 'devbox',
+    kind: 'ssh',
+    host: 'devbox',
+    remoteHome: '~/.yam',
+    port: 7777,
+    status: 'ready',
+    lastError: null,
+    checks: null,
+    version: '0.1.0',
+    localVersion: '0.1.0',
+    versionMismatch: false,
+    serviceKind: 'managed',
+    remotePort: 7777,
+    localPort: remoteSrv.port,
+    runtimePath: null,
+    connectedAt: new Date().toISOString(),
+    enabled: true,
+    hasToken: true,
+  };
+  const offlineEnv = {
+    ...remoteEnv,
+    id: 'offline',
+    name: 'offline',
+    host: 'offline-box',
+    status: 'disconnected',
+    serviceKind: null,
+    connectedAt: null,
+    enabled: false,
+  };
+  const calls = { connect: {}, obtain: {} };
+  const bump = (map, id) => {
+    map[id] = (map[id] || 0) + 1;
+  };
+  const fakeHub = {
+    version: '0.1.0',
+    list() {
+      return { activeId: null, localVersion: '0.1.0', environments: [localView(), { ...remoteEnv }, { ...offlineEnv }] };
+    },
+    get(id) {
+      if (id === 'local') return localView();
+      if (id === 'devbox') return { ...remoteEnv };
+      if (id === 'offline') return { ...offlineEnv };
+      return null;
+    },
+    add() { throw new Error('not used'); },
+    async remove() { throw new Error('not used'); },
+    async connect(id) {
+      bump(calls.connect, id);
+      if (id === 'local') return localView();
+      if (id === 'devbox') {
+        remoteEnv.enabled = true;
+        remoteEnv.status = 'ready';
+        return { ...remoteEnv };
+      }
+      throw new Error('offline 不应被自动连接');
+    },
+    async disconnect(id) {
+      if (id === 'devbox') {
+        remoteEnv.enabled = false;
+        remoteEnv.status = 'disconnected';
+        return { ...remoteEnv };
+      }
+      throw new Error('not used');
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { throw new Error('not used'); },
+    async check() { return { ok: true, checks: [] }; },
+    async logs() { return { id: 'devbox', logs: '' }; },
+    async obtainTarget(id) {
+      bump(calls.obtain, id);
+      if (id === 'local') return { ok: true, local: true };
+      if (id === 'devbox') {
+        if (remoteEnv.enabled === false || remoteEnv.status !== 'ready') {
+          return { ok: false, error: '环境未连接（已停止或关闭自动连接）', code: 'ENV_UNAVAILABLE', status: remoteEnv.status };
+        }
+        return {
+          ok: true,
+          baseUrl: `http://127.0.0.1:${remoteSrv.port}/`,
+          token: remoteSrv.token,
+          localPort: remoteSrv.port,
+        };
+      }
+      return { ok: false, error: '未连接', code: 'ENV_UNAVAILABLE', status: 'disconnected' };
+    },
+    async closeAll() {},
+  };
+  const localSrv = await serve({
+    home: local.home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: localSessions,
+    handleSignals: false,
+    quiet: true,
+    environmentHub: fakeHub,
+  });
+
+  let page;
+  try {
+    const localUrl = `http://127.0.0.1:${localSrv.port}`;
+    const remoteUrl = `http://127.0.0.1:${remoteSrv.port}`;
+    const localH = { 'x-yam-token': localSrv.token, 'content-type': 'application/json' };
+    const remoteH = { 'x-yam-token': remoteSrv.token, 'content-type': 'application/json' };
+    const localPost = (p, body) => fetch(localUrl + p, { method: 'POST', headers: localH, body: JSON.stringify(body) });
+    const remotePost = (p, body) => fetch(remoteUrl + p, { method: 'POST', headers: remoteH, body: JSON.stringify(body) });
+    assert.equal((await localPost('/api/workspaces', { role: 'dev', id: 'shared' })).status, 200);
+    assert.equal((await remotePost('/api/workspaces', { role: 'dev', id: 'shared' })).status, 200);
+    const localWs = path.join(local.home, 'workspaces', 'shared');
+    const remoteWs = path.join(remote.home, 'workspaces', 'shared');
+    const localFile = writeSession(
+      localSessions,
+      localWs,
+      [
+        { role: 'user', content: [{ type: 'text', text: '本机会话' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '本机回复' }] },
+      ],
+      'local-one',
+      's-local',
+    );
+    const remoteFile = writeSession(
+      remoteSessions,
+      remoteWs,
+      [
+        { role: 'user', content: [{ type: 'text', text: '远程会话' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '远程回复' }] },
+      ],
+      'remote-one',
+      's-remote',
+    );
+    const NOW = Date.now();
+    fs.utimesSync(localFile, new Date(NOW - 5000), new Date(NOW - 5000));
+    fs.utimesSync(remoteFile, new Date(NOW - 2000), new Date(NOW - 2000));
+    assert.equal((await localPost('/api/ws/shared/start', { session: localFile })).status, 200);
+    await waitFor(
+      async () => {
+        const st = await (await fetch(`${localUrl}/api/state?full=*`, { headers: localH })).json();
+        return st.workspaces.flatMap((w) => w.sessions.items || []).some((s) => s.file === localFile && s.attached);
+      },
+      { timeoutMs: 15000, label: '本机会话连上 agent' },
+    );
+
+    page = await openBrowser({ tag: 'multi-env', width: 1280, height: 900, dpr: 1 });
+    await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__esCreated = [];
+        window.__esClosed = [];
+        const Orig = window.EventSource;
+        window.EventSource = class extends Orig {
+          constructor(url, cfg) {
+            super(url, cfg);
+            window.__esCreated.push(String(url));
+          }
+          close() {
+            window.__esClosed.push(String(this.url || ''));
+            return super.close();
+          }
+        };
+      })();`,
+    });
+    await page.navigate(`${localUrl}/?t=${localSrv.token}`);
+    assert.ok(
+      await page.waitFor(
+        `!!document.querySelector('[data-env-group="local"]') && !!document.querySelector('[data-env-group="devbox"]') && !!document.querySelector('[data-env-group="offline"]') && document.querySelectorAll('[data-sess-file]').length >= 2`,
+      ),
+      '聚合侧栏列出已选环境，包括离线环境占位',
+    );
+    assert.ok(await page.waitFor(`document.querySelector('[data-env-group="offline"]')?.textContent.includes('未连接')`), '离线环境显示未连接占位');
+    assert.equal(calls.connect.offline || 0, 0, '离线环境不会被自动连接');
+    assert.equal(calls.obtain.offline || 0, 0, '离线环境不会被自动取数');
+    const esUrls = await page.evaluate(`window.__esCreated`);
+    assert.ok(esUrls.some((u) => u.includes('/api/env/local/events')), '本机 SSE 已建立');
+    assert.ok(esUrls.some((u) => u.includes('/api/env/devbox/events')), '远程 SSE 已建立');
+    assert.equal(esUrls.some((u) => u.includes('/api/env/offline/')), false, '离线环境不建立 SSE');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#env-filter [data-env-filter-id]').length`), 3, '环境筛选面板列出全部环境');
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('#env-filter [data-env-filter-id]')].every((el) => el.checked)`), true, '默认全选环境');
+
+    // Workspace 视图：多环境 Env 折叠层
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '远程 workspace 出现在 Env 分组内');
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '折叠 Env 后隐藏其 workspace');
+    await page.evaluate(`document.querySelector('[data-env-group="devbox"] [data-env-toggle="devbox"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-env-group="devbox"] [data-ws="shared"]')`), '展开 Env 恢复 workspace');
+
+    // Inbox 视图：跨环境混排 + 环境标签 + 跨环境拖拽排序
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && document.querySelectorAll('.inbox-row [data-env-id]').length >= 2`),
+      'Inbox 混排展示多个环境的会话',
+    );
+    const inboxFiles = () =>
+      page.evaluate(`[...document.querySelectorAll('.inbox-row')].map((el) => ({ env: el.dataset.envId, file: el.dataset.sessFile }))`);
+    assert.deepEqual(
+      await inboxFiles(),
+      [
+        { env: 'devbox', file: remoteFile },
+        { env: 'local', file: localFile },
+      ],
+      '跨环境按最近活动排序',
+    );
+    const envTags = await page.evaluate(`[...document.querySelectorAll('.inbox-row .sess-env')].map((el) => el.textContent)`);
+    assert.deepEqual(envTags, ['devbox', '本机'], '多环境 Inbox 每行显示环境名');
+    const selectedBefore = await page.evaluate(`document.querySelectorAll('#env-filter [data-env-filter-id]:checked').length`);
+    assert.equal(selectedBefore, 3);
+
+    const rectOf = (file) =>
+      page.evaluate(`(() => {
+        for (const x of document.querySelectorAll('[data-sess-file]')) for (const a of x.getAnimations()) a.cancel();
+        const el = [...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile === ${JSON.stringify(file)});
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top, bottom: r.bottom };
+      })()`);
+    const mouse = (type, x, y, extra = {}) => page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    const startDrag = async (file) => {
+      const r = await rectOf(file);
+      await mouse('mouseMoved', r.x, r.y, { button: 'none', buttons: 0 });
+      await mouse('mousePressed', r.x, r.y, { button: 'left', buttons: 1, clickCount: 1 });
+      await mouse('mouseMoved', r.x, r.y + 8, { button: 'left', buttons: 1 });
+      assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`));
+      return r;
+    };
+    // 把本机会话拖到远程会话上方：跨环境重排
+    const rLocal = await startDrag(localFile);
+    const rRemote = await rectOf(remoteFile);
+    await mouse('mouseMoved', rRemote.x, rRemote.top + 3, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`document.querySelector('.sess.drop-before')?.dataset.sessFile === ${JSON.stringify(remoteFile)}`));
+    await mouse('mouseReleased', rRemote.x, rRemote.top + 3, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.ok(
+      await page.waitFor(`JSON.stringify([...document.querySelectorAll('.inbox-row')].map((el) => el.dataset.sessFile)) === ${JSON.stringify(JSON.stringify([localFile, remoteFile]))}`),
+      '跨环境拖拽后顺序更新',
+    );
+    assert.ok(
+      await page.evaluate(`Boolean(JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}')[${JSON.stringify(`shared\n${localFile}`)}])`),
+      '跨环境手动顺序写入统一存储',
+    );
+
+    // 筛选只影响可见性：勾选/取消不连接离线环境，不关闭 SSE
+    const esSnapshot = await page.evaluate(`({ created: window.__esCreated.slice(), closed: window.__esClosed.slice() })`);
+    await page.evaluate(`(() => {
+      for (const id of ['local', 'offline']) {
+        const el = document.querySelector('#env-filter [data-env-filter-id="' + id + '"]');
+        el.click();
+      }
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 1`), '筛选只剩一个环境');
+    assert.equal(await page.evaluate(`localStorage.getItem('yam-env-filter-excluded')`), JSON.stringify(['local', 'offline']), '环境筛选持久化');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.sess-env').length`), 0, '单环境 Inbox 不显示环境名');
+    await page.evaluate(`document.getElementById('btn-side-workspace').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.side-env-group').length === 0 && !!document.querySelector('[data-env-id="devbox"] [data-ws="shared"]')`), '单环境 Workspace 隐藏 Env 层');
+    assert.equal(calls.connect.offline || 0, 0, '取消筛选不会连接离线环境');
+    assert.deepEqual(await page.evaluate(`({ created: window.__esCreated.slice(), closed: window.__esClosed.slice() })`), esSnapshot, '筛选不重建或关闭 SSE');
+
+    // 恢复全部环境
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-all]').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 3`), '点击全部环境恢复全选');
+    assert.ok(await page.waitFor(`document.querySelectorAll('.side-env-group').length === 3`), '恢复多环境 Env 分组');
+
+    // 后台 SSE：远程发消息，侧栏/未读/标题更新；不重建 SSE
+    const remoteStart = await remotePost('/api/ws/shared/start', { session: remoteFile });
+    assert.equal(remoteStart.status, 200);
+    await waitFor(
+      async () => {
+        const st = await (await fetch(`${remoteUrl}/api/state?full=*`, { headers: remoteH })).json();
+        return st.workspaces.flatMap((w) => w.sessions.items || []).some((s) => s.file === remoteFile && s.attached);
+      },
+      { timeoutMs: 15000, label: '远程会话连上 agent' },
+    );
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(remoteFile, future, future);
+    assert.equal((await remotePost('/api/ws/shared/prompt', { message: '后台远程消息', session: remoteFile })).status, 200);
+    assert.ok(
+      await page.waitFor(`document.querySelector('[data-env-id="devbox"][data-sess-file] .sess-dot.on') !== null`),
+      '后台远程事件更新侧栏会话连接状态',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('#env-filter [data-env-filter-row="devbox"] .env-filter-meta')?.textContent.includes('未读')`),
+      '后台远程回复让环境筛选显示未读',
+    );
+    assert.ok(await page.waitFor(`document.title.startsWith('(1)')`), '后台环境未读进入标签页标题');
+    assert.deepEqual(await page.evaluate(`({ created: window.__esCreated.slice(), closed: window.__esClosed.slice() })`), esSnapshot, '后台事件不重建或关闭任何 SSE');
+
+    // Cmd+K launcher 跟随环境筛选，跨环境列出/搜索/跳转
+    const pressLauncher = () =>
+      page.evaluate(`(() => {
+        const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
+        const ev = new KeyboardEvent('keydown', {
+          key: 'k', code: 'KeyK', bubbles: true, cancelable: true,
+          ctrlKey: !mac, metaKey: mac,
+        });
+        document.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      })()`);
+    // 单环境筛选时 launcher 仍保留，但不显示环境标签、只列该环境
+    await page.evaluate(`(() => {
+      for (const id of ['local', 'offline']) {
+        document.querySelector('#env-filter [data-env-filter-id="' + id + '"]').click();
+      }
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 1`), 'launcher 测试前筛选为单环境');
+    assert.equal(await pressLauncher(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay') && document.querySelectorAll('.launcher-row').length === 1`), 'launcher 只列选中环境的会话');
+    assert.equal(await page.evaluate(`document.querySelectorAll('.launcher-row .launcher-tag.env').length`), 0, '单环境 launcher 不显示环境标签');
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');
+    await page.evaluate(`document.querySelector('#env-filter [data-env-filter-all]').click(), true`);
+    assert.ok(await page.waitFor(`[...document.querySelectorAll('#env-filter [data-env-filter-id]:checked')].length === 3`), '恢复全选用于多环境 launcher');
+
+    assert.equal(await pressLauncher(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '打开 launcher');
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('.launcher-row').length === 2`),
+      'launcher 跨选中环境列出已连接会话',
+    );
+    const launcherTags = await page.evaluate(`[...document.querySelectorAll('.launcher-row')].map((row) => row.querySelector('.launcher-tag.env')?.textContent || '')`);
+    assert.deepEqual(launcherTags.sort(), ['devbox', '本机'], 'launcher 多环境每行显示环境名');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('launcher-input');
+      el.value = 'devbox';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.launcher-row').length === 1 && document.querySelector('.launcher-row .launcher-row-name')?.textContent.includes('远程会话')`), '搜索环境名可过滤 launcher');
+    assert.ok(await page.waitFor(`document.getElementById('launcher-detail')?.textContent.includes('远程回复')`), 'launcher 预览按会话所属环境读取 transcript');
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('launcher-overlay') && location.pathname.startsWith('/e/devbox/w/shared/s/') && !!document.getElementById('input')`),
+      'launcher 可直接打开另一个环境的会话',
+    );
+    assert.ok(await page.waitFor(`document.title === 'yam'`), '打开未读会话后清除未读标题');
+    assert.deepEqual(await page.evaluate(`({ created: window.__esCreated.slice(), closed: window.__esClosed.slice() })`), esSnapshot, '跨环境切换焦点不重建或关闭 SSE');
+
+    // 离线缓存：每个环境的状态快照写入 IndexedDB；web/连接断开后先展示上次目录并标注缓存
+    const cachedKeysExpr = `new Promise((resolve) => {
+      const req = indexedDB.open('yam-env-cache', 1);
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('snapshots')) req.result.createObjectStore('snapshots'); };
+      req.onsuccess = () => {
+        try {
+          const tx = req.result.transaction('snapshots', 'readonly');
+          const g = tx.objectStore('snapshots').getAllKeys();
+          g.onsuccess = () => { const keys = g.result || []; req.result.close(); resolve(keys); };
+          g.onerror = () => resolve([]);
+        } catch { resolve([]); }
+      };
+      req.onerror = () => resolve([]);
+    })`;
+    assert.ok(
+      await page.waitFor(`${cachedKeysExpr}.then((keys) => keys.includes('local') && keys.includes('devbox'))`),
+      '环境状态快照写入浏览器 IndexedDB',
+    );
+
+    const remoteSessionPath = await page.evaluate(`location.pathname`);
+
+    // 已断开/停止（enabled=false）：侧栏隐藏缓存会话，只保留环境占位
+    remoteEnv.status = 'disconnected';
+    remoteEnv.enabled = false;
+    remoteEnv.autoRetrying = false;
+    await page.navigate(`${localUrl}/?t=${localSrv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('.side-env-group[data-env-group="local"] [data-ws="shared"]')`), '本机侧栏加载完成');
+    await sleep(200);
+    calls.obtain.devbox = 0;
+    await sleep(300);
+    const obtainDevboxBefore = calls.obtain.devbox || 0;
+    assert.equal(obtainDevboxBefore, 0, 'disabled 环境空闲时不请求 API');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#env-filter [data-env-filter-row="devbox"] .env-filter-meta')?.textContent.includes('未连接')`),
+      'disabled 环境在筛选面板显示未连接',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('.side-env-group[data-env-group="devbox"] [data-ws="shared"]') || !!document.querySelector('.side-env-group[data-env-group="devbox"] [data-sess-file]')`),
+      false,
+      'disabled 环境不在侧栏展示缓存会话',
+    );
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-env-group[data-env-group="devbox"]')?.textContent.includes('未连接')`),
+      'disabled 环境分组只显示未连接占位',
+    );
+    assert.equal(await page.evaluate(`document.querySelectorAll('.toast').length`), 0, '禁用环境不弹缓存会话提示');
+    assert.equal(calls.obtain.devbox || 0, obtainDevboxBefore, 'disabled 环境不请求 API');
+
+    // 深链接到 disabled 环境：显示内联不可用页，不自动连接；点连接后再恢复路由
+    const connectDevboxBefore = calls.connect.devbox || 0;
+    await page.navigate(`${localUrl}${remoteSessionPath}?t=${localSrv.token}`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('env-unavailable-connect') && document.querySelector('[data-env-unavailable="devbox"]')?.textContent.includes('未连接')`),
+      '深链接进入 disabled 环境显示内联不可用状态',
+    );
+    assert.equal(await page.evaluate(`location.pathname`), remoteSessionPath, '不可用状态保留原目标路由');
+    assert.equal(calls.connect.devbox || 0, connectDevboxBefore, '深链接不会自动连接 disabled 环境');
+    assert.equal(calls.obtain.devbox || 0, obtainDevboxBefore, '不可用页不请求远程 API');
+    assert.equal(remoteEnv.status, 'disconnected');
+
+    await page.evaluate(`document.getElementById('env-unavailable-connect').click(), true`);
+    assert.ok(
+      await page.waitFor(`location.pathname === ${JSON.stringify(remoteSessionPath)} && !!document.getElementById('input')`, { tries: 120 }),
+      '点不可用页的连接后重新连接并恢复目标会话路由',
+    );
+    assert.ok((calls.connect.devbox || 0) > connectDevboxBefore, '连接按钮触发显式连接');
+    assert.equal(remoteEnv.enabled, true);
+    assert.equal(remoteEnv.status, 'ready');
+    assert.ok((calls.obtain.devbox || 0) > obtainDevboxBefore, '连接成功后拉取实时 state');
+
+    // enabled 但暂时离线/重连中：保留缓存会话，圆点离线灰；自动重连成功后恢复实时态
+    remoteEnv.enabled = true;
+    remoteEnv.autoRetrying = true;
+    remoteEnv.status = 'disconnected';
+    await page.navigate(`${localUrl}/?t=${localSrv.token}`);
+    assert.ok(
+      await page.waitFor(`!!document.querySelector('.side-env-group[data-env-group="devbox"] [data-ws="shared"]') && document.querySelector('#env-filter [data-env-filter-row="devbox"] .env-filter-meta')?.textContent.includes('连接中')`),
+      'enabled 但离线的环境展示上次同步目录并显示连接中',
+    );
+    await sleep(200);
+    calls.obtain.devbox = 0;
+    await sleep(200);
+    const obtainDevboxBeforeAuto = calls.obtain.devbox || 0;
+    assert.equal(obtainDevboxBeforeAuto, 0, '离线重连等待期间不主动请求 devbox API');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('.side-env-group[data-env-group="devbox"] .sess-dot.on, .side-env-group[data-env-group="devbox"] .sess-dot.running, .side-env-group[data-env-group="devbox"] .sess-dot.waiting').length`),
+      0,
+      '离线缓存列表不显示绿色已连接/运行中圆点',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('.side-env-group[data-env-group="devbox"] [data-sess-file] .sess-dot')?.title.includes('环境未连接')`),
+      true,
+      '离线缓存会话圆点提示环境未连接',
+    );
+    remoteEnv.autoRetrying = false;
+    remoteEnv.status = 'connecting';
+    await sleep(120);
+    remoteEnv.status = 'ready';
+    assert.ok(
+      await page.waitFor(`!document.querySelector('.side-env-group[data-env-group="devbox"] .side-cache-note') && document.querySelector('#env-filter [data-env-filter-row="devbox"] .env-filter-meta')?.textContent.includes('在线')`, { tries: 120 }),
+      '环境自动重连成功后替换为实时状态，无需手动点击连接',
+    );
+    assert.ok((calls.obtain.devbox || 0) > obtainDevboxBeforeAuto, '自动重连后重新拉取实时 state');
+  } finally {
+    if (page) await page.close();
     await localSrv.disconnect().catch(() => {});
     await remoteSrv.disconnect().catch(() => {});
     await stopAgentd(local.home).catch(() => {});

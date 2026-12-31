@@ -28,12 +28,18 @@ export function createEnvironmentHub({
   driver = null,
   tunnel = null,
   logger = console,
+  autoConnectRetryMs = 2_000,
+  autoConnectMaxRetryMs = 300_000,
 } = {}) {
   if (!home) throw new Error('createEnvironmentHub 需要 home');
   const remoteDriver = driver || createSshRemoteDriver({ runner, version });
   const tunnelManager = tunnel || createTunnelManager({ logger });
   const states = new Map();
   const removedIds = new Set();
+  const autoRetryTimers = new Map();
+  const autoAttempts = new Map();
+  let autoClosed = false;
+  let autoStarted = false;
 
   const localView = () => ({
     id: LOCAL_ENV_ID,
@@ -75,6 +81,8 @@ export function createEnvironmentHub({
       localPort: st.localPort ?? env.localPort ?? null,
       runtimePath: st.runtimePath ?? env.service?.runtimePath ?? null,
       connectedAt: st.connectedAt ?? null,
+      enabled: env.enabled !== false,
+      autoRetrying: autoRetryTimers.has(env.id),
       hasToken: Boolean(env.token),
     };
   }
@@ -103,6 +111,8 @@ export function createEnvironmentHub({
     if (id === LOCAL_ENV_ID) throw new EnvironmentHubError('本机环境不能删除');
     const st = stateOf(id);
     removedIds.add(id);
+    clearAutoRetry(id);
+    autoAttempts.delete(id);
     if (st.connecting) await st.connecting.catch(() => {});
     await tunnelManager.close(id);
     states.delete(id);
@@ -173,14 +183,62 @@ export function createEnvironmentHub({
     }
   }
 
-  async function connect(id, { force = false } = {}) {
+  function clearAutoRetry(id) {
+    const timer = autoRetryTimers.get(id);
+    if (timer) clearTimeout(timer);
+    autoRetryTimers.delete(id);
+  }
+
+  function clearAllAutoRetries() {
+    for (const timer of autoRetryTimers.values()) clearTimeout(timer);
+    autoRetryTimers.clear();
+    autoAttempts.clear();
+  }
+
+  function autoRetryDelay(attempt) {
+    const base = Math.max(10, Number(autoConnectRetryMs) || 2_000);
+    const max = Math.max(base, Number(autoConnectMaxRetryMs) || 300_000);
+    return Math.min(max, base * 2 ** Math.max(0, attempt - 1));
+  }
+
+  function scheduleAutoRetry(id) {
+    if (autoClosed || autoRetryTimers.has(id)) return;
+    const env = getEnvironment(home, id);
+    if (!env || env.enabled === false) return;
+    const attempt = (autoAttempts.get(id) || 0) + 1;
+    autoAttempts.set(id, attempt);
+    const timer = setTimeout(() => {
+      autoRetryTimers.delete(id);
+      if (autoClosed) return;
+      const current = getEnvironment(home, id);
+      if (!current || current.enabled === false) return;
+      const st = stateOf(id);
+      if (st.status === 'ready' && tunnelManager.get(id)) return;
+      void connect(id, { force: false, persistEnabled: false }).catch(() => {});
+    }, autoRetryDelay(attempt));
+    timer.unref?.();
+    autoRetryTimers.set(id, timer);
+  }
+
+  async function connect(id, { force = false, persistEnabled = true } = {}) {
     if (id === LOCAL_ENV_ID) return localView();
     const env = getEnvironment(home, id);
     if (!env) throw new EnvironmentHubError(`找不到环境: ${id}`);
     const st = stateOf(id);
+    clearAutoRetry(id);
+    if (persistEnabled) {
+      const current = getEnvironment(home, id);
+      if (current && current.enabled === false) updateEnvironment(home, id, { enabled: true });
+    }
     if (!force && st.status === 'ready' && tunnelManager.get(id)) {
       const health = await httpProbeHealth(tunnelManager.get(id).baseUrl, env.token);
-      if (health) return publicRemote(env);
+      if (health) {
+        if (persistEnabled) {
+          const current = getEnvironment(home, id);
+          if (current && current.enabled === false) updateEnvironment(home, id, { enabled: true });
+        }
+        return publicRemote(getEnvironment(home, id) || env);
+      }
       await tunnelManager.close(id);
     }
     if (st.connecting) return st.connecting;
@@ -190,12 +248,18 @@ export function createEnvironmentHub({
       try {
         const res = await remoteDriver.connect(env);
         await establish(env, res);
+        autoAttempts.delete(id);
+        if (persistEnabled && envUsable(id)) {
+          const current = getEnvironment(home, id);
+          if (current && current.enabled === false) updateEnvironment(home, id, { enabled: true });
+        }
         return get(id);
       } catch (err) {
         if (removedIds.has(id)) {
           throw new EnvironmentHubError('环境已被移除', { code: 'ENV_REMOVED', environment: null });
         }
         markError(id, err);
+        if (envUsable(id)) scheduleAutoRetry(id);
         throw new EnvironmentHubError(err?.message || String(err), {
           code: err?.code || null,
           checks: st.checks,
@@ -214,6 +278,7 @@ export function createEnvironmentHub({
     const env = getEnvironment(home, id);
     if (!env) throw new EnvironmentHubError(`找不到环境: ${id}`);
     const st = stateOf(id);
+    clearAutoRetry(id);
     if (st.connecting) await st.connecting.catch(() => {});
     if ((env.service?.kind ?? st.serviceKind) === 'external') {
       throw new EnvironmentHubError('远程 yam 是外部启动的服务，控制台不会覆盖或停止它。请在远程手动更新，或改用控制台管理的服务。', {
@@ -229,6 +294,10 @@ export function createEnvironmentHub({
       try {
         const res = await remoteDriver.update(env);
         await establish(env, res);
+        if (envUsable(id)) {
+          const current = getEnvironment(home, id);
+          if (current && current.enabled === false) updateEnvironment(home, id, { enabled: true });
+        }
         return get(id);
       } catch (err) {
         if (removedIds.has(id)) {
@@ -247,6 +316,7 @@ export function createEnvironmentHub({
           });
         }
         markError(id, err);
+        if (envUsable(id)) scheduleAutoRetry(id);
         throw new EnvironmentHubError(err?.message || String(err), {
           code: err?.code || null,
           checks: st.checks,
@@ -265,6 +335,7 @@ export function createEnvironmentHub({
     const env = getEnvironment(home, id);
     if (!env) throw new EnvironmentHubError(`找不到环境: ${id}`);
     const st = stateOf(id);
+    clearAutoRetry(id);
     if (st.connecting) await st.connecting.catch(() => {});
     if ((env.service?.kind ?? st.serviceKind) === 'external') {
       throw new EnvironmentHubError('远程 yam 是外部启动的服务，控制台不会停止它。', {
@@ -285,7 +356,8 @@ export function createEnvironmentHub({
       st.remotePort = null;
       st.localPort = null;
       st.runtimePath = null;
-      updateEnvironment(home, id, { service: null, localPort: null });
+      updateEnvironment(home, id, { service: null, localPort: null, enabled: false });
+      autoAttempts.delete(id);
       return { ...res, environment: get(id) };
     } catch (err) {
       if (err?.code === 'ENV_EXTERNAL_SERVICE') {
@@ -343,8 +415,18 @@ export function createEnvironmentHub({
     if (!env) return { ok: false, error: `找不到环境: ${id}`, code: 'ENV_NOT_FOUND' };
     const st = stateOf(id);
     if (!(st.status === 'ready' && tunnelManager.get(id))) {
+      const current = getEnvironment(home, id) || env;
+      if (current.enabled === false) {
+        return {
+          ok: false,
+          error: '环境未连接（已断开或停止）',
+          code: 'ENV_UNAVAILABLE',
+          checks: st.checks,
+          status: st.status,
+        };
+      }
       try {
-        await connect(id);
+        await connect(id, { persistEnabled: false });
       } catch (err) {
         return {
           ok: false,
@@ -370,7 +452,38 @@ export function createEnvironmentHub({
     return { ok: true, baseUrl: entry.baseUrl, token, localPort: entry.localPort };
   }
 
+  async function disconnect(id) {
+    if (id === LOCAL_ENV_ID) throw new EnvironmentHubError('本机环境不能断开');
+    const env = getEnvironment(home, id);
+    if (!env) throw new EnvironmentHubError(`找不到环境: ${id}`);
+    clearAutoRetry(id);
+    autoAttempts.delete(id);
+    const st = stateOf(id);
+    if (st.connecting) await st.connecting.catch(() => {});
+    await tunnelManager.close(id);
+    st.status = 'disconnected';
+    st.lastError = null;
+    st.connectedAt = null;
+    updateEnvironment(home, id, { enabled: false });
+    return get(id);
+  }
+
+  async function startAutoConnect() {
+    if (autoStarted) return;
+    autoStarted = true;
+    autoClosed = false;
+    for (const env of listRemoteEnvironments(home)) {
+      if (env.enabled === false) continue;
+      const st = stateOf(env.id);
+      if (st.status === 'ready' && tunnelManager.get(env.id)) continue;
+      void connect(env.id, { force: false, persistEnabled: false }).catch(() => {});
+    }
+  }
+
   async function closeAll() {
+    autoClosed = true;
+    autoStarted = false;
+    clearAllAutoRetries();
     await tunnelManager.closeAll();
   }
 
@@ -384,6 +497,8 @@ export function createEnvironmentHub({
     connect,
     update,
     stop,
+    disconnect,
+    startAutoConnect,
     check,
     logs,
     obtainTarget,

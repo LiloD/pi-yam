@@ -1,5 +1,6 @@
 import { isUnread } from './unread.mjs';
 import { envStorage } from './env-storage.mjs';
+import { normalizeEnvId } from './scope.mjs';
 import { isValidOrderKey, orderKeyBetween, topOrderKey } from './order-key.mjs';
 import { COLOR_BY_ID } from '../../session-colors.mjs';
 
@@ -21,7 +22,7 @@ const SHELF_NAMES = ['pinned', 'active', 'working', 'settled', 'archived'];
 
 function defaultStorage() {
   try {
-    return envStorage();
+    return envStorage('local');
   } catch {
     return null;
   }
@@ -43,8 +44,19 @@ function writeJson(storage, key, value) {
   } catch {}
 }
 
-export function inboxSessionKey(wsId, file) {
-  return `${wsId}\n${file}`;
+export function inboxSessionKey(wsId, file, envId = 'local') {
+  const env = normalizeEnvId(envId);
+  return env === 'local' ? `${wsId}\n${file}` : `${env}\u0000${wsId}\n${file}`;
+}
+
+export function inboxWorkspaceScopeId(ws) {
+  if (!ws) return '';
+  const env = normalizeEnvId(ws.envId);
+  return env === 'local' ? String(ws.id || '') : `${env}\u0000${ws.id || ''}`;
+}
+
+function sessionKeyInEnv(envId, wsId, file) {
+  return inboxSessionKey(wsId, file, envId);
 }
 
 export function readPins(storage = defaultStorage()) {
@@ -197,7 +209,9 @@ export function inboxScopeActive(scope) {
 
 export function matchesInboxScope(scope, w) {
   return (
-    (scope?.workspaces === null || scope?.workspaces === undefined || scope.workspaces.includes(w?.id)) &&
+    (scope?.workspaces === null ||
+      scope?.workspaces === undefined ||
+      scope.workspaces.includes(inboxWorkspaceScopeId(w))) &&
     (scope?.roles === null || scope?.roles === undefined || scope.roles.includes(w?.role || '?'))
   );
 }
@@ -219,7 +233,7 @@ export function matchesInboxQuery(row, query) {
     .split(/\s+/)
     .filter(Boolean);
   if (!tokens.length) return true;
-  const hay = [row?.name, row?.preview, row?.wsId, row?.wsName, row?.role, row?.file]
+  const hay = [row?.name, row?.preview, row?.wsId, row?.wsName, row?.role, row?.file, row?.envId, row?.envLabel]
     .filter((v) => v != null)
     .join('\n')
     .toLowerCase();
@@ -228,7 +242,14 @@ export function matchesInboxQuery(row, query) {
 
 export function matchesSessionQuery(wsRow, session, query) {
   return matchesInboxQuery(
-    { ...session, wsId: wsRow?.id, wsName: wsRow?.name || wsRow?.id, role: wsRow?.role },
+    {
+      ...session,
+      wsId: wsRow?.id,
+      wsName: wsRow?.name || wsRow?.id,
+      role: wsRow?.role,
+      envId: wsRow?.envId,
+      envLabel: wsRow?.envLabel,
+    },
     query,
   );
 }
@@ -269,7 +290,7 @@ function sendAtOf(s) {
 }
 
 function compareKey(a, b) {
-  return a.key.localeCompare(b.key);
+  return String(a.envId || 'local').localeCompare(String(b.envId || 'local')) || a.key.localeCompare(b.key);
 }
 
 function comparePinned(a, b) {
@@ -279,6 +300,8 @@ function comparePinned(a, b) {
 }
 
 function comparePlainKey(a, b) {
+  const env = String(a.envId || 'local').localeCompare(String(b.envId || 'local'));
+  if (env) return env;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
@@ -316,8 +339,12 @@ export function buildInboxView({
   const settledBefore = now - settledAfterDays * DAY_MS;
   const shelves = { pinned: [], active: [], working: [], settled: [], archived: [] };
   for (const w of workspaces || []) {
+    const envId = normalizeEnvId(w?.envId);
+    const envLabel = w?.envLabel || (envId === 'local' ? '本机' : envId);
+    const wsSeen = w?.seen || seen;
+    const stale = Boolean(w?.stale);
     for (const s of w?.sessions?.items || []) {
-      const key = inboxSessionKey(w.id, s.file);
+      const key = sessionKeyInEnv(envId, w.id, s.file);
       const pinned = isPinned(pins, key);
       const at = activityAtOf(s);
       const entry = manual?.[key];
@@ -325,14 +352,19 @@ export function buildInboxView({
       const woken = Boolean(entry && entry.state === 'active');
       const row = {
         ...s,
+        ...(stale ? { streaming: false, subagentRunning: 0 } : {}),
         wsId: w.id,
         wsName: w.name || w.id,
         role: w.role || null,
+        envId,
+        envLabel,
+        envStale: stale,
+        cachedAt: Number(w?.cachedAt) || 0,
         key,
         at,
         sentAt: sendAtOf(s),
         activeAt: activeClockOf(key, at, manual),
-        unread: isUnread(seen, s),
+        unread: isUnread(wsSeen, s),
         pinned,
         pinOrder: pinned ? pins[key] : null,
         archived: Boolean(s.archived),
@@ -554,4 +586,71 @@ export function planInboxDrop({
   }
 
   return { kind: 'none' };
+}
+
+
+function parseJsonObject(raw) {
+  try {
+    const value = JSON.parse(raw || 'null');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return {};
+  }
+}
+
+function legacyCompositeKey(envId, key) {
+  return `${envId}\u0000${key}`;
+}
+
+export function migrateLegacyEnvInboxStorage(envIds = [], base = null) {
+  let store = base;
+  if (!store) {
+    try {
+      store = globalThis.localStorage || null;
+    } catch {
+      store = null;
+    }
+  }
+  if (!store) return { migrated: false };
+  const ids = [...new Set((envIds || []).map((id) => normalizeEnvId(id)).filter((id) => id !== 'local'))];
+  if (!ids.length) return { migrated: false };
+  let changed = false;
+  const specs = [
+    ['yam-inbox-pins', 'pins'],
+    ['yam-inbox-orders', 'orders'],
+    ['yam-inbox-manual', 'manual'],
+  ];
+  for (const [key, kind] of specs) {
+    let target = null;
+    for (const envId of ids) {
+      const legacyKey = `yam-env:${envId}:${key}`;
+      let raw = null;
+      try {
+        raw = store.getItem(legacyKey);
+      } catch {
+        raw = null;
+      }
+      if (!raw) continue;
+      const legacy = parseJsonObject(raw);
+      if (!legacy) continue;
+      if (!target) {
+        const existing = parseJsonObject(store.getItem(key));
+        target = existing && typeof existing === 'object' ? { ...existing } : {};
+      }
+      let moved = false;
+      for (const [sessionKey, value] of Object.entries(legacy)) {
+        const composite = legacyCompositeKey(envId, sessionKey);
+        if (!Object.prototype.hasOwnProperty.call(target, composite)) {
+          target[composite] = value;
+          changed = true;
+          moved = true;
+        }
+      }
+      if (moved) store.setItem(key, JSON.stringify(target));
+      try {
+        store.removeItem(legacyKey);
+      } catch {}
+    }
+  }
+  return { migrated: changed };
 }

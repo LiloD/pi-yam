@@ -3057,6 +3057,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
               host: body?.host,
               remoteHome: body?.remoteHome,
               port: body?.port,
+              ...(body?.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
             });
             return json(200, { environment: env });
           } catch (err) {
@@ -3087,8 +3088,10 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       const targetId = String(body?.id || '');
       if (!targetId) return json(400, { error: '缺少环境 id' });
       if (targetId !== LOCAL_ENV_ID) {
-        if (!envHub.get(targetId)) return json(404, { error: `找不到环境: ${targetId}` });
-        if (typeof envHub.connect === 'function') {
+        const targetEnv = envHub.get(targetId);
+        if (!targetEnv) return json(404, { error: `找不到环境: ${targetId}` });
+        // enabled=false 是用户明确断开/停止的环境：切换只展示不可用状态，不自动拉起；连接由用户显式触发。
+        if (targetEnv.enabled !== false && typeof envHub.connect === 'function') {
           try {
             await envHub.connect(targetId);
           } catch (err) {
@@ -3116,7 +3119,7 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       return json(404, { error: 'not found' });
     }
     const action = sub;
-    if (action === 'connect' || action === 'update' || action === 'stop' || action === 'check') {
+    if (action === 'connect' || action === 'disconnect' || action === 'update' || action === 'stop' || action === 'check') {
       if (req.method !== 'POST') return json(405, { error: '方法不支持' });
       const body = await readRequestBody(req);
       const targetId = String(body?.id || '');
@@ -3124,6 +3127,9 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
       try {
         if (action === 'connect') {
           return json(200, { environment: await envHub.connect(targetId, { force: Boolean(body?.force) }) });
+        }
+        if (action === 'disconnect') {
+          return json(200, { environment: await envHub.disconnect(targetId) });
         }
         if (action === 'update') {
           return json(200, { environment: await envHub.update(targetId) });
@@ -3302,6 +3308,9 @@ window.__YAM_STORAGE_PREFIX__ = ${JSON.stringify(prefix)};</script>`;
   actualPort = server.address().port;
   issuedRandomPorts.add(actualPort);
   startBeat();
+  try {
+    void envHub.startAutoConnect?.();
+  } catch {}
 
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`;
   if (!quiet) {

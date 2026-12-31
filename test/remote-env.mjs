@@ -168,13 +168,18 @@ test('environments：注册表增删改、id 去重、公开视图隐藏 token',
   assert.equal(a.id, 'prod');
   assert.equal(a.remoteHome, '~/.yam');
   assert.equal(a.port, 7777);
+  assert.equal(a.enabled, true);
   const b = addEnvironment(home, { name: 'prod', host: 'prod-box-2' });
   assert.equal(b.id, 'prod-2');
   updateEnvironment(home, 'prod', { token: 'a'.repeat(24), service: { kind: 'managed', version: '1.0.0' } });
   const list = listRemoteEnvironments(home);
   assert.equal(list.length, 2);
   assert.equal(list[0].hasToken, true);
+  assert.equal(list[0].enabled, true);
   assert.equal('token' in list[0], false);
+  updateEnvironment(home, 'prod', { enabled: false });
+  assert.equal(listRemoteEnvironments(home).find((env) => env.id === 'prod').enabled, false);
+  updateEnvironment(home, 'prod', { enabled: true });
   assert.equal(getEnvironment(home, 'prod').token, 'a'.repeat(24));
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(home, 'environments.json')).mode & 0o077, 0);
   assert.throws(() => addEnvironment(home, { name: 'x', host: 'h', id: 'local' }), /非法环境 id/);
@@ -402,6 +407,7 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   const added = await request('/hub/api/environments', { method: 'POST', body: { name: 'prod', host: 'prod-host' } });
   assert.equal(added.res.status, 200);
   assert.equal(added.data.environment.id, 'prod');
+  assert.equal(added.data.environment.enabled, true);
   assert.equal('token' in added.data.environment, false);
   assert.equal(added.data.environment.hasToken, false);
 
@@ -504,6 +510,41 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(sse.status, 200);
   assert.match(sse.contentType || '', /text\/event-stream/);
 
+  const openSse = (pathname, cookieHeader) =>
+    new Promise((resolve) => {
+      import('node:http').then(({ default: http }) => {
+        const req = http.get(
+          `${base}${pathname}?t=${encodeURIComponent(token)}`,
+          { headers: { 'x-yam-token': token, cookie: cookieHeader } },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            const done = () => {
+              req.destroy();
+              resolve({ status: res.statusCode, contentType: res.headers['content-type'], body });
+            };
+            res.on('data', (chunk) => {
+              body += chunk;
+              if (body.includes('yam')) done();
+            });
+          },
+        );
+        req.on('error', () => resolve({ status: 0, error: true }));
+        setTimeout(() => {
+          req.destroy();
+          resolve({ status: 0, timeout: true });
+        }, 5000).unref?.();
+      });
+    });
+  const [localSse, remoteSse] = await Promise.all([
+    openSse('/api/env/local/events', 'yam-env=local'),
+    openSse('/api/env/prod/events', 'yam-env=local'),
+  ]);
+  assert.equal(localSse.status, 200, JSON.stringify(localSse));
+  assert.match(localSse.contentType || '', /text\/event-stream/);
+  assert.equal(remoteSse.status, 200, JSON.stringify(remoteSse));
+  assert.match(remoteSse.contentType || '', /text\/event-stream/);
+
   const updateCheck = await request('/api/update', { cookie });
   assert.equal(updateCheck.res.status, 200);
   assert.equal(updateCheck.data.available, false);
@@ -548,6 +589,13 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(stopped.data.environment.serviceKind, null);
   assert.equal(stopped.data.environment.remotePort, null);
 
+  const stoppedProxy = await request('/api/env/prod/state?full=*', { cookie });
+  assert.equal(stoppedProxy.res.status, 502, '停止后的环境不应被代理请求偷偷自动拉起');
+  assert.equal(stoppedProxy.data.code, 'ENV_UNAVAILABLE');
+  const stillStopped = await request('/hub/api/environments');
+  assert.equal(stillStopped.data.environments.find((e) => e.id === 'prod')?.status, 'disconnected');
+
+  updateEnvironment(localHome, 'prod', { enabled: true });
   const origConnect = remote.driver.connect;
   remote.driver.connect = async () => {
     throw new Error('模拟切换连接失败');
@@ -566,6 +614,31 @@ test('hub + web server：SSH 环境添加/连接/代理 API 与 SSE/环境切换
   assert.equal(autoSelected.data.activeId, 'prod');
   assert.equal(autoSelected.data.environment.status, 'ready');
   assert.ok(autoSelected.setCookies.some((c) => c.startsWith('yam-env=prod')));
+
+  const disconnected = await request('/hub/api/disconnect', { method: 'POST', body: { id: 'prod' } });
+  assert.equal(disconnected.res.status, 200, JSON.stringify(disconnected.data));
+  assert.equal(disconnected.data.environment.status, 'disconnected');
+  assert.equal(disconnected.data.environment.enabled, false);
+
+  const disabledSelect = await request('/hub/api/select', {
+    method: 'POST',
+    body: { id: 'prod', noDefaultEnv: true },
+    cookie: 'yam-env=local',
+  });
+  assert.equal(disabledSelect.res.status, 200, JSON.stringify(disabledSelect.data));
+  assert.equal(disabledSelect.data.activeId, 'prod');
+  assert.equal(disabledSelect.data.environment.status, 'disconnected', '已断开环境切换时不应自动连接');
+  assert.equal(disabledSelect.data.environment.enabled, false);
+  const stillDisabled = await request('/hub/api/environments');
+  assert.equal(stillDisabled.data.environments.find((e) => e.id === 'prod')?.status, 'disconnected');
+
+  const autoConnectGone = await request('/hub/api/auto-connect', { method: 'POST', body: { id: 'prod', enabled: false } });
+  assert.equal(autoConnectGone.res.status, 404, '自动连接开关接口已移除');
+
+  const reconnected = await request('/hub/api/connect', { method: 'POST', body: { id: 'prod' } });
+  assert.equal(reconnected.res.status, 200, JSON.stringify(reconnected.data));
+  assert.equal(reconnected.data.environment.status, 'ready');
+  assert.equal(reconnected.data.environment.enabled, true);
 
   const removed = await request('/hub/api/environments/prod', { method: 'DELETE' });
   assert.equal(removed.res.status, 200);
@@ -1149,4 +1222,143 @@ test('hub：持久化/缓存 serviceKind 不一致时 update 不关闭可用隧�
   assert.equal(after.serviceKind, 'external');
   assert.ok(tunnel.get('prod'), '更新发现外部服务后应恢复隧道');
   assert.equal(connectCalls, 2);
+});
+
+
+test('hub：enabled 环境启动自动连接/重连；断开/停止后不再自动连接', async () => {
+  const http = await import('node:http');
+  const root = tmp('yam-env-hub-auto-');
+  testRoots.add(root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const token = 'c'.repeat(24);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === '/api/health' && req.headers['x-yam-token'] === token) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, instance: 'fake', version: yamVersion() }));
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no' }));
+  });
+  await new Promise((resolve) => healthServer.listen(0, '127.0.0.1', resolve));
+  const healthPort = healthServer.address().port;
+  testServices.push({ cleanup: async () => new Promise((resolve) => healthServer.close(() => resolve())) });
+  let attempts = 0;
+  let stopCalls = 0;
+  let alwaysFail = false;
+  const driver = {
+    async connect() {
+      attempts += 1;
+      if (attempts === 1 || alwaysFail) throw new Error('模拟首次启动离线');
+      return {
+        token,
+        remotePort: 18081,
+        serviceKind: 'managed',
+        version: yamVersion(),
+        runtimePath: '/tmp/fake',
+        pid: 5252,
+        checks: [],
+      };
+    },
+    async update() { throw new Error('not used'); },
+    async stop() { stopCalls += 1; return { stopped: true }; },
+    async preflight() { return { pre: { existing: null }, checks: [], failed: [] }; },
+    async logs() { return ''; },
+  };
+  const tunnel = {
+    entries: new Map(),
+    async ensure(key) {
+      const entry = { key, localPort: healthPort, remotePort: 18081, baseUrl: `http://127.0.0.1:${healthPort}/` };
+      this.entries.set(key, entry);
+      return entry;
+    },
+    get(key) { return this.entries.get(key) || null; },
+    async close(key) { this.entries.delete(key); },
+    async closeAll() { this.entries.clear(); },
+  };
+  const hub = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+    autoConnectRetryMs: 20,
+    autoConnectMaxRetryMs: 80,
+  });
+  const added = hub.add({ name: 'prod', host: 'prod-box' });
+  assert.equal(added.enabled, true, '新环境默认 enabled');
+  await hub.startAutoConnect();
+  await waitFor(() => hub.get('prod').status === 'ready' && attempts === 2, {
+    timeoutMs: 2000,
+    label: '首次启动连接失败后退避重试成功',
+  });
+  assert.equal(hub.get('prod').enabled, true);
+  assert.ok(tunnel.get('prod'));
+
+  const disconnected = await hub.disconnect('prod');
+  assert.equal(disconnected.enabled, false, '断开后环境变为 disabled');
+  assert.equal(disconnected.status, 'disconnected');
+  assert.equal(tunnel.get('prod'), null, '断开只关闭本地隧道');
+  assert.equal(stopCalls, 0, '断开不停止远程 yam 服务');
+  assert.equal(attempts, 2);
+  const blockedTarget = await hub.obtainTarget('prod');
+  assert.equal(blockedTarget.ok, false);
+  assert.equal(blockedTarget.code, 'ENV_UNAVAILABLE');
+  assert.equal(attempts, 2, 'disabled 环境的代理请求不会尝试重新连接');
+  await hub.closeAll();
+
+  const hub2 = createEnvironmentHub({
+    home,
+    version: yamVersion(),
+    runner: { resolveTarget: async (host) => ({ alias: host, destination: host }) },
+    driver,
+    tunnel,
+    autoConnectRetryMs: 20,
+    autoConnectMaxRetryMs: 80,
+  });
+  await hub2.startAutoConnect();
+  await sleep(80);
+  assert.equal(attempts, 2, 'disabled 环境启动时不会自动连接');
+  assert.equal(hub2.get('prod').status, 'disconnected');
+
+  const connected = await hub2.connect('prod');
+  assert.equal(connected.enabled, true, '显式连接会重新启用环境');
+  assert.equal(connected.status, 'ready');
+  assert.equal(attempts, 3);
+  assert.ok(tunnel.get('prod'));
+
+  const disc2 = await hub2.disconnect('prod');
+  assert.equal(disc2.enabled, false);
+  assert.equal(disc2.status, 'disconnected');
+
+  alwaysFail = true;
+  await assert.rejects(() => hub2.connect('prod'), /模拟首次启动离线/);
+  await waitFor(() => hub2.get('prod').status === 'error' && hub2.get('prod').autoRetrying === true, {
+    timeoutMs: 2000,
+    label: '显式连接失败后进入自动重试',
+  });
+  assert.equal(hub2.get('prod').enabled, true, '显式连接失败也会保持 enabled 并继续自动重试');
+  assert.equal(attempts, 4);
+  const stoppedRetry = await hub2.disconnect('prod');
+  assert.equal(stoppedRetry.enabled, false);
+  assert.equal(stoppedRetry.status, 'disconnected');
+  assert.equal(stoppedRetry.autoRetrying, false);
+  await sleep(120);
+  assert.equal(attempts, 4, '断开后取消后续自动重试');
+
+  alwaysFail = false;
+  await hub2.connect('prod');
+  await waitFor(() => hub2.get('prod').status === 'ready', { timeoutMs: 2000, label: '再次连接成功' });
+  assert.equal(attempts, 5);
+  assert.ok(tunnel.get('prod'));
+
+  const stopped = await hub2.stop('prod');
+  assert.equal(stopped.environment.status, 'disconnected');
+  assert.equal(stopped.environment.enabled, false, '停止远程服务后环境保持 disabled');
+  assert.equal(stopCalls, 1);
+  assert.equal(getEnvironment(home, 'prod').service, null);
+  assert.equal(getEnvironment(home, 'prod').enabled, false);
+  await hub2.closeAll();
+  await hub.closeAll();
 });

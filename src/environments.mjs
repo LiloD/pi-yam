@@ -41,6 +41,8 @@ function normalizeEnvironment(raw) {
   const localPortRaw = Number(raw.localPort);
   const localPort = Number.isInteger(localPortRaw) && localPortRaw > 0 && localPortRaw < 65536 ? localPortRaw : null;
   const token = typeof raw.token === 'string' && raw.token ? raw.token : null;
+  // enabled 是环境的期望连接状态（启动自动连接/失败重连）；兼容旧版 autoConnect 字段。
+  const enabled = raw.enabled !== undefined ? raw.enabled !== false : raw.autoConnect !== false;
   return {
     id,
     name,
@@ -50,6 +52,7 @@ function normalizeEnvironment(raw) {
     port,
     localPort,
     token,
+    enabled,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
     service: raw.service && typeof raw.service === 'object' && !Array.isArray(raw.service) ? raw.service : null,
@@ -111,6 +114,7 @@ export function addEnvironment(home, input) {
     host,
     remoteHome: input?.remoteHome,
     port: input?.port,
+    enabled: input?.enabled !== undefined ? input.enabled : input?.autoConnect,
     createdAt: now,
     updatedAt: now,
   });
