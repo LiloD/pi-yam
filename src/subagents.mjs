@@ -723,35 +723,33 @@ function fitNoticeData(data) {
   const size = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
   if (size(data) <= MESSAGE_DATA_MAX) return data;
   const next = { ...data };
-  for (const key of ['inputs', 'droppedMessages']) {
-    if (!Array.isArray(next[key])) continue;
-    let list = next[key];
+  if (Array.isArray(next.inputs)) {
+    let list = next.inputs;
     while (list.length > 0 && size(next) > MESSAGE_DATA_MAX) {
       list = list.slice(0, -1);
-      next[key] = list;
+      next.inputs = list;
     }
-    if (list.length === 0) delete next[key];
+    if (list.length === 0) delete next.inputs;
   }
-  if (size(next) > MESSAGE_DATA_MAX && typeof next.description === 'string') {
-    next.description = truncateUtf8(next.description, 500);
+  if (size(next) > MESSAGE_DATA_MAX && typeof next.error === 'string') {
+    next.error = truncateUtf8(next.error, 1000);
   }
-  if (size(next) > MESSAGE_DATA_MAX) {
-    delete next.description;
-    delete next.failure;
-    if (typeof next.error === 'string') next.error = truncateUtf8(next.error, 1000);
+  if (size(next) > MESSAGE_DATA_MAX && next.failure && typeof next.failure.detail === 'string') {
+    next.failure = { ...next.failure, detail: truncateUtf8(next.failure.detail, 1000) };
   }
-  if (size(next) > MESSAGE_DATA_MAX) {
-    if (typeof next.id === 'string') next.id = truncateUtf8(next.id, 120);
-    if (typeof next.path === 'string') next.path = truncateUtf8(next.path, 300);
-    if (typeof next.answerPath === 'string') next.answerPath = truncateUtf8(next.answerPath, 300);
+  if (size(next) > MESSAGE_DATA_MAX && typeof next.id === 'string') {
+    next.id = truncateUtf8(next.id, 120);
   }
   if (size(next) > MESSAGE_DATA_MAX) {
-    return {
+    const minimal = {
       kind: next.kind,
       id: truncateUtf8(String(next.id ?? ''), 120),
-      path: truncateUtf8(String(next.path ?? ''), 300),
       status: next.status,
     };
+    if (next.failure && typeof next.failure.reason === 'string') {
+      minimal.failure = { reason: truncateUtf8(next.failure.reason, 60) };
+    }
+    return minimal;
   }
   return next;
 }
@@ -793,13 +791,16 @@ export function notifyParentSettled(
     const body = truncateUtf8(rawText, Math.max(0, MESSAGE_TEXT_MAX - Buffer.byteLength(suffix, 'utf8')), '');
     text = truncateUtf8(`${body}${suffix}`, MESSAGE_TEXT_MAX, '');
   }
-  const description = truncateUtf8(current.description || '', 2000);
-  const error = current.error ? truncateUtf8(current.error, 4000) : null;
-  const failure =
-    status === 'failed'
-      ? sanitizeFailure(current.failure) || (current.error ? failureOf('unknown', error) : null)
-      : null;
+  const failed = status === 'failed';
+  const error = failed && current.error ? truncateUtf8(current.error, 4000) : null;
+  const failure = failed
+    ? sanitizeFailure(current.failure) || (current.error ? failureOf('unknown', error) : null)
+    : null;
   const settledInputs = sanitizeInputList(inputs === null || inputs === undefined ? current.runInputs : inputs);
+  const inputsData =
+    settledInputs.length > 1 || (settledInputs.length === 1 && settledInputs[0].mode !== 'start')
+      ? settledInputs.map(({ id, mode }) => ({ id, mode }))
+      : [];
   const noticeId = `subagent-settled-${current.id}-${current.runs || 0}-${current.finishedAt || 0}-${current.status || 'error'}`;
   const sameDetail = failure && failure.detail && current.error === failure.detail;
   const failureData = failure
@@ -811,14 +812,10 @@ export function notifyParentSettled(
   const data = fitNoticeData({
     kind: 'subagent-settled',
     id: current.id,
-    path: fullPath,
     status: current.status,
-    description,
-    error,
+    ...(error ? { error } : {}),
     ...(failureData ? { failure: failureData } : {}),
-    ...(artifact ? { answerPath: artifact } : {}),
-    ...(settledInputs.length ? { inputs: settledInputs } : {}),
-    ...(dropped ? { droppedQueued: dropped, ...(listed.length ? { droppedMessages: listed } : {}) } : {}),
+    ...(inputsData.length ? { inputs: inputsData } : {}),
   });
   return deliverAgentMessage({
     home,

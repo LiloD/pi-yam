@@ -344,13 +344,16 @@ test('subagent：manager 派生子 agent、常驻复用会话并回送完成消�
       assert.equal(notice.from.agent, 'reviewer');
       assert.equal(notice.text, 'echo: hello child');
       assert.equal(notice.task, null);
-      assert.equal(notice.data.kind, 'subagent-settled');
-      assert.equal(notice.data.path, 'reviewer');
-      assert.equal(notice.data.droppedQueued, undefined, '正常完成不带丢弃队列提示');
-      assert.equal(notice.data.inputs.length, 1);
-      assert.match(notice.data.inputs[0].id, /^q-/);
-      assert.equal(notice.data.inputs[0].mode, 'start');
-      assert.equal(notice.data.inputs[0].preview, 'hello child');
+      assert.deepEqual(notice.data, {
+        kind: 'subagent-settled',
+        id: notice.data.id,
+        status: 'done',
+      });
+      assert.equal(notice.data.path, undefined, 'path 已在 yam_msg from 属性里，不再进 data');
+      assert.equal(notice.data.description, undefined, 'description 不再回声');
+      assert.equal(notice.data.answerPath, undefined, '小回答 data 不带 artifact 路径');
+      assert.equal(notice.data.inputs, undefined, '单条 start 输入不回声 inputs');
+      assert.doesNotMatch(notice.text, /排队中的/);
 
       const list = await tools.get('subagent_list').execute('c2', {}, null, () => {}, parentCtx(sid));
       assert.match(list.content[0].text, /Capacity: running=0, limit=8/);
@@ -502,9 +505,10 @@ test('subagent：并发超限拒绝，运行中可 steer，超时标记 error', 
       await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
       const notice = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(notice.label, 'subagent failed');
-      assert.equal(notice.data.droppedQueued, 1, '超时结算通知要告知排队消息被丢弃');
-      assert.deepEqual(notice.data.droppedMessages, [{ id: 'q-timeout', mode: 'steer', preview: 'dropped later' }]);
+      assert.equal(notice.data.droppedQueued, undefined, '丢弃明细只保留在正文，不再进 data');
+      assert.equal(notice.data.droppedMessages, undefined);
       assert.equal(notice.data.failure.reason, 'timeout');
+      assert.ok(notice.data.inputs.every((x) => x.preview === undefined && x.id && x.mode), 'inputs 只留 id/mode');
       assert.match(notice.text, /排队中的 1 条消息未执行，已丢弃/);
       assert.match(notice.text, /\[q-timeout\] dropped later（steer）/);
     });
@@ -559,10 +563,8 @@ test('subagent：steer 在运行中注入，interrupt 中断当前运行，stop 
       const interruptNotice = readUnread(home, agentMailboxId('w1', sid), { maxEvents: 50 }).events.find(
         (ev) => ev.from.agent === 'long-one' && ev.label === 'subagent failed',
       );
-      assert.equal(interruptNotice.data.droppedQueued, 1);
-      assert.deepEqual(interruptNotice.data.droppedMessages, [
-        { id: 'q-interrupt', mode: 'steer', preview: 'queued before interrupt' },
-      ]);
+      assert.equal(interruptNotice.data.droppedQueued, undefined);
+      assert.equal(interruptNotice.data.droppedMessages, undefined);
       assert.equal(interruptNotice.data.failure.reason, 'interrupted');
       assert.match(interruptNotice.text, /排队中的 1 条消息未执行，已丢弃/);
       assert.match(interruptNotice.text, /queued before interrupt/);
@@ -1500,7 +1502,13 @@ test('subagent：notifyParentSettled 在传入 droppedQueued 时提示并保留�
     }));
     const entry = listSubagents(home, 'w1', { tree: 'session:sess-drop' })[0];
     const ev = notifyParentSettled(home, 'w1', entry, { droppedQueued: 2 });
-    assert.equal(ev.data.droppedQueued, 2);
+    assert.deepEqual(ev.data, {
+      kind: 'subagent-settled',
+      id: created.entry.id,
+      status: 'error',
+      error: '出错了',
+      failure: { reason: 'unknown' },
+    });
     assert.match(ev.text, /出错了/);
     assert.match(ev.text, /排队中的 2 条消息未执行，已丢弃/);
     assert.doesNotMatch(ev.text, /另有/, '没有明细时不要提示「另有」');
@@ -1512,11 +1520,8 @@ test('subagent：notifyParentSettled 在传入 droppedQueued 时提示并保留�
       ],
       inputs: [{ id: 'm-0', mode: 'start', preview: 'first' }],
     });
-    assert.deepEqual(detailed.data.droppedMessages, [
-      { id: 'm-1', mode: 'steer', preview: 'do it' },
-      { id: 'm-2', mode: 'followUp', preview: 'later' },
-    ]);
-    assert.deepEqual(detailed.data.inputs, [{ id: 'm-0', mode: 'start', preview: 'first' }]);
+    assert.equal(detailed.data.droppedMessages, undefined, '丢弃明细不进 data');
+    assert.equal(detailed.data.inputs, undefined, '单条 start 输入不回声 inputs');
     assert.match(detailed.text, /\[m-1\] do it（steer）/);
     assert.match(detailed.text, /\[m-2\] later（followUp）/);
     const plain = notifyParentSettled(home, 'w1', entry);
@@ -1542,7 +1547,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length >= 1);
       const firstNotice = readUnread(home, agentMailboxId('w1', sid)).events[0];
       assert.equal(firstNotice.text, 'echo: first answer', '小回答通知不附文件路径噪音');
-      assert.equal(firstNotice.data.answerPath, firstPath);
+      assert.equal(firstNotice.data.answerPath, undefined, '成功通知 data 不再带 artifact 路径');
 
       await tools.get('subagent_send').execute('s1', { id: subagentIdOf(home, 'worker'), args: { message: 'second answer' } }, null, () => {}, parentCtx(sid));
       await waitFor(() => {
@@ -1578,7 +1583,7 @@ test('subagent：每轮回答落盘 artifact，续跑不覆盖，超长通知与
       const bigNotice = readUnread(home, agentMailboxId('w1', sid), { maxEvents: 20, maxBytes: 512 * 1024 }).events.find(
         (ev) => ev.from.agent === 'big-one' && ev.label === 'subagent done',
       );
-      assert.equal(bigNotice.data.answerPath, bigPath);
+      assert.equal(bigNotice.data.answerPath, undefined, '截断路径只在正文出现一次');
       assert.ok(Buffer.byteLength(bigNotice.text, 'utf8') <= 64 * 1024);
       assert.ok(bigNotice.text.includes(bigPath), '截断通知要给出完整回答的文件路径');
 
@@ -2095,8 +2100,8 @@ test('subagent：finishRun 的 await 窗口内 send/stopWorkspace 不能覆盖�
         assert.match(fs.readFileSync(path.join(dir, 'result-2.md'), 'utf8'), /hold:2000/);
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 2);
         const notices = readUnread(home, agentMailboxId('w1', sid)).events;
-        assert.ok(notices.some((e) => String(e.data?.answerPath || '').endsWith('result-1.md')));
-        assert.ok(notices.some((e) => String(e.data?.answerPath || '').endsWith('result-2.md')));
+        assert.ok(notices.some((e) => /hold:1500/.test(e.text) && e.id.includes('-1-')));
+        assert.ok(notices.some((e) => /hold:2000/.test(e.text) && e.id.includes('-2-')));
 
         const stopEntry = createSubagent({
           home,
@@ -2174,8 +2179,9 @@ test('subagent：interrupt 期间子进程崩溃不重跑 prompt；并行 send �
         assert.equal(lines.length, 1, 'interrupt 期间崩溃不能自动重跑 prompt');
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.some((e) => e.from?.agent === 'crash-one'));
         const crashNotice = readUnread(home, agentMailboxId('w1', sid)).events.find((e) => e.from?.agent === 'crash-one');
-        assert.equal(crashNotice.data?.droppedQueued, 1, '崩溃分支也要把并发 send 的丢弃数带进通知');
-        assert.equal(crashNotice.data?.droppedMessages?.[0]?.preview, 'during abort');
+        assert.equal(crashNotice.data?.droppedQueued, undefined, '丢弃明细只保留在正文');
+        assert.match(crashNotice.text, /排队中的 1 条消息未执行，已丢弃/);
+        assert.match(crashNotice.text, /during abort/);
         assert.equal(crashNotice.data?.failure?.reason, 'interrupted');
 
         const keep = createSubagent({
@@ -2201,8 +2207,9 @@ test('subagent：interrupt 期间子进程崩溃不重跑 prompt；并行 send �
         });
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.some((e) => e.from?.agent === 'keep-one'));
         const notice = readUnread(home, agentMailboxId('w1', sid)).events.find((e) => e.from?.agent === 'keep-one');
-        assert.equal(notice.data?.droppedQueued, 1, '被中断清掉的那条 send 要计入 droppedQueued');
-        assert.equal(notice.data?.droppedMessages?.[0]?.preview, 'parallel');
+        assert.equal(notice.data?.droppedQueued, undefined, '丢弃明细只保留在正文');
+        assert.match(notice.text, /排队中的 1 条消息未执行，已丢弃/);
+        assert.match(notice.text, /parallel/);
       } finally {
         await manager.close();
       }
@@ -2332,9 +2339,9 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
       assert.equal(first.data.failure, undefined, '成功结算不带 failure');
       assert.equal(first.data.inputs.length, 2);
       assert.match(first.data.inputs[0].id, /^q-/);
-      assert.equal(first.data.inputs[0].mode, 'start');
-      assert.equal(first.data.inputs[0].preview, 'hold:1500');
-      assert.deepEqual(first.data.inputs[1], { id: steered.details.messageId, mode: 'steer', preview: 'hurry up' });
+      assert.deepEqual(first.data.inputs[0], { id: first.data.inputs[0].id, mode: 'start' });
+      assert.deepEqual(first.data.inputs[1], { id: steered.details.messageId, mode: 'steer' });
+      assert.equal(first.data.inputs[0].preview, undefined, 'inputs 不再带 preview');
 
       const sent = await tools
         .get('subagent_send')
@@ -2345,7 +2352,7 @@ test('subagent：结算通知带本次运行覆盖的输入（start/steer），�
       });
       await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 2);
       const second = readUnread(home, agentMailboxId('w1', sid)).events.find((ev) => ev.id !== first.id);
-      assert.deepEqual(second.data.inputs, [{ id: sent.details.messageId, mode: 'steer', preview: 'next task' }]);
+      assert.deepEqual(second.data.inputs, [{ id: sent.details.messageId, mode: 'steer' }]);
     });
   } finally {
     await cleanup(root, home);
@@ -2379,7 +2386,7 @@ test('subagent：通知 data 遵守 64KB 上限、清理控制字符、丢弃列
       droppedMessages: Array.from({ length: 25 }, (_, i) => ({
         id: `m-${i}`,
         mode: i % 2 ? 'followUp' : 'steer',
-        preview: `${'中'.repeat(160)}\u0001\u001b${i}`,
+        preview: i === 0 ? '前\u0001中\u001b后' : `长${'中'.repeat(200)}${i}`,
       })),
       inputs: Array.from({ length: 50 }, (_, i) => ({
         id: `in-${i}`,
@@ -2387,10 +2394,15 @@ test('subagent：通知 data 遵守 64KB 上限、清理控制字符、丢弃列
         preview: '中'.repeat(160),
       })),
     });
-    assert.equal(ev.data.droppedQueued, 25);
-    assert.ok(ev.data.droppedMessages.length > 0 && ev.data.droppedMessages.length <= 20);
+    assert.equal(ev.data.droppedQueued, undefined, '丢弃明细不进 data');
+    assert.equal(ev.data.droppedMessages, undefined);
+    assert.equal(ev.data.inputs.length, 50, '非 start 输入保留在 inputs');
+    assert.ok(ev.data.inputs.every((x) => x.preview === undefined && x.id && x.mode), 'inputs 只留 id/mode');
     assert.ok(Buffer.byteLength(JSON.stringify(ev.data), 'utf8') <= 64 * 1024, 'data 不能超过消息上限');
-    assert.doesNotMatch(JSON.stringify(ev.data), /\\u0001|\\u001b/, '控制字符不进入 preview');
+    assert.ok(ev.text.includes('[m-0] 前中后（steer）'), '控制字符从摘要中间清除，前后可见文字保留');
+    assert.equal(ev.text.includes(`长${'中'.repeat(159)}…`), true, '长摘要按 160 字符截断');
+    assert.equal(ev.text.includes('中'.repeat(200)), false, '超长摘要不整段进入正文');
+    assert.doesNotMatch(ev.text, /[\u0001\u001b]/, '控制字符不进入正文 preview');
     assert.match(ev.text, /另有 \d+ 条/);
 
     const overflow = notifyParentSettled(home, 'w1', entry, {
@@ -2407,7 +2419,7 @@ test('subagent：通知 data 遵守 64KB 上限、清理控制字符、丢弃列
       })),
     });
     assert.ok(overflow.data.inputs.length > 0 && overflow.data.inputs.length < 50, '超限时裁剪 inputs 尾部');
-    assert.equal(overflow.data.droppedMessages.length, 20, '裁剪时优先保留 droppedMessages');
+    assert.equal(overflow.data.droppedMessages, undefined, '丢弃明细不进 data');
     assert.ok(Buffer.byteLength(JSON.stringify(overflow.data), 'utf8') <= 64 * 1024);
 
     const rawFile = path.join(home, 'subagents', 'w1.json');
@@ -2432,7 +2444,7 @@ test('subagent：通知 data 遵守 64KB 上限、清理控制字符、丢弃列
   }
 });
 
-test('subagent：manager 停止时通知 manager_stopped 并带 inputs 与 droppedMessages', async () => {
+test('subagent：manager 停止时通知 manager_stopped 并带 failure 与正文丢弃明细', async () => {
   const { root, home } = makeHome();
   try {
     const sid = 'sess-close';
@@ -2466,8 +2478,9 @@ test('subagent：manager 停止时通知 manager_stopped 并带 inputs 与 dropp
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.some((ev) => ev.label === 'subagent failed'));
         const notice = readUnread(home, agentMailboxId('w1', sid)).events.find((ev) => ev.label === 'subagent failed');
         assert.equal(notice.data.failure.reason, 'manager_stopped');
-        assert.deepEqual(notice.data.inputs, [{ id: spawned.messageId, mode: 'start', preview: 'hold:5000' }]);
-        assert.deepEqual(notice.data.droppedMessages, [{ id: 'q-close', mode: 'steer', preview: 'left queued' }]);
+        assert.equal(notice.data.inputs, undefined, '单条 start 输入不回声 inputs');
+        assert.equal(notice.data.droppedMessages, undefined, '丢弃明细只保留在正文');
+        assert.match(notice.text, /\[q-close\] left queued（steer）/);
       } finally {
         await manager.close().catch(() => {});
       }
@@ -2512,7 +2525,7 @@ test('subagent：recover 遇到没有可恢复 prompt 的运行标记 restart �
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
         const notice = readUnread(home, agentMailboxId('w1', sid)).events[0];
         assert.equal(notice.data.failure.reason, 'restart');
-        assert.deepEqual(notice.data.inputs, [{ id: 'in-lost', mode: 'start', preview: 'lost task' }]);
+        assert.equal(notice.data.inputs, undefined, '单条 start 输入不回声 inputs');
       } finally {
         await manager.close().catch(() => {});
       }
@@ -2522,7 +2535,7 @@ test('subagent：recover 遇到没有可恢复 prompt 的运行标记 restart �
   }
 });
 
-test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
+test('subagent：启动失败时单条 start 输入不回声 inputs', async () => {
   const { root, home } = makeHome();
   try {
     const sid = 'sess-startup';
@@ -2532,7 +2545,7 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
     const manager = new SubagentManager({ home, env, log: () => {} });
     await withEnv(env, async () => {
       try {
-        const spawned = manager.spawn({
+        manager.spawn({
           workspace: 'w1',
           tree,
           parent: { agent: 'main', sessionId: sid, sessionFile: null },
@@ -2547,7 +2560,7 @@ test('subagent：启动失败时 pendingInput 进通知 inputs', async () => {
         await waitFor(() => readUnread(home, agentMailboxId('w1', sid)).events.length === 1);
         const notice = readUnread(home, agentMailboxId('w1', sid)).events[0];
         assert.equal(notice.data.failure.reason, 'startup');
-        assert.deepEqual(notice.data.inputs, [{ id: spawned.messageId, mode: 'start', preview: 'first task' }]);
+        assert.equal(notice.data.inputs, undefined, '单条 start 输入不回声 inputs');
       } finally {
         await manager.close().catch(() => {});
       }
