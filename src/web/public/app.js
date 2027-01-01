@@ -6397,6 +6397,13 @@ function renderEmpty() {
 
 let workspaceDetailSeq = 0;
 
+function canAutoConnect(target, viewStartSeq) {
+  // 加载 transcript 期间用户可能已经发消息或连上 agent；此时再自动连接会用旧快照覆盖刚到的消息。
+  if (!target || S.agentKey || S.sending || S.pendingConnect || S.streaming || S.live) return false;
+  if (S.messageSeq !== viewStartSeq) return false;
+  return !(S.detail?.agents || []).some((a) => sameLoose(a.sessionFile, target));
+}
+
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
   if (!envOpenGuard(S.envId, '打开 workspace')) return;
   const navToken = opts.navToken || (opts.fromRoute ? null : beginNav('manual'));
@@ -6501,7 +6508,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget && !subagent) void connectAgent({ auto: true, touch: !opts.fromRoute });
+  if (canAutoConnect(autoConnectTarget, viewStartSeq) && !subagent) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 function liveWeight(m) {
@@ -6765,7 +6772,7 @@ async function selectSession(file, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget) void connectAgent({ auto: true, touch: !opts.fromRoute });
+  if (canAutoConnect(autoConnectTarget, viewStartSeq)) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 async function viewHistory(file) {

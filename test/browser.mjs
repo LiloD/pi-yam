@@ -455,9 +455,10 @@ test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（�
       const orig = window.fetch.bind(window);
       window.__transcriptRequests = 0;
       window.__transcriptDone = 0;
+      window.__holdTranscripts = true;
       window.__resolveTranscripts = [];
       window.fetch = (u, o) => {
-        if (!String(u).includes('/transcript')) return orig(u, o);
+        if (!window.__holdTranscripts || !String(u).includes('/transcript')) return orig(u, o);
         window.__transcriptRequests += 1;
         return new Promise((resolve) => {
           window.__resolveTranscripts.push(() => {
@@ -491,6 +492,7 @@ test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（�
 
     const pendingTranscripts = await page.evaluate(`window.__transcriptRequests`);
     await page.evaluate(`(() => {
+      window.__holdTranscripts = false;
       for (const resolve of window.__resolveTranscripts.splice(0)) resolve();
       return true;
     })()`);
@@ -1521,7 +1523,12 @@ test('web：Watch tab 只列当前会话树的 watch，子 agent 登记的算在
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的结论') || false`), '子 agent 会话渲染出来');
     assert.equal(await page.evaluate(`!!document.querySelector('#tab-watch')`), true, '子 agent 只读视图里仍保留当前会话树的 Watch tab');
     await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
-    assert.ok(await page.waitFor(`(${watchIds}) === 'id-only-watch,main-watch,sub-watch'`), '从子 agent 视图点 Watch tab 回到主会话的 watch 列表');
+    assert.ok(
+      await page.waitFor(
+        `!!(document.querySelector('#tab-watch')?.classList.contains('on') && document.getElementById('timeline')?.innerText.includes('主会话的回答') && (${watchIds}) === 'id-only-watch,main-watch,sub-watch')`,
+      ),
+      '从子 agent 视图点 Watch tab 回到主会话的 watch 列表',
+    );
 
     await page.evaluate(
       `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(otherFile)}).click(), true`,
@@ -1529,7 +1536,10 @@ test('web：Watch tab 只列当前会话树的 watch，子 agent 登记的算在
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('别的会话的回答') || false`), '切到别的会话');
     assert.ok(await page.waitFor(`!!document.querySelector('#tab-watch')`), '别的会话有自己的 watch，Watch tab 还在');
     await page.evaluate(`document.querySelector('#tab-watch').click(), true`);
-    assert.ok(await page.waitFor(`(${watchIds}) === 'other-watch'`), '切到别的会话后只列它自己的 watch');
+    assert.ok(
+      await page.waitFor(`!!(document.querySelector('#tab-watch')?.classList.contains('on') && (${watchIds}) === 'other-watch')`),
+      '切到别的会话后只列它自己的 watch',
+    );
     assert.ok(await page.waitFor(`document.getElementById('pane-watch').innerText.includes('共 1 条')`), '计数跟着会话变');
   } finally {
     if (page) await page.close();
@@ -2829,11 +2839,17 @@ test('web：原地改一条自己发过的消息，发送那一刻才分叉（�
     };
 
     await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.__copied = t; }, true`);
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const copyBtn = await page.evaluate(`(() => { const r = document.querySelectorAll('.msg-row [data-act="copy"]')[1].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-      await page.click(copyBtn.x, copyBtn.y);
-      if (await wait(page, `window.__copied === '新问'`, 30)) break;
-    }
+    assert.equal(
+      await page.evaluate(`(() => {
+        const btn = document.querySelectorAll('.msg-row [data-act="copy"]')[1];
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`),
+      true,
+      '复制按钮存在并已点击',
+    );
+    assert.ok(await wait(page, `window.__copied === '新问'`, 60), '复制要完成');
     assert.equal(await page.evaluate(`window.__copied`), '新问', '复制的是原文');
 
     assert.ok(await clickFork(1), '点完那条消息要原地变成编辑器');
@@ -6991,10 +7007,13 @@ test('web：yam_watch / yam_msg 新格式卡片与旧格式历史消息都能展
     assert.ok(titles.includes('来自 old-worker'), `旧格式 msg 兼容: ${titles.join(' | ')}`);
     assert.equal(await page.evaluate(`!!document.querySelector('#timeline .event-card.err')`), true, 'stopped 事件有错误样式');
     await page.evaluate(`document.querySelectorAll('#timeline .event-card').forEach((d) => { d.open = true; }), true`);
-    const timeline = await page.evaluate(`document.getElementById('timeline').innerText`);
-    for (const expected of ['镜像更新后检查 pod', 'mirror 2/2', '历史备注', 'worker 正文', 'legacy 正文']) {
-      assert.ok(timeline.includes(expected), `时间线应显示 ${expected}`);
-    }
+    const expectedParts = ['镜像更新后检查 pod', 'mirror 2/2', '历史备注', 'worker 正文', 'legacy 正文'];
+    assert.ok(
+      await page.waitFor(
+        `(() => { const text = document.getElementById('timeline')?.innerText || ''; return ${JSON.stringify(expectedParts)}.every((part) => text.includes(part)); })()`,
+      ),
+      `时间线应显示展开后的全部卡片内容：${expectedParts.join(' / ')}`,
+    );
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
@@ -7256,18 +7275,23 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       await page.waitFor(`(${rowExpr(fileA)})?.classList.contains('on')`),
       '当前会话在侧栏保持选中态',
     );
-    const selectedStyle = await page.evaluate(`(() => {
-      const row = ${rowExpr(fileA)};
-      const cs = getComputedStyle(row);
-      return {
-        bg: cs.backgroundColor,
-        bgImage: cs.backgroundImage,
-        ring: getComputedStyle(row, '::after').backgroundImage,
-        ringMaskClip: getComputedStyle(row, '::after').maskClip,
-        boxShadow: cs.boxShadow,
-        bar: getComputedStyle(row, '::before').backgroundColor,
-      };
-    })()`);
+    const selectedStyle = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const row = ${rowExpr(fileA)};
+          if (!row?.classList.contains('on')) return null;
+          const cs = getComputedStyle(row);
+          return {
+            bg: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+            ring: getComputedStyle(row, '::after').backgroundImage,
+            ringMaskClip: getComputedStyle(row, '::after').maskClip,
+            boxShadow: cs.boxShadow,
+            bar: getComputedStyle(row, '::before').backgroundColor,
+          };
+        })()`),
+      { timeout: 5000, label: '当前标色会话选中态样式' },
+    );
     assert.equal(selectedStyle.bar, 'rgb(248, 81, 73)', '标色会话选中时的左竖条用该颜色的高亮版，不是蓝色');
     assert.equal(
       selectedStyle.bgImage,
@@ -7287,15 +7311,16 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     const started = await (await post('/api/ws/w1/start', { session: fileA })).json();
     assert.ok(started.key);
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(
-      await page.waitFor(`!!(${rowExpr(fileA)})?.querySelector('.sess-dot.on')`),
-      '连接 agent 后圆点进入已连接态',
+    const halo = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const dot = (${rowExpr(fileA)})?.querySelector('.sess-dot.on');
+          if (!dot) return null;
+          const cs = getComputedStyle(dot);
+          return { bg: cs.backgroundColor, shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content, cls: dot.className };
+        })()`),
+      { timeout: 5000, label: '连接 agent 后圆点进入已连接态并读取样式' },
     );
-    const halo = await page.evaluate(`(() => {
-      const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
-      const cs = getComputedStyle(dot);
-      return { bg: cs.backgroundColor, shadow: cs.boxShadow, after: getComputedStyle(dot, '::after').content, cls: dot.className };
-    })()`);
     assert.equal(halo.bg, 'rgb(108, 195, 138)', '连接后未运行的圆点统一是绿色');
     assert.ok(halo.shadow.includes('rgb(108, 195, 138)'), '连接时用绿色发光');
     assert.equal(halo.after, 'none', '有光晕后不再额外画一个描边圆圈');
@@ -7337,15 +7362,16 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     });
     updateSubagent(home, 'w1', sub.entry.id, (e) => ({ ...e, status: 'running', startedAt: Date.now() }));
     await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(
-      await page.waitFor(`!!(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting')`),
-      '子代理运行时圆点变成转圈',
+    const spin = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const dot = (${rowExpr(fileA)})?.querySelector('.sess-dot.waiting');
+          if (!dot) return null;
+          const cs = getComputedStyle(dot);
+          return { top: cs.borderTopColor, anim: cs.animationName, bg: cs.backgroundColor };
+        })()`),
+      { timeout: 5000, label: '子代理运行时圆点变成转圈并读取样式' },
     );
-    const spin = await page.evaluate(`(() => {
-      const dot = (${rowExpr(fileA)}).querySelector('.sess-dot');
-      const cs = getComputedStyle(dot);
-      return { top: cs.borderTopColor, anim: cs.animationName, bg: cs.backgroundColor };
-    })()`);
     assert.equal(spin.top, 'rgb(108, 195, 138)', '等子代理的转圈弧线归位运行绿色');
     assert.equal(spin.bg, 'rgba(0, 0, 0, 0)', '转圈时圆点不填充实心背景，只是圆环');
     assert.notEqual(spin.anim, 'none', '转圈要有旋转动画');
