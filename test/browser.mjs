@@ -9916,6 +9916,40 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     assert.notEqual(dots.active, 'none', 'active 路径圆点有光环');
     assert.ok(dots.leaf.length > dots.active.length, 'leaf 圆点光环更强');
 
+    await page.evaluate(`(() => {
+      window.__treeGotoCalls = 0;
+      const orig = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]).includes('/session-tree-goto')) window.__treeGotoCalls += 1;
+        return orig(...args);
+      };
+      const tab = document.getElementById('tab-tree');
+      tab.focus();
+      tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    })()`);
+    assert.equal(await page.evaluate(`window.__treeGotoCalls`), 0, '焦点在 Tree tab 上直接按 Enter 不触发切分支');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`),
+      'tree',
+      '直接按 Enter 仍留在 Tree tab',
+    );
+
+    await page.evaluate(`(() => {
+      const tab = document.getElementById('tab-tree');
+      tab.focus();
+      tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm5'`),
+      '鼠标点 Tree tab 后焦点留在 tab 按钮上，方向键仍能选节点',
+    );
+    assert.equal(await page.evaluate(`document.activeElement?.id`), 'tab-tree', '方向键选节点不改焦点');
+    await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm6'`),
+      '焦点在 Tree tab 按钮上 ArrowDown 也能选回下一条',
+    );
+
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))`);
     assert.ok(await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm5'`), 'ArrowUp 选中上一条可见节点');
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m6"].st-leaf')`), true, '移动选中不改变当前 leaf');
@@ -10475,11 +10509,67 @@ test('web：Tree tab 长会话点很早的节点切分支后时间线整体重�
     assert.ok(await page.waitFor(`document.querySelector('[data-sess-file].on')?.dataset.sessFile.includes('_long-tree') && !!document.querySelector('#tab-tree')`), '有 Tree tab');
     await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m2"]')`), '树里能看到很早的节点');
+    const treeScrollState = () =>
+      page.evaluate(`(() => {
+        const body = document.querySelector('#pane-tree .pane-body');
+        const leaf = document.querySelector('#pane-tree .st-node.st-leaf');
+        const root = document.querySelector('#pane-tree [data-node="m1"]');
+        if (!body || !leaf || !root) return null;
+        const b = body.getBoundingClientRect();
+        const l = leaf.getBoundingClientRect();
+        const r = root.getBoundingClientRect();
+        return {
+          top: body.scrollTop,
+          max: body.scrollHeight - body.clientHeight,
+          leaf: leaf.dataset.node,
+          leafVisible: l.top >= b.top - 1 && l.bottom <= b.bottom + 1,
+          rootVisible: r.bottom > b.top && r.top < b.bottom,
+        };
+      })()`);
+    const firstScroll = await treeScrollState();
+    assert.ok(firstScroll.max > 0, '长会话树可滚动');
+    assert.equal(firstScroll.leaf, 'm80', '当前 leaf 是最后一条消息');
+    assert.ok(firstScroll.top > 0, '首次进 Tree tab 默认滚到当前最新节点，而不是停在根节点');
+    assert.equal(firstScroll.leafVisible, true, '默认视口能看到当前最新节点');
+    assert.equal(firstScroll.rootVisible, false, '默认视口不显示最早根节点');
+    await page.evaluate(`document.querySelector('#pane-tree .pane-body').scrollTop = 0`);
+    await page.evaluate(`document.getElementById('tab-chat').click(), true`);
+    await page.evaluate(`document.getElementById('tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const body = document.querySelector('#pane-tree .pane-body');
+        const leaf = document.querySelector('#pane-tree .st-node.st-leaf');
+        const root = document.querySelector('#pane-tree [data-node="m1"]');
+        if (!body || !leaf || !root) return false;
+        const b = body.getBoundingClientRect();
+        const l = leaf.getBoundingClientRect();
+        const r = root.getBoundingClientRect();
+        return body.scrollTop > 0 && l.top >= b.top - 1 && l.bottom <= b.bottom + 1 && !(r.bottom > b.top && r.top < b.bottom);
+      })()`),
+      '切走再点 Tree tab 仍默认显示当前最新节点',
+    );
     assert.equal(
       await page.evaluate(`document.getElementById('timeline')?.innerText.includes('第 0 句') || false`),
       false,
       '首屏只画尾部，第 0 句还不在时间线里',
     );
+    await page.evaluate(`document.getElementById('tab-chat').click(), true`);
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify({
+        type: 'message',
+        id: 'm81',
+        parentId: 'm80',
+        timestamp: '2026-01-01T00:02:00.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: '第 40 轮回答：新消息' }] },
+      })}\n`,
+    );
+    await page.evaluate(`document.getElementById('tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m81"]')`), '重新进 Tree tab 能拉到最新消息');
+    const freshScroll = await treeScrollState();
+    assert.equal(freshScroll.leaf, 'm81', '当前 leaf 更新为新消息');
+    assert.equal(freshScroll.leafVisible, true, '缓存树过期时也滚到新 leaf');
+    assert.equal(freshScroll.rootVisible, false, '拉到新数据后仍不回到根节点');
     await page.evaluate(`document.querySelector('#pane-tree [data-node="m2"]').click(), true`);
     assert.ok(
       await page.waitFor(

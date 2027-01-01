@@ -921,6 +921,9 @@ const S = {
     treeCollapsed: new Set(),
     treeLabelsOnly: false,
     treeSelected: null,
+    treeRevealLeaf: false,
+    treeRevealPending: false,
+    treeKeyMoved: false,
   },
 };
 
@@ -11019,6 +11022,9 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
     treeCollapsed: new Set(),
     treeLabelsOnly: false,
     treeSelected: null,
+    treeRevealLeaf: tab === 'tree',
+    treeRevealPending: tab === 'tree',
+    treeKeyMoved: false,
   };
   if (!sameWsWatch) lastWatchPollAt = 0;
   lastPlanMetricsPollAt = 0;
@@ -11100,6 +11106,11 @@ function applyRequestedTab(tab) {
 
 function setPaneTab(tab) {
   if (!visibleTabs().includes(tab) || S.pane.tab === tab) return;
+  if (tab === 'tree') {
+    S.pane.treeRevealLeaf = true;
+    S.pane.treeRevealPending = true;
+    S.pane.treeKeyMoved = false;
+  }
 
   hideQuoteMenu();
   const prevTab = S.pane.tab;
@@ -11199,6 +11210,17 @@ function paneScroller(el) {
   return el.querySelector('.pane-body') || el.querySelector('.preview');
 }
 
+function revealTreeCurrentLeaf(el) {
+  if (S.pane.tab !== 'tree' || !S.pane.treeRevealLeaf) return;
+  const scroller = el.querySelector('.pane-body');
+  if (!scroller) return;
+  const rows = scroller.querySelectorAll('.st-node');
+  if (!rows.length) return;
+  const target = scroller.querySelector('.st-node.st-leaf') || scroller.querySelector('.st-node.st-selected') || rows[rows.length - 1];
+  target.scrollIntoView({ block: 'nearest' });
+  S.pane.treeRevealLeaf = false;
+}
+
 function renderPane() {
   const chat = document.querySelector('.pane[data-pane="chat"]');
   if (!chat) return;
@@ -11249,6 +11271,7 @@ function renderPane() {
     const next = paneScroller(el);
     const top = paneScroll.get(paintedPaneKey);
     if (next && top) next.scrollTop = top;
+    if (S.pane.tab === 'tree') revealTreeCurrentLeaf(el);
   }
   if (onTimeline) restoreTimelineView();
 }
@@ -11851,20 +11874,24 @@ function wireTreeKeys() {
     if ([...blockers].some((el) => el.getClientRects().length > 0)) return;
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest('input, textarea, select, [contenteditable="true"], #ws-list')) return;
+    const treeTab = target?.closest('#tabs-nav [data-pane="tree"]');
     const interactive = target?.closest('button, a, [role="tab"], [role="menuitem"], [role="button"]');
     const treeRow = target?.closest('#pane-tree [data-node]');
-    if (interactive && interactive !== treeRow) return;
+    if (interactive && interactive !== treeRow && interactive !== treeTab) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (moveTreeSelection(e.key === 'ArrowDown' ? 1 : -1)) {
         e.preventDefault();
-        if (treeRow) {
+        if (interactive === treeTab) S.pane.treeKeyMoved = true;
+        if (interactive === treeRow) {
           document.querySelector(`#pane-tree [data-node="${CSS.escape(S.pane.treeSelected)}"]`)?.focus({ preventScroll: true });
         }
       }
       return;
     }
-    if (e.key !== 'Enter' || interactive || !S.pane.treeSelected) return;
+    const enterFromTreeTab = interactive === treeTab && S.pane.treeKeyMoved;
+    if (e.key !== 'Enter' || (interactive && !enterFromTreeTab) || !S.pane.treeSelected) return;
     e.preventDefault();
+    if (interactive === treeTab) S.pane.treeKeyMoved = false;
     void gotoTreeNode(S.pane.treeSelected);
   });
 }
@@ -11976,6 +12003,8 @@ async function loadSessionTree() {
     }
   }
   if (stale()) return;
+  const revealAfterLoad = S.pane.treeRevealPending;
+  S.pane.treeRevealPending = false;
   let selectionChanged = false;
   if (S.pane.treeData && (!S.pane.treeSelected || !findTreeNode(S.pane.treeData.roots, S.pane.treeSelected))) {
     const next = S.pane.treeData.leafId ?? null;
@@ -11984,7 +12013,10 @@ async function loadSessionTree() {
       selectionChanged = true;
     }
   }
-  if ((changed || selectionChanged) && S.pane.tab === 'tree') renderPane();
+  if ((changed || selectionChanged) && S.pane.tab === 'tree') {
+    if (revealAfterLoad) S.pane.treeRevealLeaf = true;
+    renderPane();
+  }
 }
 
 let sessionTreeTimer = null;
