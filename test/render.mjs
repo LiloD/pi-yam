@@ -51,7 +51,7 @@ import {
   sessionPreviewOf,
   fmtTokens,
   msgTime,
-  planStripHtml,
+  planCardHtml,
   planMetricsHtml,
   sessionTreeHtml,
   sessionTreeLabelCount,
@@ -2008,7 +2008,7 @@ test('render：有进度时折叠摘要按当时快照显示，运行中用最�
   assert.doesNotMatch(cleared, /完成\d/, '清空后回退到旧文案');
 });
 
-test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与 Plan strip', () => {
+test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与时间线计划卡', () => {
   const plan = planOf([
     { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
     { id: '2', content: '做 B', status: 'in_progress' },
@@ -2049,7 +2049,8 @@ test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与 Plan s
   const points = planPoints(msgs);
   assert.equal(points.latest.plan.goal, plan.goal);
   assert.equal(points.latest.timestamp, 3000);
-  assert.match(planStripHtml(points.latest.plan, points.latest.timestamp), /目标：给 yam 加进度清单/);
+  const card = turns[0].children.find((c) => c.includes('class="fold plan-card'));
+  assert.match(card, /目标：给 yam 加进度清单/);
 });
 
 test('render：运行中摘要显示派生等待态，历史轮次不受等待态影响', () => {
@@ -2288,13 +2289,16 @@ test('render：没有进度清单时等待态也能显示（最小等待条 + �
   assert.match(plainRunning, /正在运行中，已用时 /);
 });
 
-test('render：planStripHtml 展示派生等待态与子任务进度并转义 HTML', () => {
+test('render：planCardHtml 展示等待态与子任务进度并转义 HTML', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const plan = planOf([
     { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
     { id: '2', content: '做 B', status: 'in_progress' },
   ]);
-  const html = planStripHtml(plan, ts, {
+  const html = planCardHtml(plan, ts, {
+    key: 'plan:1:p1',
+    current: true,
+    open: true,
     waiting: { subagents: ['review-core', '<b>worker</b>', 'third'], watches: ['pr-81', 'ci-2'] },
     subagents: [
       {
@@ -2332,25 +2336,34 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
       },
     ],
   });
+  assert.match(html, /class="fold plan-card is-current" data-k="plan:1:p1" data-plan-card="1" data-default-open="1" open/);
   assert.match(html, /class="plan-waiting"/);
   assert.match(html, /等待子 agent（review-core、&lt;b&gt;worker&lt;\/b&gt; 等 3 个）/);
   assert.match(html, /等待外部（pr-81、ci-2）/);
+  assert.match(html, /更新于 01-01 12:34/);
+  assert.match(html, /class="plan-progress"/);
+  assert.doesNotMatch(html, /plan-now|正在执行/, '不在进度条下面重复列出正在执行的步骤');
 
   const completed = planOf([
     { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
     { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
   ]);
-  const completedHtml = planStripHtml(completed, ts, {
+  const completedHtml = planCardHtml(completed, ts, {
+    current: true,
+    open: true,
     waiting: { subagents: ['review-core'], watches: ['pr-85'] },
   });
   assert.doesNotMatch(completedHtml, /plan-waiting/, '清单全部完成时不显示派生等待态');
-  assert.match(completedHtml, /2\/2 完成/);
-  const blockedHtml = planStripHtml(
+  assert.match(completedHtml, /2\/2 完成 · 验证 2\/2 通过/);
+  assert.match(completedHtml, /class="fold plan-card is-current is-done"/);
+  const blockedHtml = planCardHtml(
     planOf([{ id: '1', content: '等外部', status: 'blocked', note: '等 pr-85' }]),
     ts,
-    { waiting: { watches: ['pr-85'] } },
+    { current: true, open: true, waiting: { watches: ['pr-85'] } },
   );
   assert.match(blockedHtml, /class="plan-waiting"/, '未完成清单仍显示派生等待态');
+  const historyHtml = planCardHtml(plan, ts, { current: false, superseded: true, waiting: { watches: ['pr-85'] } });
+  assert.doesNotMatch(historyHtml, /class="plan-waiting"/, '历史快照不显示等待态');
   assert.match(html, /class="plan-subagents"/);
   assert.match(html, /<div class="plan-subagents-title">子任务<\/div>/);
   assert.match(html, /data-subagent-id="sub-1"[\s\S]*?review-core[\s\S]*?运行中[\s\S]*?目标：目标 &lt;b&gt;A&lt;\/b&gt;[\s\S]*?1\/3 步 · 验证通过 1 · 当前 2 &lt;i&gt;接入&lt;\/i&gt;/);
@@ -2361,9 +2374,9 @@ test('render：planStripHtml 展示派生等待态与子任务进度并转义 HT
   assert.ok(!html.includes('<b>worker</b>'));
 });
 
-test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转义 HTML', () => {
-  assert.equal(planStripHtml({ goal: '', steps: [] }), '');
-  assert.equal(planStripHtml(null), '');
+test('render：planCardHtml 展示步骤状态/验证/备注并转义 HTML', () => {
+  assert.equal(planCardHtml({ goal: '', steps: [] }), '');
+  assert.equal(planCardHtml(null), '');
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const plan = planOf(
     [
@@ -2381,25 +2394,28 @@ test('render：planStripHtml 展示目标/计数/当前项/验证/备注并转�
     ],
     '目标 <script>x</script>',
   );
-  const html = planStripHtml(plan, ts);
-  assert.match(html, /class="fold plan-strip"/);
+  const html = planCardHtml(plan, ts, { current: true, open: true });
+  assert.match(html, /class="fold plan-card is-current"/);
   assert.match(html, /目标：目标 &lt;script&gt;x&lt;\/script&gt;/);
-  assert.match(html, /2\/5 完成 · 当前 2 正在做 · 阻塞 1/);
+  assert.match(html, /2\/5 完成 · 进行中 1 · 阻塞 1/);
   assert.match(html, /更新于 01-01 12:34/);
-  assert.match(html, /data-status="done"[^>]*>.*?<span class="plan-status">已完成<\/span>.*?验证通过.*node &quot;a&amp;b&quot;\.mjs.*通过 &lt;b&gt;ok&lt;\/b&gt;/);
-  assert.match(html, /data-status="in_progress"[^>]*>.*?进行中.*?验证失败.*失败/);
-  assert.match(html, /data-status="done"[^>]*>.*?验证跳过.*不需要/);
-  assert.match(html, /data-status="blocked"[^>]*>.*?阻塞.*?备注：?等 CI|等 CI &lt;tags&gt;/);
-  assert.match(html, /data-status="pending"[^>]*>.*?待办.*?未验证/);
+  assert.equal((html.match(/class="plan-step /g) || []).length, 5);
+  assert.match(html, /data-status="done" aria-label="已完成"[\s\S]*?<span class="plan-step-dot"[^>]*>✓<\/span>[\s\S]*?做 &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; 事[\s\S]*?验证通过[\s\S]*?node &quot;a&amp;b&quot;\.mjs · 通过 &lt;b&gt;ok&lt;\/b&gt;[\s\S]*?备注 &lt;i&gt;x&lt;\/i&gt;/);
+  assert.match(html, /data-status="in_progress" aria-label="进行中"[\s\S]*?正在做[\s\S]*?验证失败[\s\S]*?失败/);
+  assert.match(html, /data-status="done" aria-label="已完成"[\s\S]*?跳过[\s\S]*?验证跳过[\s\S]*?不需要/);
+  assert.match(html, /data-status="blocked" aria-label="阻塞"[\s\S]*?!<\/span>[\s\S]*?等外部[\s\S]*?等 CI &lt;tags&gt;/);
+  assert.match(html, /data-status="pending" aria-label="待办"[\s\S]*?待办/);
+  const pendingRow = html.slice(html.lastIndexOf('data-status="pending"'));
+  assert.doesNotMatch(pendingRow, /未验证/, '待办步骤不显示未验证标签');
   assert.ok(!html.includes('<script>'), '不能把 HTML 原样插进页面');
   assert.ok(!html.includes('<b>ok</b>'));
   assert.ok(!html.includes('<tags>'));
 
-  const noTime = planStripHtml(plan, 0);
+  const noTime = planCardHtml(plan, 0, { current: true });
   assert.ok(!noTime.includes('更新于'));
 });
 
-test('render：planStripHtml 展示计划变更标记与最近变更并转义 HTML', () => {
+test('render：planCardHtml 展示计划变更标记与最近变更（嵌套折叠）并转义 HTML', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
   const plan = planOf([{ id: '1', content: '做 B', status: 'in_progress' }], '新目标');
   const history = [
@@ -2421,13 +2437,10 @@ test('render：planStripHtml 展示计划变更标记与最近变更并转义 HT
       latest: true,
     },
   ];
-  const html = planStripHtml(plan, ts, { history });
+  const html = planCardHtml(plan, ts, { key: 'plan:0:p1', current: true, open: true, history });
   assert.match(html, /class="plan-change-warn">计划变更 2<\/span>/);
-  assert.match(html, /class="plan-tabs rootbar" role="tablist"/);
-  assert.match(html, /data-plan-tab="plan"[^>]*aria-selected="true">计划<\/button>/);
-  assert.match(html, /data-plan-tab="changes"[^>]*aria-selected="false">最近变更<span class="plan-tab-count">2<\/span><\/button>/);
-  assert.match(html, /data-plan-panel="plan"/);
-  assert.match(html, /data-plan-panel="changes" hidden/);
+  assert.doesNotMatch(html, /plan-tabs|data-plan-tab/);
+  assert.match(html, /<details class="fold plan-changes-fold" data-k="plan:0:p1:changes"><summary class="plan-changes-title">最近变更 2<\/summary>/);
   assert.match(html, /class="plan-changes"/);
   assert.match(html, /<span class="plan-change-time">01-01 12:34<\/span>/);
   assert.match(html, /<span class="plan-change-time">01-01 12:33<\/span>/);
@@ -2440,39 +2453,58 @@ test('render：planStripHtml 展示计划变更标记与最近变更并转义 HT
   assert.ok(!html.includes('<i>'));
   assert.ok(!html.includes('<b>'));
 
-  const olderOnly = planStripHtml(plan, ts, {
+  const olderOnly = planCardHtml(plan, ts, {
+    current: true,
     history: [{ ...history[0], index: 7, latest: false }],
   });
   assert.doesNotMatch(olderOnly, /plan-change-warn/, '最新快照没有 notice 变更时不显示头部标记');
-  assert.match(olderOnly, /最近变更/, '历史里仍有更早的变更记录');
+  assert.match(olderOnly, /最近变更 1/, '历史里仍有更早的变更记录');
 
-  const noChange = planStripHtml(plan, ts, { history: [] });
-  assert.doesNotMatch(noChange, /plan-tabs|plan-changes|plan-change-warn/);
-  assert.match(noChange, /data-plan-panel="plan"/);
-  const emptyHistoryEntry = planStripHtml(plan, ts, {
+  const noChange = planCardHtml(plan, ts, { current: true, history: [] });
+  assert.doesNotMatch(noChange, /plan-changes-fold|plan-changes|plan-change-warn/);
+  const emptyHistoryEntry = planCardHtml(plan, ts, {
+    current: true,
     history: [{ index: 8, timestamp: ts, changes: [], hasNewUserMessage: true, latest: true }],
   });
-  assert.doesNotMatch(emptyHistoryEntry, /plan-tabs|plan-changes|plan-change-warn/);
+  assert.doesNotMatch(emptyHistoryEntry, /plan-changes-fold|plan-changes|plan-change-warn/);
 });
 
-test('render：planStripHtml 展示计划短 id，并在归档时折叠为上次计划摘要', () => {
+test('render：planCardHtml 展示计划短 id、归档与历史快照形态', () => {
   const ts = new Date(2024, 0, 1, 12, 34).getTime();
-  const donePlan = { plan_id: 'p2', goal: '已完成的目标', steps: [
-    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-    { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
-  ] };
-  const active = planStripHtml(donePlan, ts);
+  const donePlan = {
+    plan_id: 'p2',
+    goal: '已完成的目标',
+    steps: [
+      { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '做 B', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    ],
+  };
+  const active = planCardHtml(donePlan, ts, { current: true, open: true });
   assert.match(active, /<span class="plan-tag">p2<\/span>/);
-  assert.match(active, /class="fold plan-strip"/);
-  assert.doesNotMatch(active, /is-archived|上次计划/);
+  assert.match(active, /class="fold plan-card is-current is-done"/);
+  assert.match(active, /data-default-open="1" open/);
+  assert.match(active, /2\/2 完成 · 验证 2\/2 通过/);
+  assert.doesNotMatch(active, /is-archived|is-history/);
 
-  const archived = planStripHtml(donePlan, ts, { archived: true });
-  assert.match(archived, /class="fold plan-strip is-archived"/);
-  assert.match(archived, /<span class="plan-tag">上次计划 p2<\/span>/);
+  const archived = planCardHtml(donePlan, ts, { archived: true });
+  assert.match(archived, /class="fold plan-card is-done is-archived"/);
+  assert.match(archived, /<span class="plan-tag">p2<\/span>/);
   assert.match(archived, /2\/2 完成 · 验证 2\/2 通过/);
   assert.doesNotMatch(archived, /plan-waiting/, '归档后不显示派生等待态');
-  assert.match(archived, /data-plan-panel="plan"/, '归档后展开仍能看到完整步骤');
-  assert.ok(archived.includes('做 A') && archived.includes('做 B'));
+  assert.doesNotMatch(archived, /data-default-open="1" open/, '归档后默认收起');
+  assert.ok(archived.includes('做 A') && archived.includes('做 B'), '展开仍能看到完整步骤');
+
+  const historical = planCardHtml(
+    planOf([
+      { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '做 B', status: 'in_progress' },
+    ]),
+    ts,
+    { superseded: true },
+  );
+  assert.match(historical, /class="fold plan-card is-history"/);
+  assert.match(historical, /当时 1\/2 完成 · 进行中 1/);
+  assert.doesNotMatch(historical, /data-default-open="1" open/);
 
   const mixedPlan = {
     plan_id: 'p3',
@@ -2483,9 +2515,9 @@ test('render：planStripHtml 展示计划短 id，并在归档时折叠为上次
       { id: '3', content: '跳过', status: 'done', verification: { state: 'skipped', summary: '不需要' } },
     ],
   };
-  const archivedMixed = planStripHtml(mixedPlan, ts, { archived: true });
-  assert.match(archivedMixed, /3\/3 完成 · 验证 1\/3 通过 · 跳过 1 · 验证失败 1/);
-  assert.match(archivedMixed, /data-status="done"[^>]*>.*?失败.*?验证失败.*?1 fail/);
+  const archivedMixed = planCardHtml(mixedPlan, ts, { archived: true });
+  assert.match(archivedMixed, /3\/3 完成 · 验证 1\/3 通过 · 验证失败 1 · 跳过 1/);
+  assert.match(archivedMixed, /data-status="done"[\s\S]*?失败[\s\S]*?验证失败[\s\S]*?1 fail/);
 });
 
 test('render：多进行中列表、未验证计数与空目标占位', () => {
@@ -2500,10 +2532,11 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
     ],
     '',
   );
-  const active = planStripHtml(multi, ts);
+  const active = planCardHtml(multi, ts, { current: true, open: true });
   assert.match(active, /目标：（未填写）/);
-  assert.match(active, /1\/5 完成 · 当前 1 做 A、2 做 B 等 3 步/);
-  assert.match(active, /data-status="done"[^>]*>.*?做了但没验证.*?未验证/);
+  assert.match(active, /1\/5 完成 · 进行中 3/);
+  assert.equal((active.match(/data-status="in_progress"/g) || []).length, 3);
+  assert.match(active, /data-status="done"[\s\S]*?做了但没验证[\s\S]*?未验证/);
 
   const archivedMixed = {
     plan_id: 'p4',
@@ -2515,11 +2548,13 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
       { id: '4', content: '失败', status: 'done', verification: { state: 'failed', summary: '1 fail' } },
     ],
   };
-  const archived = planStripHtml(archivedMixed, ts, { archived: true });
+  const archived = planCardHtml(archivedMixed, ts, { archived: true });
   assert.match(archived, /目标：（未填写）/);
-  assert.match(archived, /4\/4 完成 · 验证 1\/4 通过 · 未验证 1 · 跳过 1 · 验证失败 1/);
+  assert.match(archived, /4\/4 完成 · 验证 1\/4 通过 · 未验证 1 · 验证失败 1 · 跳过 1/);
 
-  const subagentHtml = planStripHtml(planOf([{ id: '1', content: '占位', status: 'in_progress' }]), ts, {
+  const subagentHtml = planCardHtml(planOf([{ id: '1', content: '占位', status: 'in_progress' }]), ts, {
+    current: true,
+    open: true,
     waiting: { subagents: ['并行 worker'] },
     subagents: [
       {
@@ -2549,7 +2584,103 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
   );
 });
 
-test('render：旧会话格式（progress_write + items + details.progress）仍显示折叠摘要与 Plan strip', () => {
+test('render：时间线里每轮最终快照一张计划卡，最新展开、历史折叠', () => {
+  const plan1 = planOf([
+    { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+    { id: '2', content: '做 B', status: 'in_progress' },
+  ]);
+  const plan2 = {
+    plan_id: 'p1',
+    goal: '第二轮目标',
+    steps: [
+      { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+      { id: '2', content: '做 B', status: 'done', verification: { state: 'skipped', summary: '不必做' } },
+    ],
+  };
+  const msgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', plan1, 3000),
+    assistantMsg([{ type: 'text', text: '第一轮' }], { timestamp: 4000, durationMs: 0 }),
+    userMsg('继续', 5000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: {} }], { timestamp: 6000, durationMs: 100 }),
+    progressResult('c2', plan2, 7000),
+    assistantMsg([{ type: 'text', text: '第二轮' }], { timestamp: 8000, durationMs: 0 }),
+  ];
+  const turns = buildTurns(msgs, null, false, md).filter((t) => t.children);
+  assert.equal(turns.length, 2);
+  const first = turns[0].children;
+  const firstCard = first.find((c) => c.includes('class="fold plan-card'));
+  assert.ok(firstCard, '第一轮也有自己的快照卡');
+  assert.match(firstCard, /is-history/);
+  assert.match(firstCard, /当时 1\/2 完成 · 进行中 1/);
+  assert.doesNotMatch(firstCard, /data-default-open="1" open/);
+  const firstActions = first.findIndex((c) => c.includes('class="fold actions"'));
+  const firstCardAt = first.indexOf(firstCard);
+  const firstText = first.findIndex((c) => c.startsWith('<div class="md"'));
+  assert.ok(firstActions < firstCardAt && firstCardAt < firstText, '计划卡排在动作组后、正文前');
+  const second = turns[1].children;
+  const secondCard = second.find((c) => c.includes('class="fold plan-card'));
+  assert.ok(secondCard);
+  assert.match(secondCard, /is-current is-done/);
+  assert.match(secondCard, /data-default-open="1" open/);
+  assert.match(secondCard, /目标：第二轮目标/);
+  assert.match(secondCard, /2\/2 完成 · 验证 1\/2 通过 · 跳过 1/);
+  assert.equal((turns[1].html.match(/data-plan-card="/g) || []).length, 1);
+
+  // 同一轮多次 plan_upsert 只保留最终快照卡
+  const sameTurn = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', plan1, 3000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: {} }], { timestamp: 3500, durationMs: 100 }),
+    progressResult('c2', plan2, 4000),
+    assistantMsg([{ type: 'text', text: '完成' }], { timestamp: 5000, durationMs: 0 }),
+  ];
+  const one = buildTurns(sameTurn, null, false, md).filter((t) => t.children)[0];
+  assert.equal((one.html.match(/data-plan-card="/g) || []).length, 1);
+  const oneCard = one.children.find((c) => c.includes('class="fold plan-card'));
+  assert.match(oneCard, /目标：第二轮目标/);
+
+  // 下一轮没有 plan_upsert 时不出新卡；上一轮的当前计划仍是当前卡
+  const openPlan = planOf([{ id: '1', content: '做 A', status: 'in_progress' }]);
+  const nextNoPlan = [
+    userMsg('上一轮', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', openPlan, 3000),
+    assistantMsg([{ type: 'text', text: '先到这' }], { timestamp: 4000, durationMs: 0 }),
+    userMsg('继续聊', 5000),
+    assistantMsg([{ type: 'text', text: '好' }], { timestamp: 6000, durationMs: 0 }),
+  ];
+  const two = buildTurns(nextNoPlan, null, false, md).filter((t) => t.children);
+  assert.equal((two[0].html.match(/data-plan-card="/g) || []).length, 1);
+  assert.equal(two[1].html.includes('data-plan-card='), false, '没有计划快照的轮次不出卡');
+  assert.match(two[0].children.find((c) => c.includes('class="fold plan-card')), /is-current/);
+
+  // 完成后出现新的用户消息：卡折叠为归档态
+  const archivedMsgs = [...nextNoPlan.slice(0, 4), ...nextNoPlan.slice(4)];
+  const donePlan = planOf([{ id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } }]);
+  archivedMsgs[2] = progressResult('c1', donePlan, 3000);
+  const archivedTurns = buildTurns(archivedMsgs, null, false, md).filter((t) => t.children);
+  const archivedCard = archivedTurns[0].children.find((c) => c.includes('class="fold plan-card'));
+  assert.match(archivedCard, /is-archived/);
+  assert.doesNotMatch(archivedCard, /data-default-open="1" open/);
+
+  // 清空后旧快照降为历史卡，不再有当前卡
+  const clearedMsgs = [
+    userMsg('开始', 1000),
+    assistantMsg([{ type: 'toolCall', id: 'c1', name: 'plan_upsert', arguments: {} }], { timestamp: 2000, durationMs: 100 }),
+    progressResult('c1', openPlan, 3000),
+    assistantMsg([{ type: 'toolCall', id: 'c2', name: 'plan_upsert', arguments: {} }], { timestamp: 4000, durationMs: 100 }),
+    progressResult('c2', { plan_id: '', goal: '', steps: [] }, 5000),
+    assistantMsg([{ type: 'text', text: '清空了' }], { timestamp: 6000, durationMs: 0 }),
+  ];
+  const clearedTurn = buildTurns(clearedMsgs, null, false, md).filter((t) => t.children)[0];
+  assert.equal((clearedTurn.html.match(/data-plan-card="/g) || []).length, 1);
+  assert.match(clearedTurn.children.find((c) => c.includes('class="fold plan-card')), /is-history/);
+});
+
+test('render：旧会话格式（progress_write + items + details.progress）仍显示折叠摘要与时间线计划卡', () => {
   const legacyPlan = {
     goal: '旧会话计划',
     items: [
@@ -2568,9 +2699,10 @@ test('render：旧会话格式（progress_write + items + details.progress）仍
   assert.match(summary, /已完成 1\/2 步 · 验证通过 1 · 用时/);
   const points = planPoints(msgs);
   assert.equal(points.latest.plan.goal, '旧会话计划');
-  const html = planStripHtml(points.latest.plan, points.latest.timestamp);
-  assert.match(html, /目标：旧会话计划/);
-  assert.match(html, /data-status="in_progress"/);
+  const card = turns[0].children.find((c) => c.includes('class="fold plan-card'));
+  assert.match(card, /目标：旧会话计划/);
+  assert.match(card, /data-status="in_progress"/);
+  assert.match(card, /is-current/);
 });
 
 test('render：plan_upsert 的工具 brief 取 goal，空 goal 取条数', () => {

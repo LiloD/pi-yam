@@ -1,13 +1,13 @@
 # 长任务计划清单（Plan）设计
 
-> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12；第 3 期（计划变更记录与展示）见 §13；第 3 期补丁（codemode 嵌套）见 §14；本轮统一概念与命名（Plan + Step、`plan_upsert`、`plan_id`、文案/校验/归档展示）见 §15。§1–§14 是历史设计记录，已按现行名字与字段改写（`Progress Ledger`→Plan、`progress_write`→`plan_upsert`、`items`→`steps`、`details.progress`→`details.plan`、`yam_progress`→`yam_plan`），与 §0/§15 冲突处以 §0/§15 与代码为准；§17 是 Step 契约（数字 id、content、blocked note、goal 非空、new hint）的最新约定，覆盖此前相关旧字段名与校验描述。
+> 范围：§1–§11 是第 1 期（MVP）设计，已实现；第 2 期（陈旧清单提醒、收尾对账、等待态与 root 子 agent 进度聚合）见 §12；第 3 期（计划变更记录与展示）见 §13；第 3 期补丁（codemode 嵌套）见 §14；本轮统一概念与命名（Plan + Step、`plan_upsert`、`plan_id`、文案/校验/归档展示）见 §15。§1–§14 是历史设计记录，已按现行名字与字段改写（`Progress Ledger`→Plan、`progress_write`→`plan_upsert`、`items`→`steps`、`details.progress`→`details.plan`、`yam_progress`→`yam_plan`），与 §0/§15 冲突处以 §0/§15 与代码为准；§17 是 Step 契约（数字 id、content、blocked note、goal 非空、new hint）的最新约定，覆盖此前相关旧字段名与校验描述。**Web 展示以 §18 为准：计划已从顶部固定 Plan strip 改为对话时间线里的计划快照卡（`planCardHtml` / `.plan-card`），`#plan-strip-host` 只在无计划等待时显示最小等待条；前文所有 `planStripHtml` / `paintPlanStrip` / `.plan-strip` / tab 交互都是历史设计记录。**
 
 ## 0. 术语表（现行概念，代码与 UI 都按这套）
 
 | 概念 | 中文 | 定义 / 形态 | JSON / 代码 | UI 文案 |
 |---|---|---|---|---|
-| **Plan** | 计划 | 一次任务的完整计划：目标 + 多个步骤；当前分支上只保留一份当前 Plan（最后一个成功快照） | `{ plan_id, goal, steps }`；`details.plan` | 计划、Plan strip |
-| **plan_id** | 计划短 id | 标识会话里的一份计划；值始终由 yam 生成（`p1`、`p2`…）。继续已有计划时必须回传上次返回的 id；省略或传空表示创建新计划 | `plan_id: string`（清空快照为空串） | Plan strip 头部标签（如 `p1`；归档时 `上次计划 p1`） |
+| **Plan** | 计划 | 一次任务的完整计划：目标 + 多个步骤；当前分支上只保留一份当前 Plan（最后一个成功快照） | `{ plan_id, goal, steps }`；`details.plan` | 计划、时间线计划卡 |
+| **plan_id** | 计划短 id | 标识会话里的一份计划；值始终由 yam 生成（`p1`、`p2`…）。继续已有计划时必须回传上次返回的 id；省略或传空表示创建新计划 | `plan_id: string`（清空快照为空串） | 计划卡头部标签（如 `p1`） |
 | **Goal** | 目标 | 一句话任务目标（`steps` 非空时不能为空；旧快照可能为空，展示为「未填写」） | `goal: string`（≤200，清空时为空串） | `目标：…` / `目标：（未填写）` |
 | **Step** | 步骤 | Plan 下一条可验证任务（原“条目”） | `steps[i]: { id, content, status, verification?, note? }` | 条目行 |
 | **Step.id** | 步骤编号 | 数字步骤编号，列表内唯一（不强制连续；旧快照兼容旧格式） | `id: string`（`[1-9][0-9]*`，≤16 位） | `1`、`2`、`3`… |
@@ -16,12 +16,12 @@
 | **Verification** | 验证 | 本次验证的结论；有验证结论时填写（`state` + `summary`，`command` 可选），没有验证结论就省略该字段；可与任意 `status` 搭配 | `verification: { state, command?, summary }` | 验证通过 / 验证失败 / 验证跳过 / 未验证 |
 | **Note** | 备注 | 失败原因、下一步、等待说明或补充说明；`blocked` 时必须写明原因和下一步 | `note: string`（≤300；blocked 时必填） | 备注 |
 | **`plan_upsert`** | 提交计划 | 提交/整表替换 Plan 的工具（upsert：首次调用即创建，之后整表替换；`steps: []` 清空） | 工具名 `plan_upsert`，label `Plan Upsert` | 工具卡 `Plan Upsert` |
-| **Plan strip** | 计划条 | Web 对话顶部常驻只读投影 | `#plan-strip-host` | 计划 / 最近变更 tab、子任务区 |
+| **Plan 展示（原 Plan strip）** | 时间线计划卡 | Web 对话时间线里每轮一张的只读计划快照卡；固定顶部 Plan strip 已移除，`#plan-strip-host` 只保留无计划等待条（现行契约见 §18） | `planCardHtml` / `.plan-card`（历史：`planStripHtml` / `.plan-strip`） | 计划卡、最近变更折叠、子任务区 |
 | **Plan changes** | 计划变更 | notice 级变更（改 goal/content、删步骤、完成或验证降级）的提示与历史 | `diffPlans` / `planHistory` / `<yam_plan_notice>` | `计划变更 N`、最近变更 |
 | **Waiting** | 等待态 | 从 watch/subagent 真实运行状态派生的显示态，**不是 Plan 的属性**，不写进 schema | `src/plan-wait.mjs` | `等待子 agent（…）` / `等待外部（…）` |
 | **Reminder / Settle** | 提醒 / 收尾对账 | 扩展内部机制名，不是领域概念 | customType `yam-plan-reminder` / `yam-plan-settle` | 不可见（`display: false`） |
 
-> 归档折叠：最新 Plan 全部 `done` 且其检查点之后出现新的用户消息时，Plan strip 头部改成 `上次计划 <plan_id>` 并显示 `x/y 完成 · 验证 p/t 通过`（有未验证/跳过/失败时依次追加 `未验证 n` / `跳过 n` / `验证失败 n`，`details.plan-strip.is-archived`），默认收起、点开仍可看完整步骤/变更/子任务；刚完成的一轮仍完整显示；未完成或仅剩 `blocked` 不归档。
+> 归档折叠（现行见 §18）：最新 Plan 全部 `done` 且其检查点之后出现新的用户消息时，时间线计划卡进入归档态（`is-archived`、绿色完成态）并默认收起，摘要显示 `x/y 完成 · 验证 p/t 通过`（有未验证/失败/跳过时追加对应计数），点开仍可看完整步骤/变更/子任务；刚完成的一轮仍作为当前卡展开；未完成或仅剩 `blocked` 不归档。
 
 ## 1. 问题与目标
 
@@ -41,7 +41,7 @@
 - 新工具 `plan_upsert`：整表替换的计划清单（目标 + 步骤 + 状态 + 验证结果）。
 - 状态持久化在 Pi 会话分支日志里（`plan_upsert` 成功 tool result 的 `details.plan`），不引入 yam sidecar、不新增自定义 session entry。
 - 模型上下文压缩/恢复后，通过 Pi `context` hook 按需注入一份紧凑的进度摘要（ephemeral，不落盘）。
-- Web 常驻 Plan strip（会话顶部固定条，可展开看全部步骤/验证/备注）。
+- Web 对话时间线里的计划快照卡（现行见 §18；第 1 期原设计为顶部常驻 Plan strip）。
 - 折叠动作组摘要带进度计数与当前项；历史轮次按当时的进度快照显示，同一轮里只在最后一组动作的摘要上显示快照。
 - 所有 yam 启动的 agent（root 与 subagent）都有 `plan_upsert`；preset 的 `tools` 白名单自动补入它。
 - 子 agent 的只读会话视图同样显示它自己的计划清单。
@@ -311,7 +311,9 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 - `planHeadline(plan, { running })` → §8.3 的摘要标题
 - `planContextText(plan)` → §7 的注入文本
 
-### 8.2 Plan strip（会话顶部常驻）
+### 8.2 Plan strip（会话顶部常驻；历史设计，已被 §18 时间线计划卡取代）
+
+> 历史设计记录：下文 `planStripHtml` / `.plan-strip` / `paintPlanStrip` / tab 交互已被 §18 的 `planCardHtml` / `.plan-card` / 时间线快照卡取代；`#plan-strip-host` 现在只在无计划等待时显示最小等待条。
 
 - DOM：在 `renderWorkspaceShell` 的 `#pane-chat` 内新增 `<div class="plan-strip-host" id="plan-strip-host" hidden></div>`，位于 `#subagent-banner` 与 `#timeline` 之间（`flex: none`，不随 timeline 滚动）。
 - 当前视图（主会话或子 agent 只读会话）的 `S.messages` 派生 `latest`；`steps` 为空或无快照时整条隐藏，其他界面保持原样。
@@ -361,7 +363,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 ### 8.4 工具调用卡片
 
-`public/messages.mjs` 的 `briefOfToolCall` 对 `plan_upsert` 返回 `goal`（截断 80 字符；goal 为空时返回 `${steps.length} 步`），让折叠组里的工具行可读。时间线里仍作为普通 tool 卡处理，不单独占一条进度卡片（进度以 Plan strip 与折叠摘要为准）。
+`public/messages.mjs` 的 `briefOfToolCall` 对 `plan_upsert` 返回 `goal`（截断 80 字符；goal 为空时返回 `${steps.length} 步`），让折叠组里的工具行可读。时间线里仍作为普通 tool 卡处理，不单独占一条进度卡片（进度以时间线计划卡与折叠摘要为准）。
 
 ## 9. 测试与验收
 
@@ -378,7 +380,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 **`test/render.mjs`（扩展）**
 
 - 折叠摘要：无 plan 文案不变；全完成全通过、部分完成/跳过/失败/阻塞、运行中有当前项/无当前项、清空后回退旧文案；两轮不同快照时历史轮次保持各自快照；运行中摘要本轮有快照时用本轮最新快照，本轮无快照时回退等待态或 `正在运行中`；上一轮的计划快照不进入新一轮无关动作组的摘要；同一轮里被 subagent 卡等隔开的多组动作只有最后一组带快照（运行中同样只有最后一组用运行态文案）。
-- `planStripHtml`：目标/计数/当前项/更新时间；展开列表状态、verification 四种状态、note；HTML 转义（goal/content/note/summary/command 含 `<script>`、`&`、引号）；`steps: []` 返回空串或隐藏。
+- `planCardHtml`（历史为 `planStripHtml`，见 §18）：目标/计数/当前项/更新时间；展开列表状态、verification 四种状态、note；HTML 转义（goal/content/note/summary/command 含 `<script>`、`&`、引号）；`steps: []` 返回空串或隐藏。
 
 **`test/web.mjs`（扩展）**
 
@@ -386,10 +388,10 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 **`test/browser.mjs`（扩展）与 `test/fake-pi.mjs`**
 
-- 静态会话（`writeSession`）写入带 `plan_upsert` 结果的消息：Plan strip 出现、显示目标/计数/当前项；点开显示步骤、验证状态、note；切到无 plan 会话时隐藏；切回重新显示。
+- 静态会话（`writeSession`）写入带 `plan_upsert` 结果的消息：时间线计划卡出现、显示目标/计数/当前项；展开显示步骤、验证状态、note；切到无 plan 会话时隐藏；切回重新显示（历史为 Plan strip 用例，已按 §18 更新）。
 - 折叠轮次摘要显示计数版本（完成/验证通过/用时）。
 - 子 agent 只读会话视图显示子 agent 自己的 plan，不显示 root 的 plan。
-- 给 `fake-pi.mjs` 加一个 `progress` 任务场景（发 `plan_upsert` toolCall 和带 `details.plan` 的 toolResult），验证运行中通过 SSE 实时更新 Plan strip 与运行中摘要（`进行中 x/y · 当前 … · 已用时 …`）。
+- 给 `fake-pi.mjs` 加一个 `progress` 任务场景（发 `plan_upsert` toolCall 和带 `details.plan` 的 toolResult），验证运行中通过 SSE 实时更新时间线计划卡与运行中摘要（`进行中 x/y · 当前 … · 已用时 …`）。
 - XSS：goal/content/note 里含 HTML 时按文本展示。
 
 ### 9.2 真实 Pi 验证（context probe）
@@ -410,7 +412,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 ### 9.4 验收对照
 
 - 一轮长任务完成后，折叠摘要显示 `已完成 7/7 步 · 验证 7/7 通过 · 用时 18 分 43 秒` 这类计数信息；运行中显示 `进行中 4/7 · 当前 1.5 … · 已用时 6m`。
-- Web 会话顶部常驻 Plan strip 显示目标、计数、当前项，展开可见每项状态/验证/备注。
+- Web 时间线计划卡显示目标、计数、当前项，展开可见每项状态/验证/备注（原第 1 期顶部 Plan strip 已由 §18 取代）。
 - 上下文压缩/恢复后业务模型能继续按清单推进（注入摘要含当前目标与未完成项）。
 - 状态只存在 Pi 会话日志，无 yam sidecar / 无自定义 session entry。
 
@@ -431,7 +433,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
    验证：探针输出 5 项 PASS。
 
 4. **渲染层** `src/web/public/render.js`、`src/web/public/messages.mjs`
-   实现 plan-aware `summaryHtml`/`turnHtml`/`renderTurn`（只取本轮内、按动作组末尾下标取当时快照，运行中用本轮最新快照）、导出 `planStripHtml`、`briefOfToolCall` 对 `plan_upsert` 的处理；扩展 `test/render.mjs`。
+   实现 plan-aware `summaryHtml`/`turnHtml`/`renderTurn`（只取本轮内、按动作组末尾下标取当时快照，运行中用本轮最新快照）、导出计划卡渲染（现行为 `planCardHtml`；历史为 `planStripHtml`）、`briefOfToolCall` 对 `plan_upsert` 的处理；扩展 `test/render.mjs`。
    验证：`node scripts/test.mjs test/render.mjs` 全绿。
 
 5. **Web 集成与样式** `src/web/public/app.js`、`src/web/public/style.css`、`src/web/server.mjs`、`test/fake-pi.mjs`、`test/browser.mjs`、`test/web.mjs`
@@ -581,7 +583,9 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 - 不拒绝、不要求额外参数、不修改/回滚模型提交的 plan。
 - `PROMPT_GUIDELINES` 增加第 6 条（后续精简合并进 §15.4 的 4 条 guideline）：不要静默修改 goal、步骤 title 或删除未完成项；如果用户要求调整计划或确需变更，正常用 `plan_upsert` 更新并在最终回复中说明变更，误改时恢复完整清单。
 
-### 13.4 Web 展示
+### 13.4 Web 展示（历史设计，已被 §18 取代）
+
+> 现行展示：变更记录折叠在最新计划卡里的 `<details class="fold plan-changes-fold">`，不再有 `planStripHtml` / 「计划 / 最近变更」tab / `paintPlanStrip`。
 
 - `planStripHtml(plan, updatedAt, opts)` 增加 `opts.history`（`planHistory` 结果）：
   - 若最新检查点包含 `notice` 变更，头部追加中性标记 `计划变更 <n>`（`class="plan-change-warn"`）；
@@ -614,7 +618,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 - 完整版本历史页面 / 任选版本 diff
 - 默认展开 Plan strip、TUI、`/progress` 命令、旧会话迁移
 
-### 13.7 实测反馈修复（第 3 期补丁）
+### 13.7 实测反馈修复（第 3 期补丁；历史展示行为，现行卡片规则见 §18）
 
 真实使用中反馈两个问题并修复：
 
@@ -624,7 +628,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 ## 14. 第 3 期补丁：`codemode` 嵌套调用 `plan_upsert`
 
-真实使用中发现：Pi 开启 `codemode` 后，模型有时会在脚本里用 `await tools.plan_upsert({...})` 写计划；这类嵌套调用不在会话里产生独立的 `plan_upsert` toolResult，所以 Web 的 Plan strip / 折叠摘要看不到进度。修复：
+真实使用中发现：Pi 开启 `codemode` 后，模型有时会在脚本里用 `await tools.plan_upsert({...})` 写计划；这类嵌套调用不在会话里产生独立的 `plan_upsert` toolResult，所以 Web 的计划展示 / 折叠摘要看不到进度。修复：
 
 - **状态识别（`src/plan.mjs`）**：新增 `planListFromMessage(message)`。直接 `plan_upsert` toolResult 逻辑不变；对经 `codemode` 等工具嵌套调用的外层 toolResult：
   - 优先取外层 `details.yamPlan`（由 yam-plan 扩展写入，完整无截断）；
@@ -633,8 +637,8 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
   - `planFromMessage` 返回最后一个快照；`planPoints` 为一条消息里的多个快照按顺序各产生一个 checkpoint（同消息下标、同时间戳）。
 - **大计划不丢（`src/extension/yam-plan.mjs`）**：监听 `tool_result`，把成功嵌套 `plan_upsert` 的规范化快照按 `parentToolCallId` 暂存，等外层 toolResult 的 `tool_result` hook 触发时合并进 `details.yamPlan` 并保留原 `details`（如 codemode 的 `calls`）；中间嵌套调用会继续向父调用传递。最终随外层 toolResult 的 `details` 落盘，仍不新增 custom entry，分支/压缩回放与单源事实保持不变。
 - **扩展侧读取**：`planState`、`context` 可见性判断（避免重复注入进度摘要）、提醒/收尾对账都改走 `planListFromMessage`；`details.yamPlan` 优先于 `nestedCalls`，历史会话没有 `yamProgress` 也能凭 `nestedCalls` 显示。
-- **Web / 子 agent**：`src/web/server.mjs` 与浏览器 `planPoints` 沿用共享模块，故 Plan strip、折叠摘要、计划变更历史、子 agent 进度 brief 自动识别嵌套快照；`slimMessage` 只截断内容块，不动 `details` / `nestedCalls`。
-- **测试**：`test/plan.mjs` 覆盖嵌套快照识别（成功/失败/参数被省略/外层失败/`yamProgress` 优先/清空）、扩展 `context` 可见性与 `tool_result` 传递；`test/render.mjs` 覆盖嵌套快照进入折叠摘要与 Plan strip；`test/browser.mjs` 真浏览器访问带 `nestedCalls` 的静态会话验证 Plan strip 与折叠摘要；全量 `npm test` 通过。
+- **Web / 子 agent**：`src/web/server.mjs` 与浏览器 `planPoints` 沿用共享模块，故时间线计划卡、折叠摘要、计划变更历史、子 agent 进度 brief 自动识别嵌套快照；`slimMessage` 只截断内容块，不动 `details` / `nestedCalls`。
+- **测试**：`test/plan.mjs` 覆盖嵌套快照识别（成功/失败/参数被省略/外层失败/`yamProgress` 优先/清空）、扩展 `context` 可见性与 `tool_result` 传递；`test/render.mjs` 覆盖嵌套快照进入折叠摘要与时间线计划卡；`test/browser.mjs` 真浏览器访问带 `nestedCalls` 的静态会话验证时间线计划卡与折叠摘要；全量 `npm test` 通过。
 
 ## 15. 本轮变更：统一为 Plan + Step（`plan_upsert`、`plan_id`）
 
@@ -910,3 +914,20 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
   ```
   `update` / `delete` 返回形态不变（`update` 仍只在 notice 级变更时带 `<change>` + `<hint>`）。
 - **测试与文档**：`test/plan.mjs` 覆盖数字 id/未知 title 字段/blocked 必填 note/goal 非空/旧快照兼容/new hint；`test/render.mjs`、`test/web.mjs`、`test/browser.mjs`、`test/plan-metrics.mjs` 同步 `content` 与 `contentChanged`；`README.md`、`docs/plan-metrics.md` 同步。
+
+
+## 18. 展示改为时间线计划快照卡（移除顶部固定 Plan strip）
+
+把 chat 里的计划展示从固定顶部条改为对话时间线里的快照卡（覆盖 §8.2 / §9.1 / §13.4 / §13.5 / §13.7 / §14 / §15.5 / §16 里的旧 Plan strip / `planStripHtml` / `paintPlanStrip` / tab 交互；数据契约、`<yam_plan_notice>` 与计划 tab 指标不变）：
+
+- **位置与粒度**：每轮（user 消息后的 assistant turn）的**最终非空计划快照**在该轮包含 `plan_upsert` 结果的动作组之后、正文之前渲染一张 `<details class="fold plan-card" data-plan-card="1">`；同一轮多次 `plan_upsert` 只渲染最终一张卡。清空（`steps: []`）本身不出卡；清空或已有更新计划后，旧快照卡进入历史折叠态。
+- **当前/历史/归档**：
+  - 最新非空快照且未清空、未归档时是当前卡（`is-current`），默认展开（`data-default-open="1" open`）；手动收起会把 key 记入 `S.closedDetails`，后续计划更新/重绘仍保持收起，切会话视图时清空。
+  - 更早的快照或清空后的旧快照（`is-history`，可叠加 `is-done`）默认收起，摘要计数显示 `当时 x/y 完成`。
+  - 最新快照全部 `done` 且之后出现新的用户消息时为归档态（`is-archived`，绿色完成态）并按收起展示，可点开看完整步骤。
+- **卡片内容**（`render.js` 的 `planCardHtml` + `buildPlanView` / `planCardStateFor` / `planCardFromState` / `planCardStatesForTurns` 接管；`app.js` 的 `timelinePlanOpts` 让主渲染、加载更早和编辑态重建共享同一套 `{ plan, history, subagents, waiting }` 参数；`paintWaitingStrip` 只在无当前计划且等待时显示原最小等待条）：
+  - 摘要：`plan_id` 标签、目标、完成/进行中/阻塞计数（完成时改为 `验证 p/t 通过` + `未验证/验证失败/跳过` 计数）、等待态（仅当前未完成）、`计划变更 N`、更新时间。
+  - 展开体：分段进度条（done/进行中/blocked）、带状态圆点的紧凑步骤列表（`✓ / ◐ / ! / ○`，done 置灰、进行中高亮加粗、pending 弱化；`data-status`/`aria-label` 保留状态语义）、验证标签与 command/summary、备注；步骤列表自身表达态不再重复 `正在执行` 行、无左侧竖线；`最近变更` 为卡片内嵌套折叠 `<details class="fold plan-changes-fold">`（不再使用旧 tab 切换）；root 子任务聚合区挂在最新快照卡内。
+  - `planHeadline` / 折叠动作组摘要与等待态 fallback 保持不变；`waitingStripHtml` 保持不变并只用于无计划等待条。
+- **刷新与时间线效率**：`buildPlanView` 为每轮计算计划卡状态；`turnHtml` 的缓存键从整轮消息扩展到该轮的 `cardState.sig`（历史快照只依赖自身快照和是否已替换/清空，不被后续变更/子任务/等待态连累；只有最新卡跟随 `latest` 签名变化），卡片写 `data-plan-sig`。`paintTimeline` 不再因计划/子任务/等待变化重建整条时间线：最后一段/原最后一段仍走原有 `patchTurn` 局部替换；更早轮次的计划卡由 `syncOlderPlanCards` 只替换对应的 `<details class="plan-card">` 节点（手动展开状态仍走 `S.openDetails` / `S.closedDetails` / `restoreOpen`），其他动作组的懒加载 body 与展开状态不受影响。`refreshRuntimeDisplay` 继续调用 `paintTimeline()` 让等待/子任务更新落到时间线卡。
+- **测试**：`test/render.mjs` 重写/新增 `planCardHtml` 与 `buildTurns` 时间线快照用例（每轮一张、动作组后正文前、当前展开历史折叠、归档、清空、同轮多次更新、多进行中、验证/备注/转义、嵌套变更、子任务/等待、旧会话格式）；`test/browser.mjs` 更新所有原 Plan strip 用例为时间线卡并覆盖默认展开、手动收起跨更新保持、历史/归档折叠、嵌套最近变更、实时 SSE 更新、子任务/等待刷新以及旧轮次计划卡只局部替换不重建时间线；`npm test` 通过。
