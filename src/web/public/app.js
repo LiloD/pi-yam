@@ -4182,11 +4182,14 @@ function sideSearchBarHtml(scopeOn = false) {
   </div>`;
 }
 
-function sideFrameHtml(fixed, rows) {
+function sideFrameHtml(fixed, rows, shelves = '') {
+  const shelfBox = shelves.trim()
+    ? `<div class="side-shelves" id="inbox-shelves" data-morph="inbox-shelves">${shelves}</div>`
+    : '';
   return `<div class="side-fixed" data-morph="inbox-fixed">${fixed}</div>
   <div class="side-scroll" id="inbox-scroll" data-morph="inbox-scroll">
     <div class="side-rows" id="inbox-rows" data-morph="inbox-rows">${rows}</div>
-  </div>`;
+  </div>${shelfBox}`;
 }
 
 function sideSearchSummaryHtml(query, count) {
@@ -4446,10 +4449,9 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
   }
   const shelves = S.inboxShelves;
   const shelfOpen = (name) => shelves[name] === true;
-  const firstShelf = ['working', 'settled', 'archived'].find((name) => view[name].length > 0) || null;
-  const shelfHead = (name, label, count) => `<button type="button" class="shelf-head${name === firstShelf ? ' shelf-dock' : ''}" id="inbox-shelf-${name}"
+  const shelfHead = (name, label, count) => `<button type="button" class="shelf-head" id="inbox-shelf-${name}"
     data-shelf-toggle="${name}" aria-expanded="${shelfOpen(name)}" title="${shelfOpen(name) ? '收起' : '展开'}">
-    <span class="shelf-name">${label}</span><span class="shelf-count">${count}</span>
+    <span class="shelf-name">${label}</span><span class="shelf-rule" aria-hidden="true"></span><span class="shelf-count">${count}</span>
     <span class="caret${shelfOpen(name) ? ' open' : ''}"></span></button>`;
   const shelfRows = (name, rows) => (shelfOpen(name) ? rows : rows.filter((r) => r.key === currentKey));
   const workingRows = shelfRows('working', view.working);
@@ -4492,13 +4494,14 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
   const emptyHtml = scopeOn
     ? sideFilterEmptyHtml()
     : `<div class="item"><span class="sub">${emptyText}</span></div>`;
-  return sideFrameHtml(
-    fixed,
-    `
+  const rows = `
       ${extraRowHtml}
       ${view.pinned.map((r) => rowHtml(r)).join('')}
       ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
       ${activeMore}${activeLess}
+      ${empty && !extraRowHtml ? emptyHtml : ''}
+    `;
+  const shelfHtml = `
       ${
         view.working.length
           ? shelfHead('working', 'Working', view.working.length) + workingRows.map((r) => rowHtml(r)).join('')
@@ -4520,9 +4523,8 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
             archivedRows.map((r) => rowHtml(r)).join('')
           : ''
       }
-      ${empty && !extraRowHtml ? emptyHtml : ''}
-    `,
-  );
+    `;
+  return sideFrameHtml(fixed, rows, shelfHtml);
 }
 
 function envFilterPanelHtml(selection) {

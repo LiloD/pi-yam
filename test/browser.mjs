@@ -7733,6 +7733,21 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
     await page.evaluate(`document.getElementById('btn-inbox-more-settled').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 17`), '分页加载全部 Settled 会话');
     assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-more-settled')`), false, '全部加载完就不再显示分页按钮');
+    const shelfScroll = await page.evaluate(`(() => {
+      const shelves = document.getElementById('inbox-shelves');
+      const ws = document.getElementById('ws-list').getBoundingClientRect();
+      const rect = shelves.getBoundingClientRect();
+      return {
+        overflowY: getComputedStyle(shelves).overflowY,
+        scrolls: shelves.scrollHeight > shelves.clientHeight,
+        within: rect.bottom <= ws.bottom + 1,
+        mainHeight: document.getElementById('inbox-scroll').clientHeight,
+      };
+    })()`);
+    assert.equal(shelfScroll.overflowY, 'auto', 'shelves 固定在底部，内容过长时自身滚动');
+    assert.equal(shelfScroll.scrolls, true, '展开 17 条 Settled 后 shelves 区内部滚动');
+    assert.equal(shelfScroll.within, true, 'shelves 区不超出侧栏底部');
+    assert.ok(shelfScroll.mainHeight > 0, 'shelves 过长时主滚动区仍保留高度');
 
     await page.evaluate(`(${rowCall(w1Pin, `row.querySelector('[data-row-menu-ws]').click(), 1`)})`);
     assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`), '点 ⋯ 打开行菜单');
@@ -8652,9 +8667,31 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
       '超出部分有「还有 N 条」入口',
     );
     assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-less-active')`), false);
+    const fixedBefore = await page.evaluate(`(() => {
+      const head = document.getElementById('inbox-shelf-settled').getBoundingClientRect();
+      return { top: head.top, bottom: head.bottom };
+    })()`);
     await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`), '点击后展开全部活跃会话');
     assert.ok(await page.waitFor(`!!document.getElementById('btn-inbox-less-active')`), '展开后提供收起入口');
+    const fixedAfter = await page.evaluate(`(() => {
+      const head = document.getElementById('inbox-shelf-settled');
+      const rect = head.getBoundingClientRect();
+      const ws = document.getElementById('ws-list').getBoundingClientRect();
+      const scroll = document.getElementById('inbox-scroll');
+      return {
+        top: rect.top,
+        bottom: rect.bottom,
+        wsBottom: ws.bottom,
+        inScroll: scroll.contains(head),
+        shelvesInScroll: scroll.contains(document.getElementById('inbox-shelves')),
+      };
+    })()`);
+    assert.equal(fixedAfter.top, fixedBefore.top, '展开活跃会话不会把底部 shelves 挤下去');
+    assert.equal(fixedAfter.bottom, fixedBefore.bottom, '展开活跃会话后 shelves 高度不变');
+    assert.equal(fixedAfter.inScroll, false, 'Settled 架不在主滚动区里');
+    assert.equal(fixedAfter.shelvesInScroll, false, '整个 shelves 区不在主滚动区里');
+    assert.ok(fixedAfter.bottom <= fixedAfter.wsBottom + 1, 'Settled 架固定在侧栏可见范围内');
 
     // 行菜单监听的是新的内部滚动容器：滚列表时会收起
     await page.evaluate(`document.querySelector('#inbox-rows [data-row-menu-ws]').click(), true`);
@@ -8707,27 +8744,47 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     );
     await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 0; s.dispatchEvent(new Event('scroll')); return true; })()`);
 
-    // 3) 架头样式与贴底标记
+    // 3) 架头样式：标题 + 延伸横线 + 计数 + 折叠尖括号
     const headStyle = await page.evaluate(`(() => {
       const el = document.getElementById('inbox-shelf-settled');
       const cs = getComputedStyle(el);
+      const name = el.querySelector('.shelf-name')?.getBoundingClientRect();
+      const ruleEl = el.querySelector('.shelf-rule');
+      const rule = ruleEl?.getBoundingClientRect();
+      const ruleStyle = ruleEl ? getComputedStyle(ruleEl) : null;
+      const count = el.querySelector('.shelf-count')?.getBoundingClientRect();
+      const caret = el.querySelector('.caret')?.getBoundingClientRect();
       return {
         height: el.getBoundingClientRect().height,
         fontSize: cs.fontSize,
         fontWeight: cs.fontWeight,
         textTransform: cs.textTransform,
         color: cs.color,
-        dock: el.classList.contains('shelf-dock'),
-        archivedDock: document.getElementById('inbox-shelf-archived')?.classList.contains('shelf-dock'),
+        hasRule: Boolean(ruleEl),
+        ruleWidth: rule?.width || 0,
+        ruleHeight: rule?.height || 0,
+        ruleFlexGrow: ruleStyle?.flexGrow,
+        ruleAfterName: Boolean(name && rule && name.right <= rule.left + 1),
+        countAfterRule: Boolean(rule && count && rule.right <= count.left + 1),
+        caretAfterCount: Boolean(count && caret && count.right <= caret.left + 1),
+        caretWidth: caret?.width || 0,
+        hasDockClass: el.classList.contains('shelf-dock'),
       };
     })()`);
     assert.ok(headStyle.height >= 28, '架头热区高度至少 28px');
-    assert.equal(headStyle.fontSize, '12px');
+    assert.equal(headStyle.fontSize, '11px');
     assert.equal(headStyle.fontWeight, '500');
     assert.equal(headStyle.textTransform, 'none');
     assert.notEqual(headStyle.color, 'rgb(124, 133, 148)', '架头颜色比行内 meta 更亮');
-    assert.equal(headStyle.dock, true, '第一个可见架子带贴底类');
-    assert.equal(headStyle.archivedDock, false, '后续架子不重复贴底');
+    assert.equal(headStyle.hasRule, true, '架头有延伸横线');
+    assert.ok(headStyle.ruleWidth >= 40, '横线占据标题与计数之间的剩余宽度');
+    assert.ok(headStyle.ruleHeight >= 0.5 && headStyle.ruleHeight <= 1.5, '横线是 1px 细线');
+    assert.equal(headStyle.ruleFlexGrow, '1', '横线随宽度弹性伸展');
+    assert.equal(headStyle.ruleAfterName, true, '横线排在标题之后');
+    assert.equal(headStyle.countAfterRule, true, '计数排在横线之后');
+    assert.equal(headStyle.caretAfterCount, true, '折叠尖括号排在最右');
+    assert.ok(headStyle.caretWidth >= 12, '折叠按钮保留点击热区');
+    assert.equal(headStyle.hasDockClass, false, '固定底部后不再需要 shelf-dock 类');
 
     // 4) 收起后仍保留当前选中的活跃会话
     await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
