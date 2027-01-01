@@ -838,6 +838,7 @@ const S = {
     transcriptAbort: null,
     transcriptPendingKey: null,
     detailKey: null,
+    detailCache: null,
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
@@ -1633,7 +1634,7 @@ marked.use({
 
 const UNSAFE = 'script,style,iframe,object,embed,link,meta,base,form';
 
-function sanitize(html) {
+function sanitize(html, ctx = {}) {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   for (const el of tpl.content.querySelectorAll(UNSAFE)) el.remove();
@@ -1652,16 +1653,16 @@ function sanitize(html) {
       el.setAttribute('rel', 'noreferrer');
     }
   }
-  fixImages(tpl.content);
-  fixLinks(tpl.content);
-  linkifyCode(tpl.content);
+  fixImages(tpl.content, ctx);
+  fixLinks(tpl.content, ctx);
+  linkifyCode(tpl.content, ctx);
   return tpl.innerHTML;
 }
 
-function fixLinks(root) {
+function fixLinks(root, { cwd = S.detail?.dir, envId = S.envId } = {}) {
   for (const el of root.querySelectorAll('a')) {
     const dest = el.getAttribute('href') || '';
-    const url = markdownLinkUrl(dest, S.detail?.dir);
+    const url = markdownLinkUrl(dest, cwd, envId);
     if (!url) continue;
     el.setAttribute('href', url);
     el.setAttribute('target', '_blank');
@@ -1669,10 +1670,10 @@ function fixLinks(root) {
   }
 }
 
-function linkifyCode(root) {
+function linkifyCode(root, { envId = S.envId } = {}) {
   for (const el of root.querySelectorAll('code')) {
     if (el.closest('pre') || el.closest('a')) continue;
-    const href = codeLinkHref(el.textContent || '') || codeFileHref(el.textContent || '');
+    const href = codeLinkHref(el.textContent || '') || codeFileHref(el.textContent || '', envId);
     if (!href) continue;
     const a = document.createElement('a');
     a.className = 'code-link';
@@ -1684,10 +1685,10 @@ function linkifyCode(root) {
   }
 }
 
-function fixImages(root) {
+function fixImages(root, { cwd = S.detail?.dir, envId = S.envId } = {}) {
   for (const el of root.querySelectorAll('img')) {
     const dest = el.getAttribute('src') || '';
-    const url = markdownImageUrl(dest, S.detail?.dir);
+    const url = markdownImageUrl(dest, cwd, envId);
     if (!url) {
       el.replaceWith(imgAlt(el));
       continue;
@@ -1713,10 +1714,10 @@ function imgAlt(el, failed = false) {
   return span;
 }
 
-function md(text) {
+function md(text, ctx = {}) {
   if (!text) return '';
   try {
-    return sanitize(marked.parse(wrapSpacedImagePaths(String(text))));
+    return sanitize(marked.parse(wrapSpacedImagePaths(String(text))), ctx);
   } catch {
     return `<pre>${esc(text)}</pre>`;
   }
@@ -2452,6 +2453,7 @@ function resetEnvironmentClient(targetId) {
     transcriptAbort: null,
     transcriptPendingKey: null,
     detailKey: null,
+    detailCache: null,
     scrollDetail: false,
   };
   S.settings = { open: false, data: null, active: '', status: null, pending: 0 };
@@ -7525,11 +7527,12 @@ function launcherRowHtml(row, index, selected) {
   </div>`;
 }
 
-function launcherMessageHtml(msg) {
+function launcherMessageHtml(msg, row) {
   const cls = msg.role === 'user' ? 'user' : 'assistant';
+  const ctx = { cwd: row?.wsDir || S.detail?.dir, envId: row?.envId || S.envId };
   return `<div class="launcher-detail-msg ${cls}">
     <div class="launcher-detail-msg-role">${esc(msg.label || '')}</div>
-    <div class="launcher-detail-msg-text">${esc(msg.text)}</div>
+    <div class="launcher-detail-msg-text">${md(msg.text, ctx)}</div>
   </div>`;
 }
 
@@ -7557,7 +7560,7 @@ function launcherDetailHtml(row) {
     }
   }
   const body = messages.length
-    ? messages.map(launcherMessageHtml).join('')
+    ? messages.map((msg) => launcherMessageHtml(msg, row)).join('')
     : loaded
       ? '<div class="launcher-detail-empty">（没有消息）</div>'
       : '<div class="launcher-detail-empty">加载最近会话…</div>';
@@ -7596,7 +7599,28 @@ function paintLauncher() {
   const prevAtBottom = prevMessages
     ? prevMessages.scrollHeight - prevMessages.scrollTop - prevMessages.clientHeight < 4
     : true;
-  if (detail) detail.innerHTML = launcherDetailHtml(selected);
+  const transcript = selected ? S.launcher.transcripts[selected.key] || null : null;
+  const detailMeta = selected
+    ? [
+        selected.key,
+        selected.title || '',
+        selected.preview || '',
+        selected.lastPreview || '',
+        selected.lastRole || '',
+        selected.wsDir || '',
+        selected.envId || '',
+      ].join('\u0000')
+    : '';
+  const detailCache = S.launcher.detailCache;
+  if (
+    detail &&
+    (!detailCache || detailCache.detail !== detail || detailCache.meta !== detailMeta || detailCache.transcript !== transcript)
+  ) {
+    detail.innerHTML = launcherDetailHtml(selected);
+    highlightAll(detail);
+    addCopyButtons(detail);
+    S.launcher.detailCache = { detail, meta: detailMeta, transcript };
+  }
   const detailMessages = detail?.querySelector('#launcher-detail-messages');
   if (detailMessages) {
     if (prevDetailKey !== selected?.key || S.launcher.scrollDetail || prevAtBottom) {
@@ -7745,6 +7769,7 @@ function resetLauncherTranscript() {
   cancelLauncherTranscript();
   S.launcher.transcripts = {};
   S.launcher.transcriptLoading = new Set();
+  S.launcher.detailCache = null;
 }
 
 function scheduleLauncherTranscript(row) {

@@ -1584,10 +1584,11 @@ export function setRenderEnvId(envId) {
   API_ENV = String(envId || '').trim();
 }
 
-function apiEnvPath(path) {
-  if (!API_ENV || typeof path !== 'string' || !path.startsWith('/api/')) return path;
+function apiEnvPath(path, envId = API_ENV) {
+  const id = String(envId || '').trim();
+  if (!id || typeof path !== 'string' || !path.startsWith('/api/')) return path;
   if (path.startsWith('/api/env/')) return path;
-  return `/api/env/${encodeURIComponent(API_ENV)}${path.slice(4)}`;
+  return `/api/env/${encodeURIComponent(id)}${path.slice(4)}`;
 }
 
 function withToken(url) {
@@ -1641,10 +1642,10 @@ export function codeLinkHref(text) {
 // 本地文件链接走路径式 URL（/api/file/<路径段>）：html 页里的相对链接能按目录解析；
 // 凭据走 cookie，不进页面 URL（沙箱页里的脚本读得到 URL）。
 // 查询式 /api/file?path= 继续留给 markdown 图片等老用法。
-export function filePathUrl(file) {
+export function filePathUrl(file, envId = API_ENV) {
   const p = String(file ?? '').replace(/\\/g, '/');
   if (!p) return null;
-  return apiEnvPath(`/api/file/${p.split('/').map(encodeURIComponent).join('/')}`);
+  return apiEnvPath(`/api/file/${p.split('/').map(encodeURIComponent).join('/')}`, envId);
 }
 
 export function autolinkPrefix(text) {
@@ -1660,11 +1661,11 @@ const REMOTE_IMG = /^(?:https?|blob):/i;
 const SCHEME_LIKE = /^[a-z][a-z\d+.-]*:/i;
 const WINDOWS_DRIVE = /^[a-z]:[/\\]/i;
 
-export function markdownImageUrl(dest, cwd) {
+export function markdownImageUrl(dest, cwd, envId = API_ENV) {
   const raw = String(dest ?? '').trim();
   if (!raw) return null;
 
-  if (raw.startsWith('/api/')) return withToken(apiEnvPath(raw));
+  if (raw.startsWith('/api/')) return withToken(apiEnvPath(raw, envId));
 
   const cut = raw.search(/[?#]/);
   let p;
@@ -1688,7 +1689,7 @@ export function markdownImageUrl(dest, cwd) {
       p = `${base}/${p}`;
     }
   }
-  return withToken(apiEnvPath(`/api/file?path=${encodeURIComponent(p)}`));
+  return withToken(apiEnvPath(`/api/file?path=${encodeURIComponent(p)}`, envId));
 }
 
 export function fileLinkPath(dest, cwd) {
@@ -1736,24 +1737,24 @@ export function fileLinkPath(dest, cwd) {
 
 // markdown 里的 [x](href)：本地路径 / file:// 改写成可点击的 /api/file/ 地址；
 // 远端链接、锚点、其它 scheme 返回 null（调用方保持原样）。
-export function markdownLinkUrl(dest, cwd) {
+export function markdownLinkUrl(dest, cwd, envId = API_ENV) {
   const raw = String(dest ?? '').trim();
   if (!raw || raw.startsWith('#') || raw.startsWith('?')) return null;
   if (/^(?:https?|mailto|tel|blob|data):/i.test(raw)) return null;
   const p = fileLinkPath(raw, cwd);
-  return p ? filePathUrl(p) : null;
+  return p ? filePathUrl(p, envId) : null;
 }
 
 const CODE_PATH = /^(?:[A-Za-z]:[\\/]|file:\/\/|\/)/i;
 
 // 行内代码里的本机绝对路径也点得开；/help、/api/... 这类不当文件。
-export function codeFileHref(text) {
+export function codeFileHref(text, envId = API_ENV) {
   const s = String(text ?? '').trim();
   if (!s || /[\r\n]/.test(s) || !CODE_PATH.test(s) || /^\/api\//i.test(s)) return null;
   const p = fileLinkPath(s, null);
   if (!p) return null;
   if (p.startsWith('/') && !p.slice(1).includes('/') && !/\.[A-Za-z0-9]+$/.test(p)) return null;
-  return filePathUrl(p);
+  return filePathUrl(p, envId);
 }
 
 const SPACED_IMAGE = /(\[[^\]]*\]\()((?:[A-Za-z]:[\\/]|\/|file:\/\/\/)[^)"'\n]*[ \t][^)"'\n]*)\)/g;

@@ -3151,3 +3151,16 @@ test('render：设置环境后资源 URL 带 /api/env/:envId 前缀', () => {
     setRenderEnvId('');
   }
 });
+
+test('render：markdown 和文件 URL 支持按调用显式传环境', () => {
+  setImageToken('');
+  setRenderEnvId('prod');
+  try {
+    assert.equal(markdownImageUrl('/tmp/a.png', null, 'devbox'), '/api/env/devbox/file?path=%2Ftmp%2Fa.png');
+    assert.equal(markdownLinkUrl('/tmp/a.html', null, 'local'), '/api/env/local/file//tmp/a.html');
+    assert.equal(filePathUrl('/tmp/x.html', 'local'), '/api/env/local/file//tmp/x.html');
+    assert.equal(codeFileHref('/tmp/x.js', 'local'), '/api/env/local/file//tmp/x.js');
+  } finally {
+    setRenderEnvId('');
+  }
+});
