@@ -242,7 +242,7 @@ yam watch ls / log <id> / status
 yam watch pause <id> / resume <id> / rm <id> / stop
 ```
 
-检查脚本 `exit 0` 时 stdout 是状态指纹：默认第一次成功只记基线，之后有变化才触发；`watch add` 会同步跑一次首轮检查并打印结果（基线是什么、当前是否已经失败当场可见），需要把首轮输出也当事件投递就加 `--notify-initial`；失败按指数退避重试，连续失败标为 `broken`。完整选项和约定看 `yam watch --help`。
+检查脚本 `exit 0` 时 stdout 是状态指纹：默认第一次成功只记基线，之后有变化才触发；`watch add` 会同步跑一次首轮检查并打印结果（基线是什么、当前是否已经失败当场可见），需要把首轮输出也当事件投递就加 `--notify-initial`；失败按指数退避重试，连续失败标为 `broken`。脚本只该让「需要 agent 动手的变化」改变 stdout（过程状态保持输出不变），并把触发后要用的信息（失败 job / run id、新评论正文等）直接打进来，避免每次都白叫醒一轮；同一个 watch 在会话消费前连发的多条变化只投递最新一条；`--note` 每次触发都会重复，写短。完整选项和约定看 `yam watch --help`。
 
 ## 联网搜索
 

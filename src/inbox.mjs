@@ -183,10 +183,22 @@ export function pendingCount(home, sessionId) {
   return count;
 }
 
+export function coalesceWatchEvents(events) {
+  if (!Array.isArray(events)) return [];
+  const lastIndex = new Map();
+  events.forEach((ev, i) => {
+    if (ev && typeof ev.watchId === 'string' && ev.watchId) lastIndex.set(ev.watchId, i);
+  });
+  return events.filter((ev, i) => {
+    const id = ev && typeof ev.watchId === 'string' ? ev.watchId : '';
+    return !id || lastIndex.get(id) === i;
+  });
+}
+
 export function formatEventsMessage(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
   const blocks = [];
-  for (const ev of events) {
+  for (const ev of coalesceWatchEvents(events)) {
     const note = escapeTagText(ev.note ? ev.note : '（无）');
     const cleanup = `不再需要时：\`yam watch rm ${ev.watchId}\``;
     if (ev.kind === 'error') {
