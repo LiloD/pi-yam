@@ -70,11 +70,10 @@ yam --env prod watch ls
 - 视图写进 URL，支持刷新、深链接和浏览器前进/后退：
   ```text
   /e/:envId                         环境根（空视图/工作区入口）
-  /e/:envId/w/:wsId                 打开 workspace
-  /e/:envId/w/:wsId/new             新会话草稿
+  /e/:envId/w/:wsId                 打开 workspace 的新会话页
   /e/:envId/w/:wsId/s/:sessionId    打开会话
   ```
-  `sessionId` 使用 pi 会话自身的稳定 id（不是会话文件绝对路径）；新会话发送后会 `replaceState` 换成正式会话 URL，不额外增加 history 条目；workspace/会话不存在时显示明确错误页。深链接请求会由服务端同步 `yam-env` cookie，并 fallback 到前端路由。
+  旧的新会话深链接 `/e/:envId/w/:wsId/new` 仍兼容解析到 `/w/:wsId`。`sessionId` 使用 pi 会话自身的稳定 id（不是会话文件绝对路径）；新会话发送后会 `replaceState` 换成正式会话 URL，不额外增加 history 条目；workspace/会话不存在时显示明确错误页。深链接请求会由服务端同步 `yam-env` cookie，并 fallback 到前端路由。
 - 会话内的子 tab（对话/子代理/高亮/计划/Tree/Role/文件/Watch）作为可选查询参数 `?tab=plan|tree|files|...` 放在同一 URL 上，默认 `chat` 时省略；切 tab 用 `replaceState` 更新 URL，不产生额外 history 条目，刷新/深链接/分享可恢复对应视图；不可见或非法 tab 回退到 `chat`。
 
 ## 运行时与状态文件

@@ -366,7 +366,7 @@ test('web：页面记的 agent key 过期了，同一个会话的事件也不能
 
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1' && !!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
+      await page.waitFor(`!!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
       '侧栏里要有会话',
     );
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
@@ -1306,13 +1306,15 @@ test('web：主区域换成 tab，面板换着看不丢位置（真浏览器）'
     );
 
     await page.evaluate(`document.querySelector('[data-ws="w2"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w2') && !!document.querySelector('#tabs-nav')`), '要切到 w2');
-    assert.equal(await page.evaluate(tab), 'chat', '没来过的 workspace 默认停在对话');
-    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.head h1.title')?.textContent.includes('w1') && !!document.querySelector('#tabs-nav')`), '要切回 w1');
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w2' && !!document.querySelector('[data-new-page]')`),
+      '点 workspace 行进入独立新会话页',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#tabs-nav')`), false, '没有选中会话时不再有 workspace 概览页的 tab 栏');
+    await page.evaluate(`${sess('s1')}.click(), true`);
     assert.ok(
       await page.waitFor(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane === 'files'`),
-      '切回来要恢复 w1 上次停的那个 tab',
+      '直接点回会话要恢复它上次停的那个 tab',
     );
     assert.ok(await page.waitFor(`document.querySelectorAll('#pane-files .crumbs button').length >= 2`), '目录也要接回离开时那个');
     assert.deepEqual(
@@ -3391,13 +3393,18 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     })()`);
     await type('你好');
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 你好')`), '先发一句把 agent 连上');
+    assert.ok(await page.waitFor(`document.getElementById('timeline').innerText.includes('echo: 你好')`), '新会话页等待响应时先显示乐观回显');
+    assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应确实还扣在测试手里');
+    await type('/');
+    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
+    await page.evaluate(`window.__releasePrompt()`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('echo: 你好')`),
+      '先发一句把 agent 连上',
+    );
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '新会话发完消息输入框还在');
 
     await type('/');
-    assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
-    assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应确实还扣在测试手里');
-    await page.evaluate(`window.__releasePrompt()`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 6`), '连上后要列出 yam 命令 + 三条 pi 命令');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
@@ -4599,7 +4606,7 @@ test('web：快照响应慢到时，期间 SSE 追加的消息不能被快照整
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1' && !!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
+      await page.waitFor(`!!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`),
       '侧栏里要有会话',
     );
 
@@ -4753,9 +4760,14 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       'w2 的 2 条都在',
     );
 
-    // 点 workspace 行只是选中主区域，侧栏仍保持平铺
+    // 点 workspace 行直接进它的独立新会话页，侧栏仍保持平铺
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w1'`), '点 workspace 行切换主区域');
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w1' && !!document.querySelector('[data-new-page]')`),
+      '点 workspace 行进入独立新会话页',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('.ov, [data-ov-file]')`), false, '不再有 workspace 会话清单概览');
+    assert.equal(await page.evaluate(`!!document.querySelector('#tabs-nav')`), false, '不再有 workspace 概览页的 tab 栏');
     assert.equal(await page.evaluate(`document.querySelectorAll('.ws-block').length`), 2, '侧栏不切到单 workspace 视图');
     assert.equal(await page.evaluate(`document.querySelector('.side-view-label')?.innerText`), 'workspace 视图');
 
@@ -4908,7 +4920,11 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
     })()`);
     assert.ok(await page.waitFor(`!document.getElementById('btn-create').disabled`), '新 id 可用');
     await page.evaluate(`document.getElementById('btn-create').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === 'w3'`), '新建 workspace 后切换过去');
+    assert.ok(
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w3' && !!document.querySelector('[data-new-page]')`),
+      '新建 workspace 后进入它的新会话页',
+    );
+    assert.equal(await page.evaluate(`document.getElementById('btn-del-ws')?.innerText`), '删除 workspace', '空 workspace 也能在新会话页删除');
     assert.ok(
       await page.waitFor(`(() => {
         const row = [...document.querySelectorAll('[data-block="w1"] [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenW1File)});
@@ -4932,6 +4948,14 @@ test('web：侧栏按 workspace 分组，没有下拉框和单选 workspace 视�
       await page.evaluate(`!!document.querySelector('.ws-badge.connected')`),
       false,
       'workspace 行不再显示连接徽章',
+    );
+
+    await page.evaluate(`document.getElementById('btn-del-ws').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('.modal-title')?.innerText === '删除 workspace？'`), '删除 workspace 前要二次确认');
+    await page.evaluate(`document.querySelector('.modal form').requestSubmit(), true`);
+    assert.ok(
+      await page.waitFor(`!document.querySelector('[data-ws="w3"]') && document.querySelector('#main')?.innerText.includes('选一个 workspace')`),
+      '新会话页能删除空 workspace 并回到空白页',
     );
   } finally {
     if (page) await page.close();
@@ -5050,7 +5074,7 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
       await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === 'w1' && !!document.querySelector('[data-new-page]')`),
       'workspace 行快捷 + 直接进入独立新会话页',
     );
-    assert.equal(await page.evaluate(`!!document.querySelector('.ov')`), false, '独立新会话页不再显示 workspace 会话清单');
+    assert.equal(await page.evaluate(`!!document.querySelector('.ov, [data-ov-file]')`), false, '独立新会话页不显示 workspace 会话清单');
     assert.equal(await page.evaluate(`!!document.querySelector('.new-session-head')`), false, '新会话页不再显示顶部 workspace / 新建会话面包屑');
     assert.match(
       await page.evaluate(`document.getElementById('new-session-sub')?.innerText || ''`),
@@ -5214,14 +5238,19 @@ test('web：新建会话发送时不串入同 workspace 其他 agent 的事件�
     await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && !!document.getElementById('input')`), '进入独立新会话页');
     await sendInComposer('pulse:15:300:LEAKED-A');
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('LEAKED-A') || false`), '会话 A 要持续产出事件');
+    assert.ok(
+      await page.waitFor(
+        `!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('LEAKED-A') || false`,
+      ),
+      '会话 A 要持续产出事件',
+    );
 
     await page.evaluate(`document.querySelector('[data-new-sess-ws="w1"]').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-new-page]') && document.getElementById('input')?.value === ''`), '再开一个新会话页');
     await sendInComposer('thinkfirst:150');
     assert.ok(
       await page.waitFor(
-        `document.getElementById('timeline')?.innerText.includes('想好了') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && document.querySelectorAll('#timeline details.fold.actions').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
+        `!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('想好了') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && document.querySelectorAll('#timeline details.fold.actions').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
       ),
       '新会话 B 要收到自己的回复并收尾',
     );
@@ -5374,7 +5403,7 @@ test('web：新会话等待发送时，其他会话的事件和扩展预填不�
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
     await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入 workspace 概览');
+    assert.ok(await page.waitFor(`!!document.getElementById('input')`), '进入独立新会话页');
     await page.evaluate(`(() => {
       const orig = window.fetch.bind(window);
       window.__releasePrompt = null;
@@ -5394,7 +5423,7 @@ test('web：新会话等待发送时，其他会话的事件和扩展预填不�
       el.dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('btn-send').click();
     })()`);
-    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('你好') || false`), '乐观回显先出来');
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('你好') || false`), '新会话页等待响应时乐观回显先出来');
     assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应扣在测试手里');
     const reqId = await page.evaluate(`window.__promptRequestId`);
     assert.ok(typeof reqId === 'string' && reqId.length > 0, '新会话 prompt 请求要带 requestId');
@@ -10228,66 +10257,6 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
   }
 });
 
-test('web：「计划」tab 在没选中会话的 workspace 里给出空态而不是一直读取中（真浏览器）', async (t) => {
-  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
-
-  const { base, home } = makeHome();
-  const sessionsRoot = path.join(base, 'pi-sessions');
-  const srv = await serve({
-    home,
-    port: 0,
-    pi: FAKE,
-    idleMs: 0,
-    sessionRoot: sessionsRoot,
-    handleSignals: false,
-    quiet: true,
-  });
-
-  let page;
-  try {
-    const url = `http://127.0.0.1:${srv.port}`;
-    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
-    const post = async (p, body) =>
-      (await fetch(url + p, { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
-
-    const created = await post('/api/workspaces', { role: 'dev', id: 'w1' });
-    writeSession(
-      sessionsRoot,
-      created.workspace,
-      [
-        { role: 'user', timestamp: 1, content: [{ type: 'text', text: '你好' }] },
-        { role: 'assistant', timestamp: 2, content: [{ type: 'text', text: '在的' }] },
-      ],
-      'no-sess',
-    );
-
-    page = await openBrowser({ tag: 'plan-empty', width: 1000, height: 800, dpr: 1 });
-    await page.navigate(`${url}/?t=${srv.token}`);
-    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace 分组');
-    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#tab-plan')`), '没选中会话时也有「计划」tab');
-    await page.evaluate(`document.querySelector('#tab-plan').click(), true`);
-    assert.ok(
-      await page.waitFor(`document.getElementById('pane-plan')?.innerText.includes('还没选中会话')`),
-      '没选中会话时给出空态提示，不能一直停在读取中',
-    );
-    assert.equal(
-      await page.evaluate(`document.getElementById('pane-plan')?.innerText.includes('读取中')`),
-      false,
-      '不能显示读取中',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-metrics-refresh')?.disabled === true`),
-      true,
-      '没有会话时刷新按钮禁用',
-    );
-  } finally {
-    if (page) await page.close();
-    await new Promise((r) => srv.server.close(r));
-    removeDirSync(base);
-  }
-});
-
 test('web：侧栏搜索框在所有视图都可用，新建会话入口在头部（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -10512,8 +10481,8 @@ test('web：workspace 名称创建可设、双击改名，侧栏/头部/选择�
     assert.ok(await page.waitFor(`document.getElementById('new-id').value.length > 0`), '自动生成 id');
     await page.evaluate(`document.getElementById('btn-create').click(), true`);
     assert.ok(
-      await page.waitFor(`document.querySelector('.head .ws')?.innerText === '前端项目'`),
-      '新建时设置的名称立刻显示在 workspace 头部',
+      await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === '前端项目' && !!document.querySelector('[data-new-page]')`),
+      '新建时设置的名称立刻显示在新会话页标题里',
     );
 
     const state = await (await fetch(`${url}/api/state`, { headers: H })).json();
@@ -10537,7 +10506,7 @@ test('web：workspace 名称创建可设、双击改名，侧栏/头部/选择�
     );
 
     await page.evaluate(`document.querySelector('[data-ws="${ws.id}"]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('.head .ws')?.innerText === '前端项目'`), '会话页头部显示名称');
+    assert.ok(await page.waitFor(`document.getElementById('new-session-ws-picker')?.innerText === '前端项目'`), '新会话页标题显示名称');
 
     await page.evaluate(
       `document.querySelector('[data-ws="${ws.id}"] .id').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })), true`,
@@ -10553,9 +10522,9 @@ test('web：workspace 名称创建可设、双击改名，侧栏/头部/选择�
     })()`);
     assert.ok(
       await page.waitFor(
-        `!document.getElementById('modal') && !document.querySelector('.modal') && document.querySelector('[data-ws="${ws.id}"] .id')?.innerText === '改过的名字' && document.querySelector('.head .ws')?.innerText === '改过的名字'`,
+        `!document.getElementById('modal') && !document.querySelector('.modal') && document.querySelector('[data-ws="${ws.id}"] .id')?.innerText === '改过的名字' && document.getElementById('new-session-ws-picker')?.innerText === '改过的名字'`,
       ),
-      '改名后侧栏和头部一起更新',
+      '改名后侧栏和新会话页标题一起更新',
     );
     assert.ok(
       await page.evaluate(`!!document.querySelector('[data-block="${ws.id}"]') && !document.querySelector('[data-block="改过的名字"]')`) ,
@@ -13037,7 +13006,7 @@ test('web：路由首份 full 等流期间 mux 重建，恢复后仍继续打开
     await sleep(80);
     await page.evaluate(`window.__releaseFull(), true`);
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`, { tries: 120 }),
       '旧 full 被流换代拒绝后，路由应重试并打开新 workspace',
     );
     assert.ok((await page.evaluate(`window.__fullCount`)) > heldFullCount, '路由应重新发起本代 full 请求');
@@ -13072,7 +13041,7 @@ test('web：纯 SSE 断流事件推进 connGen，失联前 full 不能覆盖新 
     await sleep(50);
     await page.evaluate(`window.__releaseFull(), true`);
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`, { tries: 120 }),
       '纯 SSE closed 必须推进 connGen，旧 full 被丢弃后重试打开路由',
     );
   } finally {
@@ -13164,8 +13133,8 @@ test('web：旧 full 晚到不丢新 row 刚加入的 workspace（真浏览器�
     assert.ok(await page.waitFor(`window.__rowCount > 0 && !!document.querySelector('[data-ws="w2"]')`), '新 row 先返回并加入侧栏');
     await page.evaluate(`window.__releaseFull(), true`);
     assert.ok(
-      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.querySelector('.head .ws')?.innerText === 'w2'`, { tries: 120 }),
-      '旧 full 晚到后仍保留新 row 的 workspace，路由继续打开',
+      await page.waitFor(`!!document.querySelector('[data-ws="w2"]') && document.getElementById('new-session-ws-picker')?.innerText === 'w2'`, { tries: 120 }),
+      '旧 full 晚到后仍保留新 row 的 workspace，路由继续打开新会话页',
     );
   } finally {
     if (page) await page.close();

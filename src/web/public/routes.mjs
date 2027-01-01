@@ -15,7 +15,6 @@ export function buildRoute(ref = {}) {
   const base = `/e/${enc(envId)}`;
   if (!wsId) return base;
   const wsBase = `${base}/w/${enc(wsId)}`;
-  if (ref.newPage) return `${wsBase}/new`;
   if (ref.session) return `${wsBase}/s/${enc(ref.session)}`;
   return wsBase;
 }
@@ -30,23 +29,19 @@ export function parseRoute(input) {
   if (parts[0] !== 'e' || parts.length < 2) return null;
   const envId = dec(parts[1]);
   if (!envId) return null;
-  if (parts.length === 2) return { envId: normalizeEnvId(envId), wsId: null, session: null, newPage: false };
+  if (parts.length === 2) return { envId: normalizeEnvId(envId), wsId: null, session: null };
   if (parts[2] !== 'w' || parts.length < 4) return null;
   const wsId = dec(parts[3]);
   if (!wsId) return null;
-  const ref = workspaceRoute(envId, wsId);
+  const ref = { envId: normalizeEnvId(envId), wsId, session: null };
   if (parts.length === 4) return ref;
-  if (parts.length === 5 && parts[4] === 'new') return { ...ref, newPage: true };
+  if (parts.length === 5 && parts[4] === 'new') return ref;
   if (parts.length === 6 && parts[4] === 's') {
     const session = dec(parts[5]);
     if (!session) return null;
     return { ...ref, session };
   }
   return null;
-}
-
-function workspaceRoute(envId, wsId) {
-  return { envId: normalizeEnvId(envId), wsId, session: null, newPage: false };
 }
 
 export function routeEnvId(pathname) {

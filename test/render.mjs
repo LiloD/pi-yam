@@ -15,7 +15,6 @@ import {
   actionCoversMessage,
   clearToolBodies,
   ago,
-  overviewHtml,
   watchesHtml,
   marksHtml,
   subagentBarHtml,
@@ -1215,76 +1214,7 @@ test('render：动作组用时从本组第一个动作算起，不含中间等�
   assert.ok(!/10 分/.test(group), '不能显示成 10 分钟');
 });
 
-test('overview：点 workspace 进来先看会话清单，标题/状态/时间都对', () => {
-  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
-  const items = [
-    { file: '/s/a.jsonl', name: '修个 bug', messages: 12, mtime: now - 5 * 60 * 1000, streaming: true, attached: true },
-    { file: '/s/b.jsonl', preview: '看看这个接口', messages: 3, mtime: now - 3 * 60 * 60 * 1000, attached: true },
-    { file: '/s/c.jsonl', messages: 0, mtime: now - 40 * 1000 },
-  ];
-  const html = overviewHtml(items, now);
-
-  assert.equal((html.match(/class="ov-row"/g) || []).length, 3);
-  assert.equal((html.match(/data-ov-file="([^"]+)"/g) || []).length, 3);
-
-  assert.ok(html.includes('修个 bug'));
-  assert.ok(html.includes('看看这个接口'));
-
-  const DOT = 'style="animation-delay:-[\\d.]+s"';
-  assert.match(
-    html,
-    new RegExp(`<span class="dot running" ${DOT} title="agent 正在工作"></span>\\s*<span class="ov-main"><span class="ov-title">修个 bug`),
-  );
-  assert.match(
-    html,
-    /<span class="dot on" title="agent 已连接，空闲"><\/span>\s*<span class="ov-main"><span class="ov-title">看看这个接口/,
-  );
-  assert.match(html, /<span class="dot " title="没有 agent"><\/span>\s*<span class="ov-main"><span class="ov-title">\(空会话\)/);
-
-  assert.ok(html.includes('12 条消息 · 5 分钟前'));
-  assert.ok(html.includes('3 条消息 · 3 小时前'));
-  assert.ok(html.includes('刚刚'));
-
-  assert.ok(!html.includes('这个 workspace 里的会话'));
-  assert.match(html, /<div class="ov-head"><span class="ov-n">3<\/span> 个会话<\/div>/);
-  assert.ok(html.includes('点一条接着聊'));
-
-  const one = overviewHtml([items[0]], now);
-  assert.ok(!one.includes('ov-head'));
-  assert.equal((one.match(/class="ov-row"/g) || []).length, 1);
-  assert.ok(one.includes('点一条接着聊'));
-});
-
-test('overview：有未读的会话挂一个 unread 类，颜色交给 CSS 换', () => {
-  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
-  const items = [
-    { file: '/s/a.jsonl', name: '跑完还没看', mtime: now - 60_000, unread: true },
-    { file: '/s/b.jsonl', name: '看过了', mtime: now - 120_000, unread: false },
-  ];
-  const html = overviewHtml(items, now);
-
-  assert.match(html, /class="ov-row unread" data-ov-file="\/s\/a\.jsonl"/);
-  assert.match(html, /class="ov-row" data-ov-file="\/s\/b\.jsonl"/);
-  assert.ok(!html.includes('unread-mark'), '不要行尾的小方块');
-
-  const plain = overviewHtml([{ file: '/s/c.jsonl', mtime: now }], now);
-  assert.ok(!plain.includes('unread'));
-});
-
-test('overview：没有会话时直接说"当前没有会话"，并告诉用户发一条就是新会话；标题里的标签要转义', () => {
-  const empty = overviewHtml([], Date.UTC(2026, 0, 1));
-  assert.ok(!empty.includes('ov-row'));
-  assert.ok(empty.includes('当前没有会话'));
-  assert.ok(!empty.includes('ov-head'), '0 条就不摆数量了');
-  assert.ok(empty.includes('开启一条新会话'), '得告诉用户发消息就能开新会话');
-  assert.ok(!empty.includes('ov-tip'), '空状态只留一段话，不重复提示');
-
-  const evil = overviewHtml([{ file: '/s/x.jsonl', name: '<img src=x onerror=alert(1)>', mtime: 0 }]);
-  assert.ok(!evil.includes('<img'));
-  assert.ok(evil.includes('&lt;img'));
-});
-
-test('overview：ago 的口径', () => {
+test('ago：口径', () => {
   const now = Date.UTC(2026, 0, 1, 12, 0, 0);
   assert.equal(ago(now - 30 * 1000, now), '刚刚');
   assert.equal(ago(now - 5 * 60 * 1000, now), '5 分钟前');
@@ -1422,21 +1352,6 @@ test('sessionDotOf：连接、空闲、主 agent 在跑、等 subagent 分得清
 
   assert.equal(sessionDotOf({ attached: true, subagentRunning: 1 }, { busy: true }).cls, 'running');
   assert.equal(sessionDotOf({ attached: false, subagentRunning: 1 }, { busy: true }).cls, 'running');
-});
-
-test('overview：等 subagent 的会话用等待圆点，不显示数量', () => {
-  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
-  const html = overviewHtml(
-    [{ file: '/s/w.jsonl', name: '等 worker', messages: 2, mtime: now - 1000, attached: true, subagentRunning: 2 }],
-    now,
-  );
-  assert.match(
-    html,
-    /<span class="dot waiting" style="animation-delay:-[\d.]+s" title="主 agent 空闲，等子代理干完"><\/span>/,
-  );
-  assert.ok(html.includes('子代理在跑'));
-  assert.ok(!html.includes('等 2 个'));
-  assert.ok(!html.includes('2 个子代理'));
 });
 
 test('spinDelay：给 CSS 的负 delay，按 seed 错开相位', () => {
