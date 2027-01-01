@@ -6497,7 +6497,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget && !subagent) void connectAgent({ auto: true });
+  if (autoConnectTarget && !subagent) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 function liveWeight(m) {
@@ -6719,7 +6719,7 @@ async function selectSession(file, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget) void connectAgent({ auto: true });
+  if (autoConnectTarget) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 async function viewHistory(file) {
@@ -7122,7 +7122,7 @@ function tickSubagents() {
   loadSubagents({ quiet: true }).catch(() => {});
 }
 
-async function connectAgent({ auto = false } = {}) {
+async function connectAgent({ auto = false, touch = !auto } = {}) {
   if (S.pendingConnect || S.autoConnecting) return;
   const connId = ++S.connectSeq;
   const requestId = auto ? null : newRequestId();
@@ -7156,7 +7156,7 @@ async function connectAgent({ auto = false } = {}) {
     });
     if (!sameTarget()) return;
     rememberAgentStart(a.key, a.startedAt, a.sessionFile || session);
-    if (!S.view.subagent && session) touchActiveInboxSession(envId, ws, a.sessionFile || session);
+    if (touch && !S.view.subagent && session) touchActiveInboxSession(envId, ws, a.sessionFile || session);
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
       refreshSidebarOnly(ws);

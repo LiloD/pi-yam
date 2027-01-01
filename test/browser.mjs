@@ -8523,6 +8523,33 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
       '刷新后仍在 inbox 视图',
     );
     assert.deepEqual(await activeFiles(), [newFile, oldFile], '刷新后点击上浮的顺序保持');
+
+    const savedBeforeRoute = await page.evaluate(
+      `({ manual: localStorage.getItem('yam-inbox-manual'), orders: localStorage.getItem('yam-inbox-orders') })`,
+    );
+    await post('/api/ws/w1/stop', { session: oldFile });
+    await waitFor(
+      async () => {
+        const st = await (await fetch(`${url}/api/state?full=*`, { headers: H })).json();
+        const row = st.workspaces.flatMap((w) => w.sessions.items || []).find((s) => s.file === oldFile);
+        return row && !row.attached;
+      },
+      { timeoutMs: 15000, label: '旧会话 agent 已断开' },
+    );
+    await page.navigate(`${url}/e/local/w/w1/s/s-old-active?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`),
+      '直接打开未连接会话路由',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '路由打开仍自动连接');
+    assert.deepEqual(
+      await page.evaluate(
+        `({ manual: localStorage.getItem('yam-inbox-manual'), orders: localStorage.getItem('yam-inbox-orders') })`,
+      ),
+      savedBeforeRoute,
+      '路由自动连接不写入上浮记录',
+    );
+    assert.deepEqual(await activeFiles(), [newFile, oldFile], '路由自动连接不改变 Active 顺序');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
