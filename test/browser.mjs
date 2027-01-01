@@ -9397,7 +9397,28 @@ test('web：快捷键会话 launcher 列出已连接和未读会话，可搜索�
         { role: 'user', content: [{ type: 'text', text: 'alpha 会话内容' }] },
         { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新回复' }] },
         { role: 'user', content: [{ type: 'text', text: 'alpha 追问' }] },
-        { role: 'assistant', content: [{ type: 'text', text: 'alpha 最新结论' }] },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'text',
+              text: [
+                'alpha 最新结论',
+                '',
+                '| 年份 | 收益 |',
+                '| --- | --- |',
+                '| 2024 | **+11.21%** |',
+                '| 2025 | `+4.34%` |',
+                '',
+                '```js',
+                'const total = 42;',
+                '```',
+                '',
+                '[本地说明](notes/README.md)',
+              ].join('\n'),
+            },
+          ],
+        },
       ],
       'alpha',
       'sa',
@@ -9541,6 +9562,33 @@ test('web：快捷键会话 launcher 列出已连接和未读会话，可搜索�
       /用户[\s\S]*alpha 会话内容[\s\S]*助手[\s\S]*alpha 最新回复[\s\S]*用户[\s\S]*alpha 追问[\s\S]*助手[\s\S]*alpha 最新结论/,
       '右侧按时间顺序显示最近多条对话',
     );
+    const markdownDetail = await page.evaluate(`(() => {
+      const detail = document.getElementById('launcher-detail');
+      const table = detail?.querySelector('.launcher-detail-msg-text table');
+      const code = detail?.querySelector('.launcher-detail-msg-text pre code');
+      const link = detail?.querySelector('.launcher-detail-msg-text a');
+      return {
+        headers: [...(table?.querySelectorAll('th') || [])].map((el) => el.textContent),
+        rows: [...(table?.querySelectorAll('tbody tr') || [])].map((tr) => [...tr.children].map((td) => td.textContent)),
+        rawPipes: Boolean(detail?.innerText.includes('| --- |')),
+        strong: detail?.querySelector('.launcher-detail-msg-text strong')?.textContent,
+        inlineCode: [...(detail?.querySelectorAll('.launcher-detail-msg-text code') || [])].find((el) => !el.closest('pre'))?.textContent,
+        highlighted: Boolean(code?.classList.contains('hljs')),
+        copyButton: Boolean(detail?.querySelector('.launcher-detail-msg-text .code-wrap .copy-code')),
+        linkHref: link?.getAttribute('href') || '',
+      };
+    })()`);
+    assert.deepEqual(markdownDetail.headers, ['年份', '收益'], 'launcher 预览按 markdown 渲染表格');
+    assert.deepEqual(markdownDetail.rows, [
+      ['2024', '+11.21%'],
+      ['2025', '+4.34%'],
+    ]);
+    assert.equal(markdownDetail.rawPipes, false, '表格不显示原始竖线语法');
+    assert.equal(markdownDetail.strong, '+11.21%', '粗体正确渲染');
+    assert.equal(markdownDetail.inlineCode, '+4.34%', '行内代码正确渲染');
+    assert.equal(markdownDetail.highlighted, true, '代码块带语法高亮');
+    assert.equal(markdownDetail.copyButton, true, '代码块带复制按钮');
+    assert.match(markdownDetail.linkHref, /\/api\/env\/local\/file\/.*\/notes\/README\.md$/, '相对链接按会话 workspace 解析');
     assert.match(
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
       /3 个会话/,

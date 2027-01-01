@@ -1271,7 +1271,8 @@ details.event-card.err {
   font-family: var(--mono);
   margin-bottom: 2px;
 }
-.msg pre {
+.msg pre,
+.launcher-detail-msg-text pre {
 
   background: var(--bg);
   border: 1px solid var(--line);
@@ -1282,19 +1283,22 @@ details.event-card.err {
   font-size: 12.5px;
   margin: 8px 0;
 }
-.msg code {
+.msg code,
+.launcher-detail-msg-text code {
   font-family: var(--mono);
   font-size: 12.5px;
   background: var(--bg-3);
   padding: 1px 5px;
   border-radius: 4px;
 }
-.msg pre code {
+.msg pre code,
+.launcher-detail-msg-text pre code {
   background: none;
   padding: 0;
 }
 
-.msg a.code-link {
+.msg a.code-link,
+.launcher-detail-msg-text a.code-link {
   font-family: var(--mono);
   font-size: 12.5px;
   background: var(--bg-3);
@@ -1302,11 +1306,13 @@ details.event-card.err {
   border-radius: 4px;
 }
 
-.msg .code-wrap {
+.msg .code-wrap,
+.launcher-detail-msg-text .code-wrap {
   position: relative;
   margin: 8px 0;
 }
-.msg .code-wrap > pre {
+.msg .code-wrap > pre,
+.launcher-detail-msg-text .code-wrap > pre {
   margin: 0;
 }
 .copy-code {
@@ -1357,12 +1363,19 @@ details.event-card.err {
 .msg p + p {
   margin-top: 16px;
 }
+.launcher-detail-msg-text p {
+  margin: 6px 0;
+}
+.launcher-detail-msg-text p + p {
+  margin-top: 10px;
+}
 .msg ul {
   margin: 6px 0;
   padding-left: 20px;
 }
 
-.msg img {
+.msg img,
+.launcher-detail-msg-text img {
   display: block;
   max-width: min(100%, 720px);
   max-height: 480px;
@@ -4137,47 +4150,62 @@ button.mini.icon.cur {
 .msg h1,
 .msg h2,
 .msg h3,
-.msg h4 {
+.msg h4,
+.launcher-detail-msg-text h1,
+.launcher-detail-msg-text h2,
+.launcher-detail-msg-text h3,
+.launcher-detail-msg-text h4 {
   margin: 14px 0 6px;
   font-size: 14px;
   line-height: 1.4;
 }
-.msg h1 {
+.msg h1,
+.launcher-detail-msg-text h1 {
   font-size: 17px;
 }
-.msg h2 {
+.msg h2,
+.launcher-detail-msg-text h2 {
   font-size: 15.5px;
 }
 .msg ul,
-.msg ol {
+.msg ol,
+.launcher-detail-msg-text ul,
+.launcher-detail-msg-text ol {
   margin: 6px 0;
   padding-left: 22px;
 }
-.msg li {
+.msg li,
+.launcher-detail-msg-text li {
   margin: 3px 0;
 }
-.msg strong {
+.msg strong,
+.launcher-detail-msg-text strong {
   color: #f2f2f2;
 }
-.msg blockquote {
+.msg blockquote,
+.launcher-detail-msg-text blockquote {
   margin: 8px 0;
   padding: 2px 0 2px 12px;
   border-left: 2px solid var(--line);
   color: var(--dim);
 }
-.msg a {
+.msg a,
+.launcher-detail-msg-text a {
   color: var(--accent);
   text-decoration: none;
 }
-.msg a:hover {
+.msg a:hover,
+.launcher-detail-msg-text a:hover {
   text-decoration: underline;
 }
-.msg hr {
+.msg hr,
+.launcher-detail-msg-text hr {
   border: none;
   border-top: 1px solid var(--line);
   margin: 12px 0;
 }
-.msg table {
+.msg table,
+.launcher-detail-msg-text table {
   border-collapse: collapse;
   margin: 8px 0;
   font-size: 12.5px;
@@ -4185,17 +4213,21 @@ button.mini.icon.cur {
   overflow-x: auto;
 }
 .msg th,
-.msg td {
+.msg td,
+.launcher-detail-msg-text th,
+.launcher-detail-msg-text td {
   border: 1px solid var(--line);
   padding: 4px 9px;
   text-align: left;
   vertical-align: top;
 }
-.msg th {
+.msg th,
+.launcher-detail-msg-text th {
   background: var(--bg-3);
   font-weight: 600;
 }
-.msg pre code {
+.msg pre code,
+.launcher-detail-msg-text pre code {
   background: none;
   padding: 0;
 }
@@ -5927,8 +5959,13 @@ button.st-label:hover {
   color: var(--text);
   font-size: 12.5px;
   line-height: 1.6;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.launcher-detail-msg-text > :first-child {
+  margin-top: 0;
+}
+.launcher-detail-msg-text > :last-child {
+  margin-bottom: 0;
 }
 .launcher-empty {
   display: flex;
