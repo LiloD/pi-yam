@@ -2516,6 +2516,7 @@ function resetEnvironmentClient(targetId) {
   S.sendQueued = false;
   S.cmdBusy = new Set();
   S.echoed = null;
+  S.echoBase = null;
   S.pendingPeers = null;
   S.pendingAgentKey = null;
   S.pendingRequestId = null;
@@ -3663,7 +3664,7 @@ async function refreshTranscriptIfIdle() {
     } catch {}
     return;
   }
-  if (S.agentKey || S.live || S.autoConnecting) return;
+  if (S.agentKey || S.live || S.autoConnecting || S.sending || S.pendingConnect || S.streaming) return;
   try {
 
     const res = await loadTranscript(S.view.session, { ifChanged: true });
@@ -3719,6 +3720,7 @@ function resetViewFlags({ preserveMain = false } = {}) {
     S.autoConnecting = 0;
     S.compacting = false;
     S.echoed = null;
+    S.echoBase = null;
     S.pendingPeers = null;
     S.pendingAgentKey = null;
     S.pendingRequestId = null;
@@ -6568,6 +6570,48 @@ function incomingMessagesSince(seq) {
   return S.messageAdds.filter((x) => x.seq > seq).map((x) => x.msg);
 }
 
+function sameUserEcho(msg, echoed) {
+  if (!msg || !echoed || msg.role !== 'user' || echoed.role !== 'user') return false;
+  if (sameMergeMessage(msg, echoed)) return true;
+  const text = textOf(echoed.content);
+  if (text) return textOf(msg.content) === text;
+  return JSON.stringify(msg.content ?? null) === JSON.stringify(echoed.content ?? null);
+}
+
+function countUserEcho(messages, echoed) {
+  let count = 0;
+  for (const msg of messages) if (sameUserEcho(msg, echoed)) count += 1;
+  return count;
+}
+
+// 判断 transcript 是否已包含本次发送的服务端副本：历史已加载时比较等价用户消息数量；
+// 首次加载期间本地时间线为空，退化为要求服务端消息时间戳不早于本地回显。
+function transcriptHasEcho(messages, echoed) {
+  const base = S.echoBase;
+  if (base?.known) return countUserEcho(messages, echoed) > (base.count || 0);
+  const echoTs = Number(echoed?.timestamp);
+  if (!Number.isFinite(echoTs)) return false;
+  for (const msg of messages) {
+    if (!sameUserEcho(msg, echoed)) continue;
+    const ts = Number(msg?.timestamp);
+    if (Number.isFinite(ts) && ts >= echoTs) return true;
+  }
+  return false;
+}
+
+function mergeTranscriptMessages(base, sinceSeq) {
+  const echoed = S.echoed;
+  const incoming = incomingMessagesSince(sinceSeq);
+  if (!echoed) return mergeIncomingMessages(base, incoming);
+  let out = base;
+  for (const msg of incoming) {
+    if (msg === echoed && transcriptHasEcho(out, echoed)) continue;
+    out = mergeIncomingMessages(out, [msg]);
+  }
+  if (out.includes(echoed) || transcriptHasEcho(out, echoed)) return out;
+  return mergeIncomingMessages(out, [echoed]);
+}
+
 let messagesGen = 0;
 
 async function attachSnapshot(file, { sinceSeq = S.messageSeq } = {}) {
@@ -6759,7 +6803,7 @@ async function loadTranscript(file, { ifChanged = false, sinceSeq = S.messageSeq
   }
   if (r?.unchanged) {
     if (cached?.messages) {
-      S.messages = mergeIncomingMessages(cached.messages, incomingMessagesSince(sinceSeq));
+      S.messages = mergeTranscriptMessages(cached.messages, sinceSeq);
       messagesGen += 1;
       S.transcriptVersion = cached.version || v;
       S.echoed = S.echoed && S.messages.includes(S.echoed) ? S.echoed : null;
@@ -6769,7 +6813,7 @@ async function loadTranscript(file, { ifChanged = false, sinceSeq = S.messageSeq
     }
     return { changed: false };
   }
-  S.messages = mergeIncomingMessages(r.messages || [], incomingMessagesSince(sinceSeq));
+  S.messages = mergeTranscriptMessages(r.messages || [], sinceSeq);
   messagesGen += 1;
   S.transcriptVersion = r.version || null;
 
@@ -13189,6 +13233,7 @@ function applyDelta(e) {
 
 function echoPrompt(message) {
   const msg = { role: 'user', content: [{ type: 'text', text: message }], timestamp: Date.now() };
+  S.echoBase = { known: S.messages.length > 0, count: countUserEcho(S.messages, msg) };
   S.messages.push(msg);
   noteMessageAdd(msg);
   S.echoed = msg;

@@ -453,21 +453,21 @@ test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（�
 
     await page.evaluate(`(() => {
       const orig = window.fetch.bind(window);
-      window.__transcriptRequested = false;
-      window.__transcriptDone = false;
-      window.__resolveTranscript = null;
+      window.__transcriptRequests = 0;
+      window.__transcriptDone = 0;
+      window.__resolveTranscripts = [];
       window.fetch = (u, o) => {
         if (!String(u).includes('/transcript')) return orig(u, o);
-        window.__transcriptRequested = true;
+        window.__transcriptRequests += 1;
         return new Promise((resolve) => {
-          window.__resolveTranscript = () => {
+          window.__resolveTranscripts.push(() => {
             resolve(new Response(JSON.stringify({ file: null, messages: [], total: 0, version: 'stale' }), {
               status: 200,
               headers: { 'content-type': 'application/json' },
             }));
-          };
+          });
         }).then((r) => {
-          window.__transcriptDone = true;
+          window.__transcriptDone += 1;
           return r;
         });
       };
@@ -475,7 +475,7 @@ test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（�
     })()`);
 
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`window.__transcriptRequested === true`), '会话切换开始加载 transcript');
+    assert.ok(await page.waitFor(`window.__transcriptRequests >= 1`), '会话切换开始加载 transcript');
     await page.evaluate(`(() => {
       const el = document.getElementById('input');
       el.focus();
@@ -489,13 +489,227 @@ test('web：会话切换时迟到的 transcript 不能覆盖刚到的消息（�
       'transcript 还没回来时新消息已经渲染出来',
     );
 
-    await page.evaluate(`window.__resolveTranscript(), true`);
-    assert.ok(await page.waitFor(`window.__transcriptDone === true && !!document.querySelector('[data-sess-file].on')`), '迟到的 transcript 已完成渲染');
+    const pendingTranscripts = await page.evaluate(`window.__transcriptRequests`);
+    await page.evaluate(`(() => {
+      for (const resolve of window.__resolveTranscripts.splice(0)) resolve();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`window.__transcriptDone >= ${pendingTranscripts} && !!document.querySelector('[data-sess-file].on')`),
+      '迟到的 transcript 已完成渲染',
+    );
     assert.ok(
       await page.waitFor(`document.getElementById('timeline')?.innerText.includes('echo: 第一句') || false`),
       '迟到的空 transcript 不能把切换期间到达的消息覆盖掉',
     );
   } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：迟到的 transcript 已包含同一条用户消息时不重复追加本地回显（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const savedDelay = process.env.FAKE_PI_PROMPT_DELAY_MS;
+  process.env.FAKE_PI_PROMPT_DELAY_MS = '2000';
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(sessionsRoot, created.workspace, [], 'load-race-dup');
+
+    page = await openBrowser({ tag: 'load-race-dup', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`), '侧栏里要有会话和输入框');
+
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__transcriptRequests = 0;
+      window.__transcriptDone = 0;
+      window.__resolveTranscripts = [];
+      const serverMessages = () => {
+        const ts = Date.now();
+        return [
+          { role: 'user', id: 'srv-u1', timestamp: ts, content: [{ type: 'text', text: '第一句' }] },
+          { role: 'assistant', id: 'srv-a1', timestamp: ts + 1, content: [{ type: 'text', text: '服务端回答' }] },
+        ];
+      };
+      window.fetch = (u, o) => {
+        if (!String(u).includes('/transcript')) return orig(u, o);
+        window.__transcriptRequests += 1;
+        return new Promise((resolve) => {
+          window.__resolveTranscripts.push(() => {
+            resolve(new Response(JSON.stringify({ file: null, messages: serverMessages(), total: 2, version: 'server' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }));
+          });
+        }).then((r) => {
+          window.__transcriptDone += 1;
+          return r;
+        });
+      };
+      return true;
+    })()`);
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`window.__transcriptRequests >= 1`), '会话切换开始加载 transcript');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '第一句';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第一句') || false`),
+      'transcript 还没回来时本地回显已经渲染出来',
+    );
+
+    const pendingTranscripts = await page.evaluate(`window.__transcriptRequests`);
+    await page.evaluate(`(() => {
+      for (const resolve of window.__resolveTranscripts.splice(0)) resolve();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`window.__transcriptDone >= ${pendingTranscripts} && !!document.querySelector('[data-sess-file].on')`),
+      '迟到的 transcript 已完成渲染',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('服务端回答') || false`),
+      '服务端 transcript 里的回答要显示',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#timeline .msg.user')].map((el) => el.innerText.trim())`),
+      ['第一句'],
+      'transcript 已包含同一条用户消息时不能再追加本地回显',
+    );
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_PI_PROMPT_DELAY_MS;
+    else process.env.FAKE_PI_PROMPT_DELAY_MS = savedDelay;
+    if (page) await page.close();
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：迟到的 transcript 历史里有同文本用户消息时仍保留刚发送的回显（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const savedDelay = process.env.FAKE_PI_PROMPT_DELAY_MS;
+  process.env.FAKE_PI_PROMPT_DELAY_MS = '2000';
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '继续' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'text', text: '上一轮回答' }] },
+      ],
+      'load-race-same',
+    );
+
+    page = await openBrowser({ tag: 'load-race-same', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-ws="w1"]')`), '侧栏里要有 workspace');
+    await page.evaluate(`document.querySelector('[data-ws="w1"]').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]') && !!document.getElementById('input')`), '侧栏里要有会话和输入框');
+
+    await page.evaluate(`(() => {
+      const orig = window.fetch.bind(window);
+      window.__transcriptRequests = 0;
+      window.__transcriptDone = 0;
+      window.__resolveTranscripts = [];
+      const serverMessages = [
+        { role: 'user', id: 'old-u1', timestamp: 1000, content: [{ type: 'text', text: '继续' }] },
+        { role: 'assistant', id: 'old-a1', timestamp: 2000, content: [{ type: 'text', text: '上一轮回答' }] },
+      ];
+      window.fetch = (u, o) => {
+        if (!String(u).includes('/transcript')) return orig(u, o);
+        window.__transcriptRequests += 1;
+        return new Promise((resolve) => {
+          window.__resolveTranscripts.push(() => {
+            resolve(new Response(JSON.stringify({ file: null, messages: serverMessages, total: 2, version: 'old' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }));
+          });
+        }).then((r) => {
+          window.__transcriptDone += 1;
+          return r;
+        });
+      };
+      return true;
+    })()`);
+
+    await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
+    assert.ok(await page.waitFor(`window.__transcriptRequests >= 1`), '会话切换开始加载 transcript');
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '继续';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-send').click();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#timeline .msg.user')].some((el) => el.innerText.trim() === '继续')`),
+      'transcript 还没回来时本地回显已经渲染出来',
+    );
+
+    const pendingTranscripts = await page.evaluate(`window.__transcriptRequests`);
+    await page.evaluate(`(() => {
+      for (const resolve of window.__resolveTranscripts.splice(0)) resolve();
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`window.__transcriptDone >= ${pendingTranscripts} && !!document.querySelector('[data-sess-file].on')`),
+      '迟到的 transcript 已完成渲染',
+    );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#timeline .msg.user')].map((el) => el.innerText.trim())`),
+      ['继续', '继续'],
+      '历史里已有同文本消息时，刚发送的回显不能被当成旧消息丢掉',
+    );
+  } finally {
+    if (savedDelay === undefined) delete process.env.FAKE_PI_PROMPT_DELAY_MS;
+    else process.env.FAKE_PI_PROMPT_DELAY_MS = savedDelay;
     if (page) await page.close();
     await srv.hub.stopAll();
     await new Promise((r) => srv.server.close(r));
@@ -7074,7 +7288,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(started.key);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.on') !== null`),
+      await page.waitFor(`!!(${rowExpr(fileA)})?.querySelector('.sess-dot.on')`),
       '连接 agent 后圆点进入已连接态',
     );
     const halo = await page.evaluate(`(() => {
@@ -7124,7 +7338,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     updateSubagent(home, 'w1', sub.entry.id, (e) => ({ ...e, status: 'running', startedAt: Date.now() }));
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(
-      await page.waitFor(`(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting') !== null`),
+      await page.waitFor(`!!(${rowExpr(fileA)})?.querySelector('.sess-dot.waiting')`),
       '子代理运行时圆点变成转圈',
     );
     const spin = await page.evaluate(`(() => {
@@ -12636,7 +12850,10 @@ test('web：路由首份 full 等流期间 mux 重建，恢复后仍继续打开
       await page.waitFor(`window.__hubCount > ${hubCallsBeforePage}`),
       '新环境上线触发 hub 列表刷新和 mux 重建',
     );
-    assert.ok(fx.getHubListCalls() > hubCallsBefore);
+    assert.ok(
+      await waitFor(() => fx.getHubListCalls() > hubCallsBefore, { timeout: 5000, label: '服务端处理 hub 列表请求' }),
+      '新环境上线服务端要收到 hub 列表请求',
+    );
     await sleep(80);
     await page.evaluate(`window.__releaseFull(), true`);
     assert.ok(

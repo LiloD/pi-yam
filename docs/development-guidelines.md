@@ -147,6 +147,7 @@ Pi 自己往 system prompt 里注入的块都用 XML 风格 tag 包边界（`<ad
   - 旧 store/旧字段兼容。
 - 注意测试路径与真实运行路径的差异：直接调用 `execute` 绕过 Pi 的 schema 校验和系统提示拼装，所以还需要至少一条真实 Pi + 确定性 mock provider 的端到端验证（不依赖外部 LLM 和网络），覆盖工具调用、子进程/任务启动复用、错误路径、预设渲染和工具列表。
 - 等待异步状态不要用固定 sleep 猜时间：使用统一的 `waitFor`（带合理超时）或事件/门闩；清理临时目录使用统一的 Windows 兼容清理 helper。
+- 测试写法卫生由 `test/hygiene.mjs` 随 `npm test` 检查：`waitFor` 条件里禁止用可选链结果与 `null/undefined` 做相等比较；禁止把文件路径插进 `[data-sess-file=...]` CSS 属性选择器（统一用 `dataset` 值比较）。
 - 测试中如果某个已知失败是环境限制（例如 Windows symlink EPERM），在汇报中明确单列，不要混进“本次改动失败”。
 
 ### 5.2 可观测性与状态语义
