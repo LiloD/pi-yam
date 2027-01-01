@@ -9338,7 +9338,7 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
   }
 });
 
-test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索、上下键切换并可在设置里录制快捷键（真浏览器）', async (t) => {
+test('web：快捷键会话 launcher 列出已连接和未读会话，可搜索、上下键切换并可在设置里录制快捷键（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -9382,6 +9382,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       'plain',
       'sc',
     );
+    const fileD = writeSession(
+      sessionsRoot,
+      w1.workspace,
+      [{ role: 'user', content: [{ type: 'text', text: '已读的未连接会话' }] }],
+      'plain-read',
+      'sd',
+    );
     const fileB = writeSession(
       sessionsRoot,
       w2.workspace,
@@ -9395,6 +9402,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     fs.utimesSync(fileA, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
     fs.utimesSync(fileB, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
     fs.utimesSync(fileC, new Date('2026-01-31T00:00:00Z'), new Date('2026-01-31T00:00:00Z'));
+    fs.utimesSync(fileD, new Date('2026-01-30T00:00:00Z'), new Date('2026-01-30T00:00:00Z'));
     await post('/api/ws/w1/start', { session: fileA });
     await post('/api/ws/w2/start', { session: fileB });
     const colored = await post('/api/ws/w1/color', { session: fileA, color: 'blue' });
@@ -9412,7 +9420,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     page = await openBrowser({ tag: 'launcher', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
-    await page.evaluate(`localStorage.setItem('yam-seen', JSON.stringify({ [${JSON.stringify(fileA)}]: 1 })), true`);
+    await page.evaluate(`localStorage.setItem('yam-seen', JSON.stringify({ [${JSON.stringify(fileA)}]: 1, [${JSON.stringify(fileC)}]: 1 })), true`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '刷新后侧栏仍列出会话');
 
@@ -9440,8 +9448,22 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.launcher-row .launcher-row-name')].map((el) => el.textContent)`),
-      ['alpha 会话内容', 'beta 会话内容'],
-      '未读会话即使活动更早也排最前，未连接的不出现',
+      ['alpha 会话内容', 'plain 未连接', 'beta 会话内容'],
+      '列出已连接和未读会话；已读的未连接会话不出现',
+    );
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const row = document.querySelectorAll('.launcher-row')[1];
+        const dot = row?.querySelector('.sess-dot');
+        return {
+          name: row?.querySelector('.launcher-row-name')?.textContent,
+          unread: Boolean(row?.classList.contains('unread')),
+          dotOn: Boolean(dot && (dot.classList.contains('on') || dot.classList.contains('running') || dot.classList.contains('waiting'))),
+          tag: row?.querySelector('.launcher-tag')?.textContent,
+        };
+      })()`),
+      { name: 'plain 未连接', unread: true, dotOn: false, tag: '未连接' },
+      '未连接的未读会话带未读样式和未连接标签',
     );
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
@@ -9494,7 +9516,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     );
     assert.match(
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
-      /2 个已连接会话/,
+      /3 个会话/,
     );
 
     await page.evaluate(`(() => {
@@ -9511,12 +9533,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`document.querySelector('.launcher-row .launcher-row-name')?.textContent`),
       'beta 会话内容',
     );
-    assert.match(await page.evaluate(`document.getElementById('launcher-count')?.innerText`), /1 \/ 2 个会话/);
+    assert.match(await page.evaluate(`document.getElementById('launcher-count')?.innerText`), /1 \/ 3 个会话/);
 
     await page.evaluate(`(() => {
       const input = document.getElementById('launcher-input');
       input.value = '';
       input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       return true;
     })()`);
@@ -9534,7 +9557,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })), true`);
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
-      'alpha 会话内容',
+      'plain 未连接',
       '上键移动选择',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })), true`);
@@ -9564,6 +9587,48 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-tag.current')`),
       true,
       '当前会话带「当前」标记',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');
+
+    assert.equal(await pressDefaultShortcut(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '再次呼出 launcher 搜索未连接会话');
+    await page.evaluate(`(() => {
+      const input = document.getElementById('launcher-input');
+      input.value = 'plain 未连接';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.launcher-row').length === 1`), '搜索到未连接会话');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row .launcher-row-name')?.textContent`),
+      'plain 未连接',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('plain 未连接')`),
+      '未连接会话也能读取右侧最近对话',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), '回车打开未连接会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(fileC)}`),
+      '打开 launcher 选中的未连接会话',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '打开未连接会话后自动连接 agent');
+    await waitFor(
+      async () => {
+        const res = await fetch(`${url}/api/state?full=*`, { headers: H });
+        const st = await res.json();
+        return st.workspaces.some((w) => (w.sessions.items || []).some((s) => s.file === fileC && s.attached));
+      },
+      { timeoutMs: 15000, label: 'hub 里出现未连接会话的 agent' },
+    );
+    assert.equal(await pressDefaultShortcut(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '打开后再次呼出 launcher');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'plain 未连接',
+      '刚打开的未连接会话成为当前会话',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');

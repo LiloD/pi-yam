@@ -24,7 +24,9 @@ export function launcherRowsFromState(
     const stale = Boolean(ws?.stale);
     const cachedAt = Number(ws?.cachedAt) || 0;
     for (const s of ws?.sessions?.items || []) {
-      if (!s?.attached) continue;
+      if (!s?.file) continue;
+      const unread = typeof unreadOf === 'function' ? Boolean(unreadOf(s, ws)) : Boolean(s.unread);
+      if (!s.attached && !unread) continue;
       const at = Number(s.at || s.sentAt || s.mtime || 0);
       const key = launcherSessionKey(envId, ws.id, s.file);
       rows.push({
@@ -46,11 +48,11 @@ export function launcherRowsFromState(
         at,
         mtime: Number(s.mtime || 0),
         messages: Number(s.messages || 0),
-        attached: true,
+        attached: Boolean(s.attached),
         streaming: Boolean(s.streaming),
         subagentRunning: Math.max(0, Number(s.subagentRunning) || 0),
         color: s.color || null,
-        unread: typeof unreadOf === 'function' ? Boolean(unreadOf(s, ws)) : Boolean(s.unread),
+        unread,
         current: (currentEnv || 'local') === envId && currentWs === ws.id && samePath(currentSession, s.file),
       });
     }
@@ -95,6 +97,7 @@ export function resolveLauncherIndex(rows = [], selectedKey = null, fallbackInde
 
 export function launcherStatusOf(row) {
   if (!row) return { cls: '', label: '' };
+  if (!row.attached) return { cls: '', label: '未连接' };
   if (row.streaming) {
     return {
       cls: 'running',

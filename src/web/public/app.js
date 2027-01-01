@@ -7506,6 +7506,7 @@ function launcherRowHtml(row, index, selected) {
     tags.push(`<span class="launcher-tag env">${esc(row.envLabel || envLabelOf(row.envId))}</span>`);
   }
   if (row.current) tags.push('<span class="launcher-tag current">当前</span>');
+  if (!stale && !row.attached) tags.push('<span class="launcher-tag">未连接</span>');
   if (status.cls === 'running') tags.push('<span class="launcher-tag running">运行中</span>');
   else if (status.cls === 'waiting') tags.push('<span class="launcher-tag waiting">等子代理</span>');
   const meta = [row.wsLabel, row.role].filter(Boolean).join(' · ');
@@ -7580,8 +7581,8 @@ function paintLauncher() {
       </div>`;
     } else {
       list.innerHTML = `<div class="launcher-empty">
-        <div class="launcher-empty-title">当前没有已连接 agent 的会话</div>
-        <div class="launcher-empty-tip">先在侧栏打开会话并连接 agent，再用快捷键呼出。</div>
+        <div class="launcher-empty-title">当前没有已连接或未读的会话</div>
+        <div class="launcher-empty-tip">先连接 agent，或打开有未读消息的会话。</div>
       </div>`;
     }
   }
@@ -7612,7 +7613,7 @@ function paintLauncher() {
     count.textContent = total
       ? S.launcher.query.trim()
         ? `${rows.length} / ${total} 个会话`
-        : `${total} 个已连接会话`
+        : `${total} 个会话`
       : '';
   }
   const selectedEl = list?.querySelector('.launcher-row.on');
@@ -7675,13 +7676,13 @@ function launcherOverlay() {
     <div class="launcher-panel" role="dialog" aria-modal="true" aria-label="切换会话">
       <div class="launcher-search">
         <span class="launcher-search-icon" aria-hidden="true">${ICON_SEARCH}</span>
-        <input id="launcher-input" class="launcher-input" type="text" placeholder="搜索已连接 agent 的会话…"
+        <input id="launcher-input" class="launcher-input" type="text" placeholder="搜索会话…"
           autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list"
           aria-controls="launcher-list" aria-expanded="true" />
         <button type="button" class="launcher-close" data-launcher-close title="关闭（Esc）" aria-label="关闭">×</button>
       </div>
       <div class="launcher-body">
-        <div class="launcher-list" id="launcher-list" role="listbox" aria-label="已连接的会话"></div>
+        <div class="launcher-list" id="launcher-list" role="listbox" aria-label="会话列表"></div>
         <aside class="launcher-detail" id="launcher-detail"></aside>
       </div>
       <div class="launcher-foot">
