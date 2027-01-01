@@ -175,7 +175,13 @@ test('多环境 Inbox：旧按环境命名空间的顺序迁移到统一存储',
   assert.equal(readPins(storage)[composite], 'm');
   assert.equal(readInboxOrders(storage)[composite].rank, 123);
   assert.equal(readInboxManual(storage)[composite].state, 'settled');
-  assert.deepEqual(readInboxShelves(storage), { working: false, settled: true, archived: true });
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: true,
+    active: true,
+    working: false,
+    settled: true,
+    archived: true,
+  });
   assert.deepEqual(readInboxScope(storage), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-pins'), null, '迁移后清掉旧 key，避免重复迁移');
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-orders'), null);
@@ -247,7 +253,13 @@ test('多环境 Inbox：全局 shelves/scope 已存在时优先保留全局值�
   storage.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ settled: true }));
   storage.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: null }));
   migrateLegacyEnvInboxStorage(['devbox'], storage);
-  assert.deepEqual(readInboxShelves(storage), { working: true, settled: false, archived: false });
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: true,
+    active: true,
+    working: true,
+    settled: false,
+    archived: false,
+  });
   assert.deepEqual(readInboxScope(storage), { workspaces: null, roles: ['dev'] });
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-shelves'), null);
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-scope'), null);
@@ -267,7 +279,13 @@ test('多环境 Inbox：迁移写入失败时保留旧 key，损坏的全局 JSO
   assert.ok(storage.getItem('yam-env:devbox:yam-inbox-scope'), '写入失败不能删除旧 scope');
   storage.setItem = origSet;
   migrateLegacyEnvInboxStorage(['devbox'], storage);
-  assert.deepEqual(readInboxShelves(storage), { working: false, settled: true, archived: false });
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: true,
+    active: true,
+    working: false,
+    settled: true,
+    archived: false,
+  });
   assert.deepEqual(readInboxScope(storage), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-shelves'), null);
   assert.equal(storage.getItem('yam-env:devbox:yam-inbox-scope'), null);
@@ -278,7 +296,13 @@ test('多环境 Inbox：迁移写入失败时保留旧 key，损坏的全局 JSO
   corrupt.setItem('yam-env:devbox:yam-inbox-shelves', JSON.stringify({ archived: true }));
   corrupt.setItem('yam-env:devbox:yam-inbox-scope', JSON.stringify({ workspaces: ['shared'], roles: ['dev'] }));
   migrateLegacyEnvInboxStorage(['devbox'], corrupt);
-  assert.deepEqual(readInboxShelves(corrupt), { working: false, settled: false, archived: true });
+  assert.deepEqual(readInboxShelves(corrupt), {
+    pinned: true,
+    active: true,
+    working: false,
+    settled: false,
+    archived: true,
+  });
   assert.deepEqual(readInboxScope(corrupt), { workspaces: ['devbox\u0000shared'], roles: ['dev'] });
   assert.equal(corrupt.getItem('yam-env:devbox:yam-inbox-shelves'), null);
   assert.equal(corrupt.getItem('yam-env:devbox:yam-inbox-scope'), null);

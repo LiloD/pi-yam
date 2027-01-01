@@ -18,6 +18,7 @@ import {
   normalizeInboxScope,
   pinSession,
   planInboxDrop,
+  touchActiveSession,
   readInboxOrders,
   readInboxScope,
   readInboxShelves,
@@ -105,11 +106,31 @@ test('置顶：新置顶排到最前，取消置顶只删自己，存储只留�
   assert.deepEqual(readPins(storage), { y: 'n' }, '损坏的键值读到就丢');
 });
 
-test('折叠状态：默认都收起，写入能读回', () => {
+test('折叠状态：Pinned/Active 默认展开，其余默认收起，写入能读回', () => {
   const storage = fakeStorage();
-  assert.deepEqual(readInboxShelves(storage), { working: false, settled: false, archived: false });
-  writeInboxShelves({ working: true, settled: true, archived: true }, storage);
-  assert.deepEqual(readInboxShelves(storage), { working: true, settled: true, archived: true });
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: true,
+    active: true,
+    working: false,
+    settled: false,
+    archived: false,
+  });
+  writeInboxShelves({ pinned: false, active: false, working: true, settled: true, archived: true }, storage);
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: false,
+    active: false,
+    working: true,
+    settled: true,
+    archived: true,
+  });
+  writeInboxShelves({ working: true }, storage);
+  assert.deepEqual(readInboxShelves(storage), {
+    pinned: true,
+    active: true,
+    working: true,
+    settled: false,
+    archived: false,
+  });
 });
 
 test('分区：归档、置顶、运行中、自动沉淀、活跃各归各位且互斥', () => {
@@ -488,6 +509,34 @@ test('拖到 Settled 沉淀、拖回 Active 唤醒、拖到 Active 取消置顶'
     ['/s/b.jsonl', '/s/a.jsonl', '/s/c.jsonl'],
     'a 落在 b 后面',
   );
+});
+
+test('点击 Active 会话：更新活跃时钟并排到最前，其他分区不受影响', () => {
+  const k = (f) => inboxSessionKey('w1', f);
+  const rows = [
+    sess('new', { mtime: NOW - 1000 }),
+    sess('old', { mtime: NOW - 20000, createdAt: NOW - 30000, sentAt: NOW - 25000 }),
+    sess('pinned', { mtime: NOW - 30 * DAY }),
+    sess('settled', { mtime: NOW - 20 * DAY, createdAt: NOW - 20 * DAY, sentAt: NOW - 20 * DAY }),
+  ];
+  const pins = { [k('/s/pinned.jsonl')]: 'n' };
+  const view0 = buildInboxView({ now: NOW, pins, workspaces: [ws('w1', rows)] });
+  assert.deepEqual(view0.active.map((r) => r.file), ['/s/new.jsonl', '/s/old.jsonl']);
+  const plan = touchActiveSession({ view: view0, key: k('/s/old.jsonl'), now: NOW + 5000 });
+  assert.equal(plan.kind, 'touch');
+  assert.deepEqual(plan.manual[k('/s/old.jsonl')], { state: 'active', at: NOW + 5000 });
+  const view1 = buildInboxView({
+    now: NOW + 5000,
+    pins,
+    orders: plan.orders,
+    manual: plan.manual,
+    workspaces: [ws('w1', rows)],
+  });
+  assert.deepEqual(view1.active.map((r) => r.file), ['/s/old.jsonl', '/s/new.jsonl']);
+  assert.equal(view1.active[0].activeAt, NOW + 5000, '点击会更新活跃时钟');
+  assert.equal(touchActiveSession({ view: view0, key: k('/s/pinned.jsonl'), now: NOW }).kind, 'none');
+  assert.equal(touchActiveSession({ view: view0, key: k('/s/settled.jsonl'), now: NOW }).kind, 'none');
+  assert.equal(touchActiveSession({ view: view0, key: 'missing', now: NOW }).kind, 'none');
 });
 
 test('Working 行与归档行都不参与拖拽，运行中行不能 settle', () => {

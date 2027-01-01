@@ -93,6 +93,8 @@ export function unpinSession(pins, key) {
 export function readInboxShelves(storage = defaultStorage()) {
   const raw = readJson(storage, SHELVES_KEY);
   return {
+    pinned: raw?.pinned !== false,
+    active: raw?.active !== false,
     working: raw?.working === true,
     settled: raw?.settled === true,
     archived: raw?.archived === true,
@@ -101,6 +103,8 @@ export function readInboxShelves(storage = defaultStorage()) {
 
 export function writeInboxShelves(shelves, storage = defaultStorage()) {
   writeJson(storage, SHELVES_KEY, {
+    pinned: shelves?.pinned !== false,
+    active: shelves?.active !== false,
     working: shelves?.working === true,
     settled: shelves?.settled === true,
     archived: shelves?.archived === true,
@@ -586,6 +590,16 @@ export function planInboxDrop({
   }
 
   return { kind: 'none' };
+}
+
+export function touchActiveSession({ view, orders = {}, manual = {}, key, now = Date.now() } = {}) {
+  const row = findRow(view, key);
+  if (!row || row.shelf !== 'active') return { kind: 'none' };
+  return {
+    kind: 'touch',
+    orders: setInboxOrder(orders, key, 'active', topRankOf(view.active || [], 'active', orders, now), now),
+    manual: setManualActive(manual, key, now),
+  };
 }
 
 
