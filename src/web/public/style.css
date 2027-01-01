@@ -244,6 +244,19 @@ body.dragging {
   overscroll-behavior: contain;
   padding: 2px 10px 8px;
 }
+.side-shelves {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 48%;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 10px 4px;
+}
+.side-shelves > * {
+  flex: none;
+}
 .side-scroll.fade-top {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
   mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 100%);
@@ -3327,13 +3340,13 @@ button.sess.more:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 4px;
   padding: 0 8px;
   background: none;
   border: 1px solid transparent;
   border-radius: 6px;
   color: #b3bcc9;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1.4;
   letter-spacing: 0.01em;
@@ -3350,11 +3363,8 @@ button.sess.more:hover {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
-.shelf-head.shelf-dock {
-  margin-top: auto;
-}
 .shelf-name {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3362,10 +3372,17 @@ button.sess.more:hover {
   /* 行高要留出 descender 的空间，否则 overflow: hidden 会把 Working 的 g 下缘裁掉 */
   line-height: 1.4;
 }
+.shelf-rule {
+  flex: 1;
+  min-width: 12px;
+  height: 1px;
+  border-radius: 1px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.05));
+}
 .shelf-count {
   flex: none;
   color: #8f98a6;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
@@ -3373,7 +3390,7 @@ button.sess.more:hover {
   width: 14px;
   height: 14px;
   margin-left: 0;
-  color: #7c8594;
+  color: #8f98a6;
 }
 .shelf-head:hover .caret {
   color: var(--text);
