@@ -109,29 +109,20 @@ export function applySessionTreeBuffer(state, buf) {
 }
 
 export function sessionTreeHasNode(snapshot, id) {
-  const stack = Array.isArray(snapshot?.roots) ? [...snapshot.roots] : [];
-  while (stack.length) {
-    const node = stack.pop();
-    if (node?.id === id) return true;
-    if (Array.isArray(node?.children)) stack.push(...node.children);
-  }
-  return false;
+  return Array.isArray(snapshot?.nodes) && snapshot.nodes.some((node) => node?.id === id);
 }
 
+// 与 Pi 的 session entry 一样保持扁平：节点按 parentId 关联，不在服务端拼嵌套 children，
+// 避免长线性会话在 JSON.stringify 时因递归过深爆栈；客户端渲染时再按需组树。
 export function sessionTreeSnapshot(state) {
   const copies = new Map();
-  const roots = [];
+  const nodes = [];
   for (const node of state.nodes) {
-    const copy = { ...node, active: false, children: [] };
+    const copy = { ...node, active: false };
     const label = state.labels.get(node.id);
     if (label) copy.label = clipText(String(label), LABEL_MAX);
     copies.set(node.id, copy);
-  }
-  for (const node of state.nodes) {
-    const copy = copies.get(node.id);
-    const parent = node.parentId != null ? copies.get(node.parentId) : null;
-    if (parent) parent.children.push(copy);
-    else roots.push(copy);
+    nodes.push(copy);
   }
 
   const lastVisible = state.lastEntryId != null ? (state.nearest.get(state.lastEntryId) ?? null) : null;
@@ -142,7 +133,7 @@ export function sessionTreeSnapshot(state) {
     active.add(cur.id);
     cur = cur.parentId != null ? (copies.get(cur.parentId) ?? null) : null;
   }
-  for (const copy of copies.values()) copy.active = active.has(copy.id);
+  for (const copy of nodes) copy.active = active.has(copy.id);
 
-  return { roots, leafId: leaf ? leaf.id : null, total: copies.size };
+  return { nodes, leafId: leaf ? leaf.id : null, total: nodes.length };
 }

@@ -877,6 +877,7 @@ const S = {
 
   commands: { id: null, loading: false, items: [], error: null, connected: false },
   slash: { open: false, hit: null, index: -1, items: [], dismissed: null },
+  slashTree: { id: '', loading: false, loaded: false, error: null, snapshot: null, nodes: [] },
 
   extUi: { dialogs: [], active: null, modalEl: null, known: new Set(), status: new Map(), widgets: new Map(), widgetSeq: 0 },
   agentStarts: new Map(),
@@ -2488,6 +2489,7 @@ function resetEnvironmentClient(targetId) {
   S.stats = null;
   S.commands = { id: null, loading: false, items: [], error: null, connected: false };
   S.slash = { open: false, hit: null, index: -1, items: [], dismissed: null };
+  S.slashTree = { id: '', loading: false, loaded: false, error: null, snapshot: null, nodes: [] };
   S.extUi = { dialogs: [], active: null, modalEl: null, known: new Set(), status: new Map(), widgets: new Map(), widgetSeq: 0 };
   S.agentStarts = new Map();
   S.sessionStarts = new Map();
@@ -10713,6 +10715,10 @@ function resetCommands() {
   S.commands = { id: null, loading: false, items: [], error: null, connected: false };
 }
 
+function resetSlashTree() {
+  S.slashTree = { id: '', loading: false, loaded: false, error: null, snapshot: null, nodes: [] };
+}
+
 function closeSlashMenu() {
   S.slash.open = false;
   S.slash.hit = null;
@@ -10723,6 +10729,7 @@ function closeSlashMenu() {
 
 function resetSlashMenu() {
   S.slash.dismissed = null;
+  resetSlashTree();
   closeSlashMenu();
 }
 
@@ -10776,16 +10783,23 @@ function paintSlashMenu() {
   const sug = suggestSlashItems(query, {
     piCommands: c.connected ? c.items : [],
     userMessages: slashUserMessages(),
+    treeNodes: slashTreeNodes(),
   });
+  const treeArg = sug.kind === 'arg' && sug.command?.arg?.source === 'tree';
+  if (treeArg) ensureSlashTree();
   const items = sug.items;
   let html = '';
   if (items.length) {
     S.slash.index = Math.min(Math.max(0, S.slash.index), items.length - 1);
+    const showSrc = sug.kind !== 'arg';
     html = items
-      .map(
-        (cmd, i) =>
-          `<button type="button" role="option" id="slash-opt-${i}" class="slash-item${i === S.slash.index ? ' active' : ''}" aria-selected="${i === S.slash.index}" data-slash-index="${i}"><span class="slash-name">/${esc(cmd.name)}</span><span class="slash-src">${esc(SOURCE_LABELS[cmd.source] || cmd.source || '')}</span><span class="slash-desc">${esc(cmd.description || '')}</span></button>`,
-      )
+      .map((cmd, i) => {
+        const label = cmd.label ? `<span class="slash-label">${esc(cmd.label)}</span>` : '';
+        const src = showSrc
+          ? `<span class="slash-src">${esc(SOURCE_LABELS[cmd.source] || cmd.source || '')}</span>`
+          : '';
+        return `<button type="button" role="option" id="slash-opt-${i}" class="slash-item${i === S.slash.index ? ' active' : ''}" aria-selected="${i === S.slash.index}" data-slash-index="${i}"><span class="slash-name">/${esc(cmd.name)}</span>${src}<span class="slash-desc">${label}${esc(cmd.description || '')}</span></button>`;
+      })
       .join('');
     if (sug.kind === 'command') {
       if (c.error) {
@@ -10797,7 +10811,24 @@ function paintSlashMenu() {
       }
     }
   } else if (sug.kind === 'arg') {
-    html = '<div class="slash-empty">没有匹配的历史消息</div>';
+    if (treeArg) {
+      const tree = slashTreeState();
+      if (S.view.subagent) {
+        html = '<div class="slash-empty">子代理只读视图里不能切换分支</div>';
+      } else if (!S.view.session) {
+        html = '<div class="slash-empty">这个 workspace 还没选中会话</div>';
+      } else if (!tree || tree.loading) {
+        html = '<div class="slash-empty" role="status">正在读取会话树…</div>';
+      } else if (tree.error) {
+        html = `<div class="slash-empty err" role="alert">读取会话树失败：${esc(tree.error)}</div>`;
+      } else if (!tree.nodes.length) {
+        html = '<div class="slash-empty">这个会话还没有可跳转的节点</div>';
+      } else {
+        html = '<div class="slash-empty">没有匹配的节点</div>';
+      }
+    } else {
+      html = '<div class="slash-empty">没有匹配的历史消息</div>';
+    }
   } else if (c.error) {
     html = `<div class="slash-empty err" role="alert">读取命令失败：${esc(c.error)}</div>`;
   } else if (c.loading && !c.items.length) {
@@ -10813,7 +10844,8 @@ function paintSlashMenu() {
   el.setAttribute('aria-expanded', 'true');
   if (items.length && S.slash.index >= 0) el.setAttribute('aria-activedescendant', `slash-opt-${S.slash.index}`);
   else el.removeAttribute('aria-activedescendant');
-  menu.querySelector('.slash-item.active')?.scrollIntoView({ block: 'nearest' });
+  menu._activeItem = items.length ? menu.children[S.slash.index] || null : null;
+  menu._activeItem?.scrollIntoView({ block: 'nearest' });
 }
 
 function updateSlashMenu() {
@@ -10841,15 +10873,39 @@ function updateSlashMenu() {
   if (!same) S.slash.index = 0;
   S.slash.open = true;
   S.slash.hit = hit;
-  if (!wasOpen) ensureCommands({ retry: Boolean(S.commands.error) && S.commands.id === commandsId() });
-  else if (S.commands.id !== commandsId()) ensureCommands();
+  if (!wasOpen) {
+    resetSlashTree();
+    ensureCommands({ retry: Boolean(S.commands.error) && S.commands.id === commandsId() });
+  } else if (S.commands.id !== commandsId()) ensureCommands();
   paintSlashMenu();
+}
+
+function paintSlashSelection() {
+  const menu = document.getElementById('slash-menu');
+  const el = editorEl();
+  if (!menu || menu.hidden) return;
+  const prev = menu._activeItem;
+  if (prev?.isConnected) {
+    prev.classList.remove('active');
+    prev.setAttribute('aria-selected', 'false');
+  }
+  const next = menu.children[S.slash.index];
+  if (!next || !next.classList?.contains('slash-item')) {
+    menu._activeItem = null;
+    el?.removeAttribute('aria-activedescendant');
+    return;
+  }
+  next.classList.add('active');
+  next.setAttribute('aria-selected', 'true');
+  menu._activeItem = next;
+  if (S.slash.index >= 0) el?.setAttribute('aria-activedescendant', `slash-opt-${S.slash.index}`);
+  next.scrollIntoView({ block: 'nearest' });
 }
 
 function moveSlash(delta) {
   if (!S.slash.items.length) return;
   S.slash.index = moveHighlight(S.slash.index, delta, S.slash.items.length);
-  paintSlashMenu();
+  paintSlashSelection();
 }
 
 function pickSlashIndex(index) {
@@ -11798,7 +11854,10 @@ function wireSessionTree(el) {
   }
 }
 
-function findTreeNode(roots, id) {
+function findTreeNode(tree, id) {
+  if (!tree) return null;
+  if (Array.isArray(tree.nodes)) return tree.nodes.find((node) => node?.id === id) || null;
+  const roots = Array.isArray(tree) ? tree : tree.roots;
   const stack = Array.isArray(roots) ? [...roots] : [];
   while (stack.length) {
     const node = stack.pop();
@@ -11818,7 +11877,7 @@ function openTreeMenu(entryId, anchor) {
   closeTreeMenu();
   closeRowMenu();
   closeColorPicker();
-  const node = findTreeNode(S.pane.treeData?.roots, entryId);
+  const node = findTreeNode(S.pane.treeData, entryId);
   if (!node) return;
   const items = [
     ['goto', '跳转到这里'],
@@ -11851,7 +11910,7 @@ function openTreeMenu(entryId, anchor) {
     if (!b) return;
     e.stopPropagation();
     const action = b.dataset.treeAction;
-    const current = findTreeNode(S.pane.treeData?.roots, entryId) ?? node;
+    const current = findTreeNode(S.pane.treeData, entryId) ?? node;
     closeTreeMenu();
     if (action === 'goto') return void gotoTreeNode(current.id);
     if (action === 'fork') return void forkTreeNode(current);
@@ -11904,9 +11963,9 @@ async function editTreeLabel(entryId, currentLabel) {
   await saveTreeLabel(entryId, currentLabel, label);
 }
 
-async function saveTreeLabel(entryId, currentLabel, nextLabel) {
-  if (S.view.kind !== 'ws' || !S.view.session) return;
-  if (nextLabel === currentLabel) return;
+async function saveTreeLabel(entryId, currentLabel, nextLabel, { force = false } = {}) {
+  if (S.view.kind !== 'ws' || !S.view.session) return null;
+  if (!force && nextLabel === currentLabel) return { ok: true, changed: false };
   const ws = S.view.id;
   const session = S.view.session;
   try {
@@ -11914,14 +11973,17 @@ async function saveTreeLabel(entryId, currentLabel, nextLabel) {
       method: 'POST',
       body: JSON.stringify({ session, entryId, label: nextLabel }),
     });
-    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
-    if (r && Array.isArray(r.roots)) {
-      S.pane.treeData = { file: r.file, pending: false, version: r.version, roots: r.roots, leafId: r.leafId, total: r.total };
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return { ok: false, stale: true };
+    if (r && Array.isArray(r.nodes)) {
+      S.pane.treeData = { file: r.file, pending: false, version: r.version, nodes: r.nodes, leafId: r.leafId, total: r.total };
       S.pane.treeError = null;
     }
+    resetSlashTree();
     if (S.pane.tab === 'tree') renderPane();
+    return r && typeof r === 'object' ? { ok: true, ...r } : { ok: true, changed: false };
   } catch (err) {
     if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || '设置标签失败', 'error');
+    return null;
   }
 }
 
@@ -12019,10 +12081,10 @@ function wireTreeKeys() {
 }
 
 async function gotoTreeNode(entryId) {
-  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent || S.pane.tab !== 'tree') return;
+  if (S.view.kind !== 'ws' || !S.view.session || S.view.subagent) return false;
   if (timelineRunning() || S.compacting) {
     showExtensionNotice('当前正在运行或压缩，等这一轮结束再切换分支', 'warning');
-    return;
+    return false;
   }
   const ws = S.view.id;
   const session = S.view.session;
@@ -12034,7 +12096,7 @@ async function gotoTreeNode(entryId) {
       method: 'POST',
       body: JSON.stringify({ session, entryId }),
     });
-    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+    if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return false;
     if (r?.key) S.agentKey = r.key;
     goto.key = r?.key || goto.key;
     goto.sessionFile = r?.sessionFile || goto.sessionFile;
@@ -12046,13 +12108,14 @@ async function gotoTreeNode(entryId) {
         if (applyExtensionEditorText(pending)) S.pendingEditorText = null;
       }
     }
+    resetSlashTree();
     keepGoto = true;
     setTimeout(() => {
       if (S.treeGoto === goto) S.treeGoto = null;
     }, 1500);
     if (r?.changed) {
       await loadTranscript(session);
-      if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return;
+      if (S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return false;
       S.windowFrom = null;
       S.pendingPrepend = null;
       S.follow = true;
@@ -12066,7 +12129,7 @@ async function gotoTreeNode(entryId) {
       paintStatus();
       refreshSidebarOnly(ws);
       await loadSessionTree();
-      return;
+      return true;
     }
     if (!timelineRunning() && !S.compacting) {
       S.follow = true;
@@ -12074,8 +12137,10 @@ async function gotoTreeNode(entryId) {
       paintTimeline();
     }
     await loadSessionTree();
+    return true;
   } catch (err) {
     if (S.view.kind === 'ws' && S.view.id === ws) showExtensionNotice(err.message || '切换分支失败', 'error');
+    return false;
   } finally {
     if (!keepGoto && S.treeGoto === goto) S.treeGoto = null;
   }
@@ -12128,7 +12193,7 @@ async function loadSessionTree() {
   const revealAfterLoad = S.pane.treeRevealPending;
   S.pane.treeRevealPending = false;
   let selectionChanged = false;
-  if (S.pane.treeData && (!S.pane.treeSelected || !findTreeNode(S.pane.treeData.roots, S.pane.treeSelected))) {
+  if (S.pane.treeData && (!S.pane.treeSelected || !findTreeNode(S.pane.treeData, S.pane.treeSelected))) {
     const next = S.pane.treeData.leafId ?? null;
     if (next !== S.pane.treeSelected) {
       S.pane.treeSelected = next;
@@ -13298,6 +13363,92 @@ function dropEcho(msg) {
   schedulePaint();
 }
 
+const TREE_NODE_KIND = { user: '用户', assistant: '助手', compaction: '压缩', branch_summary: '分支摘要' };
+
+function slashTreeId() {
+  if (S.view.kind !== 'ws' || !S.view.id) return '';
+  return `${S.view.id}\u0000${S.view.session || ''}`;
+}
+
+function slashTreeState() {
+  const id = slashTreeId();
+  if (!id || !S.slashTree || S.slashTree.id !== id) return null;
+  return S.slashTree;
+}
+
+function slashTreeNodes() {
+  return slashTreeState()?.nodes || [];
+}
+
+function flattenTreeNodesForSlash(snapshot) {
+  const out = [];
+  const seen = new Set();
+  const add = (node) => {
+    if (!node?.id || seen.has(node.id)) return;
+    seen.add(node.id);
+    const kind = TREE_NODE_KIND[node.type] || '节点';
+    const bits = [kind];
+    if (node.id === snapshot?.leafId) bits.push('当前');
+    const at = node.ts ? msgTime(node.ts) : '';
+    if (at) bits.push(at);
+    const preview = String(node.preview || '').replace(/\s+/g, ' ').trim();
+    if (preview) bits.push(preview.length > 48 ? `${preview.slice(0, 48)}…` : preview);
+    out.push({ id: node.id, label: node.label || '', preview, kind, description: bits.join(' · ') });
+  };
+  if (Array.isArray(snapshot?.nodes)) {
+    for (const node of snapshot.nodes) add(node);
+    return out;
+  }
+  const roots = Array.isArray(snapshot?.roots) ? snapshot.roots : [];
+  const stack = [];
+  for (let i = roots.length - 1; i >= 0; i--) stack.push(roots[i]);
+  while (stack.length) {
+    const node = stack.pop();
+    add(node);
+    if (Array.isArray(node?.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+  return out;
+}
+
+function ensureSlashTree() {
+  if (S.view.kind !== 'ws' || !S.view.id) return;
+  const id = slashTreeId();
+  const session = S.view.session || '';
+  const cur = S.slashTree;
+  if (cur?.id === id && (cur.loading || cur.loaded || cur.error)) return;
+  if (!session || S.view.subagent) {
+    S.slashTree = { id, loading: false, loaded: true, error: null, snapshot: null, nodes: [] };
+    return;
+  }
+  const state = { id, loading: true, loaded: false, error: null, snapshot: null, nodes: [] };
+  S.slashTree = state;
+  const ws = S.view.id;
+  api(`/api/ws/${encodeURIComponent(ws)}/session-tree?session=${encodeURIComponent(session)}`)
+    .then((r) => {
+      if (S.slashTree !== state) return;
+      const snapshot = {
+        nodes: Array.isArray(r?.nodes) ? r.nodes : [],
+        leafId: r?.leafId ?? null,
+        total: Number(r?.total) || 0,
+      };
+      state.loading = false;
+      state.loaded = true;
+      state.error = null;
+      state.snapshot = snapshot;
+      state.nodes = flattenTreeNodesForSlash(snapshot);
+      if (S.slash.open && S.view.kind === 'ws' && S.view.id === ws && (S.view.session || '') === session) paintSlashMenu();
+    })
+    .catch((err) => {
+      if (S.slashTree !== state) return;
+      state.loading = false;
+      state.loaded = true;
+      state.error = err?.message || '读取会话树失败';
+      if (S.slash.open && S.view.kind === 'ws' && S.view.id === ws && (S.view.session || '') === session) paintSlashMenu();
+    });
+}
+
 function slashUserMessages() {
   const out = [];
   if (S.view.kind !== 'ws' || S.view.subagent) return out;
@@ -13335,6 +13486,181 @@ function clearComposerForCommand() {
   updatePlaceholder();
 }
 
+function parseYamNodeTarget(hit) {
+  const prompt = String(hit.prompt || '').trim();
+  if (hit.arg != null) {
+    const id = String(hit.arg).trim();
+    if (id) return { entryId: id, rest: prompt };
+  }
+  const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(prompt);
+  return { entryId: m?.[1] || '', rest: (m?.[2] ?? '').trim() };
+}
+
+function latestTreeLabelTarget(snapshot) {
+  let active = null;
+  let any = null;
+  if (Array.isArray(snapshot?.nodes)) {
+    for (const node of snapshot.nodes) {
+      if (!node?.id || (node.type !== 'user' && node.type !== 'assistant')) continue;
+      any = node;
+      if (node.active) active = node;
+    }
+    return active || any;
+  }
+  const stack = [];
+  const roots = Array.isArray(snapshot?.roots) ? snapshot.roots : [];
+  for (let i = roots.length - 1; i >= 0; i--) stack.push(roots[i]);
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node?.id) continue;
+    if (node.type === 'user' || node.type === 'assistant') {
+      any = node;
+      if (node.active) active = node;
+    }
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+  }
+  return active || any;
+}
+
+async function fetchCommandTree(ws, session, sig) {
+  const r = await api(`/api/ws/${encodeURIComponent(ws)}/session-tree?session=${encodeURIComponent(session)}`);
+  if (currentViewSig() !== sig || S.view.kind !== 'ws' || S.view.id !== ws || S.view.session !== session) return null;
+  return {
+    nodes: Array.isArray(r?.nodes) ? r.nodes : [],
+    leafId: r?.leafId ?? null,
+    total: Number(r?.total) || 0,
+  };
+}
+
+function restoreComposerAfterCommand(draft, quotes, atts, draftKeyBefore, draftKeyIdBefore) {
+  if (readEditor().length) return;
+  S.draft = draft;
+  S.quotes = quotes;
+  S.atts = atts;
+  writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
+  renderEditor();
+  renderAtts();
+  renderQuotes();
+  saveDraftNow();
+}
+
+async function runYamGotoCommand(hit, ws) {
+  if (!S.view.session) {
+    showExtensionNotice('这个 workspace 还没选中会话，无法跳转分支', 'warning');
+    return;
+  }
+  const { entryId, rest } = parseYamNodeTarget(hit);
+  if (!entryId || rest) {
+    showExtensionNotice('用法：/yam-goto:<节点>', 'warning');
+    return;
+  }
+  if (timelineRunning() || S.compacting) {
+    showExtensionNotice('当前正在运行或压缩，等这一轮结束再切换分支', 'warning');
+    return;
+  }
+  if (S.cmdBusy.has(ws)) {
+    showExtensionNotice('上一个命令还在处理，请稍候', 'warning');
+    return;
+  }
+  S.cmdBusy.add(ws);
+  const sig = currentViewSig();
+  const session = S.view.session;
+  const draft = readEditor();
+  const quotes = S.quotes;
+  const atts = S.atts;
+  const draftKeyBefore = draftKeyOf(ws, session);
+  const draftKeyIdBefore = S.draftKey;
+  clearComposerForCommand();
+  try {
+    const ok = await gotoTreeNode(entryId);
+    if (!ok && currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && S.view.session === session) {
+      restoreComposerAfterCommand(draft, quotes, atts, draftKeyBefore, draftKeyIdBefore);
+    }
+  } finally {
+    S.cmdBusy.delete(ws);
+  }
+}
+
+async function runYamLabelCommand(hit, ws) {
+  if (!S.view.session) {
+    showExtensionNotice('这个 workspace 还没选中会话，无法设置标签', 'warning');
+    return;
+  }
+  if (S.cmdBusy.has(ws)) {
+    showExtensionNotice('上一个命令还在处理，请稍候', 'warning');
+    return;
+  }
+  S.cmdBusy.add(ws);
+  try {
+    const sig = currentViewSig();
+    const session = S.view.session;
+    const rawPrompt = String(hit.prompt || '').trim();
+    let entryId = hit.arg != null ? String(hit.arg).trim() : '';
+    let labelText = rawPrompt;
+    let defaultTarget = false;
+    let latestLabel = '';
+    if (!entryId) {
+      if (!rawPrompt) {
+        showExtensionNotice('用法：/yam-label:<节点> [标签] 或 /yam-label <标签>', 'warning');
+        return;
+      }
+      let snapshot;
+      try {
+        snapshot = await fetchCommandTree(ws, session, sig);
+      } catch (err) {
+        if (currentViewSig() === sig) showExtensionNotice(err.message || '读取会话树失败', 'error');
+        return;
+      }
+      if (!snapshot) return;
+      const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rawPrompt);
+      const first = m?.[1] || '';
+      const rest = (m?.[2] ?? '').trim();
+      if (first && findTreeNode(snapshot, first)) {
+        entryId = first;
+        labelText = rest;
+      } else {
+        const latest = latestTreeLabelTarget(snapshot);
+        if (!latest?.id) {
+          showExtensionNotice('这个会话还没有可设置标签的消息节点', 'warning');
+          return;
+        }
+        entryId = latest.id;
+        latestLabel = latest.label || '';
+        labelText = rawPrompt;
+        defaultTarget = true;
+      }
+    }
+    const label = labelText.replace(/[\r\n\t]+/g, ' ').trim();
+    if ([...label].length > 40) {
+      showExtensionNotice('标签最多 40 个字', 'warning');
+      return;
+    }
+    const draft = readEditor();
+    const quotes = S.quotes;
+    const atts = S.atts;
+    const draftKeyBefore = draftKeyOf(ws, session);
+    const draftKeyIdBefore = S.draftKey;
+    clearComposerForCommand();
+    const r = await saveTreeLabel(entryId, '', label, { force: true });
+    const sameView = currentViewSig() === sig && S.view.kind === 'ws' && S.view.id === ws && S.view.session === session;
+    if (!r) {
+      if (sameView) restoreComposerAfterCommand(draft, quotes, atts, draftKeyBefore, draftKeyIdBefore);
+      return;
+    }
+    if (sameView) {
+      if (defaultTarget) {
+        showExtensionNotice(latestLabel ? `已更新最近一条消息的标签：${label}` : `已给最近一条消息设置标签：${label}`, 'info');
+      } else {
+        showExtensionNotice(label ? `已设置节点标签：${label}` : '已清除节点标签', 'info');
+      }
+    }
+  } finally {
+    S.cmdBusy.delete(ws);
+  }
+}
+
 async function runYamCommand(hit) {
   if (S.view.kind !== 'ws' || !S.view.id) return;
   const envId = S.envId;
@@ -13347,6 +13673,14 @@ async function runYamCommand(hit) {
   }
   if (hit.error) {
     showExtensionNotice(hit.error, 'warning');
+    return;
+  }
+  if (hit.command.name === 'yam-goto') {
+    await runYamGotoCommand(hit, ws);
+    return;
+  }
+  if (hit.command.name === 'yam-label') {
+    await runYamLabelCommand(hit, ws);
     return;
   }
   if (hit.command.name !== 'fork') {

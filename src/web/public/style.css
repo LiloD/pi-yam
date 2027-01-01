@@ -1951,6 +1951,17 @@ body.row-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.composer .slash-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid rgba(255, 200, 100, 0.45);
+  border-radius: 999px;
+  background: rgba(255, 200, 100, 0.08);
+  color: var(--warn);
+  font-size: 10px;
+  line-height: 16px;
+}
 .composer .slash-empty {
   padding: 8px 10px;
   color: var(--dim);

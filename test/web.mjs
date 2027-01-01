@@ -63,6 +63,20 @@ function writeSession(sessionsRoot, wsDir, lines, name = 'test') {
   return file;
 }
 
+function rootsOfTree(tree) {
+  if (!Array.isArray(tree?.nodes)) return Array.isArray(tree?.roots) ? tree.roots : [];
+  const copies = new Map();
+  const roots = [];
+  for (const node of tree.nodes) copies.set(node.id, { ...node, children: [] });
+  for (const node of tree.nodes) {
+    const copy = copies.get(node.id);
+    const parent = node.parentId != null ? copies.get(node.parentId) : null;
+    if (parent) parent.children.push(copy);
+    else roots.push(copy);
+  }
+  return roots;
+}
+
 test('web 是独立模块：core 不 import 它，bin 只动态加载', () => {
   const srcRoot = path.join(HERE, '..', 'src');
   const webRoot = path.join(srcRoot, 'web');
@@ -1847,25 +1861,29 @@ test('web：/api/ws/:id/session-tree 只读会话树，增量读、半行不吞�
   assert.equal((await get('/api/ws/w1/session-tree')).status, 400, '缺 session 参数要拒绝');
   const pendingNew = await (await get(`/api/ws/w1/session-tree?session=${encodeURIComponent(path.join(path.dirname(file), 'not-flushed-yet.jsonl'))}`)).json();
   assert.equal(pendingNew.pending, true, '还没落盘的新会话按空树处理');
-  assert.deepEqual(pendingNew.roots, []);
+  assert.deepEqual(pendingNew.nodes, []);
+  assert.equal('roots' in pendingNew, false);
   assert.equal(pendingNew.version, '');
 
   let r = await (await get(url)).json();
   assert.equal(r.total, 2);
-  assert.equal(r.roots.length, 1);
-  assert.equal(r.roots[0].type, 'user');
-  assert.equal(r.roots[0].preview, '第一句');
-  assert.equal(r.roots[0].children.length, 1);
-  assert.equal(r.roots[0].children[0].preview, '答案', '中间的工具调用和结果不生成节点');
+  assert.equal(Array.isArray(r.nodes), true, '返回扁平 nodes');
+  assert.equal('roots' in r, false, '不再返回嵌套 roots');
+  let roots = rootsOfTree(r);
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].type, 'user');
+  assert.equal(roots[0].preview, '第一句');
+  assert.equal(roots[0].children.length, 1);
+  assert.equal(roots[0].children[0].preview, '答案', '中间的工具调用和结果不生成节点');
   assert.equal(r.leafId, 'm4');
-  assert.equal(r.roots[0].active, true);
+  assert.equal(roots[0].active, true);
   assert.ok(r.version);
   const v1 = r.version;
   assert.deepEqual(treeModes(), ['full'], '首次请求整文件建树');
 
   const cached = await (await get(url)).json();
   assert.equal(cached.version, v1);
-  assert.deepEqual(cached.roots, r.roots);
+  assert.deepEqual(cached.nodes, r.nodes);
   assert.deepEqual(treeModes(), ['full', 'cache'], '文件没变时命中缓存');
 
   const unchanged = await (await get(`${url}&v=${encodeURIComponent(v1)}`)).json();
@@ -1896,7 +1914,8 @@ test('web：/api/ws/:id/session-tree 只读会话树，增量读、半行不吞�
   r = await (await get(`${url}&v=${encodeURIComponent(v1)}`)).json();
   assert.equal(r.total, 4);
   assert.equal(r.leafId, 'm6');
-  assert.equal(r.roots[0].children[0].children[0].children[0].preview, '第三句');
+  roots = rootsOfTree(r);
+  assert.equal(roots[0].children[0].children[0].children[0].preview, '第三句');
 
   const replacement = path.join(path.dirname(file), 'replacement.tmp');
   fs.writeFileSync(
@@ -1912,7 +1931,8 @@ test('web：/api/ws/:id/session-tree 只读会话树，增量读、半行不吞�
   fs.renameSync(replacement, file);
   r = await (await get(url)).json();
   assert.equal(r.total, 1);
-  assert.equal(r.roots[0].preview, '全新会话');
+  roots = rootsOfTree(r);
+  assert.equal(roots[0].preview, '全新会话');
   assert.equal(r.leafId, 'x1');
   assert.equal(treeModes().at(-1), 'full', '文件被整体替换后全量重扫');
 
@@ -1929,9 +1949,56 @@ test('web：/api/ws/:id/session-tree 只读会话树，增量读、半行不吞�
   );
   r = await (await get(url)).json();
   assert.equal(r.total, 2);
-  assert.equal(r.roots[0].preview, '原地改写第一句');
+  roots = rootsOfTree(r);
+  assert.equal(roots[0].preview, '原地改写第一句');
   assert.equal(r.leafId, 'y2');
   assert.equal(treeModes().at(-1), 'full', '同 inode 原地改写尾部对不上也要全量重扫');
+});
+
+test('web：/session-tree 对 3000 条线性消息返回扁平 nodes，不因 JSON 嵌套爆栈', async (t) => {
+  const { base: dir, home } = makeHome();
+  const sessionsRoot = path.join(dir, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+  const post = (p, body) => fetch(baseUrl + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+  t.after(async () => {
+    await srv.hub.stopAll();
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(dir);
+  });
+  const w1 = (await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json()).workspace;
+  const lines = [{ type: 'session', version: 3, id: 's-deep', timestamp: '2026-01-01T00:00:00.000Z', cwd: w1 }];
+  for (let i = 0; i < 3000; i++) {
+    lines.push({
+      type: 'message',
+      id: `m${i + 1}`,
+      parentId: i ? `m${i}` : null,
+      timestamp: new Date(1767225600000 + i * 1000).toISOString(),
+      message: {
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: [{ type: 'text', text: `第 ${i + 1} 条` }],
+        timestamp: 1767225600000 + i * 1000,
+      },
+    });
+  }
+  const file = writeSession(sessionsRoot, w1, lines, 'deep-tree');
+  const res = await fetch(`${baseUrl}/api/ws/w1/session-tree?session=${encodeURIComponent(file)}`, { headers: H });
+  assert.equal(res.status, 200);
+  const tree = await res.json();
+  assert.equal(tree.total, 3000);
+  assert.equal(tree.nodes.length, 3000);
+  assert.equal('roots' in tree, false);
+  assert.equal(tree.nodes[0].parentId, null);
+  assert.equal(tree.nodes[2999].parentId, 'm2999');
+  assert.equal(tree.nodes[2999].active, true);
 });
 
 test('web：POST /api/ws/:id/session-tree-goto 切换当前分支并落盘 leaf 标记', async (t) => {
@@ -2010,14 +2077,10 @@ test('web：POST /api/ws/:id/session-tree-goto 切换当前分支并落盘 leaf 
   assert.deepEqual(await texts(), ['开始', '回答一', '分支 A', 'A 回答'], '对话时间线切到分支 A');
   tree = await (await get(treeUrl)).json();
   assert.equal(tree.leafId, 'm4');
-  const activeIds = [];
-  const walk = (n) => {
-    if (n.active) activeIds.push(n.id);
-    for (const c of n.children || []) walk(c);
-  };
-  for (const r of tree.roots) walk(r);
+  const activeIds = tree.nodes.filter((node) => node.active).map((node) => node.id);
   assert.deepEqual(activeIds.sort(), ['m1', 'm2', 'm3', 'm4'], '树里活跃分支跟着切到分支 A');
-  assert.equal(tree.roots[0].children[0].children.length, 2, '分叉结构保留，两条分支都还在');
+  const treeRoots = rootsOfTree(tree);
+  assert.equal(treeRoots[0].children[0].children.length, 2, '分叉结构保留，两条分支都还在');
 
   const toUser = await (await post('/api/ws/w1/session-tree-goto', { session: file, entryId: 'm5' })).json();
   assert.equal(toUser.changed, true);
@@ -2106,7 +2169,7 @@ test('web：POST /api/ws/:id/session-tree-label 给节点设置/清除标签并�
   const set = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: ' 起点\n要复查 ' })).json();
   assert.equal(set.changed, true);
   assert.equal(set.disposition, 'handled');
-  assert.equal(set.roots[0].label, '起点 要复查', '返回最新快照');
+  assert.equal(rootsOfTree(set)[0].label, '起点 要复查', '返回最新快照');
   assert.equal(set.leafId, 'm3', '设置标签不改变当前 leaf');
   let entry = lastLine();
   assert.equal(entry.type, 'label');
@@ -2114,7 +2177,7 @@ test('web：POST /api/ws/:id/session-tree-label 给节点设置/清除标签并�
   assert.equal(entry.parentId, 'm3');
   assert.equal(entry.label, '起点 要复查');
   let tree = await (await get(treeUrl)).json();
-  assert.equal(tree.roots[0].label, '起点 要复查');
+  assert.equal(rootsOfTree(tree)[0].label, '起点 要复查');
   assert.equal(tree.leafId, 'm3');
 
   const second = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm3', label: '分支起点' })).json();
@@ -2124,8 +2187,8 @@ test('web：POST /api/ws/:id/session-tree-label 给节点设置/清除标签并�
   assert.equal(entry.targetId, 'm3');
   assert.equal(entry.parentId, 'label1', '后一条 label 接在上一条 label 之后');
   tree = await (await get(treeUrl)).json();
-  assert.equal(tree.roots[0].label, '起点 要复查');
-  assert.equal(tree.roots[0].children[0].children[0].label, '分支起点');
+  assert.equal(rootsOfTree(tree)[0].label, '起点 要复查');
+  assert.equal(rootsOfTree(tree)[0].children[0].children[0].label, '分支起点');
 
   const cleared = await (await post('/api/ws/w1/session-tree-label', { session: file, entryId: 'm1', label: '' })).json();
   assert.equal(cleared.changed, true);
@@ -2134,8 +2197,8 @@ test('web：POST /api/ws/:id/session-tree-label 给节点设置/清除标签并�
   assert.equal(entry.targetId, 'm1');
   assert.equal('label' in entry, false, '清除标签不写 label 字段');
   tree = await (await get(treeUrl)).json();
-  assert.equal('label' in tree.roots[0], false, '快照里标签被清掉');
-  assert.equal(tree.roots[0].children[0].children[0].label, '分支起点');
+  assert.equal('label' in rootsOfTree(tree)[0], false, '快照里标签被清掉');
+  assert.equal(rootsOfTree(tree)[0].children[0].children[0].label, '分支起点');
 
   const w2 = (await (await post('/api/workspaces', { role: 'dev', id: 'w2' })).json()).workspace;
   writeSession(

@@ -35,10 +35,24 @@ const toolResult = () => ({
   message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: '输出' }], timestamp: BASE_TS + 3 },
 });
 
+function rootsOfFlat(snapshot) {
+  const copies = new Map();
+  const roots = [];
+  for (const node of snapshot.nodes || []) copies.set(node.id, { ...node, children: [] });
+  for (const node of snapshot.nodes || []) {
+    const copy = copies.get(node.id);
+    const parent = node.parentId != null ? copies.get(node.parentId) : null;
+    if (parent) parent.children.push(copy);
+    else roots.push(copy);
+  }
+  return roots;
+}
+
 function build(entries) {
   const state = createSessionTree();
   for (const entry of entries) applySessionTreeEntry(state, entry);
-  return sessionTreeSnapshot(state);
+  const snapshot = sessionTreeSnapshot(state);
+  return { ...snapshot, roots: rootsOfFlat(snapshot) };
 }
 
 test('session-tree：只留用户消息、带文本的助手回复、压缩和分支摘要，中间消息折叠掉', () => {
@@ -192,6 +206,28 @@ test('session-tree：超长 label 截断，不把树撑破', () => {
   const state = build([u, label]);
   assert.equal([...state.roots[0].label].length, 41);
   assert.ok(state.roots[0].label.endsWith('…'));
+});
+
+test('session-tree：快照保持扁平 nodes（无 children 嵌套），超长线性链也能 JSON 序列化', () => {
+  const state = createSessionTree();
+  for (let i = 0; i < 5000; i++) {
+    applySessionTreeEntry(state, {
+      id: `d${i}`,
+      parentId: i ? `d${i - 1}` : null,
+      timestamp: new Date(BASE_TS + i * 1000).toISOString(),
+      ...(i % 2 === 0 ? userMsg(`问 ${i}`) : assistantText(`答 ${i}`)),
+    });
+  }
+  const snap = sessionTreeSnapshot(state);
+  assert.equal(snap.total, 5000);
+  assert.equal(Array.isArray(snap.nodes), true);
+  assert.equal('roots' in snap, false, '快照不再暴露嵌套 roots');
+  assert.equal('children' in snap.nodes[0], false, '节点不带 children');
+  assert.equal(snap.nodes[0].parentId, null);
+  assert.equal(snap.nodes[1].parentId, 'd0');
+  assert.equal(snap.nodes[4999].active, true);
+  const parsed = JSON.parse(JSON.stringify(snap));
+  assert.equal(parsed.nodes.length, 5000, '深层线性链也能正常序列化');
 });
 
 test('session-tree：只消费完整行，半行不吞，补全后再解析', () => {
