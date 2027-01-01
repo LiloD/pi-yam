@@ -87,6 +87,7 @@ import {
   normalizeInboxScope,
   pinSession,
   planInboxDrop,
+  touchActiveSession,
   readInboxManual,
   readInboxOrders,
   readInboxScope,
@@ -288,6 +289,23 @@ function fullInboxView(now = Date.now(), workspaces = interactionWorkspaces()) {
     manual: S.inboxManual,
     now,
   });
+}
+
+function touchActiveInboxSession(envId, wsId, file) {
+  if (!file) return false;
+  const key = inboxSessionKey(wsId, file, envId);
+  const plan = touchActiveSession({
+    view: fullInboxView(),
+    orders: S.inboxOrders,
+    manual: S.inboxManual,
+    key,
+  });
+  if (plan.kind !== 'touch') return false;
+  S.inboxOrders = plan.orders;
+  writeInboxOrders(S.inboxOrders);
+  S.inboxManual = plan.manual;
+  writeInboxManual(S.inboxManual);
+  return true;
 }
 
 function inboxRowOf(envId, wsId, file) {
@@ -4242,7 +4260,7 @@ const ICON_MODEL =
 
 function inboxWhenText(s, busy, dot) {
   if (busy) return dot.cls === 'waiting' ? '等子代理' : '运行中';
-  return ago(s.at || s.mtime);
+  return ago(s.activeAt ?? s.at ?? s.mtime);
 }
 
 function sessionDotHtmlOf(envId, wsId, s, busy) {
@@ -4454,6 +4472,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
     <span class="shelf-name">${label}</span><span class="shelf-rule" aria-hidden="true"></span><span class="shelf-count">${count}</span>
     <span class="caret${shelfOpen(name) ? ' open' : ''}"></span></button>`;
   const shelfRows = (name, rows) => (shelfOpen(name) ? rows : rows.filter((r) => r.key === currentKey));
+  const pinnedRows = shelfRows('pinned', view.pinned);
   const workingRows = shelfRows('working', view.working);
   let settledShown;
   if (shelfOpen('settled')) {
@@ -4471,16 +4490,16 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
       ? `<button type="button" class="sess more" id="btn-inbox-more-settled">还有 ${settledHidden} 条更早的会话…</button>`
       : '';
   const archivedRows = shelfRows('archived', view.archived);
-  const activeSlice = inboxActiveSlice(view.active, {
-    currentKey,
-    expanded: S.inboxActiveExpanded,
-  });
+  const activeOpen = shelfOpen('active');
+  const activeSlice = activeOpen
+    ? inboxActiveSlice(view.active, { currentKey, expanded: S.inboxActiveExpanded })
+    : { rows: view.active.filter((r) => r.key === currentKey), hidden: 0 };
   const activeMore =
-    activeSlice.hidden > 0
+    activeOpen && activeSlice.hidden > 0
       ? `<button type="button" class="sess more" id="btn-inbox-more-active">还有 ${activeSlice.hidden} 条活跃会话…</button>`
       : '';
   const activeLess =
-    S.inboxActiveExpanded && view.active.length > INBOX_ACTIVE_INITIAL_COUNT
+    activeOpen && S.inboxActiveExpanded && view.active.length > INBOX_ACTIVE_INITIAL_COUNT
       ? `<button type="button" class="sess more" id="btn-inbox-less-active">收起活跃会话</button>`
       : '';
   const empty =
@@ -4496,9 +4515,19 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
     : `<div class="item"><span class="sub">${emptyText}</span></div>`;
   const rows = `
       ${extraRowHtml}
-      ${view.pinned.map((r) => rowHtml(r)).join('')}
-      ${activeSlice.rows.map((r) => rowHtml(r)).join('')}
-      ${activeMore}${activeLess}
+      ${
+        view.pinned.length
+          ? shelfHead('pinned', 'Pinned', view.pinned.length) + pinnedRows.map((r) => rowHtml(r)).join('')
+          : ''
+      }
+      ${
+        view.active.length
+          ? shelfHead('active', 'Active', view.active.length) +
+            activeSlice.rows.map((r) => rowHtml(r)).join('') +
+            activeMore +
+            activeLess
+          : ''
+      }
       ${empty && !extraRowHtml ? emptyHtml : ''}
     `;
   const shelfHtml = `
@@ -6468,7 +6497,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget && !subagent) void connectAgent({ auto: true });
+  if (autoConnectTarget && !subagent) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 function liveWeight(m) {
@@ -6615,6 +6644,7 @@ async function selectSession(file, opts = {}) {
   endEditQuietly();
   saveDraftNow();
 
+  const wsId = S.view.id;
   if (S.view.kind === 'ws' && sameLoose(S.view.session, file) && S.agentKey && !S.view.subagent) {
     S.view.fresh = false;
     rememberView();
@@ -6622,7 +6652,6 @@ async function selectSession(file, opts = {}) {
     syncTabQuery(S.pane.tab);
     return;
   }
-  const wsId = S.view.id;
   S.view.session = file;
   S.view.fresh = false;
   S.view.newPage = false;
@@ -6690,7 +6719,7 @@ async function selectSession(file, opts = {}) {
   applyRequestedTab(opts.tab || null);
   ensurePaneLoaded();
   syncTabQuery(S.pane.tab);
-  if (autoConnectTarget) void connectAgent({ auto: true });
+  if (autoConnectTarget) void connectAgent({ auto: true, touch: !opts.fromRoute });
 }
 
 async function viewHistory(file) {
@@ -7093,7 +7122,7 @@ function tickSubagents() {
   loadSubagents({ quiet: true }).catch(() => {});
 }
 
-async function connectAgent({ auto = false } = {}) {
+async function connectAgent({ auto = false, touch = !auto } = {}) {
   if (S.pendingConnect || S.autoConnecting) return;
   const connId = ++S.connectSeq;
   const requestId = auto ? null : newRequestId();
@@ -7105,6 +7134,7 @@ async function connectAgent({ auto = false } = {}) {
     S.pendingConnect = true;
     resetCommands();
   }
+  const envId = S.envId;
   const ws = S.view.id;
   const session = S.view.session || null;
   const startSeq = S.messageSeq;
@@ -7126,6 +7156,7 @@ async function connectAgent({ auto = false } = {}) {
     });
     if (!sameTarget()) return;
     rememberAgentStart(a.key, a.startedAt, a.sessionFile || session);
+    if (touch && !S.view.subagent && session) touchActiveInboxSession(envId, ws, a.sessionFile || session);
     if (S.view.subagent) {
       S.detail.agents = [a, ...(S.detail.agents || []).filter((x) => x.key !== a.key)];
       refreshSidebarOnly(ws);
@@ -7475,6 +7506,7 @@ function launcherRowHtml(row, index, selected) {
     tags.push(`<span class="launcher-tag env">${esc(row.envLabel || envLabelOf(row.envId))}</span>`);
   }
   if (row.current) tags.push('<span class="launcher-tag current">当前</span>');
+  if (!stale && !row.attached) tags.push('<span class="launcher-tag">未连接</span>');
   if (status.cls === 'running') tags.push('<span class="launcher-tag running">运行中</span>');
   else if (status.cls === 'waiting') tags.push('<span class="launcher-tag waiting">等子代理</span>');
   const meta = [row.wsLabel, row.role].filter(Boolean).join(' · ');
@@ -7549,8 +7581,8 @@ function paintLauncher() {
       </div>`;
     } else {
       list.innerHTML = `<div class="launcher-empty">
-        <div class="launcher-empty-title">当前没有已连接 agent 的会话</div>
-        <div class="launcher-empty-tip">先在侧栏打开会话并连接 agent，再用快捷键呼出。</div>
+        <div class="launcher-empty-title">当前没有已连接或未读的会话</div>
+        <div class="launcher-empty-tip">先连接 agent，或打开有未读消息的会话。</div>
       </div>`;
     }
   }
@@ -7581,7 +7613,7 @@ function paintLauncher() {
     count.textContent = total
       ? S.launcher.query.trim()
         ? `${rows.length} / ${total} 个会话`
-        : `${total} 个已连接会话`
+        : `${total} 个会话`
       : '';
   }
   const selectedEl = list?.querySelector('.launcher-row.on');
@@ -7644,13 +7676,13 @@ function launcherOverlay() {
     <div class="launcher-panel" role="dialog" aria-modal="true" aria-label="切换会话">
       <div class="launcher-search">
         <span class="launcher-search-icon" aria-hidden="true">${ICON_SEARCH}</span>
-        <input id="launcher-input" class="launcher-input" type="text" placeholder="搜索已连接 agent 的会话…"
+        <input id="launcher-input" class="launcher-input" type="text" placeholder="搜索会话…"
           autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list"
           aria-controls="launcher-list" aria-expanded="true" />
         <button type="button" class="launcher-close" data-launcher-close title="关闭（Esc）" aria-label="关闭">×</button>
       </div>
       <div class="launcher-body">
-        <div class="launcher-list" id="launcher-list" role="listbox" aria-label="已连接的会话"></div>
+        <div class="launcher-list" id="launcher-list" role="listbox" aria-label="会话列表"></div>
         <aside class="launcher-detail" id="launcher-detail"></aside>
       </div>
       <div class="launcher-foot">

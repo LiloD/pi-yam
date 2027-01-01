@@ -159,7 +159,7 @@ export const SETTINGS_FIELDS = [
     key: 'launcherShortcut',
     section: 'ui',
     label: '会话启动器快捷键',
-    description: '在控制台里呼出会话搜索/切换器（只列出已连接 agent 的会话）。点击输入框后按下带修饰键的组合键录制；默认 ⌘/Ctrl+K。',
+    description: '在控制台里呼出会话搜索/切换器（列出已连接 agent 和未读的会话，未连接会话打开后自动连接）。点击输入框后按下带修饰键的组合键录制；默认 ⌘/Ctrl+K。',
     type: 'shortcut',
     default: DEFAULT_LAUNCHER_SHORTCUT,
   },

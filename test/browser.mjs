@@ -8355,6 +8355,209 @@ test('web：点击未连接会话自动连接 agent，归档会话不自动连�
   }
 });
 
+test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const post = (p, body) => fetch(url + p, { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const created = await (await post('/api/workspaces', { role: 'dev', id: 'w1' })).json();
+    const write = (name, id, text) =>
+      writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const oldFile = write('old-active', 's-old-active', '旧活跃会话');
+    const newFile = write('new-active', 's-new-active', '新活跃会话');
+    const pinnedFile = write('pinned', 's-pinned', '置顶会话');
+    const hoursAgo = (hours) => new Date(Date.now() - hours * 3600_000);
+    fs.utimesSync(oldFile, hoursAgo(24), hoursAgo(24));
+    fs.utimesSync(pinnedFile, hoursAgo(48), hoursAgo(48));
+
+    page = await openBrowser({ tag: 'inbox-active-headers', width: 1000, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await page.waitFor(`!!document.getElementById('btn-side-inbox')`);
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && !!document.getElementById('inbox-shelf-active') && document.querySelectorAll('#inbox-rows [data-sess-file]').length === 3`,
+      ),
+      '进入 inbox 视图，Active 分区默认展开',
+    );
+    const activeFiles = () =>
+      page.evaluate(
+        `[...document.querySelectorAll('#inbox-rows [data-shelf="active"][data-sess-file]')].map((el) => el.dataset.sessFile)`,
+      );
+    const activeRows = () => page.evaluate(`document.querySelectorAll('#inbox-rows [data-shelf="active"][data-sess-file]').length`);
+    assert.deepEqual(await activeFiles(), [newFile, oldFile, pinnedFile], '默认按活动时间倒序');
+    assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-pinned')`), false, '没有置顶时不显示 Pinned 分区');
+
+    const activeHead = await page.evaluate(`(() => {
+      const el = document.getElementById('inbox-shelf-active');
+      const name = el.querySelector('.shelf-name')?.getBoundingClientRect();
+      const ruleEl = el.querySelector('.shelf-rule');
+      const rule = ruleEl?.getBoundingClientRect();
+      const count = el.querySelector('.shelf-count')?.getBoundingClientRect();
+      const caret = el.querySelector('.caret')?.getBoundingClientRect();
+      return {
+        inRows: document.getElementById('inbox-rows').contains(el),
+        name: el.querySelector('.shelf-name')?.innerText,
+        count: el.querySelector('.shelf-count')?.innerText,
+        expanded: el.getAttribute('aria-expanded'),
+        hasRule: Boolean(ruleEl),
+        ruleWidth: rule?.width || 0,
+        countAfterRule: Boolean(rule && count && rule.right <= count.left + 1),
+        caretAfterCount: Boolean(count && caret && count.right <= caret.left + 1),
+      };
+    })()`);
+    assert.equal(activeHead.inRows, true, 'Active 标题在主滚动区里');
+    assert.equal(activeHead.name, 'Active');
+    assert.equal(activeHead.count, '3');
+    assert.equal(activeHead.expanded, 'true');
+    assert.equal(activeHead.hasRule, true, 'Active 标题有延伸横线');
+    assert.ok(activeHead.ruleWidth >= 40, 'Active 横线随宽度伸展');
+    assert.equal(activeHead.countAfterRule, true);
+    assert.equal(activeHead.caretAfterCount, true);
+
+    await page.evaluate(`document.getElementById('inbox-shelf-active').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-shelf-active')?.getAttribute('aria-expanded') === 'false' && document.querySelectorAll('#inbox-rows [data-shelf="active"][data-sess-file]').length === 0`,
+      ),
+      '点击 Active 标题可收起分区',
+    );
+    assert.equal(
+      await page.evaluate(`JSON.parse(localStorage.getItem('yam-inbox-shelves') || '{}').active`),
+      false,
+      'Active 折叠状态写 localStorage',
+    );
+    await page.evaluate(`document.getElementById('inbox-shelf-active').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-shelf="active"][data-sess-file]').length === 3`), '再点展开 Active');
+
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pinnedFile)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`));
+    await page.evaluate(`document.querySelector('#row-menu [data-row-action="pin"]').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `!!document.getElementById('inbox-shelf-pinned') && document.querySelector('#inbox-rows [data-sess-file]')?.dataset.sessFile === ${JSON.stringify(pinnedFile)}`,
+      ),
+      '置顶后出现 Pinned 分区并排在 Active 前面',
+    );
+    const heads = await page.evaluate(`[...document.querySelectorAll('#inbox-rows .shelf-head')].map((el) => ({
+      id: el.id,
+      name: el.querySelector('.shelf-name')?.innerText,
+      count: el.querySelector('.shelf-count')?.innerText,
+      expanded: el.getAttribute('aria-expanded'),
+    }))`);
+    assert.deepEqual(heads, [
+      { id: 'inbox-shelf-pinned', name: 'Pinned', count: '1', expanded: 'true' },
+      { id: 'inbox-shelf-active', name: 'Active', count: '2', expanded: 'true' },
+    ]);
+    assert.equal(await activeRows(), 2, 'Pinned 分区不混入 Active 计数/行');
+    assert.deepEqual(await activeFiles(), [newFile, oldFile], '置顶后剩余 Active 仍按时间倒序');
+
+    await page.evaluate(`document.getElementById('inbox-shelf-pinned').click(), true`);
+    assert.ok(
+      await page.waitFor(
+        `document.getElementById('inbox-shelf-pinned')?.getAttribute('aria-expanded') === 'false' && document.querySelectorAll('#inbox-rows [data-sess-file]').length === 2`,
+      ),
+      '收起 Pinned 后只隐藏置顶行',
+    );
+    await page.evaluate(`document.getElementById('inbox-shelf-pinned').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 3`), '再展开 Pinned');
+
+    const oldMtime = fs.statSync(oldFile).mtimeMs;
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)}); row.click(); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`), '点击未连接旧会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(oldFile)}`),
+      '点击后旧会话上浮到 Active 最前，超过时间更晚的未连接会话',
+    );
+    assert.deepEqual(await activeFiles(), [oldFile, newFile], 'Active 里点击过的会话排第一');
+    assert.match(
+      await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)}); return row?.querySelector('.sess-when')?.innerText || ''; })()`),
+      /刚刚/,
+      '点击后行内时间更新为刚刚',
+    );
+    assert.equal(fs.statSync(oldFile).mtimeMs, oldMtime, '点击上浮不修改 Pi 会话文件');
+    const key = `w1\n${oldFile}`;
+    const stored = await page.evaluate(
+      `({ manual: JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}'), orders: JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}') })`,
+    );
+    assert.equal(stored.manual[key]?.state, 'active');
+    assert.equal(stored.orders[key]?.shelf, 'active');
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击后仍会自动连接 agent');
+    assert.deepEqual(await activeFiles(), [oldFile, newFile], '自动连接刷新后顺序保持');
+    const readSaved = (file) =>
+      page.evaluate(`(() => { const key = ${JSON.stringify(`w1\n${file}`)}; return { manual: JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[key], order: JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}')[key] }; })()`);
+    const oldSavedBefore = await readSaved(oldFile);
+
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(newFile)}); row.click(); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(newFile)}`), '打开未连接的新会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(newFile)}`),
+      '未连接新会话自动连接后也上浮到最前',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '新会话自动连接完成');
+    assert.deepEqual(await activeFiles(), [newFile, oldFile]);
+
+    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)}); row.click(); return true; })()`);
+    assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`), '点击已连接的旧会话');
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '已连接旧会话保持连接');
+    assert.deepEqual(await activeFiles(), [newFile, oldFile], '已连接会话再点击不改变 Active 顺序');
+    assert.deepEqual(await readSaved(oldFile), oldSavedBefore, '已连接会话再点击不重写交互记录');
+
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.side-view-label')?.innerText === 'inbox 视图' && !!document.getElementById('inbox-shelf-active')`),
+      '刷新后仍在 inbox 视图',
+    );
+    assert.deepEqual(await activeFiles(), [newFile, oldFile], '刷新后点击上浮的顺序保持');
+
+    const savedBeforeRoute = await page.evaluate(
+      `({ manual: localStorage.getItem('yam-inbox-manual'), orders: localStorage.getItem('yam-inbox-orders') })`,
+    );
+    await post('/api/ws/w1/stop', { session: oldFile });
+    await waitFor(
+      async () => {
+        const st = await (await fetch(`${url}/api/state?full=*`, { headers: H })).json();
+        const row = st.workspaces.flatMap((w) => w.sessions.items || []).find((s) => s.file === oldFile);
+        return row && !row.attached;
+      },
+      { timeoutMs: 15000, label: '旧会话 agent 已断开' },
+    );
+    await page.navigate(`${url}/e/local/w/w1/s/s-old-active?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`),
+      '直接打开未连接会话路由',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '路由打开仍自动连接');
+    assert.deepEqual(
+      await page.evaluate(
+        `({ manual: localStorage.getItem('yam-inbox-manual'), orders: localStorage.getItem('yam-inbox-orders') })`,
+      ),
+      savedBeforeRoute,
+      '路由自动连接不写入上浮记录',
+    );
+    assert.deepEqual(await activeFiles(), [newFile, oldFile], '路由自动连接不改变 Active 顺序');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
@@ -8796,15 +8999,21 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`));
     await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)}); row.click(); return true; })()`);
     assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`), '打开被截断的活跃会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`),
+      '点击活跃会话后自动上浮到 Active 最前',
+    );
     await page.evaluate(`document.getElementById('btn-inbox-less-active').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 9`), '收起后保留前 8 条 + 当前会话');
-    assert.equal(await rowCount(), 9, '收起后保留前 8 条 + 当前会话');
-    assert.equal(await page.evaluate(`[...document.querySelectorAll('#inbox-rows [data-sess-file]')].some((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)})`), true, '当前选中的会话在收起时仍保留');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 8`), '收起回前 8 条');
+    assert.equal(await rowCount(), 8, '收起回前 8 条');
+    assert.equal(await page.evaluate(`document.querySelector('#inbox-rows [data-sess-file]')?.dataset.sessFile`), hiddenFile, '当前选中的会话排在最前且在收起时仍保留');
 
     // 5) 拖到「还有 N 条 / 收起」按钮上时不可投放，不能穿透成下一个架子的沉淀/置顶动作
     const mouse = (type, x, y, extra = {}) => page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    await page.evaluate(`(() => { for (const el of document.querySelectorAll('#inbox-rows [data-sess-file]')) for (const a of el.getAnimations()) a.cancel(); const s = document.getElementById('inbox-scroll'); s.scrollTop = s.scrollHeight; s.dispatchEvent(new Event('scroll')); return true; })()`);
     const dragRow = await page.evaluate(`(() => {
-      const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => !el.classList.contains('on'));
+      const rows = [...document.querySelectorAll('#inbox-rows [data-sess-file]')];
+      const row = rows.reverse().find((el) => !el.classList.contains('on'));
       const r = row.getBoundingClientRect();
       return { x: r.left + 60, y: r.top + r.height / 2, file: row.dataset.sessFile, ws: row.dataset.sessWs };
     })()`);
@@ -9156,7 +9365,7 @@ test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真
   }
 });
 
-test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索、上下键切换并可在设置里录制快捷键（真浏览器）', async (t) => {
+test('web：快捷键会话 launcher 列出已连接和未读会话，可搜索、上下键切换并可在设置里录制快捷键（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -9200,6 +9409,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       'plain',
       'sc',
     );
+    const fileD = writeSession(
+      sessionsRoot,
+      w1.workspace,
+      [{ role: 'user', content: [{ type: 'text', text: '已读的未连接会话' }] }],
+      'plain-read',
+      'sd',
+    );
     const fileB = writeSession(
       sessionsRoot,
       w2.workspace,
@@ -9213,6 +9429,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     fs.utimesSync(fileA, new Date('2026-02-01T00:00:00Z'), new Date('2026-02-01T00:00:00Z'));
     fs.utimesSync(fileB, new Date('2026-02-02T00:00:00Z'), new Date('2026-02-02T00:00:00Z'));
     fs.utimesSync(fileC, new Date('2026-01-31T00:00:00Z'), new Date('2026-01-31T00:00:00Z'));
+    fs.utimesSync(fileD, new Date('2026-01-30T00:00:00Z'), new Date('2026-01-30T00:00:00Z'));
     await post('/api/ws/w1/start', { session: fileA });
     await post('/api/ws/w2/start', { session: fileB });
     const colored = await post('/api/ws/w1/color', { session: fileA, color: 'blue' });
@@ -9230,7 +9447,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     page = await openBrowser({ tag: 'launcher', width: 1100, height: 800, dpr: 1 });
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
-    await page.evaluate(`localStorage.setItem('yam-seen', JSON.stringify({ [${JSON.stringify(fileA)}]: 1 })), true`);
+    await page.evaluate(`localStorage.setItem('yam-seen', JSON.stringify({ [${JSON.stringify(fileA)}]: 1, [${JSON.stringify(fileC)}]: 1 })), true`);
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '刷新后侧栏仍列出会话');
 
@@ -9258,8 +9475,22 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     );
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('.launcher-row .launcher-row-name')].map((el) => el.textContent)`),
-      ['alpha 会话内容', 'beta 会话内容'],
-      '未读会话即使活动更早也排最前，未连接的不出现',
+      ['alpha 会话内容', 'plain 未连接', 'beta 会话内容'],
+      '列出已连接和未读会话；已读的未连接会话不出现',
+    );
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const row = document.querySelectorAll('.launcher-row')[1];
+        const dot = row?.querySelector('.sess-dot');
+        return {
+          name: row?.querySelector('.launcher-row-name')?.textContent,
+          unread: Boolean(row?.classList.contains('unread')),
+          dotOn: Boolean(dot && (dot.classList.contains('on') || dot.classList.contains('running') || dot.classList.contains('waiting'))),
+          tag: row?.querySelector('.launcher-tag')?.textContent,
+        };
+      })()`),
+      { name: 'plain 未连接', unread: true, dotOn: false, tag: '未连接' },
+      '未连接的未读会话带未读样式和未连接标签',
     );
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
@@ -9312,7 +9543,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     );
     assert.match(
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
-      /2 个已连接会话/,
+      /3 个会话/,
     );
 
     await page.evaluate(`(() => {
@@ -9329,12 +9560,13 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`document.querySelector('.launcher-row .launcher-row-name')?.textContent`),
       'beta 会话内容',
     );
-    assert.match(await page.evaluate(`document.getElementById('launcher-count')?.innerText`), /1 \/ 2 个会话/);
+    assert.match(await page.evaluate(`document.getElementById('launcher-count')?.innerText`), /1 \/ 3 个会话/);
 
     await page.evaluate(`(() => {
       const input = document.getElementById('launcher-input');
       input.value = '';
       input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       return true;
     })()`);
@@ -9352,7 +9584,7 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })), true`);
     assert.equal(
       await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
-      'alpha 会话内容',
+      'plain 未连接',
       '上键移动选择',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })), true`);
@@ -9382,6 +9614,48 @@ test('web：快捷键会话 launcher 只列已连接 agent 的会话，可搜索
       await page.evaluate(`!!document.querySelector('.launcher-row.on .launcher-tag.current')`),
       true,
       '当前会话带「当前」标记',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');
+
+    assert.equal(await pressDefaultShortcut(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '再次呼出 launcher 搜索未连接会话');
+    await page.evaluate(`(() => {
+      const input = document.getElementById('launcher-input');
+      input.value = 'plain 未连接';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.launcher-row').length === 1`), '搜索到未连接会话');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row .launcher-row-name')?.textContent`),
+      'plain 未连接',
+    );
+    assert.ok(
+      await page.waitFor(`document.getElementById('launcher-detail')?.innerText.includes('plain 未连接')`),
+      '未连接会话也能读取右侧最近对话',
+    );
+    await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), true`);
+    assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), '回车打开未连接会话');
+    assert.ok(
+      await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(fileC)}`),
+      '打开 launcher 选中的未连接会话',
+    );
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '打开未连接会话后自动连接 agent');
+    await waitFor(
+      async () => {
+        const res = await fetch(`${url}/api/state?full=*`, { headers: H });
+        const st = await res.json();
+        return st.workspaces.some((w) => (w.sessions.items || []).some((s) => s.file === fileC && s.attached));
+      },
+      { timeoutMs: 15000, label: 'hub 里出现未连接会话的 agent' },
+    );
+    assert.equal(await pressDefaultShortcut(), true);
+    assert.ok(await page.waitFor(`!!document.getElementById('launcher-overlay')`), '打开后再次呼出 launcher');
+    assert.equal(
+      await page.evaluate(`document.querySelector('.launcher-row.on .launcher-row-name')?.textContent`),
+      'plain 未连接',
+      '刚打开的未连接会话成为当前会话',
     );
     await page.evaluate(`document.getElementById('launcher-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('launcher-overlay')`), 'Esc 关闭 launcher');

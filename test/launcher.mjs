@@ -89,7 +89,7 @@ test('shortcut：从事件录制并按平台匹配', () => {
   assert.equal(shortcutMatches(keyEvent('j', { code: 'KeyJ', metaKey: true }), 'Mod+K', 'MacIntel'), false);
 });
 
-test('launcher：只收集已连接 agent 的会话，按活动时间排序并支持搜索', () => {
+test('launcher：列出已连接 agent 和未读会话，按活动时间排序并支持搜索', () => {
   const workspaces = [
     {
       id: 'w1',
@@ -143,7 +143,7 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
   assert.deepEqual(
     rows.map((row) => row.key),
     ['w2\n/b/b.jsonl', 'w1\n/a/old.jsonl'],
-    '未连接会话不出现，按活动时间倒序',
+    '只列已连接会话，按活动时间倒序；已读的未连接会话不出现',
   );
   assert.equal(rows[0].wsLabel, 'w2');
   assert.equal(rows[1].wsLabel, 'Alpha');
@@ -171,6 +171,7 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
     ['s1'],
     '多个词要求全部命中',
   );
+  assert.equal(filterLauncherRows(rows, 'not attached').length, 0, '已读的未连接会话搜不到');
   assert.equal(filterLauncherRows(rows, 'missing').length, 0);
   assert.equal(filterLauncherRows(rows, '  ').length, 2);
 
@@ -180,8 +181,9 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
 
   assert.equal(launcherStatusOf(rows[0]).cls, 'running', '主 agent 运行中优先于等子代理');
   assert.match(launcherStatusOf(rows[0]).label, /主 agent 运行中/);
-  assert.match(launcherStatusOf({ streaming: false, subagentRunning: 1 }).label, /等子代理/);
+  assert.match(launcherStatusOf({ attached: true, streaming: false, subagentRunning: 1 }).label, /等子代理/);
   assert.equal(launcherStatusOf(rows[1]).cls, 'on');
+  assert.deepEqual(launcherStatusOf({ attached: false, streaming: false }), { cls: '', label: '未连接' });
 
   const recent = launcherRecentMessages(
     [
@@ -209,4 +211,19 @@ test('launcher：只收集已连接 agent 的会话，按活动时间排序并�
   assert.equal(unreadRows[0].unread, true, '由客户端 seen 状态计算未读');
   assert.equal(unreadRows[1].file, '/b/b.jsonl');
   assert.equal(unreadRows[1].unread, false);
+
+  const plainUnreadRows = launcherRowsFromState(workspaces, { unreadOf: (s) => s.file === '/a/plain.jsonl' });
+  assert.deepEqual(
+    plainUnreadRows.map((row) => row.key),
+    ['w1\n/a/plain.jsonl', 'w2\n/b/b.jsonl', 'w1\n/a/old.jsonl'],
+    '未连接的未读会话也列出并排最前',
+  );
+  assert.equal(plainUnreadRows[0].attached, false);
+  assert.equal(plainUnreadRows[0].unread, true);
+  assert.deepEqual(
+    filterLauncherRows(plainUnreadRows, 'not attached').map((row) => row.sessionId),
+    ['s2'],
+    '未连接的未读会话可搜索',
+  );
+  assert.deepEqual(launcherStatusOf(plainUnreadRows[0]), { cls: '', label: '未连接' });
 });
