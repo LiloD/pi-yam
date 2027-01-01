@@ -5768,12 +5768,16 @@ function openSidebarNewSession(anchor, event) {
   openNewSessionMenu(anchor, ws, { scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '' });
 }
 
+function onNewSessionPage(id) {
+  return Boolean(document.querySelector('[data-new-page]')) && document.getElementById('main')?.dataset.wsId === id && Boolean(document.getElementById('input'));
+}
+
 async function openNewSessionPage(wsId, opts = {}) {
   const ws = S.state?.workspaces || [];
   if (!ws.length) return openNewWorkspace();
   const id = wsId && ws.some((w) => w.id === wsId) ? wsId : defaultNewSessionWorkspaceId();
   if (!id) return openNewWorkspace();
-  if (!opts.fromRoute && S.view.kind === 'ws' && S.view.id === id && !S.view.session && !S.view.subagent) {
+  if (!opts.fromRoute && S.view.kind === 'ws' && S.view.id === id && !S.view.session && !S.view.subagent && onNewSessionPage(id)) {
     document.getElementById('input')?.focus();
     return;
   }
@@ -5828,7 +5832,7 @@ async function startNewSessionInWorkspace(wsId, opts = {}) {
     if (!ok) return;
   }
   if (opts.carryDraft && envId === S.envId) return switchNewSessionWorkspace(wsId);
-  if (S.view.kind === 'ws' && S.view.id === wsId && !S.view.session) {
+  if (S.view.kind === 'ws' && S.view.id === wsId && !S.view.session && onNewSessionPage(wsId)) {
     document.getElementById('input')?.focus();
     return;
   }
@@ -10263,11 +10267,11 @@ function headerAgentOn() {
 }
 
 function shellHeadHtml() {
-  const d = S.detail;
+  const wsId = S.detail?.id || S.view.id;
   const title = sessionName();
   const updated = sessionTime();
   return `<div class="head">
-      <h1 class="title"><span class="ws" title="${esc(d.id)}">${esc(workspaceLabel(d.id))}</span>${
+      <h1 class="title"><span class="ws" title="${esc(wsId)}">${esc(workspaceLabel(wsId))}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
       ${
@@ -10423,9 +10427,6 @@ function newSessionPageHtml(d) {
         <h1 class="new-session-hero">在 <button type="button" class="new-session-ws-picker" id="new-session-ws-picker"
           title="切换 workspace" aria-haspopup="dialog" aria-expanded="false">${esc(label)}</button> 里做点什么？</h1>
         <div class="new-session-sub" id="new-session-sub">${esc(meta)}</div>
-        <div class="new-session-pending" id="new-session-pending" hidden>
-          <div class="timeline" id="timeline"></div>
-        </div>
         <div class="new-session-composer">
           <div class="banner" id="banner" ${S.banner ? '' : 'hidden'}></div>
           <div class="composer">
@@ -10440,7 +10441,6 @@ function newSessionPageHtml(d) {
             <div class="ext-widgets" id="ext-widgets-below" hidden></div>
             <div class="row">
               <button type="button" class="new-session-model" id="new-session-model-btn" aria-haspopup="listbox" aria-expanded="false" title="选择模型">${newSessionModelButtonInner()}</button>
-              <span id="status" hidden></span>
               <span class="spacer"></span>
               <button id="btn-abort" class="danger" disabled>中止</button>
               <button id="btn-send" class="primary">发送</button>
@@ -10505,9 +10505,6 @@ function renderNewSessionPage(loading) {
     applyInputH(ta.closest('.composer'));
   }
   S.rendered = { count: 0, last: '', lastChildren: null };
-  bindTimeline(document.getElementById('timeline'));
-  restoreFollow();
-  paintTimeline();
   paintStatus();
   paintExtWidgets();
   paintHead();
@@ -10515,11 +10512,18 @@ function renderNewSessionPage(loading) {
 }
 
 function renderWorkspaceShell(loading) {
-  const d = S.detail;
+  const pendingNew = !S.view.session && S.sending;
+  const d = S.detail || (pendingNew ? (S.state?.workspaces || []).find((w) => w.id === S.view.id) : null) || null;
   const main = document.getElementById('main');
   if (!S.view.session) {
-    renderNewSessionPage(loading);
-    return;
+    if (!S.sending) {
+      renderNewSessionPage(loading);
+      return;
+    }
+    if (document.getElementById('pane-chat')) {
+      paintHead();
+      return;
+    }
   }
   if (!d && loading) {
     if (main) main.dataset.wsId = '';
@@ -11215,6 +11219,7 @@ function hasSubagentsForCurrentSession() {
 }
 
 function visibleTabs() {
+  if (!S.view.session) return ['chat'];
   const tabs = ['chat'];
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
@@ -12516,16 +12521,6 @@ function paintPlanStrip(points) {
 function paintTimeline() {
   const box = document.getElementById('timeline');
   if (!box) return;
-  const pending = document.getElementById('new-session-pending');
-  if (pending) {
-    const active = Boolean(S.messages.length || S.live || S.streaming || S.sending || S.pendingConnect);
-    pending.hidden = !active;
-    if (!active) {
-      box.innerHTML = '';
-      S.rendered = { count: 0, last: '', lastChildren: null };
-      return;
-    }
-  }
   hideQuoteMenu();
   const points = planOfMessages();
   paintPlanStrip(points);
@@ -13831,6 +13826,7 @@ async function send() {
   S.pendingPeers = snapshotPeers();
   S.pendingConnect = true;
   S.sending = true;
+  if (fromNewPage) renderWorkspaceShell(false);
   try {
 
     const selectedModel = !S.view.session
@@ -13854,9 +13850,9 @@ async function send() {
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
-    if (currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-      if (sameSendContext()) refreshSidebarOnly(ws);
-      if (sameSendContext()) scheduleSubagents();
+    if (S.sendSeq !== sendId || currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      if (S.sendSeq === sendId && sameSendContext()) refreshSidebarOnly(ws);
+      if (S.sendSeq === sendId && sameSendContext()) scheduleSubagents();
       return;
     }
     if (r?.disposition === 'handled') {
@@ -13877,8 +13873,8 @@ async function send() {
     if (fromNewPage && r.sessionFile) {
       const nextSig = currentViewSig();
       S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
-      if (currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-        if (sameSendContext()) refreshSidebarOnly(ws);
+      if (S.sendSeq !== sendId || currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+        if (S.sendSeq === sendId && sameSendContext()) refreshSidebarOnly(ws);
         return;
       }
       syncRouteForView({ replace: true });
@@ -13890,7 +13886,7 @@ async function send() {
     refreshSidebarOnly(ws);
     scheduleSubagents();
   } catch (err) {
-    if (!sameSendContext()) return;
+    if (S.sendSeq !== sendId || !sameSendContext()) return;
     if (currentViewSig() !== sig) {
       if (draft.length || atts.length) {
         writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
@@ -13924,6 +13920,7 @@ async function send() {
       // pendingConnect 也参与 timelineRunning()：prompt 请求返回前回合可能已经 settled，
       // 清掉 pendingConnect 后补一次重绘，避免最后一轮一直停在运行态（缺动作行）
       schedulePaint();
+      if (!S.view.session && S.view.kind === 'ws' && S.view.id === ws && !S.sendQueued) renderWorkspaceShell(false);
       // 收尾期间又点过发送且输入框里还有内容：接着把排队的那条发出去
       if (S.sendQueued) {
         S.sendQueued = false;

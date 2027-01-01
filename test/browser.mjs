@@ -3399,7 +3399,7 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
     await page.evaluate(`window.__releasePrompt()`);
     assert.ok(
-      await page.waitFor(`!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('echo: 你好')`),
+      await page.waitFor(`!document.querySelector('[data-new-page]') && location.pathname.includes('/s/') && document.getElementById('timeline')?.innerText.includes('echo: 你好')`),
       '先发一句把 agent 连上',
     );
     assert.ok(await page.waitFor(`!!document.getElementById('input')`), '新会话发完消息输入框还在');
@@ -5142,7 +5142,7 @@ test('web：全局新建会话入口与 workspace 选择器（真浏览器）', 
 
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
     assert.ok(
-      await page.waitFor(`!document.querySelector('[data-new-page]') && document.querySelector('.head .ws')?.innerText === 'w2' && document.getElementById('timeline')?.innerText.includes('跨 workspace 草稿')`),
+      await page.waitFor(`!document.querySelector('[data-new-page]') && location.pathname.includes('/s/') && document.querySelector('.head .ws')?.innerText === 'w2' && document.getElementById('timeline')?.innerText.includes('跨 workspace 草稿')`),
       '从独立新会话页发送后进入该 workspace 的会话页',
     );
     const argvLines = fs.existsSync(argvLog)
@@ -5240,7 +5240,7 @@ test('web：新建会话发送时不串入同 workspace 其他 agent 的事件�
     await sendInComposer('pulse:15:300:LEAKED-A');
     assert.ok(
       await page.waitFor(
-        `!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('LEAKED-A') || false`,
+        `document.querySelector('#timeline .msg.assistant')?.innerText.includes('LEAKED-A') || false`,
       ),
       '会话 A 要持续产出事件',
     );
@@ -5250,7 +5250,7 @@ test('web：新建会话发送时不串入同 workspace 其他 agent 的事件�
     await sendInComposer('thinkfirst:150');
     assert.ok(
       await page.waitFor(
-        `!document.querySelector('[data-new-page]') && document.getElementById('timeline')?.innerText.includes('想好了') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && document.querySelectorAll('#timeline details.fold.actions').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
+        `!document.querySelector('[data-new-page]') && location.pathname.includes('/s/') && document.getElementById('timeline')?.innerText.includes('想好了') && document.querySelectorAll('#timeline .msg.assistant.turn').length === 1 && document.querySelectorAll('#timeline details.fold.actions').length === 1 && !document.querySelector('#timeline [id^="live-b-"]') || false`,
       ),
       '新会话 B 要收到自己的回复并收尾',
     );
