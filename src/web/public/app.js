@@ -6100,20 +6100,32 @@ function wireInboxDrag() {
   const list = document.getElementById('ws-list');
   if (!list) return;
 
+  const visibleRect = (el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 0) return null;
+    const clip = el.closest('#inbox-scroll, #inbox-shelves');
+    if (!clip) return rect;
+    const box = clip.getBoundingClientRect();
+    const top = Math.max(rect.top, box.top);
+    const bottom = Math.min(rect.bottom, box.bottom);
+    if (bottom <= top) return null;
+    return { left: rect.left, right: rect.right, top, bottom, width: rect.width, height: bottom - top };
+  };
+
   const findTarget = (d) => {
     const y = d.y;
-    const rowRect = d.row.getBoundingClientRect();
-    if (y >= rowRect.top && y <= rowRect.bottom) return null;
+    const rowRect = visibleRect(d.row);
+    if (rowRect && y >= rowRect.top && y <= rowRect.bottom) return null;
     const items = [];
     for (const el of list.querySelectorAll('[data-shelf-toggle]')) {
-      const rect = el.getBoundingClientRect();
-      if (rect.height <= 0) continue;
+      const rect = visibleRect(el);
+      if (!rect) continue;
       items.push({ el, rect, kind: 'head', shelf: el.dataset.shelfToggle, key: null });
     }
     for (const el of list.querySelectorAll('[data-sess-file]')) {
       if (el === d.row) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.height <= 0) continue;
+      const rect = visibleRect(el);
+      if (!rect) continue;
       items.push({
         el,
         rect,
@@ -6124,8 +6136,8 @@ function wireInboxDrag() {
     }
     // 「还有 N 条 / 收起」这类非会话行是投放禁区，不能穿透到下面的分区架头。
     for (const el of list.querySelectorAll('.sess.more')) {
-      const rect = el.getBoundingClientRect();
-      if (rect.height <= 0) continue;
+      const rect = visibleRect(el);
+      if (!rect) continue;
       items.push({ el, rect, kind: 'blocker', shelf: '', key: null });
     }
     items.sort((a, b) => a.rect.top - b.rect.top);

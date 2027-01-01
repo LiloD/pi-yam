@@ -8884,6 +8884,137 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
   }
 });
 
+test('web：inbox shelves 内部滚动时被裁剪的行不参与拖拽落点（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (
+      await fetch(`${url}/api/workspaces`, {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({ role: 'dev', id: 'w1' }),
+      })
+    ).json();
+    const write = (name, id, text) =>
+      writeSession(sessionsRoot, created.workspace, [{ role: 'user', content: [{ type: 'text', text }] }], name, id);
+    const now = Date.now();
+    for (let i = 0; i < 12; i += 1) {
+      const f = write(`active-${String(i).padStart(2, '0')}`, `s-active-${i}`, `活跃会话 ${i}`);
+      fs.utimesSync(f, new Date(now - i * 60_000), new Date(now - i * 60_000));
+    }
+    const old = new Date(now - 30 * 24 * 3600_000);
+    for (let i = 0; i < 15; i += 1) {
+      const f = write(`old-${String(i).padStart(2, '0')}`, `s-old-${i}`, `旧会话 ${i}`);
+      fs.utimesSync(f, old, old);
+    }
+
+    page = await openBrowser({ tag: 'inbox-shelf-clip', width: 1000, height: 800, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    await page.waitFor(`!!document.getElementById('btn-side-inbox')`);
+    await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
+    assert.ok(
+      await page.waitFor(`!!document.getElementById('inbox-shelf-settled') && document.querySelectorAll('#inbox-rows [data-sess-file]').length > 0`),
+      '进入 inbox 视图',
+    );
+    await page.evaluate(`document.getElementById('inbox-shelf-settled').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#inbox-shelves [data-sess-file]')`), '展开 Settled');
+
+    const pair = await page.evaluate(`(() => {
+      const main = document.getElementById('inbox-scroll');
+      const shelves = document.getElementById('inbox-shelves');
+      main.scrollTop = main.scrollHeight;
+      main.dispatchEvent(new Event('scroll'));
+      const mr = main.getBoundingClientRect();
+      const rows = [...document.querySelectorAll('#inbox-rows [data-sess-file]')]
+        .map((el) => ({ el, r: el.getBoundingClientRect() }))
+        .filter(({ r }) => r.bottom > mr.top && r.top < mr.bottom);
+      for (let st = 20; st <= shelves.scrollHeight; st += 20) {
+        shelves.scrollTop = st;
+        const sr = shelves.getBoundingClientRect();
+        const hidden = [...shelves.querySelectorAll('[data-sess-file]')]
+          .map((el) => ({ el, r: el.getBoundingClientRect() }))
+          .filter(({ r }) => r.top < sr.top && r.bottom > mr.top);
+        for (const hiddenRow of hidden) {
+          for (const row of rows) {
+            if (hiddenRow.r.top >= row.r.top) continue;
+            const top = Math.max(row.r.top, mr.top, hiddenRow.r.top);
+            const bottom = Math.min(row.r.bottom, mr.bottom, hiddenRow.r.bottom);
+            if (bottom - top < 8) continue;
+            const drag = rows.find((candidate) => candidate.el !== row.el);
+            if (!drag) continue;
+            return {
+              x: row.r.left + 40,
+              y: (top + bottom) / 2,
+              dragX: drag.r.left + 40,
+              dragY: drag.r.top + drag.r.height / 2,
+              dragFile: drag.el.dataset.sessFile,
+              hiddenFile: hiddenRow.el.dataset.sessFile,
+            };
+          }
+        }
+      }
+      return null;
+    })()`);
+    assert.ok(pair, '能找到同时落在可见 active 行与被裁剪 settled 行上的指针位置');
+
+    const mouse = (type, x, y, extra = {}) => page.cdp('Input.dispatchMouseEvent', { type, x, y, ...extra });
+    await mouse('mouseMoved', pair.dragX, pair.dragY, { button: 'none', buttons: 0 });
+    await mouse('mousePressed', pair.dragX, pair.dragY, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseMoved', pair.dragX, pair.dragY + 8, { button: 'left', buttons: 1 });
+    assert.ok(await page.waitFor(`!!document.getElementById('inbox-drag-tip')`), '开始拖拽');
+    await mouse('mouseMoved', pair.x, pair.y, { button: 'left', buttons: 1 });
+    assert.ok(
+      await page.waitFor(`document.getElementById('inbox-drag-tip')?.innerText === '重排'`),
+      '指针落在可见 active 行上，落点仍是重排',
+    );
+    assert.equal(
+      await page.evaluate(`(() => {
+        const row = [...document.querySelectorAll('#inbox-shelves [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pair.hiddenFile)});
+        return Boolean(row?.classList.contains('drop-action') || row?.classList.contains('drop-before') || row?.classList.contains('drop-after'));
+      })()`),
+      false,
+      '被 shelves 裁剪的 settled 行不参与落点高亮',
+    );
+    await mouse('mouseReleased', pair.x, pair.y, { button: 'left', buttons: 0, clickCount: 1 });
+    assert.ok(await page.waitFor(`!document.getElementById('inbox-drag-tip')`), '松手结束拖拽');
+    assert.equal(
+      await page.evaluate(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pair.dragFile)});
+        return row?.dataset.shelf || null;
+      })()`),
+      'active',
+      '松手后拖拽的会话仍留在 Active',
+    );
+    assert.equal(
+      await page.evaluate(`(() => {
+        const row = [...document.querySelectorAll('#inbox-shelves [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pair.hiddenFile)});
+        return row?.dataset.shelf || null;
+      })()`),
+      'settled',
+      '被裁剪的 settled 行状态不变',
+    );
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
 test('web：侧边栏 footer 更多菜单打开设置并自动保存配置（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
