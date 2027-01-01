@@ -9917,6 +9917,24 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
     assert.ok(dots.leaf.length > dots.active.length, 'leaf 圆点光环更强');
 
     await page.evaluate(`(() => {
+      window.__treeGotoCalls = 0;
+      const orig = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]).includes('/session-tree-goto')) window.__treeGotoCalls += 1;
+        return orig(...args);
+      };
+      const tab = document.getElementById('tab-tree');
+      tab.focus();
+      tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    })()`);
+    assert.equal(await page.evaluate(`window.__treeGotoCalls`), 0, '焦点在 Tree tab 上直接按 Enter 不触发切分支');
+    assert.equal(
+      await page.evaluate(`[...document.querySelectorAll('#tabs-nav [data-pane]')].find((b) => b.classList.contains('on'))?.dataset.pane`),
+      'tree',
+      '直接按 Enter 仍留在 Tree tab',
+    );
+
+    await page.evaluate(`(() => {
       const tab = document.getElementById('tab-tree');
       tab.focus();
       tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
@@ -10535,6 +10553,23 @@ test('web：Tree tab 长会话点很早的节点切分支后时间线整体重�
       false,
       '首屏只画尾部，第 0 句还不在时间线里',
     );
+    await page.evaluate(`document.getElementById('tab-chat').click(), true`);
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify({
+        type: 'message',
+        id: 'm81',
+        parentId: 'm80',
+        timestamp: '2026-01-01T00:02:00.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: '第 40 轮回答：新消息' }] },
+      })}\n`,
+    );
+    await page.evaluate(`document.getElementById('tab-tree').click(), true`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#pane-tree [data-node="m81"]')`), '重新进 Tree tab 能拉到最新消息');
+    const freshScroll = await treeScrollState();
+    assert.equal(freshScroll.leaf, 'm81', '当前 leaf 更新为新消息');
+    assert.equal(freshScroll.leafVisible, true, '缓存树过期时也滚到新 leaf');
+    assert.equal(freshScroll.rootVisible, false, '拉到新数据后仍不回到根节点');
     await page.evaluate(`document.querySelector('#pane-tree [data-node="m2"]').click(), true`);
     assert.ok(
       await page.waitFor(

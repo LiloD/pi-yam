@@ -922,6 +922,8 @@ const S = {
     treeLabelsOnly: false,
     treeSelected: null,
     treeRevealLeaf: false,
+    treeRevealPending: false,
+    treeKeyMoved: false,
   },
 };
 
@@ -11021,6 +11023,8 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
     treeLabelsOnly: false,
     treeSelected: null,
     treeRevealLeaf: tab === 'tree',
+    treeRevealPending: tab === 'tree',
+    treeKeyMoved: false,
   };
   if (!sameWsWatch) lastWatchPollAt = 0;
   lastPlanMetricsPollAt = 0;
@@ -11102,7 +11106,11 @@ function applyRequestedTab(tab) {
 
 function setPaneTab(tab) {
   if (!visibleTabs().includes(tab) || S.pane.tab === tab) return;
-  if (tab === 'tree') S.pane.treeRevealLeaf = true;
+  if (tab === 'tree') {
+    S.pane.treeRevealLeaf = true;
+    S.pane.treeRevealPending = true;
+    S.pane.treeKeyMoved = false;
+  }
 
   hideQuoteMenu();
   const prevTab = S.pane.tab;
@@ -11873,14 +11881,17 @@ function wireTreeKeys() {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (moveTreeSelection(e.key === 'ArrowDown' ? 1 : -1)) {
         e.preventDefault();
+        if (interactive === treeTab) S.pane.treeKeyMoved = true;
         if (interactive === treeRow) {
           document.querySelector(`#pane-tree [data-node="${CSS.escape(S.pane.treeSelected)}"]`)?.focus({ preventScroll: true });
         }
       }
       return;
     }
-    if (e.key !== 'Enter' || (interactive && !treeTab) || !S.pane.treeSelected) return;
+    const enterFromTreeTab = interactive === treeTab && S.pane.treeKeyMoved;
+    if (e.key !== 'Enter' || (interactive && !enterFromTreeTab) || !S.pane.treeSelected) return;
     e.preventDefault();
+    if (interactive === treeTab) S.pane.treeKeyMoved = false;
     void gotoTreeNode(S.pane.treeSelected);
   });
 }
@@ -11992,6 +12003,8 @@ async function loadSessionTree() {
     }
   }
   if (stale()) return;
+  const revealAfterLoad = S.pane.treeRevealPending;
+  S.pane.treeRevealPending = false;
   let selectionChanged = false;
   if (S.pane.treeData && (!S.pane.treeSelected || !findTreeNode(S.pane.treeData.roots, S.pane.treeSelected))) {
     const next = S.pane.treeData.leafId ?? null;
@@ -12000,7 +12013,10 @@ async function loadSessionTree() {
       selectionChanged = true;
     }
   }
-  if ((changed || selectionChanged) && S.pane.tab === 'tree') renderPane();
+  if ((changed || selectionChanged) && S.pane.tab === 'tree') {
+    if (revealAfterLoad) S.pane.treeRevealLeaf = true;
+    renderPane();
+  }
 }
 
 let sessionTreeTimer = null;
