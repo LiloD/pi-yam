@@ -44,7 +44,6 @@ import {
   setImageToken,
   setRenderEnvId,
   sessionPreviewOf,
-  planStripHtml,
   planMetricsHtml,
   sessionTreeHtml,
   sessionTreeLabelCount,
@@ -882,12 +881,10 @@ const S = {
   sessionStarts: new Map(),
 
   openDetails: new Set(),
+  closedDetails: new Set(),
   planCache: null,
   planHistoryCache: null,
-  planViewKey: '',
-  planSig: '',
-  planOpen: false,
-  planTab: 'plan',
+
   runtimeSig: '',
   agentKey: null,
   pendingConnect: false,
@@ -2491,12 +2488,9 @@ function resetEnvironmentClient(targetId) {
   S.agentStarts = new Map();
   S.sessionStarts = new Map();
   S.openDetails = new Set();
+  S.closedDetails = new Set();
   S.planCache = null;
   S.planHistoryCache = null;
-  S.planViewKey = '';
-  S.planSig = '';
-  S.planOpen = false;
-  S.planTab = 'plan';
   S.runtimeSig = '';
   S.agentKey = null;
   S.pendingConnect = false;
@@ -3012,10 +3006,13 @@ function init() {
       if (!(d instanceof HTMLDetailsElement) || !d.dataset.k) return;
       if (d.open) {
         S.openDetails.add(d.dataset.k);
+        S.closedDetails.delete(d.dataset.k);
 
         openLazyDetails(d).then(() => paintMarks());
       } else {
         S.openDetails.delete(d.dataset.k);
+        if (d.dataset.defaultOpen === '1') S.closedDetails.add(d.dataset.k);
+        else S.closedDetails.delete(d.dataset.k);
       }
     },
     true,
@@ -6442,6 +6439,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   clearQueued();
   restoreDraft();
   S.openDetails.clear();
+  S.closedDetails.clear();
   clearToolBodies();
   S.expanded.add(workspaceDomKey(S.envId, id));
 
@@ -6720,6 +6718,7 @@ async function selectSession(file, opts = {}) {
   cancelStatsSoon();
   restoreDraft();
   S.openDetails.clear();
+  S.closedDetails.clear();
   clearToolBodies();
   try {
     const detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`);
@@ -7075,6 +7074,7 @@ async function selectSubagent(id) {
   S.windowFrom = null;
   S.pendingPrepend = null;
   S.openDetails.clear();
+  S.closedDetails.clear();
   clearToolBodies();
   S.banner = null;
   S.follow = true;
@@ -7118,6 +7118,7 @@ async function leaveSubagent({ tab = 'chat' } = {}) {
   S.windowFrom = null;
   S.pendingPrepend = null;
   S.openDetails.clear();
+  S.closedDetails.clear();
   clearToolBodies();
   S.banner = null;
   cancelStatsSoon();
@@ -12281,7 +12282,11 @@ function loadEarlier() {
   const running = timelineRunning();
   const oldCount = S.rendered.count || 0;
   const oldFirst = S.rendered.firstIndex ?? S.windowFrom;
-  const turns = buildTurns(S.messages, S.live, running, md, { from: nextFrom, fork: !S.view.subagent });
+  const turns = buildTurns(S.messages, S.live, running, md, {
+    from: nextFrom,
+    fork: !S.view.subagent,
+    ...timelinePlanOpts(),
+  });
   const cut = oldCount > 0 ? turns.startIndexes.findIndex((mi) => mi >= oldFirst) : 0;
   const newCount = cut >= 0 ? cut : 0;
   if (!oldCount || newCount <= 0 || turns.length < oldCount || cut < 0) {
@@ -12348,6 +12353,17 @@ function planHistoryOfMessages(points) {
   const history = planHistoryFromState(state, points);
   S.planHistoryCache = { state, scan, history };
   return history;
+}
+
+// 时间线计划卡统一用这套展示参数：主渲染、加载更早和编辑态重建都必须传，
+// 否则旧轮次里的最新计划卡会缺 root 子任务聚合或等待态。
+function timelinePlanOpts(points = planOfMessages()) {
+  return {
+    plan: points,
+    history: planHistoryOfMessages(points),
+    subagents: runtimeSubagentRows(),
+    waiting: currentWaitingState(),
+  };
 }
 
 function watchOwnerMatches(w, sessionId, sessionFile) {
@@ -12436,86 +12452,30 @@ function refreshRuntimeDisplay() {
   const sig = runtimeDisplaySig();
   if (S.runtimeSig === sig) return;
   S.runtimeSig = sig;
-  if (timelineRunning()) paintTimeline();
-  else paintPlanStrip(planOfMessages());
+  paintTimeline();
 }
 
-function setPlanTab(host, tab) {
-  const tabs = [...host.querySelectorAll('[data-plan-tab]')];
-  if (!tabs.some((b) => b.dataset.planTab === tab)) return;
-  S.planTab = tab;
-  for (const b of tabs) {
-    const on = b.dataset.planTab === tab;
-    b.classList.toggle('on', on);
-    b.setAttribute('aria-selected', String(on));
-  }
-  for (const panel of host.querySelectorAll('[data-plan-panel]')) {
-    panel.hidden = panel.dataset.planPanel !== tab;
-  }
-}
-
-function wirePlanTabs(host) {
-  const tabs = [...host.querySelectorAll('[data-plan-tab]')];
-  if (!tabs.length) {
-    S.planTab = 'plan';
-    return;
-  }
-  for (const b of tabs) b.onclick = () => setPlanTab(host, b.dataset.planTab);
-  setPlanTab(host, tabs.some((b) => b.dataset.planTab === S.planTab) ? S.planTab : 'plan');
-}
-
-function paintPlanStrip(points) {
+function paintWaitingStrip(points) {
   const host = document.getElementById('plan-strip-host');
   if (!host) return;
-  const viewKey =
-    S.view.kind === 'ws' ? `${S.view.id}|${S.view.session || ''}|${S.view.subagent || ''}` : '';
-  if (S.planViewKey !== viewKey) {
-    S.planViewKey = viewKey;
-    S.planSig = '';
-    S.planOpen = false;
-    S.planTab = 'plan';
-  }
   const latest = points?.latest || null;
-  const plan = latest?.plan?.steps?.length ? latest.plan : null;
+  const hasPlan = Boolean(latest?.plan?.steps?.length);
   const cardView = S.view.kind === 'ws' && S.view.session && !(S.pane.tab === 'subagents' && !S.view.subagent);
   const waiting = currentWaitingState();
-  if (!cardView || (!plan && !waiting)) {
+  const show = cardView && !hasPlan && Boolean(waiting && ((waiting.subagents || []).length || (waiting.watches || []).length));
+  if (!show) {
     if (!host.hidden || host.innerHTML) {
       host.hidden = true;
       host.innerHTML = '';
-      S.planSig = '';
+      host._sig = '';
     }
     return;
   }
-  const subagents = runtimeSubagentRows();
-  const history = plan ? planHistoryOfMessages(points) : [];
-  const stats = plan ? planStats(plan) : null;
-  // 已全部完成的计划，如果在它之后又出现了新的用户消息，视为上一份计划，归档成一行摘要。
-  const archived = Boolean(
-    plan &&
-      latest &&
-      stats &&
-      stats.total > 0 &&
-      stats.done === stats.total &&
-      (S.messages || []).slice(latest.index + 1).some((m) => m && m.role === 'user'),
-  );
-  const sig = `${latest?.index ?? ''}|${latest?.timestamp ?? ''}|${JSON.stringify(plan)}|${JSON.stringify(waiting || null)}|${JSON.stringify(subagents)}|${JSON.stringify(history)}|${archived ? 'archived' : ''}`;
+  const sig = JSON.stringify(waiting);
   host.hidden = false;
-  if (S.planSig === sig && host.innerHTML) return;
-  S.planSig = sig;
-  if (!plan) {
-    host.innerHTML = waitingStripHtml(waiting);
-    return;
-  }
-  host.innerHTML = planStripHtml(plan, latest.timestamp, { waiting, subagents, history, archived });
-  const details = host.querySelector('details.plan-strip');
-  if (details) {
-    details.open = Boolean(S.planOpen);
-    details.addEventListener('toggle', () => {
-      S.planOpen = details.open;
-    });
-  }
-  wirePlanTabs(host);
+  if (host._sig === sig && host.innerHTML) return;
+  host._sig = sig;
+  host.innerHTML = waitingStripHtml(waiting);
 }
 
 function paintTimeline() {
@@ -12523,7 +12483,7 @@ function paintTimeline() {
   if (!box) return;
   hideQuoteMenu();
   const points = planOfMessages();
-  paintPlanStrip(points);
+  paintWaitingStrip(points);
   S.runtimeSig = runtimeDisplaySig();
 
   if (S.pane.tab === 'subagents' && !S.view.subagent) {
@@ -12539,16 +12499,16 @@ function paintTimeline() {
 
   const running = timelineRunning();
   const fork = !S.view.subagent;
-  const waiting = currentWaitingState();
+  const turnOpts = { fork, ...timelinePlanOpts(points) };
   let turns;
   if (S.windowFrom == null) {
-    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, plan: points, waiting });
+    turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, ...turnOpts });
     S.windowFrom = turns.hidden ? turns.firstIndex : 0;
   } else {
-    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, fork, plan: points, waiting });
+    turns = buildTurns(S.messages, S.live, running, md, { from: S.windowFrom, ...turnOpts });
     if (!turns.length && S.messages.length) {
 
-      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, fork, plan: points, waiting });
+      turns = buildTurns(S.messages, S.live, running, md, { tail: TAIL_BLOCKS, ...turnOpts });
       S.windowFrom = turns.hidden ? turns.firstIndex : 0;
     } else if (S.windowFrom !== 0 && (turns.hidden ? S.windowFrom !== turns.firstIndex : true)) {
 
@@ -12597,6 +12557,10 @@ function paintTimeline() {
   }
 
   const prevCount = S.rendered.count;
+  // 计划卡状态可能影响任意旧轮次（例如旧快照从“当前”降为历史、子任务/等待态更新），
+  // 只替换对应计划卡节点，不重建整条时间线，也不影响其他动作组的懒加载与展开状态。
+  const handledPlanTurn = turns.length > prevCount ? prevCount - 1 : turns.length - 1;
+  syncOlderPlanCards(box, turns, prevCount, handledPlanTurn, fresh);
   // 追加新分段时，原先的最后一段（可能是运行中的动作组）可能已经变成完成态；
   // 只处理新的最后一段会让旧摘要一直停在「运行中 / 等待外部」转圈，需要同步刷新。
   if (prevCount > 0 && turns.length > prevCount) {
@@ -12657,6 +12621,43 @@ function paintTimeline() {
     rememberScroll(box);
   } else if (S.follow) pinToBottom(box);
   else restoreScroll(box);
+}
+
+function replaceTimelineTurn(node, html, fresh) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const next = tpl.content.firstElementChild;
+  if (!next) return null;
+  node.replaceWith(next);
+  fresh.push(next);
+  return next;
+}
+
+function syncOlderPlanCards(box, turns, prevCount, handledIndex, fresh) {
+  if (prevCount <= 0) return;
+  const nodes = [...box.children].filter(
+    (el) => !el.classList.contains('load-earlier') && !el.classList.contains('queued-list'),
+  );
+  for (let i = 0; i < prevCount; i++) {
+    if (i === handledIndex) continue;
+    const entry = turns[i];
+    const node = nodes[i];
+    if (!entry?.children || !node) continue;
+    const desired = entry.planCard || null;
+    const existing = node.querySelector(':scope > .plan-card[data-plan-card]');
+    if (!desired) {
+      if (existing) replaceTimelineTurn(node, entry.html, fresh);
+      continue;
+    }
+    if (!existing) {
+      replaceTimelineTurn(node, entry.html, fresh);
+      continue;
+    }
+    if (existing.dataset.planSig === desired.sig) continue;
+    existing.outerHTML = desired.html;
+    const nextCard = node.querySelector(':scope > .plan-card[data-plan-card]');
+    if (nextCard) fresh.push(nextCard);
+  }
 }
 
 function paintInserted(box) {
@@ -12743,7 +12744,10 @@ function restoreOpen(root) {
   const groups = root.matches?.('details[data-k]') ? [root] : [];
   groups.push(...root.querySelectorAll('details[data-k]'));
   for (const d of groups) {
-    const want = d.dataset.k ? S.openDetails.has(d.dataset.k) : false;
+    const key = d.dataset.k;
+    const want = key
+      ? !S.closedDetails.has(key) && (S.openDetails.has(key) || d.dataset.defaultOpen === '1')
+      : false;
     if (d.open !== want) d.open = want;
     if (d.open) openLazyDetails(d).then(() => paintMarks());
   }
@@ -14073,7 +14077,12 @@ function paintEditMode(box) {
 
   let from = S.windowFrom || 0;
   if (from && e.mi < (S.rendered.firstIndex ?? 0)) from = e.mi;
-  const turns = buildTurns(S.messages, null, false, md, { fork: false, edit: e.mi, from });
+  const turns = buildTurns(S.messages, null, false, md, {
+    fork: false,
+    edit: e.mi,
+    from,
+    ...timelinePlanOpts(),
+  });
   const effFrom = turns.hidden ? turns.firstIndex : 0;
   if (from) S.windowFrom = effFrom;
   const last = turns[turns.length - 1];

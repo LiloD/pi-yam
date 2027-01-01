@@ -5869,7 +5869,7 @@ test('web：重启后 health 返回 401 时提示 token 校验失败（真浏览
   }
 });
 
-test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显示，切会话跟随视图（真浏览器）', async (t) => {
+test('web：进度清单在时间线计划卡 / 折叠摘要 / 子 agent 视图里显示，切会话跟随视图（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6004,38 +6004,33 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
     );
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('主会话的回答') || false`), '主会话渲染出来');
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip') && !document.getElementById('plan-strip-host').hidden`),
-      '有进度时显示 Plan strip',
+      await page.waitFor(`!!document.querySelector('#timeline .plan-card')`),
+      '有进度时在时间线里显示计划卡',
     );
-    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-strip')`), false, 'Plan strip 不放进滚动时间线');
-    assert.equal(
-      await page.evaluate(`document.getElementById('plan-strip-host').getBoundingClientRect().bottom <= document.getElementById('timeline').getBoundingClientRect().top + 1`),
-      true,
-      'Plan strip 固定在时间线上方',
-    );
-    const headText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '时间线有计划卡时不再显示顶部条');
+    const headText = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
     assert.match(headText, /目标：目标 <b>& "引号"/);
     assert.match(headText, /2\/3 完成/);
     assert.match(headText, /更新于 \d{2}-\d{2} \d{2}:\d{2}/);
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '默认收起');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '最新的当前计划卡默认展开');
     assert.equal(
-      await page.evaluate(`document.querySelectorAll('#plan-strip-host script, #plan-strip-host b, #plan-strip-host i, #plan-strip-host u').length`),
+      await page.evaluate(`document.querySelectorAll('#timeline .plan-card script, #timeline .plan-card b, #timeline .plan-card i, #timeline .plan-card u').length`),
       0,
       '进度里的 HTML 只能当文本，不能插进页面',
     );
-    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`), '点击展开');
-    const itemsText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`);
+    const itemsText = await page.evaluate(`document.querySelector('#timeline .plan-rail').innerText`);
     assert.match(itemsText, /做 <i>A<\/i>/);
-    assert.match(itemsText, /验证通过 · node test\.mjs · 12 pass/);
+    assert.match(itemsText, /验证通过/);
+    assert.match(itemsText, /node test\.mjs · 12 pass/);
     assert.match(itemsText, /备注 <u>x<\/u>/);
-    assert.match(itemsText, /待办/);
-    assert.equal(await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-item').length`), 3);
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .plan-step').length`), 3);
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-step[data-status="pending"]')`), true);
+    assert.match(await page.evaluate(`document.querySelector('#timeline .plan-card').innerText`), /做 C/);
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-subagents')`),
-      '主会话 Plan strip 聚合显示子任务',
+      await page.waitFor(`!!document.querySelector('#timeline .plan-subagents')`),
+      '主会话计划卡聚合显示子任务',
     );
-    const subTasksText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    const subTasksText = await page.evaluate(`document.querySelector('#timeline .plan-subagents').innerText`);
     assert.match(subTasksText, /子任务/);
     assert.match(subTasksText, /worker/);
     assert.match(subTasksText, /已完成/);
@@ -6050,36 +6045,36 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
       `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(secondFile)}).click(), true`,
     );
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第二会话的回答') || false`), '切到无进度会话');
-    assert.ok(await page.waitFor(`document.getElementById('plan-strip-host').hidden === true`), '无进度会话隐藏 Plan strip');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .plan-card').length`), 0, '无进度会话没有计划卡');
+    assert.ok(await page.waitFor(`document.getElementById('plan-strip-host').hidden === true`), '无进度会话隐藏顶部条');
 
     await page.evaluate(
       `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
     );
-    assert.ok(await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip')`), '切回主会话重新显示');
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '切回视图后默认收起');
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card')`), '切回主会话重新显示计划卡');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '切回视图后当前计划卡默认展开');
 
     assert.ok(await page.waitFor(`!!document.getElementById('tab-subagents')`), '出现子代理 tab');
     await page.evaluate(`document.getElementById('tab-subagents').click(), true`);
     assert.ok(await page.waitFor(`!!document.querySelector('#subagent-bar [data-subagent-id]')`), '子代理条出现');
     await page.evaluate(`document.querySelector('#subagent-bar [data-subagent-id]').click(), true`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的回答') || false`), '子 agent 会话渲染出来');
-    assert.ok(await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip') && !document.getElementById('plan-strip-host').hidden`), '子 agent 视图显示它自己的进度');
-    const subHead = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card')`), '子 agent 视图显示它自己的计划卡');
+    const subHead = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
     assert.match(subHead, /目标：子任务目标/);
-    assert.match(subHead, /1\/2 完成/);
-    assert.match(subHead, /阻塞 1/);
+    assert.match(subHead, /1\/2 完成 · 阻塞 1/);
     assert.equal(subHead.includes('引号'), false, '不显示主会话的进度');
     assert.equal(
-      await page.evaluate(`!!document.querySelector('#plan-strip-host .plan-subagents')`),
+      await page.evaluate(`!!document.querySelector('#timeline .plan-subagents')`),
       false,
       '子 agent 只读视图只显示自己的计划，不再聚合子任务',
     );
-    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`));
-    const subItems = await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`);
-    assert.match(subItems, /验证跳过 · 不必做/);
-    assert.match(subItems, /阻塞/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true);
+    const subItems = await page.evaluate(`document.querySelector('#timeline .plan-rail').innerText`);
+    assert.match(subItems, /验证跳过/);
+    assert.match(subItems, /不必做/);
     assert.match(subItems, /等外部接口/);
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-step[data-status="blocked"]')`), true);
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
@@ -6088,7 +6083,7 @@ test('web：进度清单在 Plan strip / 折叠摘要 / 子 agent 视图里显�
   }
 });
 
-test('web：codemode 嵌套 plan_upsert 也展示 Plan strip 与折叠摘要（真浏览器）', async (t) => {
+test('web：codemode 嵌套 plan_upsert 也展示时间线计划卡与折叠摘要（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6152,12 +6147,13 @@ test('web：codemode 嵌套 plan_upsert 也展示 Plan strip 与折叠摘要（�
     );
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('codemode 的回复') || false`), '会话渲染出来');
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip') && !document.getElementById('plan-strip-host').hidden`),
-      'codemode 里的进度也显示 Plan strip',
+      await page.waitFor(`!!document.querySelector('#timeline .plan-card')`),
+      'codemode 里的进度也显示时间线计划卡',
     );
-    const headText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true);
+    const headText = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
     assert.match(headText, /目标：用 codemode 记进度/);
-    assert.match(headText, /1\/2 完成/);
+    assert.match(headText, /1\/2 完成 · 进行中 1/);
     const sumText = await page.evaluate(
       `[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText).join('\\n')`,
     );
@@ -6170,7 +6166,7 @@ test('web：codemode 嵌套 plan_upsert 也展示 Plan strip 与折叠摘要（�
   }
 });
 
-test('web：已完成的计划在后续用户消息后归档为上次计划摘要（真浏览器）', async (t) => {
+test('web：已完成的计划在后续用户消息后归档为折叠历史卡（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6232,25 +6228,26 @@ test('web：已完成的计划在后续用户消息后归档为上次计划摘�
 
     await click(archivedFile);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第一轮完成') || false`), '归档会话渲染出来');
-    assert.ok(await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-strip')`), '显示 Plan strip');
-    const archivedHead = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
-    assert.match(archivedHead, /上次计划 p9/);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card')`), '显示时间线计划卡');
+    const archivedHead = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
+    assert.match(archivedHead, /p9/);
     assert.match(archivedHead, /1\/1 完成 · 验证 1\/1 通过/);
     assert.match(archivedHead, /已完成的归档目标/);
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').classList.contains('is-archived')`), true);
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '归档后默认收起');
-    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`), '点开可看归档计划步骤');
-    assert.match(await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`), /做 A/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').classList.contains('is-archived')`), true);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), false, '归档后默认收起');
+    await page.evaluate(`document.querySelector('#timeline .plan-card > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .plan-card').open === true`), '点开可看归档计划步骤');
+    assert.match(await page.evaluate(`document.querySelector('#timeline .plan-rail').innerText`), /做 A/);
 
     await click(activeFile);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('刚完成还没新消息') || false`), '未归档会话渲染出来');
-    const activeHead = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card')`));
+    const activeHead = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
     assert.match(activeHead, /p8/);
     assert.doesNotMatch(activeHead, /上次计划/);
-    assert.match(activeHead, /1\/1 完成/);
-    assert.doesNotMatch(activeHead, /验证 1\/1 通过/);
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').classList.contains('is-archived')`), false);
+    assert.match(activeHead, /1\/1 完成 · 验证 1\/1 通过/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').classList.contains('is-archived')`), false);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '刚完成的当前计划卡默认展开');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});
@@ -6259,7 +6256,7 @@ test('web：已完成的计划在后续用户消息后归档为上次计划摘�
   }
 });
 
-test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）', async (t) => {
+test('web：时间线计划卡展示计划变更标记与最近变更（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6339,63 +6336,37 @@ test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）
       `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(mainFile)}).click(), true`,
     );
     assert.ok(
-      await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-change-warn')`),
-      'Plan strip 头部出现计划变更标记',
+      await page.waitFor(`!!document.querySelector('#timeline .plan-card.is-current .plan-change-warn')`),
+      '时间线计划卡头部出现计划变更标记',
     );
-    const head = await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').innerText`);
+    const head = await page.evaluate(`document.querySelector('#timeline .plan-card.is-current > summary').innerText`);
     assert.match(head, /目标：新目标/);
     assert.match(head, /计划变更 3/);
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '默认仍收起');
-    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`));
-    assert.ok(await page.waitFor(`!!document.querySelector('#plan-strip-host .plan-tabs')`), '展开后有计划/最近变更 tabs');
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]').hidden`),
-      false,
-      '默认显示计划 tab',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]').hidden`),
-      true,
-      '最近变更默认隐藏',
-    );
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card.is-current').open`), true, '当前计划卡默认展开');
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-plan-tab]')`), false, '不再有旧 tab 切换');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .plan-card').length`), 2, '两轮各一张计划快照卡');
+    const historicalHead = await page.evaluate(`document.querySelector('#timeline .plan-card.is-history > summary').innerText`);
+    assert.match(historicalHead, /目标：旧目标/);
+    assert.match(historicalHead, /当时 1\/2 完成/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card.is-history').open`), false, '历史快照默认收起');
     assert.match(
-      await page.evaluate(`document.querySelector('#plan-strip-host .plan-items').innerText`),
+      await page.evaluate(`document.querySelector('#timeline .plan-card.is-current .plan-rail').innerText`),
       /做 A2/,
       '默认先看到实际计划',
     );
-    await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="changes"]').click(), true`);
-    assert.ok(
-      await page.waitFor(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]')?.hidden === false`),
-      '点击最近变更 tab 后切换到变更视图',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]').hidden`),
-      true,
-      '切到最近变更时隐藏计划列表',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="changes"]').getAttribute('aria-selected')`),
-      'true',
-    );
-    const changeText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-changes').innerText`);
+    assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card.is-current .plan-changes-fold')`), '有最近变更折叠入口');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card.is-current .plan-changes-fold').open`), false, '最近变更默认收起');
+    await page.evaluate(`document.querySelector('#timeline .plan-changes-fold > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .plan-card.is-current .plan-changes-fold').open === true`), '点击展开最近变更');
+    const changeText = await page.evaluate(`document.querySelector('#timeline .plan-card.is-current .plan-changes').innerText`);
     assert.match(changeText, /有新用户消息/);
     assert.match(changeText, /目标从「旧目标」改为「新目标」/);
     assert.match(changeText, /步骤 1 内容从「做 <i>A<\/i>」改为「做 A2」/);
     assert.match(changeText, /移除了步骤 2「要删的 <b>B<\/b>」（原状态：待办）/);
     assert.equal(
-      await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-changes script, #plan-strip-host .plan-changes b, #plan-strip-host .plan-changes i').length`),
+      await page.evaluate(`document.querySelectorAll('#timeline .plan-card.is-current .plan-changes script, #timeline .plan-card.is-current .plan-changes b, #timeline .plan-card.is-current .plan-changes i').length`),
       0,
       '变更文本里的 HTML 只能当文本',
-    );
-    await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-tab="plan"]').click(), true`);
-    assert.ok(
-      await page.waitFor(`document.querySelector('#plan-strip-host [data-plan-panel="plan"]')?.hidden === false`),
-      '切回计划 tab',
-    );
-    assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host [data-plan-panel="changes"]').hidden`),
-      true,
     );
   } finally {
     if (page) await page.close();
@@ -6405,7 +6376,7 @@ test('web：Plan strip 展示计划变更标记与最近变更（真浏览器）
   }
 });
 
-test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘要（真浏览器）', async (t) => {
+test('web：运行中进度清单通过 SSE 实时更新时间线计划卡与折叠摘要（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6459,7 +6430,7 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
       ),
       '没有进度但等子 agent 时显示最小等待条',
     );
-    assert.equal(await page.evaluate(`!!document.querySelector('#plan-strip-host details.plan-strip')`), false, '无进度时不显示进度详情');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-card')`), false, '无进度时不显示计划卡');
 
     process.env.FAKE_PI_PLAN_HOLD_MS = '3500';
     await page.evaluate(
@@ -6469,17 +6440,24 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
 
     assert.ok(
-      await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip')?.innerText.includes('1/3 完成') || false`),
+      await page.waitFor(`document.querySelector('#timeline .plan-card')?.innerText.includes('1/3 完成') || false`),
       '第一版进度出现',
     );
+    assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '有时间线计划卡时不再显示顶部等待条');
     assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host .plan-counts')?.innerText || ''`),
-      '1/3 完成 · 当前 2 接入 Web',
-      '运行中 Plan strip 显示当前项',
+      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.innerText || ''`),
+      '1/3 完成 · 进行中 1',
+      '运行中计划卡显示进度计数',
     );
+    assert.match(
+      await page.evaluate(`document.querySelector('#timeline .plan-step[data-status="in_progress"]')?.innerText || ''`),
+      /接入 Web/,
+      '运行中计划卡在步骤列表里标出进行中步骤',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-card .plan-now')`), false, '不在进度条下重复显示正在执行的说明');
     assert.ok(
-      await page.waitFor(`document.querySelector('#plan-strip-host .plan-waiting')?.innerText.includes('等待子 agent（live-worker）') || false`),
-      '运行中 Plan strip 显示等待子 agent',
+      await page.waitFor(`document.querySelector('#timeline .plan-card .plan-waiting')?.innerText.includes('等待子 agent（live-worker）') || false`),
+      '运行中计划卡显示等待子 agent',
     );
     assert.ok(
       await page.waitFor(
@@ -6488,17 +6466,24 @@ test('web：运行中进度清单通过 SSE 实时更新 Plan strip 与折叠摘
       '运行中的折叠摘要显示完成计数、当前项与等待子 agent',
     );
     assert.equal(await page.evaluate(`document.getElementById('timeline').innerText.includes('正在运行中')`), false, '有进度时不再只显示正在运行中');
+    await page.evaluate(`document.querySelector('#timeline .plan-card > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .plan-card').open === false`), '用户可以手动收起当前计划卡');
 
     assert.ok(
       await page.waitFor(`document.getElementById('timeline')?.innerText.includes('进度清单做完了') || false`, { tries: 300 }),
       '任务最终完成',
     );
     assert.ok(
-      await page.waitFor(`!document.getElementById('live-summary') && document.querySelector('#plan-strip-host .plan-strip')?.innerText.includes('3/3 完成') || false`),
-      '完成后 Plan strip 更新到最终状态',
+      await page.waitFor(`!document.getElementById('live-summary') && document.querySelector('#timeline .plan-card')?.innerText.includes('3/3 完成') || false`),
+      '完成后计划卡更新到最终状态',
     );
-    const finalHead = await page.evaluate(`document.querySelector('#plan-strip-host .plan-counts').innerText`);
-    assert.equal(finalHead, '3/3 完成');
+    const finalHead = await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts').innerText`);
+    assert.equal(finalHead, '3/3 完成 · 验证 2/3 通过 · 跳过 1');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .plan-card').length`), 1, '运行过程中同一轮只有一张计划卡');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), false, '手动收起状态在计划更新重绘后保持');
+    await page.evaluate(`document.querySelector('#timeline .plan-card > summary').click(), true`);
+    assert.ok(await page.waitFor(`document.querySelector('#timeline .plan-card').open === true`), '完成后可再次展开');
+    assert.match(await page.evaluate(`document.querySelector('#timeline .plan-rail').innerText`), /写文档/);
     const finalSummary = await page.evaluate(`[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText).join('\\n')`);
     assert.match(finalSummary, /已完成 3\/3 步 · 验证通过 2 · 跳过 1 · 用时/);
   } finally {
@@ -6582,7 +6567,7 @@ test('web：新分段追加后旧动作组摘要不能卡在运行中（真浏�
   }
 });
 
-test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent/watch 状态刷新（真浏览器）', async (t) => {
+test('web：时间线计划卡显示派生等待态和子任务进度，并随子 agent/watch 状态刷新（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -6631,6 +6616,8 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
         content: [{ type: 'text', text: '计划已更新' }],
       },
       { role: 'assistant', timestamp: 4000, durationMs: 0, content: [{ type: 'text', text: '阶段汇报' }] },
+      { role: 'user', timestamp: 5000, content: [{ type: 'text', text: '后来聊点别的' }] },
+      { role: 'assistant', timestamp: 6000, durationMs: 0, content: [{ type: 'text', text: '后来聊的内容' }] },
     ]);
 
     const limits = { maxDepth: 2, maxActive: 8, timeoutMs: 30_000, idleMs: 1000, managerIdleMs: 1000 };
@@ -6797,31 +6784,38 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('阶段汇报') || false`), '主会话渲染出来');
     assert.ok(
       await page.waitFor(
-        `(() => { const el = document.querySelector('#plan-strip-host .plan-waiting'); return !!el && el.innerText.includes('等待子 agent（worker）') && el.innerText.includes('等待外部（ci-1）'); })()`,
+        `(() => { const el = document.querySelector('#timeline .plan-card .plan-waiting'); return !!el && el.innerText.includes('等待子 agent（worker）') && el.innerText.includes('等待外部（ci-1）'); })()`,
         { tries: 150 },
       ),
-      'Plan strip 显示派生的等待子 agent 和等待外部状态',
+      '时间线计划卡显示派生的等待子 agent 和等待外部状态',
     );
-    assert.equal(await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip').open`), false, '默认收起');
-    await page.evaluate(`document.querySelector('#plan-strip-host .plan-strip > summary').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelector('#plan-strip-host .plan-strip').open === true`), '点击展开');
+    assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '有当前计划卡时顶部等待条隐藏');
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '当前计划卡默认展开');
     assert.ok(
       await page.waitFor(
-        `(() => { const el = document.querySelector('#plan-strip-host .plan-subagents'); return !!el && el.innerText.includes('<b>子目标</b>') && el.innerText.includes('1/2 步'); })()`,
+        `(() => { const el = document.querySelector('#timeline .plan-card .plan-subagents'); return !!el && el.innerText.includes('<b>子目标</b>') && el.innerText.includes('1/2 步'); })()`,
       ),
-      '展开后只读聚合子任务进度',
+      '只读聚合子任务进度',
     );
-    const subText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    const subText = await page.evaluate(`document.querySelector('#timeline .plan-card .plan-subagents').innerText`);
     assert.match(subText, /子任务/);
     assert.match(subText, /worker/);
     assert.match(subText, /运行中/);
     assert.match(subText, /目标：<b>子目标<\/b>/);
     assert.match(subText, /1\/2 步 · 验证通过 1 · 当前 2 <i>子项二<\/i>/);
     assert.equal(
-      await page.evaluate(`document.querySelectorAll('#plan-strip-host .plan-subagents script, #plan-strip-host .plan-subagents b, #plan-strip-host .plan-subagents i').length`),
+      await page.evaluate(`document.querySelectorAll('#timeline .plan-card .plan-subagents script, #timeline .plan-card .plan-subagents b, #timeline .plan-card .plan-subagents i').length`),
       0,
       '子任务目标/标题里的 HTML 只能当文本',
     );
+
+    await page.evaluate(`(() => {
+      const card = document.querySelector('#timeline .plan-card');
+      const turn = card?.closest('.msg.assistant.turn');
+      const last = document.getElementById('timeline')?.lastElementChild;
+      if (turn) turn.__keep = 'yes';
+      if (last) last.__keep = 'yes';
+    })()`);
 
     const childPlan2 = {
       plan_id: childPlan1.plan_id,
@@ -6840,10 +6834,17 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     writeChild(childPlan2, 20);
     assert.ok(
       await page.waitFor(
-        `document.querySelector('#plan-strip-host .plan-subagents')?.innerText.includes('2/3 步') || false`,
+        `document.querySelector('#timeline .plan-card .plan-subagents')?.innerText.includes('2/3 步') || false`,
         { tries: 150 },
       ),
-      '子 agent 进度文件更新后 root Plan strip 跟着刷新',
+      '子 agent 进度文件更新后 root 计划卡跟着刷新',
+    );
+    assert.equal(
+      await page.evaluate(
+        `(() => { const card = document.querySelector('#timeline .plan-card'); const turn = card?.closest('.msg.assistant.turn'); const last = document.getElementById('timeline')?.lastElementChild; return turn?.__keep === 'yes' && last?.__keep === 'yes'; })()`,
+      ),
+      true,
+      '旧轮次计划卡只局部替换卡片节点，不重建整条时间线',
     );
 
     const childPlan3 = {
@@ -6866,12 +6867,12 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     }));
     assert.ok(
       await page.waitFor(
-        `(() => { const box = document.querySelector('#plan-strip-host .plan-subagents'); if (!box || !box.innerText.includes('3/3 步')) return false; const w = document.querySelector('#plan-strip-host .plan-waiting')?.innerText || ''; return !w.includes('等待子 agent') && w.includes('等待外部（ci-1）'); })()`,
+        `(() => { const box = document.querySelector('#timeline .plan-card .plan-subagents'); if (!box || !box.innerText.includes('3/3 步')) return false; const w = document.querySelector('#timeline .plan-card .plan-waiting')?.innerText || ''; return !w.includes('等待子 agent') && w.includes('等待外部（ci-1）'); })()`,
         { tries: 150 },
       ),
       '子 agent 结束后不再显示等待子 agent，子任务显示完成',
     );
-    const doneText = await page.evaluate(`document.querySelector('#plan-strip-host .plan-subagents').innerText`);
+    const doneText = await page.evaluate(`document.querySelector('#timeline .plan-card .plan-subagents').innerText`);
     assert.match(doneText, /已完成/);
     assert.match(doneText, /3\/3 步 · 验证通过 3/);
 
@@ -6886,7 +6887,7 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
       ),
       '没有进度清单时也能看到最小等待条',
     );
-    assert.equal(await page.evaluate(`!!document.querySelector('#plan-strip-host details.plan-strip')`), false, '无清单时不显示进度详情');
+    assert.equal(await page.evaluate(`!!document.querySelector('#timeline .plan-card')`), false, '无清单时不显示计划卡');
 
     await page.evaluate(
       `[...document.querySelectorAll('[data-sess-file]')].find((x) => x.getAttribute('data-sess-file') === ${JSON.stringify(doneFile)}).click(), true`,
@@ -6894,13 +6895,13 @@ test('web：Plan strip 显示派生等待态和子任务进度，并随子 agent
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('已完成汇报') || false`), '切到已完成计划的会话');
     assert.ok(
       await page.waitFor(
-        `document.querySelector('#plan-strip-host .plan-strip')?.innerText.includes('1/1 完成') || false`,
+        `document.querySelector('#timeline .plan-card')?.innerText.includes('1/1 完成') || false`,
         { tries: 150 },
       ),
       '已完成计划显示完成计数',
     );
     assert.equal(
-      await page.evaluate(`document.querySelector('#plan-strip-host .plan-waiting')?.innerText || ''`),
+      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-waiting')?.innerText || ''`),
       '',
       '清单全部完成时即使有活跃 watch 也不显示派生等待态',
     );

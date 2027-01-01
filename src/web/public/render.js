@@ -1,7 +1,7 @@
 
 import { isImage } from './file-kind.mjs';
 import { briefOfToolCall } from './messages.mjs';
-import { inProgressList, planChangeText, planHeadline, planPoints, planStats, shortText } from './plan.mjs';
+import { inProgressList, planChangeText, planHeadline, planHistory, planPoints, planStats, shortText } from './plan.mjs';
 import { clipText, esc, eventCard, foldDetails, preBody, rawDetails, summaryLine } from './components.mjs';
 
 export { esc };
@@ -618,6 +618,122 @@ export function tailWindow(messages, live, tail) {
   };
 }
 
+function buildPlanView(messages, pointsData, opts = {}) {
+  const checkpoints = Array.isArray(pointsData?.checkpoints) ? pointsData.checkpoints : [];
+  const cardPoints = checkpoints.filter((cp) => cp?.plan?.steps?.length);
+  if (!cardPoints.length) return null;
+  const latestAny = checkpoints.length ? checkpoints[checkpoints.length - 1] : null;
+  const cleared = Boolean(latestAny && !(latestAny.plan?.steps?.length));
+  const latestPoint = cardPoints[cardPoints.length - 1];
+  const latestStats = planStats(latestPoint.plan);
+  const archived = Boolean(
+    !cleared &&
+      latestStats.total > 0 &&
+      latestStats.done === latestStats.total &&
+      (Array.isArray(messages) ? messages : []).slice(latestPoint.index + 1).some((m) => m?.role === 'user'),
+  );
+  const history =
+    opts.history !== undefined
+      ? Array.isArray(opts.history)
+        ? opts.history
+        : []
+      : planHistory(messages, { points: pointsData });
+  const subagents = Array.isArray(opts.subagents) ? opts.subagents : [];
+  const waiting = opts.waiting || null;
+  const sig = JSON.stringify({
+    latest: [latestPoint.index, latestPoint.timestamp, latestPoint.plan],
+    count: checkpoints.length,
+    cleared,
+    archived,
+    history: history.map((entry) => [
+      entry?.index,
+      entry?.timestamp,
+      entry?.hasNewUserMessage,
+      entry?.latest,
+      entry?.changes,
+    ]),
+    subagents,
+    waiting,
+  });
+  return { checkpoints: cardPoints, latestPoint, latestStats, cleared, archived, history, subagents, waiting, sig };
+}
+
+function shortHash(text) {
+  let hash = 2166136261;
+  const value = String(text);
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function planCardStateFor(view, checkpoint, ti) {
+  const isLatestPoint = checkpoint === view.latestPoint;
+  const superseded = view.cleared || !isLatestPoint;
+  const archived = isLatestPoint && view.archived;
+  const current = isLatestPoint && !view.cleared && !view.archived;
+  const stats = planStats(checkpoint.plan);
+  const planId = String(checkpoint.plan.plan_id || '');
+  const key = `plan:${ti}:${planId || 'legacy'}`;
+  // 历史快照的卡只依赖快照自身和是否已被替换/清空；不要被后续轮次的变更/子任务/等待状态连累重绘。
+  const sig = isLatestPoint
+    ? `latest|${ti}|${key}|${view.sig}`
+    : `hist|${ti}|${key}|${checkpoint.index}|${checkpoint.timestamp}|${view.cleared ? 1 : 0}`;
+  return {
+    checkpoint,
+    key,
+    sig,
+    sigHash: shortHash(sig),
+    superseded,
+    archived,
+    current,
+    history: isLatestPoint ? view.history : [],
+    subagents: isLatestPoint ? view.subagents : [],
+    waiting: current && stats.done < stats.total ? view.waiting : null,
+  };
+}
+
+function planCardFromState(state) {
+  const checkpoint = state.checkpoint;
+  return {
+    checkpoint,
+    key: state.key,
+    html: planCardHtml(checkpoint.plan, checkpoint.timestamp, {
+      key: state.key,
+      current: state.current,
+      superseded: state.superseded,
+      archived: state.archived,
+      open: state.current,
+      history: state.history,
+      subagents: state.subagents,
+      waiting: state.waiting,
+      sig: state.sigHash,
+    }),
+  };
+}
+
+function planCardStatesForTurns(view, visible, msgIndex) {
+  const map = new Map();
+  if (!view) return map;
+  const cps = view.checkpoints;
+  let ci = 0;
+  for (const s of visible) {
+    if (s.kind !== 'turn') continue;
+    const startMi = msgIndex.get(s.msgs[0]) ?? -1;
+    const endMi = msgIndex.get(s.msgs[s.msgs.length - 1]) ?? -1;
+    if (startMi < 0 || endMi < startMi) continue;
+    while (ci < cps.length && cps[ci].index < startMi) ci++;
+    let checkpoint = null;
+    while (ci < cps.length && cps[ci].index <= endMi) {
+      checkpoint = cps[ci];
+      ci++;
+    }
+    if (checkpoint) map.set(s, planCardStateFor(view, checkpoint, s.ti));
+  }
+  return map;
+}
+
 export function buildTurns(messages, live, running, md, opts = {}) {
   const { all, ctx, msgIndex, segs, userAt } = splitTurnSegments(messages, live, running);
   let startBlock = 0;
@@ -629,6 +745,8 @@ export function buildTurns(messages, live, running, md, opts = {}) {
   }
   const visible = segs.slice(startBlock);
   const planPointsData = opts.plan ?? planPoints(messages);
+  const planView = buildPlanView(messages, planPointsData, opts);
+  const planCards = planCardStatesForTurns(planView, visible, msgIndex);
 
   const out = visible.map((s) => {
     if (s.kind === 'user') {
@@ -640,7 +758,7 @@ export function buildTurns(messages, live, running, md, opts = {}) {
     if (s.kind === 'watch') return { html: watchEventHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'agentMsg') return { html: agentMessageHtml(s.msg, msgIndex.get(s.msg) ?? -1) };
     if (s.kind === 'compact') return { html: compactSepHtml(s.msg, s.si, msgIndex.get(s.msg) ?? -1) };
-    return turnHtml(s, ctx, live, md, msgIndex, planPointsData, opts.waiting || null);
+    return turnHtml(s, ctx, live, md, msgIndex, planPointsData, opts.waiting || null, planCards.get(s) || null);
   });
   const lastSeg = segs[segs.length - 1];
   const waitingFirstToken = Boolean(running && visible.length && lastSeg && lastSeg.kind !== 'turn');
@@ -660,13 +778,14 @@ export function buildTurns(messages, live, running, md, opts = {}) {
 
 const anchorAttr = (mi, block) => (mi >= 0 ? ` data-hl="${mi}:${block}"` : '');
 
-function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting = null) {
+function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting = null, cardState = null) {
   const lastMsg = turn.msgs[turn.msgs.length - 1];
 
   const startMi = msgIndex.get(turn.msgs[0]) ?? -1;
+  const planSig = cardState?.sig || '';
   if (!turn.running) {
     const hit = TURN_CACHE.get(lastMsg);
-    if (hit !== undefined && hit.startMi === startMi) return hit;
+    if (hit !== undefined && hit.startMi === startMi && hit.planSig === planSig) return hit;
   }
 
   const parts = [];
@@ -679,12 +798,14 @@ function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting 
     else parts.push(toolPart(m, ctx, turn.ti, mi));
   }
 
+  const planCard = cardState ? planCardFromState(cardState) : null;
   const children = renderTurn(
     parts,
     { start: turn.start, end, running: turn.running, startMi },
     turn.ti,
     planPointsData,
     waiting,
+    planCard,
   );
   if (turn.running && children.length === 0) children.push(firstTokenWaitHtml(turn.start));
 
@@ -709,7 +830,13 @@ function turnHtml(turn, ctx, live, md, msgIndex, planPointsData = null, waiting 
       else children.push(row);
     }
   }
-  const entry = { html: `<div class="msg assistant turn">${children.join('')}</div>`, children, startMi };
+  const entry = {
+    html: `<div class="msg assistant turn">${children.join('')}</div>`,
+    children,
+    startMi,
+    planSig,
+    planCard: planCard ? { key: planCard.key, sig: cardState.sigHash, html: planCard.html } : null,
+  };
   if (!turn.running && entry.html.length <= CACHE_MAX) TURN_CACHE.set(lastMsg, entry);
   return entry;
 }
@@ -791,10 +918,11 @@ function planAt(planPointsData, index, running, minIndex = -1) {
   return found;
 }
 
-function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = null) {
+function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = null, planCard = null) {
   const out = [];
   let actions = [];
   let gi = 0;
+  let planCardEmitted = false;
   // 只有本轮最后一组动作带计划快照：中途快照（同一份计划还没做完时）挂在较早的组上会被读成另一份「已完成 0/4」的清单。
   let lastAction = null;
   for (let i = parts.length - 1; i >= 0; i--) {
@@ -821,6 +949,10 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
     out.push(
       `<details class="fold actions" data-k="${key}" data-lazy="1">${summaryHtml({ start, end, running }, plan, running ? waiting : null)}</details>`,
     );
+    if (planCard && !planCardEmitted && mis.includes(planCard.checkpoint.index)) {
+      out.push(planCard.html);
+      planCardEmitted = true;
+    }
     actions = [];
   };
   for (const p of parts) {
@@ -833,6 +965,7 @@ function renderTurn(parts, turn = {}, ti = 0, planPointsData = null, waiting = n
   }
 
   flush(turn.running, turn.end);
+  if (planCard && !planCardEmitted) out.push(planCard.html);
   return out;
 }
 
@@ -883,14 +1016,17 @@ function planUpdateTime(timestamp) {
   return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function planVerifyHtml(item) {
-  const v = item.verification;
-  if (!v || v.state === 'not_run') return '<span class="plan-verify none">未验证</span>';
-  const label = v.state === 'passed' ? '验证通过' : v.state === 'failed' ? '验证失败' : '验证跳过';
-  const bits = [esc(label)];
-  if (v.command) bits.push(`<code>${esc(v.command)}</code>`);
-  if (v.summary) bits.push(esc(v.summary));
-  return `<span class="plan-verify ${esc(v.state)}">${bits.join(' · ')}</span>`;
+const PLAN_VERIFY_TEXT = { passed: '验证通过', failed: '验证失败', skipped: '验证跳过' };
+
+function planVerifyHtml(step) {
+  const v = step.verification;
+  if (!v || v.state === 'not_run') {
+    return step.status === 'done' ? '<span class="plan-vtag none">未验证</span>' : '';
+  }
+  const label = PLAN_VERIFY_TEXT[v.state] || v.state;
+  const cls = v.state === 'passed' ? 'ok' : v.state === 'failed' ? 'err' : 'warn';
+  const detail = [v.command, v.summary].filter(Boolean).join(' · ');
+  return `<span class="plan-vtag ${cls}">${esc(label)}</span>${detail ? `<span class="plan-vsum">${esc(detail)}</span>` : ''}`;
 }
 
 const SUBAGENT_PLAN_STATUS = {
@@ -970,62 +1106,79 @@ function planChangeRowHtml(entry) {
     </li>`;
 }
 
-export function planStripHtml(plan, updatedAt = 0, opts = {}) {
+export function planCardHtml(plan, updatedAt = 0, opts = {}) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
   if (!steps.length) return '';
   const stats = planStats(plan);
+  const current = Boolean(opts.current);
   const archived = Boolean(opts.archived);
+  const superseded = Boolean(opts.superseded);
+  const done = stats.total > 0 && stats.done === stats.total;
   const planId = String(plan?.plan_id || '');
-  const counts = [`${stats.done}/${stats.total} 完成`];
-  if (archived) {
+  const key = String(opts.key || `plan:${planId || 'legacy'}`);
+  const counts = [];
+  counts.push(superseded ? `当时 ${stats.done}/${stats.total} 完成` : `${stats.done}/${stats.total} 完成`);
+  if (done) {
     counts.push(`验证 ${stats.passed}/${stats.total} 通过`);
     if (stats.unverifiedDone > 0) counts.push(`未验证 ${stats.unverifiedDone}`);
-    if (stats.skipped > 0) counts.push(`跳过 ${stats.skipped}`);
     if (stats.failed > 0) counts.push(`验证失败 ${stats.failed}`);
-  } else {
-    const current = inProgressList(steps, 24);
-    if (current) counts.push(`当前 ${current}`);
-    if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
+    if (stats.skipped > 0) counts.push(`跳过 ${stats.skipped}`);
+  } else if (stats.inProgress > 0) {
+    counts.push(`进行中 ${stats.inProgress}`);
   }
-  const unfinished = !archived && stats.done < stats.total;
-  const waiting = unfinished ? waitingText(opts.waiting) : '';
+  if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
+  const waiting = current && !done ? waitingText(opts.waiting) : '';
   const when = planUpdateTime(updatedAt);
   const history = (Array.isArray(opts.history) ? opts.history : []).filter(Boolean);
   const latestNoticeCount = history
     .filter((entry) => entry.latest)
     .reduce((count, entry) => count + (Array.isArray(entry.changes) ? entry.changes.length : 0), 0);
+  const pct = (n) => Math.round((n / Math.max(1, stats.total)) * 100);
+  const progressSegs = [];
+  if (stats.done > 0) progressSegs.push(`<span class="plan-progress-done" style="width:${pct(stats.done)}%"></span>`);
+  if (stats.inProgress > 0) progressSegs.push(`<span class="plan-progress-active" style="width:${pct(stats.inProgress)}%"></span>`);
+  if (stats.blocked > 0) progressSegs.push(`<span class="plan-progress-blocked" style="width:${pct(stats.blocked)}%"></span>`);
   const rows = steps
     .map((step) => {
-      const status = PLAN_STATUS_TEXT[step.status] || step.status;
+      const status = step.status;
+      const label = PLAN_STATUS_TEXT[status] || status;
+      const dot = status === 'done' ? '✓' : status === 'in_progress' ? '◐' : status === 'blocked' ? '!' : '';
       const note = step.note ? `<span class="plan-note">${esc(step.note)}</span>` : '';
-      return `<li class="plan-item status-${esc(step.status)}" data-status="${esc(step.status)}" aria-label="${esc(status)}"><span class="plan-id">${esc(step.id)}</span><span class="plan-status">${esc(status)}</span><span class="plan-title">${esc(step.content)}</span>${planVerifyHtml(step)}${note}</li>`;
+      const verify = planVerifyHtml(step);
+      return `<li class="plan-step status-${esc(status)}" data-status="${esc(status)}" aria-label="${esc(label)}"><span class="plan-step-dot" aria-hidden="true">${dot}</span><span class="plan-step-id">${esc(step.id)}</span><span class="plan-step-content">${esc(step.content)}</span>${verify}${note}</li>`;
     })
     .join('');
   const changeRows = [...history].reverse().map(planChangeRowHtml).filter(Boolean).join('');
+  const changesHtml = changeRows
+    ? `<details class="fold plan-changes-fold" data-k="${esc(`${key}:changes`)}"><summary class="plan-changes-title">最近变更 ${history.length}</summary><div class="plan-changes"><ul class="plan-change-list">${changeRows}</ul></div></details>`
+    : '';
   const subagents = (Array.isArray(opts.subagents) ? opts.subagents : []).filter(Boolean);
   const subagentRows = subagents.map(planSubagentHtml).join('');
-  const hasChanges = Boolean(changeRows);
-  const planTag = archived ? `上次计划${planId ? ` ${planId}` : ''}` : planId;
-  return `<details class="fold plan-strip${archived ? ' is-archived' : ''}">
+  const subagentsHtml = subagentRows
+    ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>`
+    : '';
+  const cls = ['fold', 'plan-card'];
+  if (current) cls.push('is-current');
+  if (done) cls.push('is-done');
+  if (archived) cls.push('is-archived');
+  if (superseded) cls.push('is-history');
+  const openAttr = opts.open ? ' data-default-open="1" open' : '';
+  const sigAttr = opts.sig ? ` data-plan-sig="${esc(opts.sig)}"` : '';
+  return `<details class="${cls.join(' ')}" data-k="${esc(key)}" data-plan-card="1"${openAttr}${sigAttr}>
     <summary class="plan-head">
-      ${planTag ? `<span class="plan-tag">${esc(planTag)}</span>` : ''}
+      ${planId ? `<span class="plan-tag">${esc(planId)}</span>` : ''}
       <span class="plan-goal">目标：${esc(goalText(plan.goal))}</span>
       <span class="plan-counts">${esc(counts.join(' · '))}</span>
       ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}
       ${latestNoticeCount ? `<span class="plan-change-warn">计划变更 ${latestNoticeCount}</span>` : ''}
-      ${when ? `<span class="plan-updated">更新于 ${esc(when)}</span>` : ''}
+      ${when ? `<span class="plan-when">更新于 ${esc(when)}</span>` : ''}
     </summary>
-    ${hasChanges ? `<div class="plan-tabs rootbar" role="tablist" aria-label="进度视图">
-      <button type="button" class="plan-tab on" data-plan-tab="plan" role="tab" aria-selected="true">计划</button>
-      <button type="button" class="plan-tab" data-plan-tab="changes" role="tab" aria-selected="false">最近变更<span class="plan-tab-count">${history.length}</span></button>
-    </div>` : ''}
-    <div class="plan-tab-panel" data-plan-panel="plan">
-      <ol class="plan-items">${rows}</ol>
-      ${subagentRows ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>` : ''}
+    <div class="plan-body">
+      ${progressSegs.length ? `<div class="plan-progress" aria-hidden="true">${progressSegs.join('')}</div>` : ''}
+      <ol class="plan-rail">${rows}</ol>
+      ${changesHtml}
+      ${subagentsHtml}
     </div>
-    ${hasChanges ? `<div class="plan-tab-panel" data-plan-panel="changes" hidden>
-      <div class="plan-changes"><ul class="plan-change-list">${changeRows}</ul></div>
-    </div>` : ''}
   </details>`;
 }
 
