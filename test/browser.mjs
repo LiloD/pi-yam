@@ -8693,7 +8693,7 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.equal(fixedAfter.shelvesInScroll, false, '整个 shelves 区不在主滚动区里');
     assert.ok(fixedAfter.bottom <= fixedAfter.wsBottom + 1, 'Settled 架固定在侧栏可见范围内');
 
-    // 行菜单监听的是新的内部滚动容器：滚列表时会收起
+    // 行菜单监听主滚动容器：滚会话列表时会收起
     await page.evaluate(`document.querySelector('#inbox-rows [data-row-menu-ws]').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`), '打开行菜单');
     await page.evaluate(`(() => { const s = document.getElementById('inbox-scroll'); s.scrollTop = 40; s.dispatchEvent(new Event('scroll')); return true; })()`);
