@@ -41,6 +41,8 @@ test('watch --help 是给 agent 的使用手册：触发语义、停止规则、
   assert.match(out, /stdout 整个就是「当前状态的指纹」/);
   assert.match(out, /之后 stdout 有任何变化就触发/);
   assert.match(out, /打印了什么，\s*什么就会成为触发条件/);
+  assert.match(out, /只让「需要 agent 动手的变化」改变 stdout/);
+  assert.match(out, /只会合并投递最新一条/);
   assert.match(out, /任务已经完成，或者接下来只剩等人审批 \/ 人工操作/);
   assert.match(out, /不要再重新登记，直接\s*yam watch rm <id> 停掉/);
   assert.match(out, /先 yam watch rm <id> 再重新 add 一次/);

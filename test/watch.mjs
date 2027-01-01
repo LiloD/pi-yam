@@ -36,6 +36,7 @@ import {
   readCursor,
   pendingCount,
   formatEventsMessage,
+  coalesceWatchEvents,
   inboxFile,
   inboxRoot,
   sessionKey,
@@ -837,6 +838,33 @@ test('inbox：sessionId 再怪也关在 inbox/ 里；格式化消息把备注和
       { id: 'b', watchId: 'w2', kind: 'change', note: '', payload: { exit: 0, stdout: '2' } },
     ]);
     assert.equal((multi.match(/<yam_watch id=/g) || []).length, 2);
+
+    assert.deepEqual(
+      coalesceWatchEvents([
+        { id: 'x', watchId: 'pr-1' },
+        { id: 'y', watchId: 'pr-2' },
+        { id: 'z', watchId: 'pr-1' },
+      ]).map((e) => e.id),
+      ['y', 'z'],
+      '同一 watch 只保留最新的未消费事件',
+    );
+    const coalesced = formatEventsMessage([
+      { id: 'c1', watchId: 'pr-1', kind: 'change', fireNumber: 1, note: '', payload: { exit: 0, stdout: 'running 1/10' } },
+      { id: 'c2', watchId: 'pr-2', kind: 'change', fireNumber: 1, note: '', payload: { exit: 0, stdout: 'other' } },
+      { id: 'c3', watchId: 'pr-1', kind: 'change', fireNumber: 2, note: '', payload: { exit: 0, stdout: 'failed: test' } },
+    ]);
+    assert.equal((coalesced.match(/<yam_watch id=/g) || []).length, 2);
+    assert.match(coalesced, /<yam_watch id="pr-1" event="trigger" fire="2">/);
+    assert.doesNotMatch(coalesced, /running 1\/10/);
+    assert.match(coalesced, /failed: test/);
+    assert.match(coalesced, /<yam_watch id="pr-2" event="trigger" fire="1">/);
+    const stopped = formatEventsMessage([
+      { id: 'd1', watchId: 'w9', kind: 'change', fireNumber: 1, note: '', payload: { exit: 0, stdout: 'old' } },
+      { id: 'd2', watchId: 'w9', kind: 'error', error: 'exit 2', payload: {} },
+    ]);
+    assert.equal((stopped.match(/<yam_watch id=/g) || []).length, 1);
+    assert.match(stopped, /<yam_watch id="w9" event="stopped" reason="连续失败次数过多">/);
+    assert.doesNotMatch(stopped, /old/);
   } finally {
     removeDirSync(root);
   }

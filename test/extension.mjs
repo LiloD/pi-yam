@@ -180,6 +180,34 @@ test('扩展：积压的多条事件合并成一条消息，一次唤醒', async
   }
 });
 
+test('扩展：同一个 watch 积压多条只投最新一条，旧事件也一并 ack', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ext-'));
+  const home = path.join(root, '.yam');
+  try {
+    await withEnv(home, async () => {
+      const sid = 'sess-ext-coalesce';
+      appendEvent(home, sid, event('old1', { watchId: 'mr-1', fireNumber: 1, payload: { exit: 0, stdout: 'progress 1/3', stderr: '', truncated: false } }));
+      appendEvent(home, sid, event('other', { watchId: 'mr-2', fireNumber: 1, payload: { exit: 0, stdout: 'other', stderr: '', truncated: false } }));
+      appendEvent(home, sid, event('last', { watchId: 'mr-1', fireNumber: 2, payload: { exit: 0, stdout: 'failed: test', stderr: '', truncated: false } }));
+      const s = makeSession(sid);
+      await s.emit('session_start', { reason: 'startup' }, s.ctx);
+      await waitFor(() => s.sent.length === 1);
+      const content = s.sent[0].message.content;
+      assert.equal((content.match(/<yam_watch id=/g) || []).length, 2, '同一个 watch 只送最新一条');
+      assert.match(content, /<yam_watch id="mr-1" event="trigger" fire="2">/);
+      assert.match(content, /failed: test/);
+      assert.doesNotMatch(content, /progress 1\/3/);
+      assert.match(content, /<yam_watch id="mr-2" event="trigger" fire="1">/);
+      await sleep(120);
+      assert.equal(s.sent.length, 1);
+      assert.equal(readCursor(home, sid).offset, fs.statSync(inboxFile(home, sid)).size, '被跳过的旧事件也一并 ack');
+      await s.emit('session_shutdown', { reason: 'quit' }, s.ctx);
+    });
+  } finally {
+    removeDirSync(root);
+  }
+});
+
 test('扩展：重启/重连不重复投递已经送过的事件；新事件继续送', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yam-ext-'));
   const home = path.join(root, '.yam');
