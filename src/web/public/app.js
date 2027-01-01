@@ -838,6 +838,7 @@ const S = {
     transcriptAbort: null,
     transcriptPendingKey: null,
     detailKey: null,
+    detailCache: null,
     scrollDetail: false,
   },
   settings: { open: false, data: null, active: '', status: null, pending: 0 },
@@ -2452,6 +2453,7 @@ function resetEnvironmentClient(targetId) {
     transcriptAbort: null,
     transcriptPendingKey: null,
     detailKey: null,
+    detailCache: null,
     scrollDetail: false,
   };
   S.settings = { open: false, data: null, active: '', status: null, pending: 0 };
@@ -7597,10 +7599,27 @@ function paintLauncher() {
   const prevAtBottom = prevMessages
     ? prevMessages.scrollHeight - prevMessages.scrollTop - prevMessages.clientHeight < 4
     : true;
-  if (detail) {
+  const transcript = selected ? S.launcher.transcripts[selected.key] || null : null;
+  const detailMeta = selected
+    ? [
+        selected.key,
+        selected.title || '',
+        selected.preview || '',
+        selected.lastPreview || '',
+        selected.lastRole || '',
+        selected.wsDir || '',
+        selected.envId || '',
+      ].join('\u0000')
+    : '';
+  const detailCache = S.launcher.detailCache;
+  if (
+    detail &&
+    (!detailCache || detailCache.detail !== detail || detailCache.meta !== detailMeta || detailCache.transcript !== transcript)
+  ) {
     detail.innerHTML = launcherDetailHtml(selected);
     highlightAll(detail);
     addCopyButtons(detail);
+    S.launcher.detailCache = { detail, meta: detailMeta, transcript };
   }
   const detailMessages = detail?.querySelector('#launcher-detail-messages');
   if (detailMessages) {
@@ -7750,6 +7769,7 @@ function resetLauncherTranscript() {
   cancelLauncherTranscript();
   S.launcher.transcripts = {};
   S.launcher.transcriptLoading = new Set();
+  S.launcher.detailCache = null;
 }
 
 function scheduleLauncherTranscript(row) {

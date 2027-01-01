@@ -9593,6 +9593,19 @@ test('web：快捷键会话 launcher 列出已连接和未读会话，可搜索�
       await page.evaluate(`document.getElementById('launcher-count')?.innerText`),
       /3 个会话/,
     );
+    await page.evaluate(`(() => {
+      document.querySelector('#launcher-detail .launcher-detail-title').dataset.paintMarker = 'keep';
+      const input = document.getElementById('launcher-input');
+      input.value = 'alpha';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(await page.waitFor(`document.querySelectorAll('.launcher-row').length === 1`), '搜索命中当前选中会话');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#launcher-detail .launcher-detail-title')?.dataset.paintMarker`),
+      'keep',
+      '选中会话不变时复用已渲染的 Markdown 详情',
+    );
 
     await page.evaluate(`(() => {
       const input = document.getElementById('launcher-input');
