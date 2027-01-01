@@ -46,7 +46,6 @@ test('routes：2/3 元组生成与解析，特殊字符编码', () => {
   const session = '01a2c6c4-a729-76e8-b18a-3a18ea3320b2';
   assert.equal(buildRoute({ envId: 'local' }), '/e/local');
   assert.equal(buildRoute({ envId: env, wsId: ws }), '/e/dev%20box/w/yam%2Fdevelopment');
-  assert.equal(buildRoute({ envId: env, wsId: ws, newPage: true }), '/e/dev%20box/w/yam%2Fdevelopment/new');
   assert.equal(
     buildRoute({ envId: env, wsId: ws, session }),
     `/e/dev%20box/w/yam%2Fdevelopment/s/${session}`,
@@ -55,25 +54,21 @@ test('routes：2/3 元组生成与解析，特殊字符编码', () => {
     envId: 'prod',
     wsId: null,
     session: null,
-    newPage: false,
   });
   assert.deepEqual(parseRoute('/e/prod/w/yam-development'), {
     envId: 'prod',
     wsId: 'yam-development',
     session: null,
-    newPage: false,
   });
   assert.deepEqual(parseRoute('/e/prod/w/yam-development/new?x=1#y'), {
     envId: 'prod',
     wsId: 'yam-development',
     session: null,
-    newPage: true,
   });
   assert.deepEqual(parseRoute(`/e/local/w/ws/s/${session}`), {
     envId: 'local',
     wsId: 'ws',
     session,
-    newPage: false,
   });
   assert.equal(parseRoute('/'), null);
   assert.equal(parseRoute('/e'), null);

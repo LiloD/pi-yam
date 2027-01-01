@@ -24,22 +24,18 @@ test('视图：存进去再读出来是同一份', () => {
   assert.deepEqual(readLastView(st), { ws: 'a', session: '/s/1.jsonl', subagent: null });
 });
 
-test('视图：独立新会话页会记住 newPage，旧格式仍按清单还原', () => {
-  const st = fakeStorage();
-  writeLastView({ ws: 'a', session: null, newPage: true }, st);
-  assert.deepEqual(readLastView(st), { ws: 'a', session: null, newPage: true, subagent: null });
-  assert.deepEqual(
-    resolveLastView(readLastView(st), [wsOf('a', ['/s/1.jsonl'])]),
-    { ws: 'a', session: null, newPage: true, subagent: null },
-  );
-});
-
-test('视图：停在会话清单上时 session 记成 null', () => {
+test('视图：停在新会话页时 session 记成 null，还原到新会话页', () => {
   const st = fakeStorage();
   writeLastView({ ws: 'a', session: null }, st);
   assert.deepEqual(readLastView(st), { ws: 'a', session: null, subagent: null });
+  assert.deepEqual(
+    resolveLastView(readLastView(st), [wsOf('a', ['/s/1.jsonl'])]),
+    { ws: 'a', session: null, subagent: null },
+  );
   writeLastView({ ws: 'a' }, st);
   assert.deepEqual(readLastView(st), { ws: 'a', session: null, subagent: null });
+  st.setItem('yam-last-view', '{"ws":"a","session":null,"newPage":true}');
+  assert.deepEqual(readLastView(st), { ws: 'a', session: null, subagent: null }, '旧存档里的 newPage 字段忽略');
 });
 
 test('视图：没存过、坏 JSON、不是对象、没有 ws，都安静地当没存过', () => {
@@ -108,7 +104,7 @@ test('还原：一切都还在，就回到那条会话', () => {
   assert.deepEqual(got, { ws: 'a', session: '/s/1.jsonl', subagent: null });
 });
 
-test('还原：停在清单上的，回清单', () => {
+test('还原：停在新会话页的，回新会话页', () => {
   assert.deepEqual(resolveLastView({ ws: 'a', session: null }, [wsOf('a', ['/s/1.jsonl'])]), { ws: 'a', session: null, subagent: null });
 });
 
@@ -117,7 +113,7 @@ test('还原：workspace 被删了，这个存档就作废', () => {
   assert.equal(resolveLastView({ ws: 'a' }, null), null, 'list 还没拿到也当作废');
 });
 
-test('还原：会话文件没了，退回那个 workspace 的清单，而不是空白页', () => {
+test('还原：会话文件没了，退回那个 workspace 的新会话页，而不是空白页', () => {
   const got = resolveLastView({ ws: 'a', session: '/s/gone.jsonl' }, [wsOf('a', ['/s/2.jsonl'])]);
   assert.deepEqual(got, { ws: 'a', session: null, subagent: null });
 });

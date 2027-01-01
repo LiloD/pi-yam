@@ -4,7 +4,7 @@
 
 ## 看哪里
 
-- **Web**：主区域固定有一个「计划」tab（`#tab-plan` / `#pane-plan`）。打开即显示当前主会话的指标（在子 agent 只读视图里点它会离开子 agent 回到主会话；没选中会话的 workspace 显示空态提示），随 SSE 事件与 2 秒轮询自动刷新（服务端按会话文件 `ino/size/mtime` 缓存，文件没变时一次 stat 就返回）。
+- **Web**：选中会话后主区域固定有一个「计划」tab（`#tab-plan` / `#pane-plan`）。打开即显示当前主会话的指标（在子 agent 只读视图里点它会离开子 agent 回到主会话），随 SSE 事件与 2 秒轮询自动刷新（服务端按会话文件 `ino/size/mtime` 缓存，文件没变时一次 stat 就返回）。
 - **CLI**：把 Pi 会话 JSONL 拿去统计（默认扫 `~/.pi/agent/sessions`）：
   ```bash
   node scripts/plan-metrics.mjs            # 只列有 plan 快照的会话

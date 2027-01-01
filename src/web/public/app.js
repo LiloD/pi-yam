@@ -21,7 +21,6 @@ import {
   actionHasMessage,
   actionCoversMessage,
   clearToolBodies,
-  overviewHtml,
   watchesHtml,
   marksHtml,
   subagentBarHtml,
@@ -788,7 +787,6 @@ const S = {
   rendered: { count: 0, last: '', lastChildren: null },
 
   sideHtml: { ws: '', roles: '' },
-  overview: false,
   streaming: false,
   cost: 0,
   maxAttachmentBytes: 0,
@@ -2409,7 +2407,6 @@ function resetEnvironmentClient(targetId) {
   S.liveBlock = null;
   S.rendered = { count: 0, last: '', lastChildren: null };
   S.sideHtml = { ws: '', roles: '', envFilter: '' };
-  S.overview = false;
   S.streaming = false;
   S.cost = 0;
   S.maxAttachmentBytes = 0;
@@ -2639,13 +2636,12 @@ function sessionUrlIdOfFile(wsId, file) {
 }
 
 function routeRefForView() {
-  if (S.view.kind !== 'ws' || !S.view.id) {
-    return { envId: S.envId, wsId: null, session: null, newPage: false };
-  }
-  const base = { envId: S.envId, wsId: S.view.id, session: null, newPage: false };
-  if (S.view.newPage && !S.view.session) return { ...base, newPage: true };
-  if (S.view.session) return { ...base, session: sessionUrlIdOfFile(S.view.id, S.view.session) };
-  return base;
+  if (S.view.kind !== 'ws' || !S.view.id) return { envId: S.envId, wsId: null, session: null };
+  return {
+    envId: S.envId,
+    wsId: S.view.id,
+    session: S.view.session ? sessionUrlIdOfFile(S.view.id, S.view.session) : null,
+  };
 }
 
 function writeRouteRef(ref, { replace = false } = {}) {
@@ -2738,7 +2734,7 @@ function renderRouteError(message) {
   if (!main) return;
   main.innerHTML = `<div class="empty env-load-error"><div>${esc(message)}</div><div class="env-load-actions"><button type="button" id="route-error-home">回到当前环境</button></div></div>`;
   document.getElementById('route-error-home')?.addEventListener('click', () => {
-    const ref = { envId: S.envId, wsId: null, session: null, newPage: false };
+    const ref = { envId: S.envId, wsId: null, session: null };
     writeRouteRef(ref, { replace: false });
     void applyRoute(ref);
   });
@@ -2808,10 +2804,6 @@ async function applyRoute(route) {
     }
     if (!(S.state?.workspaces || []).some((w) => w.id === route.wsId)) {
       renderRouteError(`没有这个 workspace：${route.wsId}`);
-      return;
-    }
-    if (route.newPage) {
-      await openNewSessionPage(route.wsId, { fromRoute: true, navToken: token, replaceRoute: true, tab: requestedTab });
       return;
     }
     if (!route.session) {
@@ -3569,10 +3561,6 @@ async function restoreLastView() {
     }
     return;
   }
-  if (target.newPage) {
-    await openNewSessionPage(target.ws, { replaceRoute: true });
-    return;
-  }
   await selectWorkspace(target.ws, target.session, target.subagent, { replaceRoute: true });
 }
 
@@ -3581,7 +3569,6 @@ function rememberView(subagent = S.view.subagent || null) {
   writeLastView({
     ws: S.view.id,
     session: S.view.session || null,
-    ...(S.view.newPage && !S.view.session ? { newPage: true } : {}),
     subagent: subagent || null,
   });
 }
@@ -3650,8 +3637,6 @@ async function refreshSidebarOnly(onlyWsParam) {
   renderSidebar();
   await catchUpAttach();
   await refreshTranscriptIfIdle();
-
-  if (S.view.kind === 'ws' && !S.view.session) paintTimeline();
 }
 
 async function refreshTranscriptIfIdle() {
@@ -3708,7 +3693,7 @@ function sameSessionBase(a, b) {
 }
 
 function currentViewSig() {
-  return `${S.envId || ''}\u0000${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}\u0000${S.view.newPage ? 'new' : ''}`;
+  return `${S.envId || ''}\u0000${S.view.kind || ''}\u0000${S.view.id || ''}\u0000${S.view.session || ''}\u0000${S.view.subagent || ''}`;
 }
 
 function resetViewFlags({ preserveMain = false } = {}) {
@@ -4981,7 +4966,7 @@ function renderSidebar() {
         S.expanded.add(key);
         S.attachedOnly.delete(key);
         if (envId !== S.envId) void openWorkspaceInEnv(envId, wsId);
-        else selectWorkspace(wsId);
+        else void openNewSessionPage(wsId);
       };
       el.ondblclick = (e) => {
         if (Date.now() < S.wsDragEndAt) return;
@@ -5783,12 +5768,20 @@ function openSidebarNewSession(anchor, event) {
   openNewSessionMenu(anchor, ws, { scopeNote: inboxScopeActive(scope) ? '按当前筛选' : '' });
 }
 
+function onNewSessionPage(id) {
+  return Boolean(document.querySelector('[data-new-page]')) && document.getElementById('main')?.dataset.wsId === id && Boolean(document.getElementById('input'));
+}
+
 async function openNewSessionPage(wsId, opts = {}) {
   const ws = S.state?.workspaces || [];
   if (!ws.length) return openNewWorkspace();
   const id = wsId && ws.some((w) => w.id === wsId) ? wsId : defaultNewSessionWorkspaceId();
   if (!id) return openNewWorkspace();
-  await selectWorkspace(id, null, null, { ...opts, newPage: true });
+  if (!opts.fromRoute && S.view.kind === 'ws' && S.view.id === id && !S.view.session && !S.view.subagent && onNewSessionPage(id)) {
+    document.getElementById('input')?.focus();
+    return;
+  }
+  await selectWorkspace(id, null, null, opts);
 }
 
 function carryFreshDraftTo(targetWsId) {
@@ -5812,7 +5805,7 @@ function carryFreshDraftTo(targetWsId) {
 async function switchNewSessionWorkspace(wsId) {
   if (!wsId || wsId === S.view.id) return;
   const moved =
-    S.view.kind === 'ws' && S.view.newPage && !S.view.session ? carryFreshDraftTo(wsId) : false;
+    S.view.kind === 'ws' && !S.view.session ? carryFreshDraftTo(wsId) : false;
   await openNewSessionPage(wsId, { skipSaveDraft: moved });
 }
 
@@ -5839,7 +5832,7 @@ async function startNewSessionInWorkspace(wsId, opts = {}) {
     if (!ok) return;
   }
   if (opts.carryDraft && envId === S.envId) return switchNewSessionWorkspace(wsId);
-  if (S.view.kind === 'ws' && S.view.id === wsId && S.view.newPage && !S.view.session) {
+  if (S.view.kind === 'ws' && S.view.id === wsId && !S.view.session && onNewSessionPage(wsId)) {
     document.getElementById('input')?.focus();
     return;
   }
@@ -6415,20 +6408,14 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   if (opts.skipSaveDraft) clearTimeout(draftTimer);
   else saveDraftNow();
   closeNewSessionMenu();
-  const isNewPage = !session && opts.newPage === true;
   S.view = {
     kind: 'ws',
     id,
     session: session || null,
     fresh: !session,
     subagent: null,
-    ...(isNewPage ? { newPage: true } : {}),
   };
   if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
-  if (isNewPage) {
-    S.pane.tab = 'chat';
-    savePaneMemo();
-  }
   const sig = currentViewSig();
   const stale = () =>
     detailSeq !== workspaceDetailSeq || currentViewSig() !== sig || (navToken != null && !navCurrent(navToken));
@@ -6501,7 +6488,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   if (session) markSessionSeen(session);
   renderSidebar();
   renderWorkspaceShell(false);
-  if (isNewPage) {
+  if (!session) {
     if (opts.openPicker) openNewSessionWorkspacePicker();
     else document.getElementById('input')?.focus();
     syncTabQuery('chat');
@@ -6709,7 +6696,6 @@ async function selectSession(file, opts = {}) {
   }
   S.view.session = file;
   S.view.fresh = false;
-  S.view.newPage = false;
   S.view.subagent = null;
   if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
   const sig = currentViewSig();
@@ -6742,6 +6728,7 @@ async function selectSession(file, opts = {}) {
     syncRouteForView({ replace: true });
   } catch {}
   if (currentViewSig() !== sig) return;
+  if (!document.getElementById('pane-chat')) renderWorkspaceShell(true);
   const attached = (S.detail?.agents || []).find((a) => sameLoose(a.sessionFile, file)) || null;
   if (!S.agentKey && attached) S.agentKey = attached.key;
   let autoConnectTarget = null;
@@ -8714,7 +8701,7 @@ async function saveWorkspaceName(wsId, name, envId = S.envId) {
       if (S.detail) S.detail.name = res?.name || null;
       renderSidebar();
       if (!S.detail) renderWorkspaceShell(true);
-      else if (S.view.newPage && !S.view.session) renderNewSessionPage(false);
+      else if (!S.view.session) renderNewSessionPage(false);
       else if (!updateWorkspaceChromeInPlace()) renderWorkspaceShell(false);
       return;
     }
@@ -9588,8 +9575,6 @@ function markSourceOf(mark, state) {
 }
 
 function renderMarksView() {
-  if (!S.view.session) return '<div class="empty">选一条会话，再在对话里选中文字标高亮。</div>';
-
   const state = { dirty: false };
   const list = (S.marks || []).map((m) => ({
     ...m,
@@ -10282,11 +10267,11 @@ function headerAgentOn() {
 }
 
 function shellHeadHtml() {
-  const d = S.detail;
+  const wsId = S.detail?.id || S.view.id;
   const title = sessionName();
   const updated = sessionTime();
   return `<div class="head">
-      <h1 class="title"><span class="ws" title="${esc(d.id)}">${esc(workspaceLabel(d.id))}</span>${
+      <h1 class="title"><span class="ws" title="${esc(wsId)}">${esc(workspaceLabel(wsId))}</span>${
         title ? `<span class="sep">/</span><span class="sname" id="session-name">${esc(title)}</span>` : ''
       }</h1>
       ${
@@ -10414,7 +10399,6 @@ function updateWorkspaceShellInPlace() {
     pinnedTop = null;
   }
   S.rendered = { count: 0, last: '', lastChildren: null };
-  S.overview = false;
   paintSubagentChrome();
   restoreFollow();
   renderEditor();
@@ -10437,6 +10421,7 @@ function newSessionPageHtml(d) {
   const dir = d?.dir || '';
   const meta = [role ? `role: ${role}` : '', workspaceShortPath(dir)].filter(Boolean).join(' · ');
   return `<div class="new-session-page" data-new-page>
+    <button type="button" id="btn-del-ws" class="new-session-del" title="删除这个 workspace（pi 的会话不会删）">删除 workspace</button>
     <div class="new-session-body">
       <div class="new-session-center">
         <h1 class="new-session-hero">在 <button type="button" class="new-session-ws-picker" id="new-session-ws-picker"
@@ -10520,7 +10505,6 @@ function renderNewSessionPage(loading) {
     applyInputH(ta.closest('.composer'));
   }
   S.rendered = { count: 0, last: '', lastChildren: null };
-  S.overview = false;
   paintStatus();
   paintExtWidgets();
   paintHead();
@@ -10528,11 +10512,18 @@ function renderNewSessionPage(loading) {
 }
 
 function renderWorkspaceShell(loading) {
-  const d = S.detail;
+  const pendingNew = !S.view.session && S.sending;
+  const d = S.detail || (pendingNew ? (S.state?.workspaces || []).find((w) => w.id === S.view.id) : null) || null;
   const main = document.getElementById('main');
-  if (S.view.kind === 'ws' && S.view.newPage && !S.view.session) {
-    renderNewSessionPage(loading);
-    return;
+  if (!S.view.session) {
+    if (!S.sending) {
+      renderNewSessionPage(loading);
+      return;
+    }
+    if (document.getElementById('pane-chat')) {
+      paintHead();
+      return;
+    }
   }
   if (!d && loading) {
     if (main) main.dataset.wsId = '';
@@ -10610,7 +10601,6 @@ function renderWorkspaceShell(loading) {
   applyInputH(ta.closest('.composer'));
 
   S.rendered = { count: 0, last: '', lastChildren: null };
-  S.overview = false;
   paintSubagentChrome();
   bindTimeline(document.getElementById('timeline'));
   restoreFollow();
@@ -11130,10 +11120,10 @@ function readPaneMemo() {
   }
 }
 
-const paneKeyOf = (id, session) => (session ? `${id}\u0000${session}` : id);
+const paneKeyOf = (id, session) => `${id}\u0000${session || ''}`;
 
 function savePaneMemo() {
-  if (S.view.kind !== 'ws') return;
+  if (S.view.kind !== 'ws' || !S.view.session) return;
   const all = readPaneMemo();
   const v = {
     tab: S.pane.tab,
@@ -11142,9 +11132,6 @@ function savePaneMemo() {
     t: Date.now(),
   };
   all[paneKeyOf(S.view.id, S.view.session)] = v;
-
-  all[S.view.id] = v;
-
   const keys = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
   for (const k of keys.slice(100)) delete all[k];
   try {
@@ -11175,8 +11162,8 @@ let lastTreePollAt = 0;
 
 function resetPane(id, session = S.view.session, { keepWatches = false, tab: forcedTab = null } = {}) {
   paneGen++;
-  const memo = readPaneMemo()[paneKeyOf(id, session)];
-  let tab = PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
+  const memo = session ? readPaneMemo()[paneKeyOf(id, session)] : null;
+  let tab = !session ? 'chat' : PANE_TABS.includes(memo?.tab) ? memo.tab : 'chat';
   if (forcedTab && PANE_TABS.includes(forcedTab)) tab = forcedTab;
   if (tab === 'subagents' && !S.view.subagent) tab = 'chat';
   const prev = S.pane;
@@ -11208,7 +11195,7 @@ function resetPane(id, session = S.view.session, { keepWatches = false, tab: for
   lastPlanMetricsPollAt = 0;
   lastTreePollAt = 0;
 
-  S.marks = S.view.kind === 'ws' ? readMarks(marksKeyOf(id, session)) : [];
+  S.marks = session ? readMarks(marksKeyOf(id, session)) : [];
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
   marksWritable = true;
   markWarned = false;
@@ -11232,6 +11219,7 @@ function hasSubagentsForCurrentSession() {
 }
 
 function visibleTabs() {
+  if (!S.view.session) return ['chat'];
   const tabs = ['chat'];
   if (hasSubagentsForCurrentSession()) tabs.push('subagents');
   if ((S.marks || []).length > 0) tabs.push('marks');
@@ -11727,15 +11715,13 @@ function tickWatches() {
 }
 
 function renderPlanMetricsView() {
-  const noSession = !S.view.session;
   const bar = paneBar(
     '<span class="watch-tip">这个会话的 plan 过程指标 · 实时刷新</span>',
-    `<button class="icon" id="plan-metrics-refresh" title="立刻刷新 plan 数据"${S.pane.planMetricsLoading || noSession ? ' disabled' : ''}>↻</button>`,
+    `<button class="icon" id="plan-metrics-refresh" title="立刻刷新 plan 数据"${S.pane.planMetricsLoading ? ' disabled' : ''}>↻</button>`,
   );
   const notice = S.pane.planMetricsError ? `<div class="banner">${esc(S.pane.planMetricsError)}</div>` : '';
   const data = S.pane.planMetrics;
   if (!data) {
-    if (noSession) return `${bar}${notice}<div class="empty">这个 workspace 还没选中会话，点开一条会话或发第一条消息后再看计划数据</div>`;
     return `${bar}${notice}${S.pane.planMetricsError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
   }
   if (!data.metrics) return `${bar}${notice}<div class="empty">读不到这个会话的 plan 数据</div>`;
@@ -11745,16 +11731,16 @@ function renderPlanMetricsView() {
 function paintPlanMetricsRefresh() {
   const btn = document.getElementById('plan-metrics-refresh');
   if (!btn) return;
-  btn.disabled = Boolean(S.pane.planMetricsLoading) || !S.view.session;
+  btn.disabled = Boolean(S.pane.planMetricsLoading);
 }
 
 async function loadPlanMetrics() {
   if (S.view.kind !== 'ws' || S.pane.planMetricsLoading) return;
   const gen = paneGen;
   const ws = S.view.id;
-  const sess = S.view.session || null;
+  const sess = S.view.session;
   if (!sess) return;
-  const stale = () => gen !== paneGen || S.view.id !== ws || (S.view.session || null) !== sess;
+  const stale = () => gen !== paneGen || S.view.id !== ws || S.view.session !== sess;
   const prevVersion = S.pane.planMetrics?.version;
   const hadError = Boolean(S.pane.planMetricsError);
   S.pane.planMetricsLoading = true;
@@ -11798,7 +11784,6 @@ function tickPlanMetrics() {
 }
 
 function renderSessionTreeView() {
-  const noSession = !S.view.session;
   const data = S.pane.treeData;
   const base = S.view.subagent ? '这个会话的分支树 · 只读（子代理视图里不能切分支）' : '这个会话的分支树 · 点击节点切换当前分支 · 节点可加标签便于定位';
   const tip = data?.total ? `${base} · ${data.total} 个节点` : base;
@@ -11806,10 +11791,9 @@ function renderSessionTreeView() {
   const labelsOnly = Boolean(S.pane.treeLabelsOnly);
   const bar = paneBar(
     `<span class="watch-tip">${esc(tip)}</span>`,
-    `<button class="mini" id="session-tree-labels-only" aria-pressed="${labelsOnly}" title="只显示带标签的节点和它们的路径">只看标签${labelCount ? ` ${labelCount}` : ''}</button><button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading || noSession ? ' disabled' : ''}>↻</button>`,
+    `<button class="mini" id="session-tree-labels-only" aria-pressed="${labelsOnly}" title="只显示带标签的节点和它们的路径">只看标签${labelCount ? ` ${labelCount}` : ''}</button><button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading ? ' disabled' : ''}>↻</button>`,
   );
   const notice = S.pane.treeError ? `<div class="banner">${esc(S.pane.treeError)}</div>` : '';
-  if (noSession) return `${bar}${notice}<div class="empty">这个 workspace 还没选中会话，点开一条会话后再看它的树</div>`;
   if (!data) return `${bar}${notice}${S.pane.treeError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
   return `${bar}${notice}<div class="pane-body">${sessionTreeHtml(data, { canSwitch: !S.view.subagent, collapsed: S.pane.treeCollapsed, labelsOnly, selectedId: S.pane.treeSelected })}</div>`;
 }
@@ -12148,19 +12132,16 @@ async function gotoTreeNode(entryId) {
 
 function paintSessionTreeRefresh() {
   const btn = document.getElementById('session-tree-refresh');
-  if (btn) btn.disabled = Boolean(S.pane.treeLoading) || !S.view.session;
+  if (btn) btn.disabled = Boolean(S.pane.treeLoading);
 }
 
 async function loadSessionTree() {
   if (S.view.kind !== 'ws' || S.pane.treeLoading) return;
   const gen = paneGen;
   const ws = S.view.id;
-  const sess = S.view.session || null;
-  if (!sess) {
-    if (S.pane.tab === 'tree') renderPane();
-    return;
-  }
-  const stale = () => gen !== paneGen || S.view.id !== ws || (S.view.session || null) !== sess;
+  const sess = S.view.session;
+  if (!sess) return;
+  const stale = () => gen !== paneGen || S.view.id !== ws || S.view.session !== sess;
   const prevVersion = S.pane.treeData?.version;
   const hadError = Boolean(S.pane.treeError);
   const v = prevVersion ? `&v=${encodeURIComponent(prevVersion)}` : '';
@@ -12556,18 +12537,6 @@ function paintTimeline() {
 
   box.querySelector(':scope > .queued-list')?.remove();
 
-  if (S.view.kind === 'ws' && !S.view.session && !S.messages.length && !S.live) {
-    paintOverview(box);
-    paintMarks();
-    return;
-  }
-
-  if (S.overview) {
-    S.overview = false;
-    box.innerHTML = '';
-    S.rendered = { count: 0, last: '', lastChildren: null };
-  }
-
   const running = timelineRunning();
   const fork = !S.view.subagent;
   const waiting = currentWaitingState();
@@ -12694,22 +12663,6 @@ function paintInserted(box) {
   const html = queuedHtml(S.queue?.steering || [], md);
   if (!html) return;
   box.insertAdjacentHTML('beforeend', `<div class="queued-list">${html}</div>`);
-}
-
-function paintOverview(box) {
-  S.overview = true;
-  S.rendered = { count: 0, last: '', lastChildren: null };
-  box.innerHTML = overviewHtml(overviewSessions());
-  for (const el of box.querySelectorAll('[data-ov-file]')) {
-    el.onclick = () => selectSession(el.dataset.ovFile, { autoConnect: true });
-  }
-  if (S.follow) pinToBottom(box);
-  else restoreScroll(box);
-}
-
-function overviewSessions() {
-  const w = (S.state?.workspaces || []).find((x) => x.id === S.view.id);
-  return withUnread((w?.sessions?.items || S.detail?.sessionsList || []).filter((s) => !s.archived));
 }
 
 const LIVE_ELAPSED = /(<span class="sum-act" id="live-total"[^>]*>)[^<]*(<\/span>)/;
@@ -13850,7 +13803,7 @@ async function send() {
   S.follow = true;
   pinToBottom(document.getElementById('timeline'));
   const quotes = S.quotes;
-  const fromOverview = !S.view.session;
+  const fromNewPage = !S.view.session;
   ta.value = '';
   S.editorSel = null;
   resetSlashMenu();
@@ -13873,6 +13826,7 @@ async function send() {
   S.pendingPeers = snapshotPeers();
   S.pendingConnect = true;
   S.sending = true;
+  if (fromNewPage) renderWorkspaceShell(false);
   try {
 
     const selectedModel = !S.view.session
@@ -13896,9 +13850,9 @@ async function send() {
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
     });
-    if (currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-      if (sameSendContext()) refreshSidebarOnly(ws);
-      if (sameSendContext()) scheduleSubagents();
+    if (S.sendSeq !== sendId || currentViewSig() !== sig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+      if (S.sendSeq === sendId && sameSendContext()) refreshSidebarOnly(ws);
+      if (S.sendSeq === sendId && sameSendContext()) scheduleSubagents();
       return;
     }
     if (r?.disposition === 'handled') {
@@ -13908,20 +13862,19 @@ async function send() {
       paintStatus();
     }
     if (r.key) S.agentKey = r.key;
-    if (fromOverview) S.draftKey = newDraftKey();
+    if (fromNewPage) S.draftKey = newDraftKey();
     if (r.sessionFile) {
       S.view.session = r.sessionFile;
       S.view.fresh = false;
-      S.view.newPage = false;
       rememberView();
       syncRouteForView({ replace: true });
     }
     S.banner = null;
-    if (fromOverview && r.sessionFile) {
+    if (fromNewPage && r.sessionFile) {
       const nextSig = currentViewSig();
       S.detail = await api(`/api/ws/${encodeURIComponent(S.view.id)}`).catch(() => S.detail);
-      if (currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
-        if (sameSendContext()) refreshSidebarOnly(ws);
+      if (S.sendSeq !== sendId || currentViewSig() !== nextSig || !sameSendContext() || S.view.kind !== 'ws' || S.view.id !== ws || S.view.subagent) {
+        if (S.sendSeq === sendId && sameSendContext()) refreshSidebarOnly(ws);
         return;
       }
       syncRouteForView({ replace: true });
@@ -13933,7 +13886,7 @@ async function send() {
     refreshSidebarOnly(ws);
     scheduleSubagents();
   } catch (err) {
-    if (!sameSendContext()) return;
+    if (S.sendSeq !== sendId || !sameSendContext()) return;
     if (currentViewSig() !== sig) {
       if (draft.length || atts.length) {
         writeDraft(draftKeyBefore, { draft, quotes, atts, draftKey: draftKeyIdBefore });
@@ -13967,6 +13920,7 @@ async function send() {
       // pendingConnect 也参与 timelineRunning()：prompt 请求返回前回合可能已经 settled，
       // 清掉 pendingConnect 后补一次重绘，避免最后一轮一直停在运行态（缺动作行）
       schedulePaint();
+      if (!S.view.session && S.view.kind === 'ws' && S.view.id === ws && !S.sendQueued) renderWorkspaceShell(false);
       // 收尾期间又点过发送且输入框里还有内容：接着把排队的那条发出去
       if (S.sendQueued) {
         S.sendQueued = false;

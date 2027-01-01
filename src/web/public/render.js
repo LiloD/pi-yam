@@ -1102,48 +1102,6 @@ export function ago(ms, now = Date.now()) {
   return new Date(ms).toLocaleDateString();
 }
 
-export function overviewHtml(items = [], now = Date.now()) {
-  const list = items || [];
-  const rows = list
-    .map((s) => {
-
-      const oneLine = String(s.name || s.preview || '').replace(/\s+/g, ' ').trim();
-      const title = oneLine ? (oneLine.length > 72 ? `${oneLine.slice(0, 72)}…` : oneLine) : '(空会话)';
-      const bits = [];
-      if (s.messages) bits.push(`${s.messages} 条消息`);
-      const when = ago(s.mtime, now);
-      if (when) bits.push(when);
-      const dot = sessionDotOf(s);
-      if (dot.cls === 'waiting' || (dot.cls === 'running' && s.subagentRunning)) bits.push('子代理在跑');
-      const delay = dot.delay ? ` style="animation-delay:${dot.delay}"` : '';
-      return `<div class="ov-row${s.unread ? ' unread' : ''}" data-ov-file="${esc(s.file)}">
-        <span class="dot ${dot.cls}"${delay} title="${esc(dot.title)}"></span>
-        <span class="ov-main"><span class="ov-title">${esc(title)}</span><span class="ov-sub">${esc(bits.join(' · '))}</span></span>
-        <span class="ov-go">进入</span>
-      </div>`;
-    })
-    .join('');
-
-  if (!rows) {
-    return `<div class="ov">
-      <div class="ov-empty">
-        <div class="ov-empty-title">当前没有会话</div>
-        <div class="ov-empty-tip">在下面发送一条消息，就开启一条新会话。</div>
-      </div>
-    </div>`;
-  }
-
-  const head = list.length > 1
-    ? `<div class="ov-head"><span class="ov-n">${list.length}</span> 个会话</div>`
-    : '';
-
-  return `<div class="ov">
-    ${head}
-    ${rows}
-    <div class="ov-tip">点一条接着聊，或在下面直接输入开新会话。</div>
-  </div>`;
-}
-
 const WATCH_PHASE = {
   active: { label: '运行中', cls: 'active' },
   paused: { label: '已暂停', cls: 'paused' },
