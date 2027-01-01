@@ -2203,6 +2203,7 @@ function treePrefixHtml(row, multipleRoots) {
 }
 
 export function sessionTreeLabelCount(tree) {
+  if (Array.isArray(tree?.nodes)) return tree.nodes.filter((node) => node?.label).length;
   let count = 0;
   const stack = Array.isArray(tree?.roots) ? [...tree.roots] : [];
   while (stack.length) {
@@ -2213,6 +2214,39 @@ export function sessionTreeLabelCount(tree) {
   return count;
 }
 
+function flatNodesToRoots(nodes, { labelsOnly = false } = {}) {
+  let list = (Array.isArray(nodes) ? nodes : []).filter((node) => node?.id != null);
+  if (labelsOnly) {
+    const byId = new Map(list.map((node) => [node.id, node]));
+    const keep = new Set();
+    const stack = [];
+    for (const node of list) {
+      if (!node.label) continue;
+      keep.add(node.id);
+      stack.push(node.id);
+    }
+    while (stack.length) {
+      const node = byId.get(stack.pop());
+      const parent = node?.parentId != null ? byId.get(node.parentId) : null;
+      if (parent && !keep.has(parent.id)) {
+        keep.add(parent.id);
+        stack.push(parent.id);
+      }
+    }
+    list = list.filter((node) => keep.has(node.id));
+  }
+  const copies = new Map();
+  const roots = [];
+  for (const node of list) copies.set(node.id, { ...node, active: Boolean(node.active), children: [] });
+  for (const node of list) {
+    const copy = copies.get(node.id);
+    const parent = node.parentId != null ? copies.get(node.parentId) : null;
+    if (parent) parent.children.push(copy);
+    else roots.push(copy);
+  }
+  return roots;
+}
+
 function labeledOnlyTree(roots) {
   const keep = (node) => {
     if (!node) return null;
@@ -2221,6 +2255,12 @@ function labeledOnlyTree(roots) {
     return { ...node, children };
   };
   return roots.map(keep).filter(Boolean);
+}
+
+function sessionTreeRoots(tree, { labelsOnly = false } = {}) {
+  if (Array.isArray(tree?.nodes)) return flatNodesToRoots(tree.nodes, { labelsOnly });
+  const roots = Array.isArray(tree?.roots) ? tree.roots : [];
+  return labelsOnly ? labeledOnlyTree(roots) : roots;
 }
 
 function sessionTreeLabelHtml(node, canSwitch) {
@@ -2269,9 +2309,11 @@ function sessionTreeRowHtml(row, leafId, canSwitch, multipleRoots, selectedId) {
 // 「Tree」会话树 tab 的 HTML：服务端按 entry 树折叠掉中间消息后的视图（口径见 src/web/session-tree.mjs）。
 // 布局对齐 Pi TUI 的 /tree：分叉子节点带 ├/└ 连接线并缩进，分支后代再缩进一层；线性链保持平铺。
 export function sessionTreeHtml(tree, { canSwitch = true, collapsed = null, labelsOnly = false, selectedId = null } = {}) {
-  const allRoots = Array.isArray(tree?.roots) ? tree.roots : [];
+  const allRoots = sessionTreeRoots(tree);
   if (!allRoots.length) return '<div class="st"><div class="st-empty">这个会话还没有可展示的节点</div></div>';
-  const roots = labelsOnly ? labeledOnlyTree(allRoots) : allRoots;
+  const roots = labelsOnly
+    ? (Array.isArray(tree?.nodes) ? sessionTreeRoots(tree, { labelsOnly: true }) : labeledOnlyTree(allRoots))
+    : allRoots;
   if (!roots.length) return '<div class="st"><div class="st-empty">还没有节点带标签</div></div>';
   const { rows, multipleRoots } = flattenSessionTree(roots, collapsed);
   markActiveConnectorCols(rows, multipleRoots);

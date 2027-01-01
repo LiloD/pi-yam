@@ -3057,6 +3057,33 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
   assert.equal((leafRow?.[1]?.match(/st-col /g) || []).length, 8, 'prefix 最多 8 列，不把内容挤出屏幕');
 });
 
+test('render：sessionTreeHtml 支持扁平 nodes 并重建分支/只看标签', () => {
+  const tree = {
+    leafId: 'd',
+    total: 5,
+    nodes: [
+      { id: 'u1', parentId: null, type: 'user', preview: '用户', ts: 0, active: true, label: '起点' },
+      { id: 'a1', parentId: 'u1', type: 'assistant', preview: '回答', ts: 0, active: true },
+      { id: 'b1', parentId: 'a1', type: 'compaction', preview: '压缩', ts: 0, active: true },
+      { id: 'b2', parentId: 'a1', type: 'user', preview: '分支二', ts: 0, active: false, label: '复查' },
+      { id: 'd', parentId: 'b2', type: 'assistant', preview: '答案', ts: 0, active: false },
+    ],
+  };
+  const html = sessionTreeHtml(tree);
+  assert.match(html, /data-node="u1"[^>]*data-depth="0"/);
+  assert.match(html, /data-node="a1"[^>]*data-depth="0"/);
+  assert.match(html, /data-node="b1"[^>]*data-depth="1"/);
+  assert.match(html, /data-node="b2"[^>]*data-depth="1"/);
+  assert.match(html, /data-node="d"[^>]*data-depth="2"/);
+  assert.equal(sessionTreeLabelCount(tree), 2);
+  const filtered = sessionTreeHtml(tree, { labelsOnly: true });
+  assert.match(filtered, /data-node="u1"/, '保留标签节点的祖先路径');
+  assert.match(filtered, /data-node="a1"/);
+  assert.match(filtered, /data-node="b2"/);
+  assert.equal(filtered.includes('data-node="b1"'), false);
+  assert.equal(filtered.includes('data-node="d"'), false);
+});
+
 test('render：sessionTreeHtml 三个兄弟分支的竖线沿各自分支延续（Pi TUI 布局）', () => {
   const html = sessionTreeHtml({
     leafId: 'c3',

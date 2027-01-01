@@ -2521,7 +2521,7 @@ export async function serve({
           let real;
           if (subagentId) {
             const src = subagentSessionPathOf(id, subagentId);
-            if (!src.file) return json(200, { file: null, pending: true, version: '', roots: [], leafId: null, total: 0 });
+            if (!src.file) return json(200, { file: null, pending: true, version: '', nodes: [], leafId: null, total: 0 });
             real = src.file;
           } else {
             const file = url.searchParams.get('session');
@@ -2530,7 +2530,7 @@ export async function serve({
               real = sessionPathOf(wsDir(id), file);
             } catch (err) {
               if (err?.message === '会话文件不存在') {
-                return json(200, { file: null, pending: true, version: '', roots: [], leafId: null, total: 0 });
+                return json(200, { file: null, pending: true, version: '', nodes: [], leafId: null, total: 0 });
               }
               return json(400, { error: err.message });
             }

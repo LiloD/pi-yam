@@ -3398,10 +3398,10 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), 'prompt 响应还没回来时也能打开斜杠菜单');
     assert.ok(await page.waitFor(`typeof window.__releasePrompt === 'function'`), 'prompt 响应确实还扣在测试手里');
     await page.evaluate(`window.__releasePrompt()`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 4`), '连上后要列出 yam 命令 + 三条 pi 命令');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 6`), '连上后要列出 yam 命令 + 三条 pi 命令');
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
-      ['/fork', '/skill:review', '/review', '/deploy'],
+      ['/fork', '/yam-goto', '/yam-label', '/skill:review', '/review', '/deploy'],
       'yam 命令排在最前，后面是 pi 的 get_commands',
     );
     assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-item .slash-src')?.textContent`), 'yam', 'yam 命令带 yam 徽章');
@@ -3411,7 +3411,7 @@ test('web：输入框里用 / 呼出 skills 和 prompts，上下选择后补全�
     await press('ArrowDown');
     assert.equal(
       await page.evaluate(`document.querySelector('#slash-menu .slash-item.active .slash-name').textContent`),
-      '/skill:review',
+      '/yam-goto',
       '下箭头移动高亮',
     );
 
@@ -11348,6 +11348,160 @@ test('web：Tree tab 长会话点很早的节点切分支后时间线整体重�
     );
     const marker = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
     assert.equal(marker.parentId, 'm2');
+  } finally {
+    if (page) await page.close();
+    await srv.hub.stopAll().catch(() => {});
+    await new Promise((r) => srv.server.close(r));
+    removeDirSync(base);
+  }
+});
+
+test('web：输入框 /yam-goto: 与 /yam-label: 弹出树节点候选，直接跳转/设标签并刷新（真浏览器）', async (t) => {
+  if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
+
+  const { base, home } = makeHome();
+  const sessionsRoot = path.join(base, 'pi-sessions');
+  const srv = await serve({
+    home,
+    port: 0,
+    pi: FAKE,
+    idleMs: 0,
+    sessionRoot: sessionsRoot,
+    handleSignals: false,
+    quiet: true,
+  });
+
+  let page;
+  try {
+    const url = `http://127.0.0.1:${srv.port}`;
+    const H = { 'x-yam-token': srv.token, 'content-type': 'application/json' };
+    const created = await (await fetch(`${url}/api/workspaces`, { method: 'POST', headers: H, body: JSON.stringify({ role: 'dev', id: 'w1' }) })).json();
+    const file = writeSession(
+      sessionsRoot,
+      created.workspace,
+      [
+        { role: 'user', timestamp: 1000, content: [{ type: 'text', text: '第一问' }] },
+        { role: 'assistant', timestamp: 2000, content: [{ type: 'text', text: '第一答' }] },
+        { role: 'user', timestamp: 3000, content: [{ type: 'text', text: '第二问' }] },
+        { role: 'assistant', timestamp: 4000, content: [{ type: 'text', text: '第二答' }] },
+      ],
+      'tree-commands',
+    );
+    const lastLine = () => JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
+
+    page = await openBrowser({ tag: 'tree-commands', width: 1100, height: 850, dpr: 1 });
+    await page.navigate(`${url}/?t=${srv.token}`);
+    assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏列出会话');
+    await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile.includes('_tree-commands')).click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第二答')`), '进入会话');
+
+    const type = async (value) =>
+      page.evaluate(`(() => {
+        const el = document.getElementById('input');
+        el.focus();
+        el.value = ${JSON.stringify(value)};
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+    const press = async (key) =>
+      page.evaluate(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }))`);
+    const clickSend = async () => page.evaluate(`document.getElementById('btn-send').click(), true`);
+
+    await type('/yam-goto:');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 4`), '打 /yam-goto: 自动弹出树节点候选');
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#slash-menu .slash-name')].map((x) => x.textContent)`),
+      ['/yam-goto:m1', '/yam-goto:m2', '/yam-goto:m3', '/yam-goto:m4'],
+      '候选按树顺序带节点 id',
+    );
+    const menuText = await page.evaluate(`document.getElementById('slash-menu').innerText`);
+    assert.ok(menuText.includes('第一问') && menuText.includes('第二答') && menuText.includes('当前'), '候选带预览并标出当前节点');
+
+    await type('/yam-goto:第二问');
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 1 && document.querySelector('#slash-menu .slash-name')?.textContent === '/yam-goto:m3'`),
+      '节点候选可按预览过滤',
+    );
+    await press('Enter');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '/yam-goto:m3 '`), '选中节点后补全命令');
+    await clickSend();
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '第二问'`), '跳到用户消息前回填原文');
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('第一答') && !document.getElementById('timeline')?.innerText.includes('第二答')`),
+      '时间线按新分支重绘，不等 Tree tab 操作',
+    );
+    const marker = lastLine();
+    assert.equal(marker.type, 'custom');
+    assert.equal(marker.parentId, 'm2', '落盘 leaf 标记挂在目标父节点');
+
+    await type('/yam-label:');
+    assert.ok(await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 4`), '/yam-label: 同样弹出节点候选');
+    await type('/yam-label:第一问');
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 1 && document.querySelector('#slash-menu .slash-name')?.textContent === '/yam-label:m1'`),
+      '标签命令按节点预览过滤',
+    );
+    await press('Enter');
+    assert.ok(await page.waitFor(`document.getElementById('input').value === '/yam-label:m1 '`), '选中标签节点后补全');
+    await type('/yam-label:m1 起点');
+    await clickSend();
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('已设置节点标签：起点'))`),
+      '标签命令提示设置成功',
+    );
+    const labelLine = lastLine();
+    assert.equal(labelLine.type, 'label');
+    assert.equal(labelLine.targetId, 'm1');
+    assert.equal(labelLine.label, '起点');
+
+    await page.evaluate(`document.querySelector('#tab-tree').click(), true`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree [data-node="m1"] .st-label')?.textContent === '起点'`),
+      '输入框命令写的标签同步到 Tree tab',
+    );
+    await type('/yam-goto:起点');
+    assert.ok(
+      await page.waitFor(`document.querySelectorAll('#slash-menu .slash-item').length === 1 && document.querySelector('#slash-menu .slash-label')?.textContent === '起点'`),
+      '节点候选里的标签也按标签样式单独展示',
+    );
+    assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-src') === null`), true, '参数候选阶段不重复显示来源徽章');
+    await press('Escape');
+    await type('/yam-label:m1');
+    await clickSend();
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('已清除节点标签'))`),
+      '不写标签即清除',
+    );
+    assert.ok(await page.waitFor(`!document.querySelector('#pane-tree [data-node="m1"] .st-label')`), 'Tree tab 同步移除标签');
+    const cleared = lastLine();
+    assert.equal(cleared.type, 'label');
+    assert.equal(cleared.targetId, 'm1');
+    assert.equal('label' in cleared, false);
+
+    // 不带节点 id：默认给最近一条消息（当前分支最后一条助手消息 m2）设置标签；已有标签则覆盖
+    await type('/yam-label 最近标记');
+    await clickSend();
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('已给最近一条消息设置标签：最近标记'))`),
+      '无节点 id 时默认标记最近一条消息',
+    );
+    const latest = lastLine();
+    assert.equal(latest.type, 'label');
+    assert.equal(latest.targetId, 'm2');
+    assert.equal(latest.label, '最近标记');
+    assert.ok(await page.waitFor(`document.querySelector('#pane-tree [data-node="m2"] .st-label')?.textContent === '最近标记'`), '最近消息节点标签同步到 Tree tab');
+
+    await type('/yam-label 更新标记');
+    await clickSend();
+    assert.ok(
+      await page.waitFor(`[...document.querySelectorAll('#toasts .toast')].some((el) => el.textContent.includes('已更新最近一条消息的标签：更新标记'))`),
+      '默认目标已有标签时覆盖修改',
+    );
+    const updated = lastLine();
+    assert.equal(updated.type, 'label');
+    assert.equal(updated.targetId, 'm2');
+    assert.equal(updated.label, '更新标记');
+    assert.ok(await page.waitFor(`document.querySelector('#pane-tree [data-node="m2"] .st-label')?.textContent === '更新标记'`), '标签覆盖后 Tree tab 只显示新标签');
   } finally {
     if (page) await page.close();
     await srv.hub.stopAll().catch(() => {});

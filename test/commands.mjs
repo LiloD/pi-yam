@@ -14,16 +14,39 @@ const USERS = [
   { timestamp: 2000, description: '#2 · 14:05 · 第二问' },
 ];
 
+const TREE_NODES = [
+  { id: 'm1', label: '起点', preview: '第一问', description: '「起点」 · 用户 · 1 月 1 日 00:00 · 第一问' },
+  { id: 'm2', label: '', preview: '第一答', description: '助手 · 1 月 1 日 00:00 · 第一答' },
+];
+
 test('commands：yam 命令和 Pi 命令合成一个列表，yam 在前且带 source=yam', () => {
   const merged = mergeCommands(PI_COMMANDS);
-  assert.deepEqual(merged.map((c) => `${c.source}:${c.name}`), ['yam:fork', 'skill:skill:review', 'prompt:review', 'extension:deploy']);
+  assert.deepEqual(merged.map((c) => `${c.source}:${c.name}`), [
+    'yam:fork',
+    'yam:yam-goto',
+    'yam:yam-label',
+    'skill:skill:review',
+    'prompt:review',
+    'extension:deploy',
+  ]);
   assert.equal(merged[0].description, YAM_COMMANDS[0].description);
+});
+
+test('commands：Pi 扩展里同名的 yam-goto / yam-label 不重复出现在菜单里', () => {
+  const merged = mergeCommands([
+    ...PI_COMMANDS,
+    { name: 'yam-goto', description: 'Pi 扩展里的旧描述', source: 'extension' },
+    { name: 'yam-label', description: 'Pi 扩展里的旧描述', source: 'extension' },
+  ]);
+  assert.deepEqual(merged.map((c) => c.name), ['fork', 'yam-goto', 'yam-label', 'skill:review', 'review', 'deploy']);
+  assert.equal(merged.find((c) => c.name === 'yam-goto').source, 'yam');
+  assert.equal(merged.find((c) => c.name === 'yam-label').source, 'yam');
 });
 
 test('commands：斜杠菜单命令名阶段按名字过滤，yam 与 Pi 一套规则', () => {
   assert.deepEqual(
     suggestSlashItems('', { piCommands: PI_COMMANDS }).items.map((c) => c.name),
-    ['fork', 'skill:review', 'review', 'deploy'],
+    ['fork', 'yam-goto', 'yam-label', 'skill:review', 'review', 'deploy'],
   );
   assert.deepEqual(
     suggestSlashItems('fo', { piCommands: PI_COMMANDS }).items.map((c) => c.name),
@@ -36,7 +59,7 @@ test('commands：斜杠菜单命令名阶段按名字过滤，yam 与 Pi 一套�
   // 没连 agent 时 yam 命令依然在
   assert.deepEqual(
     suggestSlashItems('', { piCommands: [] }).items.map((c) => c.name),
-    ['fork'],
+    ['fork', 'yam-goto', 'yam-label'],
   );
 });
 
@@ -51,6 +74,31 @@ test('commands：/fork: 进参数阶段，列出候选并可继续过滤', () =>
   assert.equal(none.kind, 'arg');
   assert.deepEqual(none.items, []);
   assert.deepEqual(suggestSlashItems('fork:', { piCommands: PI_COMMANDS, userMessages: [] }).items, []);
+});
+
+test('commands：/yam-goto: 与 /yam-label: 进节点候选阶段，可按 id、标签、预览过滤', () => {
+  const all = suggestSlashItems('yam-goto:', { piCommands: PI_COMMANDS, treeNodes: TREE_NODES });
+  assert.equal(all.kind, 'arg');
+  assert.deepEqual(all.items.map((c) => c.name), ['yam-goto:m1', 'yam-goto:m2']);
+  assert.equal(all.items[0].description, TREE_NODES[0].description);
+  assert.equal(all.items[0].label, '起点');
+  assert.equal(all.items[1].label, '');
+
+  assert.deepEqual(
+    suggestSlashItems('yam-goto:第一答', { piCommands: PI_COMMANDS, treeNodes: TREE_NODES }).items.map((c) => c.name),
+    ['yam-goto:m2'],
+  );
+  assert.deepEqual(
+    suggestSlashItems('yam-label:起点', { piCommands: PI_COMMANDS, treeNodes: TREE_NODES }).items.map((c) => c.name),
+    ['yam-label:m1'],
+  );
+  assert.deepEqual(
+    suggestSlashItems('yam-label:m2', { piCommands: PI_COMMANDS, treeNodes: TREE_NODES }).items.map((c) => c.name),
+    ['yam-label:m2'],
+  );
+  const none = suggestSlashItems('yam-goto:不存在', { piCommands: PI_COMMANDS, treeNodes: TREE_NODES });
+  assert.equal(none.kind, 'arg');
+  assert.deepEqual(none.items, []);
 });
 
 test('commands：发送时只认整条消息开头的 yam 命令，其余交给 Pi / 普通文本', () => {
@@ -69,6 +117,29 @@ test('commands：发送时只认整条消息开头的 yam 命令，其余交给 
 
   assert.match(parseYamCommand('/fork:')?.error || '', /用法/);
   assert.match(parseYamCommand('/fork: 换个问法')?.error || '', /用法/);
+
+  const goto = parseYamCommand('/yam-goto:m3');
+  assert.equal(goto?.command.name, 'yam-goto');
+  assert.equal(goto?.arg, 'm3');
+  assert.equal(goto?.prompt, '');
+  const gotoSpace = parseYamCommand('/yam-goto m3');
+  assert.equal(gotoSpace?.command.name, 'yam-goto');
+  assert.equal(gotoSpace?.arg, null);
+  assert.equal(gotoSpace?.prompt, 'm3');
+  const label = parseYamCommand('/yam-label:m1 起点 复查');
+  assert.equal(label?.command.name, 'yam-label');
+  assert.equal(label?.arg, 'm1');
+  assert.equal(label?.prompt, '起点 复查');
+  const labelSpace = parseYamCommand('/yam-label m1 起点');
+  assert.equal(labelSpace?.command.name, 'yam-label');
+  assert.equal(labelSpace?.arg, null);
+  assert.equal(labelSpace?.prompt, 'm1 起点');
+  assert.match(parseYamCommand('/yam-goto:')?.error || '', /用法：\/yam-goto:<节点>/);
+  assert.match(parseYamCommand('/yam-label:')?.error || '', /用法：\/yam-label:<节点> \[标签\].*\/yam-label <标签>/);
+  const defaultLabel = parseYamCommand('/yam-label 最近标记');
+  assert.equal(defaultLabel?.command.name, 'yam-label');
+  assert.equal(defaultLabel?.arg, null);
+  assert.equal(defaultLabel?.prompt, '最近标记');
 
   assert.equal(parseYamCommand('/skill:review x'), null, 'Pi 的 skill 命令不归 yam 管');
   assert.equal(parseYamCommand('/deploy'), null, 'Pi 扩展命令不归 yam 管');
