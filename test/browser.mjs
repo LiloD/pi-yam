@@ -7027,7 +7027,13 @@ test('web：yam_watch / yam_msg 新格式卡片与旧格式历史消息都能展
     await page.navigate(`${url}/?t=${srv.token}`);
     assert.ok(await page.waitFor(`!!document.querySelector('[data-sess-file]')`), '侧栏里要有会话');
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
-    assert.ok(await page.waitFor(`document.querySelectorAll('#timeline .event-card').length >= 5`), '时间线里要有 WATCH / MSG 卡片');
+    assert.ok(
+      await page.waitFor(
+        `document.querySelectorAll('#timeline .event-card').length >= 5 &&
+         document.getElementById('btn-connect')?.innerText === '断开'`,
+      ),
+      '自动连接完成后时间线里仍要有 WATCH / MSG 卡片',
+    );
 
     const titles = await page.evaluate(`[...document.querySelectorAll('#timeline .fold-title')].map((e) => e.textContent)`);
     assert.ok(titles.includes('pre-redis-cache 触发 · 第 2 次'), `新格式 watch 标题: ${titles.join(' | ')}`);
