@@ -81,15 +81,5 @@ export function validateSendParams(params = {}) {
   if (!id) throw new Error('id 不能为空');
   const agentType = validateAgentType(params?.agent_type);
   const args = validateArgsObject(params?.args);
-  if (!agentType) {
-    for (const key of Object.keys(args)) {
-      if (key !== 'message') {
-        throw new Error(`不传 agent_type 时 args 只支持 message（不支持: ${key}）`);
-      }
-    }
-    if (typeof args.message !== 'string' || !args.message.trim()) {
-      throw new Error('不传 agent_type 时必须提供非空 args.message');
-    }
-  }
   return { id, agentType: agentType || null, args };
 }

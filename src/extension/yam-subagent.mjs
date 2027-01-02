@@ -127,7 +127,7 @@ export default function yamSubagentExtension(pi) {
       reg.canDelegate
         ? '发给 subagent 后不要轮询或 sleep；只剩等结果时结束本轮，结果会作为 yam msg 唤醒。'
         : '发给其他 agent 后不要轮询或 sleep；有新消息会作为 yam msg 唤醒。',
-      '用 agent_type 续发/复审时，args 按该 agent_type 的声明填写，其中 args.message 作为补充消息（模板可用 {{message}} 引用；没有占位符时自动附在渲染结果末尾）；不传 agent_type 时 args 只传 message。',
+      '续发/复审时 agent_type 可省略，按目标 subagent 创建时的 agent_type 推断；args 带预设参数时按该 agent_type 的声明校验并重新渲染模板（args.message 为可选补充消息，模板可用 {{message}} 引用；没有占位符时自动附在渲染结果末尾）；只传 args.message 时作为普通续发消息，不重新渲染模板。',
     ];
 
     // 禁用了委派（maxDepth<=0）的根 agent 不应该看到任何 subagent 工具；已有子进程（depth>0）仍保留通信/读取/列表工具。
@@ -213,11 +213,12 @@ export default function yamSubagentExtension(pi) {
         args: {
           type: 'object',
           additionalProperties: { type: 'string' },
-          description: '参数键值对象，值为字符串；不传 agent_type 时只能传 message（要发送的消息）；传 agent_type 时按其 args 声明填写，message 作为补充消息',
+          description:
+            '参数键值对象，值为字符串；只传 message 时是普通续发消息（不重新渲染模板）；带预设参数时按目标 agent_type 的声明校验并重新渲染模板，message 作为可选补充消息',
         },
         agent_type: {
           type: 'string',
-          description: '可选：目标创建时的 agent_type，用于按该类型模板重新渲染 args；省略则只发送 args.message',
+          description: '可选：一般不用传，目标 subagent 的 agent_type 从 id 推断；显式传入时必须与目标创建时的 agent_type 相同，并按该类型模板重新渲染 args',
         },
         mode: {
           type: 'string',
@@ -249,6 +250,10 @@ export default function yamSubagentExtension(pi) {
       const rootAgent = rows[0]?.rootAgent || c.rootAgent || DEFAULT_AGENT_NAME;
       if (targetId === rootAgent) {
         if (agentType) throw new Error('agent_type 只能用于给 subagent 发送');
+        for (const key of Object.keys(args)) {
+          if (key !== 'message') throw new Error(`args 只支持 message（不支持: ${key}）`);
+        }
+        if (!message.trim()) throw new Error('必须提供非空 args.message');
         if (!c.subagentId && c.sessionId && (c.rootSessionId || c.sessionId) === c.sessionId) {
           throw new Error('不能给自己发消息');
         }

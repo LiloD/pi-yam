@@ -1350,7 +1350,7 @@ export class SubagentManager {
     const limits = resolveSubagentLimits(payload.limits, this.env, this.home);
     const ws = payload.workspace;
     const { id, agentType, args } = validateSendParams(payload);
-    let rawMessage = agentType ? '' : args.message;
+    let rawMessage = '';
     let entry = resolveSubagent(this.home, ws, payload.tree || null, id).entry;
     let key = this.key(ws, entry.id);
     let runtime = this.runtimes.get(key);
@@ -1365,19 +1365,25 @@ export class SubagentManager {
       runtime = this.runtimes.get(key);
     }
     if (runtime) runtime.limits = { ...(runtime.limits || {}), ...limits };
-    if (agentType) {
-      if (entry.agentType !== agentType) {
-        throw new Error(
-          `subagent "${entry.id}" 的 agent_type 是 "${entry.agentType}"，不能用 "${agentType}" 发送`,
-        );
-      }
+    const entryAgentType = entry.agentType || 'general';
+    if (agentType && entryAgentType !== agentType) {
+      throw new Error(
+        `subagent "${entry.id}" 的 agent_type 是 "${entryAgentType}"，不能用 "${agentType}" 发送`,
+      );
+    }
+    const renderTemplate = Boolean(agentType) || Object.keys(args).some((key) => key !== 'message');
+    if (renderTemplate) {
       const resolved =
         entry.agentTypeSource === 'shared'
-          ? resolveSharedAgentType(this.home, agentType, args, { allowBuiltinGeneral: false })
+          ? resolveSharedAgentType(this.home, entryAgentType, args, { allowBuiltinGeneral: false })
           : entry.agentTypeRole
-            ? resolveAgentTypeForRole(this.home, entry.agentTypeRole, agentType, args, { sharedFallback: false })
-            : resolveCallerAgentType(this.home, ws, payload.parent || {}, agentType, args);
+            ? resolveAgentTypeForRole(this.home, entry.agentTypeRole, entryAgentType, args, { sharedFallback: false })
+            : resolveCallerAgentType(this.home, ws, payload.parent || {}, entryAgentType, args);
       rawMessage = resolved.prompt;
+    } else {
+      const message = typeof args.message === 'string' ? args.message : '';
+      if (!message.trim()) throw new Error('必须提供非空 args.message（或传预设参数按目标 agent_type 模板渲染）');
+      rawMessage = message;
     }
     const intent = payload.intent === 'question' ? 'question' : payload.intent === 'note' ? 'note' : null;
     const sender = payload.from
