@@ -210,6 +210,13 @@ function sessionRecordOf(wsId, file, envId = S.envId) {
   return null;
 }
 
+function viewSessionArchived() {
+  if (S.view.kind !== 'ws' || !S.view.session) return false;
+  const rec = sessionRecordOf(S.view.id, S.view.session);
+  if (rec) return Boolean(rec.archived);
+  return Boolean(S.view.archived);
+}
+
 function applySessionColor(wsId, file, color, envId = S.envId) {
   const next = validColor(color);
   const id = normalizeEnvId(envId);
@@ -768,6 +775,7 @@ const S = {
   token: sessionStorage.getItem('yam-token') || null,
   state: null,
   view: { kind: 'empty' },
+  viewLoading: false,
   detail: null,
   messages: [],
   messageSeq: 0,
@@ -2815,13 +2823,17 @@ async function applyRoute(route) {
       renderRouteError(`会话不存在：${route.session}`);
       return;
     }
-    let autoConnect = !resolved.archived;
+    let archived = Boolean(resolved.archived);
+    let autoConnect = !archived;
     if (autoConnect) {
       try {
         const status = await api(
           `/api/ws/${encodeURIComponent(route.wsId)}/session-archived?session=${encodeURIComponent(resolved.file)}`,
         );
-        if (status?.archived) autoConnect = false;
+        if (status?.archived) {
+          archived = true;
+          autoConnect = false;
+        }
       } catch {}
       if (stale()) return;
     }
@@ -2830,6 +2842,7 @@ async function applyRoute(route) {
       navToken: token,
       replaceRoute: true,
       autoConnect,
+      archived,
       tab: requestedTab,
     });
   } finally {
@@ -6396,6 +6409,19 @@ function canAutoConnect(target, viewStartSeq) {
   return !(S.detail?.agents || []).some((a) => sameLoose(a.sessionFile, target));
 }
 
+function canAutoConnectOnFocus() {
+  if (S.view.kind !== 'ws' || !S.view.session || S.viewLoading) return false;
+  if (!envRuntimeIsLive(S.envId)) return false;
+  if (S.pendingConnect || S.autoConnecting || S.sending || S.streaming || S.live) return false;
+  if (S.agentKey || mainAgentKey()) return false;
+  return !viewSessionArchived();
+}
+
+function autoConnectOnFocus() {
+  if (!canAutoConnectOnFocus()) return;
+  void connectAgent({ auto: true });
+}
+
 async function selectWorkspace(id, session, subagent = null, opts = {}) {
   if (!envOpenGuard(S.envId, '打开 workspace')) return;
   const navToken = opts.navToken || (opts.fromRoute ? null : beginNav('manual'));
@@ -6411,7 +6437,9 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
     session: session || null,
     fresh: !session,
     subagent: null,
+    archived: Boolean(session) && Boolean(opts.archived || sessionRecordOf(id, session)?.archived),
   };
+  S.viewLoading = true;
   if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
   const sig = currentViewSig();
   const stale = () =>
@@ -6461,7 +6489,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
       if (attached) await attachSnapshot(target, { sinceSeq: viewStartSeq });
       else {
         await loadTranscript(target, { sinceSeq: viewStartSeq });
-        if (opts.autoConnect && !sessionRecordOf(id, target)?.archived) autoConnectTarget = target;
+        if (opts.autoConnect && !viewSessionArchived()) autoConnectTarget = target;
       }
     }
     if (stale()) return;
@@ -6484,6 +6512,7 @@ async function selectWorkspace(id, session, subagent = null, opts = {}) {
   }
   if (stale()) return;
   if (session) markSessionSeen(session);
+  S.viewLoading = false;
   renderSidebar();
   renderWorkspaceShell(false);
   if (!session) {
@@ -6695,6 +6724,8 @@ async function selectSession(file, opts = {}) {
   S.view.session = file;
   S.view.fresh = false;
   S.view.subagent = null;
+  S.view.archived = Boolean(opts.archived) || Boolean(sessionRecordOf(wsId, file)?.archived);
+  S.viewLoading = true;
   if (!opts.fromRoute) syncRouteForView({ replace: opts.replaceRoute === true });
   const sig = currentViewSig();
   rememberView();
@@ -6735,7 +6766,7 @@ async function selectSession(file, opts = {}) {
     if (attached) await attachSnapshot(file, { sinceSeq: viewStartSeq });
     else {
       await loadTranscript(file, { sinceSeq: viewStartSeq });
-      if (opts.autoConnect && !sessionRecordOf(wsId, file)?.archived) autoConnectTarget = file;
+      if (opts.autoConnect && !viewSessionArchived()) autoConnectTarget = file;
     }
   } catch (err) {
     if (currentViewSig() !== sig) return;
@@ -6754,6 +6785,7 @@ async function selectSession(file, opts = {}) {
   await loadSubagents({ quiet: true });
   if (currentViewSig() !== sig) return;
 
+  S.viewLoading = false;
   resetPane(S.view.id, file, { keepWatches: true, tab: opts.tab || null });
   renderSidebar();
   renderWorkspaceShell(false);
@@ -7052,6 +7084,7 @@ async function selectSubagent(id) {
   saveDraftNow();
   S.view.subagent = id;
   S.view.fresh = false;
+  S.viewLoading = true;
   rememberView();
   S.pane.tab = 'subagents';
   syncTabQuery('subagents');
@@ -7090,6 +7123,7 @@ async function selectSubagent(id) {
   }
   if (S.view.kind !== 'ws' || S.view.subagent !== id) return;
   S.cost = sumCost(S.messages);
+  S.viewLoading = false;
   renderSidebar();
   renderWorkspaceShell(false);
 }
@@ -7104,6 +7138,7 @@ async function leaveSubagent({ tab = 'chat' } = {}) {
   savePaneMemo();
   S.view.subagent = null;
   S.view.fresh = false;
+  S.viewLoading = true;
   rememberView();
   const sig = currentViewSig();
   S.subTranscriptSeq++;
@@ -7151,6 +7186,7 @@ async function leaveSubagent({ tab = 'chat' } = {}) {
   S.marks = marks;
   S.markSeq = Math.max(S.markSeq, nextMarkId(S.marks));
   const targetTab = S.pane.tab === tab ? tab : S.pane.tab;
+  S.viewLoading = false;
   resetPane(ws, session, { keepWatches: true, tab: targetTab });
   renderSidebar();
   renderWorkspaceShell(false);
@@ -10698,7 +10734,7 @@ function paintCompactBtn() {
 function placeholder() {
   const send = `（Enter 换行，${SEND_KEY}+Enter 发送）`;
   if (!S.view.session) return `输入一句话就是新开一条会话${send}`;
-  return mainAgentKey() ? `跟 agent 说点什么…${send}` : `发消息会自动连上 agent${send}`;
+  return mainAgentKey() ? `跟 agent 说点什么…${send}` : `聚焦或发消息会自动连上 agent${send}`;
 }
 
 const SOURCE_LABELS = { yam: 'yam', skill: 'skill', prompt: '模板', extension: '命令' };
@@ -11018,7 +11054,10 @@ function wireEditor(ta) {
   };
   ta.addEventListener('click', caretSync);
   ta.addEventListener('mouseup', caretSync);
-  ta.addEventListener('focus', caretSync);
+  ta.addEventListener('focus', () => {
+    caretSync();
+    autoConnectOnFocus();
+  });
   ta.addEventListener('blur', () => closeSlashMenu());
   ta.addEventListener('scroll', () => {
     const mirror = document.getElementById('input-mirror');
