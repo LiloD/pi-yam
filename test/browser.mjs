@@ -7238,9 +7238,22 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       return undefined;
     };
 
+    const clickRowAction = async (file, selector, label) => {
+      assert.ok(
+        await page.waitFor(`(() => {
+          const row = ${rowExpr(file)};
+          const btn = row?.querySelector(${JSON.stringify(selector)});
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`),
+        label,
+      );
+    };
+
     // 1. 侧栏调色板：选蓝色
-    await page.evaluate(`(() => { const row = ${rowExpr(fileA)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
-    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop')`), '点色块打开预设色板');
+    await clickRowAction(fileA, '[data-color-sess-ws]', '点色块打开预设色板');
+    assert.ok(await page.waitFor(`!!document.querySelector('#color-pop')`), '点色块后出现预设色板');
     assert.equal(await page.evaluate(`document.querySelectorAll('#color-pop .color-opt').length`), 8, '8 个预设颜色');
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="blue"]').click(), true`);
     assert.ok(
@@ -7258,19 +7271,24 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       true,
       '有标记时色板图标亮起',
     );
-    const markedIdle = await page.evaluate(`(() => {
-      const row = ${rowExpr(fileA)};
-      const dot = row.querySelector('.sess-dot');
-      const rcs = getComputedStyle(row);
-      const dcs = getComputedStyle(dot);
-      return {
-        rowBg: rcs.backgroundColor,
-        rowBgImage: rcs.backgroundImage,
-        dotBg: dcs.backgroundColor,
-        dotShadow: dcs.boxShadow,
-        dotCls: dot.className,
-      };
-    })()`);
+    const markedIdle = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const row = ${rowExpr(fileA)};
+          const dot = row?.querySelector('.sess-dot');
+          if (!row || !dot) return null;
+          const rcs = getComputedStyle(row);
+          const dcs = getComputedStyle(dot);
+          return {
+            rowBg: rcs.backgroundColor,
+            rowBgImage: rcs.backgroundImage,
+            dotBg: dcs.backgroundColor,
+            dotShadow: dcs.boxShadow,
+            dotCls: dot.className,
+          };
+        })()`),
+      { timeout: 5000, label: '读取未连接标色会话的圆点样式' },
+    );
     assert.equal(markedIdle.rowBg, 'rgba(88, 166, 255, 0.12)', '标色仍会染行背景');
     assert.equal(markedIdle.rowBgImage, 'none', '未选中时只铺纯色背景');
     assert.equal(markedIdle.dotBg, 'rgb(74, 74, 74)', '未连接 agent 的统一是灰色圆点');
@@ -7413,7 +7431,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.notEqual(spin.anim, 'none', '转圈要有旋转动画');
 
     // 3. 给另一个 workspace 的会话标绿色，再切到已标记会话视图
-    await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
+    await clickRowAction(fileC, '[data-color-sess-ws]', '给另一条会话打开色板');
     assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="green"]')`));
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="green"]').click(), true`);
     assert.ok(await page.waitFor(`(${rowExpr(fileC)})?.classList.contains('color-green')`));
@@ -7422,8 +7440,18 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
       '',
       '有两条标记也不显示数量',
     );
+    const otherMarkedStyle = await waitFor(
+      () =>
+        page.evaluate(`(() => {
+          const row = ${rowExpr(fileC)};
+          const dot = row?.querySelector('.sess-dot');
+          if (!row || !dot) return null;
+          return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on');
+        })()`),
+      { timeout: 5000, label: '读取另一条标色会话的圆点样式' },
+    );
     assert.equal(
-      await page.evaluate(`(() => { const row = ${rowExpr(fileC)}; const dot = row.querySelector('.sess-dot'); return getComputedStyle(row).backgroundColor + '|' + getComputedStyle(dot).backgroundColor + '|' + dot.classList.contains('on'); })()`),
+      otherMarkedStyle,
       'rgba(63, 185, 80, 0.12)|rgb(255, 158, 100)|false',
       '另一条未连接 agent 的标色会话仍染绿色背景，圆点不跟标色走而是按未读变橙',
     );
@@ -7541,7 +7569,7 @@ test('web：侧栏会话颜色能标记/改色/清除，已标记会话视图跨
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-sess-file]').length === 2`), '清除搜索后回到两条已标记会话');
 
     // 4. 在已标记视图里再点一次当前颜色 -> 清除标记并从列表消失
-    await page.evaluate(`(() => { const row = ${rowExpr(fileA)}; row.querySelector('[data-color-sess-ws]').click(); return true; })()`);
+    await clickRowAction(fileA, '[data-color-sess-ws]', '在已标记视图打开色板');
     assert.ok(await page.waitFor(`!!document.querySelector('#color-pop [data-color-pick="red"]')`));
     await page.evaluate(`document.querySelector('#color-pop [data-color-pick="red"]').click(), true`);
     assert.ok(
@@ -7977,7 +8005,15 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
     assert.ok(await page.waitFor(`document.querySelector('.modal .modal-title')?.innerText === '重命名会话'`), 'F2 打开重命名');
     await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.querySelector('.modal')`), 'Esc 关掉重命名弹窗');
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1Active)}); row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 })); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1Active)});
+        if (!row) return false;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+        return true;
+      })()`),
+      '右键目标会话行',
+    );
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`), '右键行也打开同一个菜单');
     await page.evaluate(`document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('row-menu')`), '点外面收起行菜单');
@@ -8205,7 +8241,16 @@ test('web：跨 workspace 视图的拖拽重排/拖架动作 + 搜索/筛选/新
 
     // 行菜单置顶/取消置顶也要清掉 Active 手动顺序（和拖拽路径一致）
     const openRowMenuFor = async (file, action) => {
-      await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+      assert.ok(
+        await page.waitFor(`(() => {
+          const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(file)});
+          const btn = row?.querySelector('[data-row-menu-ws]');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`),
+        '打开目标会话行菜单',
+      );
       assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="${action}"]')`));
       await page.evaluate(`document.querySelector('#row-menu [data-row-action="${action}"]').click(), true`);
     };
@@ -8241,7 +8286,16 @@ ${w1b}`)}]`),
     assert.deepEqual((await visibleFiles()).slice(0, 3), [w1b, w1a, w2c]);
 
     // 2) Pinned 为空时不再弹“置顶落点块”：置顶走 ⋯ 菜单
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)});
+        const btn = row?.querySelector('[data-row-menu-ws]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`),
+      '打开会话行菜单',
+    );
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`));
     await page.evaluate(`document.querySelector('#row-menu [data-row-action="pin"]').click(), true`);
     assert.ok(
@@ -8325,7 +8379,16 @@ ${w1b}`)}]`),
     );
 
     // 6) 行菜单里有沉淀；并检查活跃行的菜单动作
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1b)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1b)});
+        const btn = row?.querySelector('[data-row-menu-ws]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`),
+      '打开活跃会话行菜单',
+    );
     assert.ok(await page.waitFor(`!!document.getElementById('row-menu')`));
     assert.deepEqual(
       await page.evaluate(`[...document.querySelectorAll('#row-menu [data-row-action]')].map((el) => el.dataset.rowAction)`),
@@ -8401,7 +8464,16 @@ ${w1b}`)}]`),
       ),
       '手动展开 Settled 列出已沉淀会话',
     );
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('[data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(w1a)});
+        const btn = row?.querySelector('[data-row-menu-ws]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`),
+      '打开已沉淀行的菜单',
+    );
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="wake"]')`), '已沉淀行的菜单是唤醒');
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
@@ -8720,7 +8792,16 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
     await page.evaluate(`document.getElementById('inbox-shelf-active').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-shelf="active"][data-sess-file]').length === 3`), '再点展开 Active');
 
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pinnedFile)}); row.querySelector('[data-row-menu-ws]').click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(pinnedFile)});
+        const btn = row?.querySelector('[data-row-menu-ws]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`),
+      '打开置顶会话行菜单',
+    );
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="pin"]')`));
     await page.evaluate(`document.querySelector('#row-menu [data-row-action="pin"]').click(), true`);
     assert.ok(
@@ -8753,7 +8834,15 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 3`), '再展开 Pinned');
 
     const oldMtime = fs.statSync(oldFile).mtimeMs;
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)}); row.click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)});
+        if (!row) return false;
+        row.click();
+        return true;
+      })()`),
+      '点击未连接旧会话行',
+    );
     assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`), '点击未连接旧会话');
     assert.ok(
       await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(oldFile)}`),
@@ -8778,7 +8867,15 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
       page.evaluate(`(() => { const key = ${JSON.stringify(`w1\n${file}`)}; return { manual: JSON.parse(localStorage.getItem('yam-inbox-manual') || '{}')[key], order: JSON.parse(localStorage.getItem('yam-inbox-orders') || '{}')[key] }; })()`);
     const oldSavedBefore = await readSaved(oldFile);
 
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(newFile)}); row.click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(newFile)});
+        if (!row) return false;
+        row.click();
+        return true;
+      })()`),
+      '点击未连接新会话行',
+    );
     assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(newFile)}`), '打开未连接的新会话');
     assert.ok(
       await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(newFile)}`),
@@ -8787,7 +8884,15 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '新会话自动连接完成');
     assert.deepEqual(await activeFiles(), [newFile, oldFile]);
 
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)}); row.click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(oldFile)});
+        if (!row) return false;
+        row.click();
+        return true;
+      })()`),
+      '点击已连接旧会话行',
+    );
     assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(oldFile)}`), '点击已连接的旧会话');
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '已连接旧会话保持连接');
     assert.deepEqual(await activeFiles(), [newFile, oldFile], '已连接会话再点击不改变 Active 顺序');
@@ -9273,7 +9378,15 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.ok(hiddenFile, '存在被预览截断的活跃会话');
     await page.evaluate(`document.getElementById('btn-inbox-more-active').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('#inbox-rows [data-sess-file]').length === 20`));
-    await page.evaluate(`(() => { const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)}); row.click(); return true; })()`);
+    assert.ok(
+      await page.waitFor(`(() => {
+        const row = [...document.querySelectorAll('#inbox-rows [data-sess-file]')].find((el) => el.dataset.sessFile === ${JSON.stringify(hiddenFile)});
+        if (!row) return false;
+        row.click();
+        return true;
+      })()`),
+      '点击被截断的活跃会话行',
+    );
     assert.ok(await page.waitFor(`document.querySelector('.sess.on')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`), '打开被截断的活跃会话');
     assert.ok(
       await page.waitFor(`document.querySelector('#inbox-rows [data-shelf="active"][data-sess-file]')?.dataset.sessFile === ${JSON.stringify(hiddenFile)}`),

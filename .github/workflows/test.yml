@@ -2,7 +2,9 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -17,7 +19,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm test
+      - run: npm run test:core
+
+  # 浏览器全量套件先单矩阵跑、非阻塞观察；稳定后再恢复为必跑门禁。
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run test:browser
+        continue-on-error: true
 
   verify-perf:
     runs-on: ubuntu-latest

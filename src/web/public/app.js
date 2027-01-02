@@ -10347,6 +10347,18 @@ function wireWorkspaceChrome() {
   paintCompactBtn();
 }
 
+function replaceWorkspaceChrome(head, tabsEl, tabs) {
+  const active = document.activeElement;
+  const focusId = active && (head.contains(active) || tabsEl.contains(active)) ? active.id : '';
+  const headHtml = shellHeadHtml();
+  if (head.outerHTML !== headHtml) head.outerHTML = headHtml;
+  const tabsHtml = shellTabsHtml(tabs);
+  if (tabsEl.outerHTML !== tabsHtml) tabsEl.outerHTML = tabsHtml;
+  tabsKey = tabsKeyOf(tabs);
+  wireWorkspaceChrome();
+  if (focusId && document.activeElement?.id !== focusId) document.getElementById(focusId)?.focus();
+}
+
 function updateWorkspaceChromeInPlace() {
   const d = S.detail;
   const main = document.getElementById('main');
@@ -10361,10 +10373,7 @@ function updateWorkspaceChromeInPlace() {
   const head = main.querySelector(':scope > .head');
   const tabsEl = main.querySelector(':scope > .tabs');
   if (!head || !tabsEl) return false;
-  head.outerHTML = shellHeadHtml();
-  tabsEl.outerHTML = shellTabsHtml(tabs);
-  tabsKey = tabsKeyOf(tabs);
-  wireWorkspaceChrome();
+  replaceWorkspaceChrome(head, tabsEl, tabs);
   updatePlaceholder();
   paintSubagentChrome();
   paintStatus();
@@ -10387,10 +10396,7 @@ function updateWorkspaceShellInPlace() {
   const head = main.querySelector(':scope > .head');
   const tabsEl = main.querySelector(':scope > .tabs');
   if (!head || !tabsEl) return false;
-  head.outerHTML = shellHeadHtml();
-  tabsEl.outerHTML = shellTabsHtml(tabs);
-  tabsKey = tabsKeyOf(tabs);
-  wireWorkspaceChrome();
+  replaceWorkspaceChrome(head, tabsEl, tabs);
 
   const box = document.getElementById('timeline');
   if (box) {
