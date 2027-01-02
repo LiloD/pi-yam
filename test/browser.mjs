@@ -10823,6 +10823,22 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       '带修饰键的方向键不移动树选中项',
     );
 
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm1'`),
+      '末尾节点 ArrowDown 循环回到 root 节点',
+    );
+    assert.equal(
+      await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m6"].st-leaf')`),
+      true,
+      '循环选到 root 不改变当前 leaf',
+    );
+    await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))`);
+    assert.ok(
+      await page.waitFor(`document.querySelector('#pane-tree .st-selected')?.dataset.node === 'm6'`),
+      'root 节点 ArrowUp 循环回到末尾节点',
+    );
+
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))`);
     assert.ok(
       await page.waitFor(

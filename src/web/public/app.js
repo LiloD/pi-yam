@@ -12028,7 +12028,7 @@ function moveTreeSelection(delta) {
     const leafIndex = ids.indexOf(S.pane.treeData.leafId);
     index = leafIndex >= 0 ? leafIndex : delta > 0 ? -1 : ids.length;
   }
-  const next = ids[Math.max(0, Math.min(ids.length - 1, index + delta))];
+  const next = ids[(index + delta + ids.length) % ids.length];
   if (!next || next === S.pane.treeSelected) return false;
   S.pane.treeSelected = next;
   for (const el of document.querySelectorAll('#pane-tree .st-node.st-selected')) el.classList.remove('st-selected');
