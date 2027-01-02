@@ -18,6 +18,11 @@ const RULES = [
     re: /\[data-sess-file[^\]]*\$\{/,
     hint: '改成 [...document.querySelectorAll("[data-sess-file]")].some((el) => el.dataset.sessFile === file)',
   },
+  {
+    name: 'evaluate 里 find/rowExpr 找到的行元素要先判空再操作，避免侧栏重绘时拿到 undefined',
+    re: /\bconst (\w+) = (?:[^;\n]*\.find\([^;\n]*\)|[^;\n]*\$\{rowExpr\([^)\n]*\)\});[ \t]*\b\1\./,
+    hint: '改成 const row = ...; const el = row?.querySelector(...); if (!el) return false; el.click(); return true; 或用 page.waitFor 包住重试',
+  },
 ];
 
 test('测试代码卫生：禁止已知会导致跨平台/时序误判的写法', () => {

@@ -318,6 +318,37 @@ function handle(cmd) {
       if (process.env.FAKE_PI_NO_ENTRIES) {
         return out({ id: cmd.id, type: 'response', command: 'get_entries', success: false, error: '未知命令 get_entries' });
       }
+      const raw = sessionFileEntries().filter((e) => e && e.type !== 'session' && e.id);
+      if (raw.some((e) => e.type === 'custom_message')) {
+        // 真实 Pi 的 get_entries 返回完整 session 条目（含 custom_message），
+        // 这里不能用只剩常规 message 的内存数组重建，否则快照会丢掉 WATCH / MSG 卡片。
+        const entries = raw.slice();
+        const used = new Set(entries.map((e) => e.id));
+        const baseCount = entries.filter((e) => e.type === 'message' && e.message).length;
+        let parentId = entries.length ? entries[entries.length - 1].id : null;
+        for (let i = baseCount; i < messages.length; i++) {
+          const m = messages[i];
+          let id;
+          do id = `x${entries.length + 1}-${Math.random().toString(36).slice(2, 6)}`;
+          while (used.has(id));
+          used.add(id);
+          entries.push({
+            type: 'message',
+            id,
+            parentId,
+            timestamp: new Date(m.timestamp || Date.now()).toISOString(),
+            message: m,
+          });
+          parentId = id;
+        }
+        return out({
+          id: cmd.id,
+          type: 'response',
+          command: 'get_entries',
+          success: true,
+          data: { entries, leafId: entries.length ? entries[entries.length - 1].id : null },
+        });
+      }
       const entries = messages.map((m, i) => ({
         type: 'message',
         id: `e${i + 1}`,
