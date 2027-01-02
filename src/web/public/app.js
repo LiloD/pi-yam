@@ -534,10 +534,10 @@ function openRowMenu(envId, wsId, file, anchor, point = null) {
   const settleBlocked = Boolean(state?.busy);
   const settleItem =
     settled || !settleBlocked
-      ? [settled ? 'wake' : 'settle', settled ? '唤醒' : '沉淀']
+      ? [settled ? 'wake' : 'settle', settled ? '唤醒' : "I Don't Care"]
       : [
           'settle',
-          '沉淀',
+          "I Don't Care",
           { disabled: true, title: '还在运行，先中止或等它跑完再沉淀' },
         ];
   const items = archived
@@ -546,7 +546,7 @@ function openRowMenu(envId, wsId, file, anchor, point = null) {
         ['unarchive', '取消归档'],
       ]
     : [
-        [pinned ? 'unpin' : 'pin', pinned ? '取消置顶' : '置顶'],
+        [pinned ? 'unpin' : 'pin', pinned ? 'Unpin' : 'Pin'],
         settleItem,
         ['rename', '重命名…'],
         ['archive', '归档…'],
@@ -4497,11 +4497,11 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
     : { rows: view.active.filter((r) => r.key === currentKey), hidden: 0 };
   const activeMore =
     activeOpen && activeSlice.hidden > 0
-      ? `<button type="button" class="sess more" id="btn-inbox-more-active">还有 ${activeSlice.hidden} 条活跃会话…</button>`
+      ? `<button type="button" class="sess more" id="btn-inbox-more-active">还有 ${activeSlice.hidden} 条最近会话…</button>`
       : '';
   const activeLess =
     activeOpen && S.inboxActiveExpanded && view.active.length > INBOX_ACTIVE_INITIAL_COUNT
-      ? `<button type="button" class="sess more" id="btn-inbox-less-active">收起活跃会话</button>`
+      ? `<button type="button" class="sess more" id="btn-inbox-less-active">收起最近会话</button>`
       : '';
   const empty =
     view.pinned.length +
@@ -4523,7 +4523,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
       }
       ${
         view.active.length
-          ? shelfHead('active', 'Active', view.active.length) +
+          ? shelfHead('active', 'Recent', view.active.length) +
             activeSlice.rows.map((r) => rowHtml(r)).join('') +
             activeMore +
             activeLess
@@ -4539,7 +4539,7 @@ function inboxSideHtml(ws, actions, { label = 'inbox 视图', markedOnly = false
       }
       ${
         view.settled.length
-          ? shelfHead('settled', 'Settled', view.settled.length) +
+          ? shelfHead('settled', "I Don't Care", view.settled.length) +
             (shelfOpen('settled')
               ? `<div class="shelf-body" data-morph="shelf-body:settled">${settledShown
                   .map((r) => rowHtml(r))
@@ -4692,7 +4692,7 @@ function renderSidebar() {
     }"
     aria-pressed="${markedMode}" aria-label="已标记会话"><span class="mark-ico${hasMarks ? ' on' : ''}" aria-hidden="true">${ICON_MARK}</span></button>`;
   const inboxBtn = `<button type="button" class="mini icon${inboxMode ? ' cur' : ''}" id="btn-side-inbox"
-    title="${inboxMode ? `回到${inboxReturnLabel}` : '跨 workspace 会话（置顶 / 活跃 / 运行中 / 已沉淀）'}"
+    title="${inboxMode ? `回到${inboxReturnLabel}` : '跨 workspace 会话（置顶 / 最近 / 运行中 / 我不在乎）'}"
     aria-pressed="${inboxMode}" aria-label="跨 workspace 会话"><span class="inbox-ico" aria-hidden="true">${ICON_INBOX}</span></button>`;
   const workspaceBtn = `<button type="button" class="mini icon${inboxSideMode() ? '' : ' cur'}" id="btn-side-workspace"
     title="workspace 视图" aria-pressed="${!inboxSideMode()}" aria-label="workspace 视图"><span class="workspace-ico" aria-hidden="true">${ICON_WORKSPACE}</span></button>`;

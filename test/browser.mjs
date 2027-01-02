@@ -7949,6 +7949,7 @@ test('web：跨 workspace 会话视图分区、折叠、置顶、取消归档、
 
     assert.deepEqual((await visibleFiles()).sort(), [w1Active, w2Active].sort(), '收起时只列活跃会话');
     assert.equal(await page.evaluate(`!!document.getElementById('inbox-shelf-working')`), false, '没有运行中的会话就不摆 Working 架');
+    assert.equal(await page.evaluate(`document.querySelector('#inbox-shelf-settled .shelf-name')?.innerText`), "I Don't Care", 'Settled 分区标题显示 I Don\'t Care');
     assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-settled')?.innerText.includes('15')`), true, 'Settled 架只算自动沉淀，显示 15');
     assert.equal(await page.evaluate(`document.getElementById('inbox-shelf-archived')?.innerText.includes('1')`), true, '归档会话单独收进 Archived 架，显示 1');
     assert.equal(await page.evaluate(rowCall(w1Active, `row.querySelector('.sess-ws')?.innerText`)), 'w1', '第一行只显示 workspace，不额外拼 role');
@@ -8389,6 +8390,11 @@ ${w1b}`)}]`),
       ['pin', 'settle', 'rename', 'archive'],
       '活跃行菜单有置顶 / 沉淀 / 重命名 / 归档',
     );
+    assert.deepEqual(
+      await page.evaluate(`[...document.querySelectorAll('#row-menu [data-row-action]')].map((el) => el.innerText.trim())`),
+      ['Pin', "I Don't Care", '重命名…', '归档…'],
+      '活跃行菜单按钮显示 Pin / I Don\'t Care',
+    );
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
     assert.ok(await page.waitFor(`!document.getElementById('row-menu')`));
 
@@ -8769,7 +8775,7 @@ test('web：点击未连接会话自动连接 agent，归档会话不自动连�
   }
 });
 
-test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（真浏览器）', async (t) => {
+test('web：Pinned/Recent 分区标题、折叠与点击 Recent 会话上浮（真浏览器）', async (t) => {
   if (!findBrowser()) return t.skip('没找到 Edge / Chrome（可用 YAM_BROWSER 指定）');
 
   const { base, home } = makeHome();
@@ -8835,7 +8841,7 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
       };
     })()`);
     assert.equal(activeHead.inRows, true, 'Active 标题在主滚动区里');
-    assert.equal(activeHead.name, 'Active');
+    assert.equal(activeHead.name, 'Recent');
     assert.equal(activeHead.count, '3');
     assert.equal(activeHead.expanded, 'true');
     assert.equal(activeHead.hasRule, true, 'Active 标题有延伸横线');
@@ -8874,7 +8880,7 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
       await page.waitFor(
         `!!document.getElementById('inbox-shelf-pinned') && document.querySelector('#inbox-rows [data-sess-file]')?.dataset.sessFile === ${JSON.stringify(pinnedFile)}`,
       ),
-      '置顶后出现 Pinned 分区并排在 Active 前面',
+      '置顶后出现 Pinned 分区并排在 Recent 前面',
     );
     const heads = await page.evaluate(`[...document.querySelectorAll('#inbox-rows .shelf-head')].map((el) => ({
       id: el.id,
@@ -8884,7 +8890,7 @@ test('web：Pinned/Active 分区标题、折叠与点击 Active 会话上浮（�
     }))`);
     assert.deepEqual(heads, [
       { id: 'inbox-shelf-pinned', name: 'Pinned', count: '1', expanded: 'true' },
-      { id: 'inbox-shelf-active', name: 'Active', count: '2', expanded: 'true' },
+      { id: 'inbox-shelf-active', name: 'Recent', count: '2', expanded: 'true' },
     ]);
     assert.equal(await activeRows(), 2, 'Pinned 分区不混入 Active 计数/行');
     assert.deepEqual(await activeFiles(), [newFile, oldFile], '置顶后剩余 Active 仍按时间倒序');
@@ -9142,7 +9148,7 @@ test('web：settle 空闲连接自动断开，运行中禁止 settle（真浏览
     assert.ok(await page.waitFor(`!!document.querySelector('#row-menu [data-row-action="settle"]')`));
     assert.deepEqual(
       await page.evaluate(`(() => { const b = document.querySelector('#row-menu [data-row-action="settle"]'); return { disabled: b.disabled, text: b.innerText, title: b.title }; })()`),
-      { disabled: true, text: '沉淀', title: '还在运行，先中止或等它跑完再沉淀' },
+      { disabled: true, text: "I Don't Care", title: '还在运行，先中止或等它跑完再沉淀' },
       '运行中行的沉淀菜单被禁用并说明原因',
     );
     await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true`);
@@ -9313,7 +9319,7 @@ test('web：跨 workspace 侧栏 Active 预览、固定头部、滚动渐隐与�
     assert.equal(await rowCount(), 8, 'Active 默认只展示前 8 条');
     assert.match(
       await page.evaluate(`document.getElementById('btn-inbox-more-active')?.innerText || ''`),
-      /还有 12 条活跃会话/,
+      /还有 12 条最近会话/,
       '超出部分有「还有 N 条」入口',
     );
     assert.equal(await page.evaluate(`!!document.getElementById('btn-inbox-less-active')`), false);
