@@ -2971,8 +2971,6 @@ test('web：/fork 命令 —— 统一命令菜单、默认最近一条、/fork:
     await page.evaluate(`document.querySelector('[data-sess-file]').click(), true`);
     assert.ok(await page.waitFor(`document.querySelectorAll('[data-act="fork"]').length === 2`), '历史消息载入');
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`), '点击未连接会话自动连上 agent');
-    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
-    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '先断开，下面验证没连 agent 时的命令菜单');
 
     const type = async (value) => {
       await page.evaluate(`(() => {
@@ -2997,7 +2995,7 @@ test('web：/fork 命令 —— 统一命令菜单、默认最近一条、/fork:
       await page.evaluate(`[...document.querySelectorAll('[data-sess-file]')].find((x) => x.dataset.sessFile.includes(${JSON.stringify(needle)})).click(), true`);
     };
 
-    // 没连 agent 时 yam 命令也列得出来，/fo 只过滤到 fork
+    // yam 命令和 pi 命令一起列，/fo 只过滤到 fork
     await type('/fo');
     assert.ok(await page.waitFor(`!document.getElementById('slash-menu').hidden`), '斜杠菜单弹出');
     assert.deepEqual(
@@ -3006,10 +3004,6 @@ test('web：/fork 命令 —— 统一命令菜单、默认最近一条、/fork:
       '/fo 过滤到 yam 的 fork 命令',
     );
     assert.equal(await page.evaluate(`document.querySelector('#slash-menu .slash-src')?.textContent`), 'yam');
-    assert.ok(
-      await page.waitFor(`document.getElementById('slash-menu').innerText.includes('连接 agent')`),
-      '没连 agent 时仍说明 pi 命令需要连接',
-    );
     await press('Enter');
     assert.ok(await page.waitFor(`document.getElementById('slash-menu').hidden`), '选中后菜单收起');
     assert.equal(await page.evaluate(`document.getElementById('input').value`), '/fork ', '只补全命令，不自动发送');
@@ -8657,6 +8651,15 @@ test('web：点击未连接会话自动连接 agent，归档会话不自动连�
     assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '手动断开');
     assert.ok(await waitAgents(activeFile, (list) => list.length === 0), '断开后 hub 里没有 agent');
 
+    await page.evaluate(`document.getElementById('input').focus(), true`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('btn-connect')?.innerText === '断开'`),
+      '断开后聚焦输入框自动重新连接 agent',
+    );
+    assert.ok(await waitAgents(activeFile, (list) => list.length === 1), '聚焦重连后 hub 里重新出现该会话的 agent');
+    await page.evaluate(`document.getElementById('btn-connect').click(), true`);
+    assert.ok(await page.waitFor(`document.getElementById('btn-connect')?.innerText === '连接 agent'`), '再次手动断开');
+
     await page.evaluate(`document.getElementById('btn-side-inbox').click(), true`);
     assert.ok(await page.waitFor(`!!document.getElementById('inbox-shelf-archived')`), 'inbox 视图有 Archived 架');
     await page.evaluate(`document.getElementById('inbox-shelf-archived').click(), true`);
@@ -8677,6 +8680,69 @@ test('web：点击未连接会话自动连接 agent，归档会话不自动连�
     await page.evaluate(`(${rowCall(archivedFile, `row.click(), 1`)})`);
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('归档不自动连接')`), '归档会话仍能打开看历史');
     assert.equal(await page.evaluate(`document.getElementById('btn-connect')?.innerText`), '连接 agent', '归档会话不自动连接');
+
+    await page.evaluate(`(() => {
+      const el = document.getElementById('input');
+      el.focus();
+      el.value = '/fo';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(
+      await page.waitFor(`!document.getElementById('slash-menu').hidden && document.getElementById('slash-menu').innerText.includes('连接 agent')`),
+      '归档会话聚焦输入框也不重连，没连 agent 时仍说明 pi 命令需要连接',
+    );
+    const startCallsAfterArchivedFocus = await page.evaluate(`window.__startCalls || []`);
+    assert.equal(
+      startCallsAfterArchivedFocus.some((f) => f && fs.realpathSync.native(f) === fs.realpathSync.native(archivedFile)),
+      false,
+      '归档会话聚焦输入框不能发 /start',
+    );
+
+    await page.evaluate(`document.getElementById('input').blur(), true`);
+    await page.evaluate(`document.getElementById('btn-side-workspace').click(), true`);
+    assert.ok(await page.waitFor(`!(${rowCall(archivedFile, `!!row`)})`), '切到 workspace 视图后侧栏不再列归档会话');
+    await page.evaluate(`document.getElementById('input').focus(), true`);
+    const startCallsAfterWorkspaceFocus = await page.evaluate(`window.__startCalls || []`);
+    assert.equal(
+      startCallsAfterWorkspaceFocus.some((f) => f && fs.realpathSync.native(f) === fs.realpathSync.native(archivedFile)),
+      false,
+      '切到 workspace 视图后归档会话聚焦输入框仍不能发 /start',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-connect')?.innerText`),
+      '连接 agent',
+      '切到 workspace 视图后归档会话仍保持未连接',
+    );
+
+    await page.navigate(`${url}/e/local/w/w1/s/s-auto-archived?t=${srv.token}`);
+    assert.ok(
+      await page.waitFor(`document.getElementById('timeline')?.innerText.includes('归档不自动连接')`),
+      'workspace 视图直接打开归档会话路由',
+    );
+    assert.equal(
+      await page.evaluate(`document.getElementById('btn-connect')?.innerText`),
+      '连接 agent',
+      '路由打开归档会话不自动连接',
+    );
+    await page.evaluate(`(() => {
+      window.__startCalls = [];
+      const orig = window.fetch;
+      window.fetch = (u, o) => {
+        if (String(u).endsWith('/start')) {
+          try { window.__startCalls.push(JSON.parse(o?.body || '{}').session || null); } catch {}
+        }
+        return orig(u, o);
+      };
+      return true;
+    })()`);
+    await page.evaluate(`document.getElementById('input').focus(), true`);
+    const startCallsAfterRouteFocus = await page.evaluate(`window.__startCalls || []`);
+    assert.equal(
+      startCallsAfterRouteFocus.some((f) => f && fs.realpathSync.native(f) === fs.realpathSync.native(archivedFile)),
+      false,
+      'workspace 视图路由打开的归档会话聚焦输入框不能发 /start',
+    );
 
     await page.evaluate(`(${rowCall(activeFile, `row.click(), 1`)})`);
     assert.ok(
