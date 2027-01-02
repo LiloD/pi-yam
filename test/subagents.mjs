@@ -177,7 +177,8 @@ test('subagent：新工具 schema 保持正交，运行时校验拒绝非法参�
     assert.equal(send.properties.agent, undefined);
     assert.equal(send.properties.message, undefined);
     assert.equal(send.properties.preset, undefined);
-    assert.match(send.properties.args.description, /不传 agent_type 时只能传 message/);
+    assert.match(send.properties.args.description, /只传 message 时是普通续发消息/);
+    assert.match(send.properties.agent_type.description, /从 id 推断/);
 
     const prepareCreate = tools.get('subagent_create').prepareArguments;
     const prepareSend = tools.get('subagent_send').prepareArguments;
@@ -228,11 +229,11 @@ test('subagent：新工具 schema 保持正交，运行时校验拒绝非法参�
       );
       await assert.rejects(
         () => tools.get('subagent_send').execute('s1', { id: 'sub-1' }, null, () => {}, parentCtx(sid)),
-        /必须提供非空 args.message/,
+        /找不到 subagent "sub-1"/,
       );
       await assert.rejects(
-        () => tools.get('subagent_send').execute('s2', { id: 'sub-1', args: { scope: 'x' } }, null, () => {}, parentCtx(sid)),
-        /不传 agent_type 时 args 只支持 message/,
+        () => tools.get('subagent_send').execute('s2', { id: 'sub-1', args: { scope: 123 } }, null, () => {}, parentCtx(sid)),
+        /args\.scope 必须是字符串/,
       );
       await assert.rejects(
         () => tools.get('subagent_send').execute('s3', { id: '', args: { message: 'x' } }, null, () => {}, parentCtx(sid)),
@@ -1768,7 +1769,9 @@ test('subagent：工具按 depth 裁剪，限制和协作提示来自运行时�
     assert.match(sendGuidelines, /不要轮询或 sleep/);
     assert.match(sendGuidelines, /只剩等结果时结束本轮/);
     assert.match(sendGuidelines, /结果会作为 yam msg 唤醒/);
-    assert.match(sendGuidelines, /用 agent_type 续发\/复审时，args 按该 agent_type 的声明填写/);
+    assert.match(sendGuidelines, /续发\/复审时 agent_type 可省略，按目标 subagent 创建时的 agent_type 推断/);
+    assert.match(sendGuidelines, /带预设参数时按该 agent_type 的声明校验并重新渲染模板/);
+    assert.match(sendGuidelines, /只传 args\.message 时作为普通续发消息，不重新渲染模板/);
     assert.match(sendGuidelines, /模板可用 \{\{message\}\} 引用/);
     assert.match(sendGuidelines, /没有占位符时自动附在渲染结果末尾/);
     assert.match(mainTools.get('subagent_send').description, /不要发“收到\/谢谢”/);
@@ -2746,7 +2749,7 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
 
       const sent = await tools
         .get('subagent_send')
-        .execute('s1', { id: subagentIdOf(home, 'review-one'), agent_type: 'code-review', args: { scope: 'round 2', focus: '回归', prior: '上一轮 findings' }, mode: 'followUp' }, null, () => {}, parentCtx(sid), );
+        .execute('s1', { id: subagentIdOf(home, 'review-one'), args: { scope: 'round 2', focus: '回归', prior: '上一轮 findings' }, mode: 'followUp' }, null, () => {}, parentCtx(sid), );
       assert.ok(sent.details.messageId);
       assert.deepEqual(sent.details, { id: subagentIdOf(home, 'review-one'), disposition: 'started', messageId: sent.details.messageId });
       await waitFor(() => {
@@ -2807,9 +2810,35 @@ test('subagent：同 preset 复审重新渲染并冷恢复保留工具限制；�
         () => tools.get('subagent_create').execute('c-args', { args: { scope: 'x', message: 'hi' } }, null, () => {}, parentCtx(sid)),
         /agent_type "general" 不支持参数: scope/,
       );
+      const inferred = await tools
+        .get('subagent_send')
+        .execute('s-infer', { id: subagentIdOf(home, 'review-one'), args: { scope: 'round 4', message: '复用推断渲染' } }, null, () => {}, parentCtx(sid));
+      assert.equal(inferred.details.id, subagentIdOf(home, 'review-one'));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 4;
+      });
+      const plain = await tools
+        .get('subagent_send')
+        .execute('s-plain', { id: subagentIdOf(home, 'review-one'), args: { message: '只补充一句话' } }, null, () => {}, parentCtx(sid));
+      assert.equal(plain.details.id, subagentIdOf(home, 'review-one'));
+      await waitFor(() => {
+        const [e] = listSubagents(home, 'w1', { tree });
+        return e?.status === 'done' && e.runs === 5;
+      });
+      const promptsAfterInferred = fs
+        .readFileSync(promptFile, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      assert.equal(promptsAfterInferred.length, 5, '创建 + 三次复审 + 一次普通续发');
+      assert.match(promptsAfterInferred[3], /审查范围：round 4/);
+      assert.match(promptsAfterInferred[3], /复用推断渲染/);
+      assert.match(promptsAfterInferred[4], /只补充一句话/);
+      assert.doesNotMatch(promptsAfterInferred[4], /审查规则/, '只传 message 不重新渲染模板');
       await assert.rejects(
-        () => tools.get('subagent_send').execute('s-args', { id: subagentIdOf(home, 'review-one'), args: { scope: 'x', message: 'hi' } }, null, () => {}, parentCtx(sid)),
-        /不传 agent_type 时 args 只支持 message（不支持: scope）/,
+        () => tools.get('subagent_send').execute('s-bad-arg', { id: subagentIdOf(home, 'review-one'), args: { scope: 'x', nope: 'y' } }, null, () => {}, parentCtx(sid)),
+        /agent_type "code-review" 不支持参数: nope/,
       );
       await assert.rejects(
         () =>
