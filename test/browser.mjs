@@ -11097,12 +11097,17 @@ test('web：Tree tab 展示会话树，点节点切换分支并落盘新分支�
       await page.waitFor(
         `document.getElementById('session-tree-labels-only')?.getAttribute('aria-pressed') === 'true' &&
           !!document.querySelector('#pane-tree [data-node="m5"]') &&
+          !document.querySelector('#pane-tree [data-node="m1"]') &&
           !document.querySelector('#pane-tree [data-node="n1"]') &&
           !document.querySelector('#pane-tree [data-node="m6"]')`,
       ),
-      '只看标签时保留标签节点及其祖先路径，隐藏其它旁支',
+      '只看标签时只显示带标签节点，不保留未标签祖先和旁支',
     );
-    assert.ok(await page.evaluate(`!!document.querySelector('#pane-tree [data-node="m1"]')`), '祖先路径仍在');
+    assert.equal(
+      await page.evaluate(`document.querySelectorAll('#pane-tree .st-node').length`),
+      1,
+      '只看标签时只剩一个标签节点',
+    );
     await page.evaluate(`document.getElementById('session-tree-labels-only').click(), true`);
     assert.ok(
       await page.waitFor(`!document.getElementById('session-tree-labels-only').getAttribute('aria-pressed').includes('true') && !!document.querySelector('#pane-tree [data-node="n1"]')`),

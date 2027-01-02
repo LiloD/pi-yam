@@ -11798,7 +11798,7 @@ function renderSessionTreeView() {
   const labelsOnly = Boolean(S.pane.treeLabelsOnly);
   const bar = paneBar(
     `<span class="watch-tip">${esc(tip)}</span>`,
-    `<button class="mini" id="session-tree-labels-only" aria-pressed="${labelsOnly}" title="只显示带标签的节点和它们的路径">只看标签${labelCount ? ` ${labelCount}` : ''}</button><button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading ? ' disabled' : ''}>↻</button>`,
+    `<button class="mini" id="session-tree-labels-only" aria-pressed="${labelsOnly}" title="只显示带标签的节点">只看标签${labelCount ? ` ${labelCount}` : ''}</button><button class="icon" id="session-tree-refresh" title="立刻刷新会话树"${S.pane.treeLoading ? ' disabled' : ''}>↻</button>`,
   );
   const notice = S.pane.treeError ? `<div class="banner">${esc(S.pane.treeError)}</div>` : '';
   if (!data) return `${bar}${notice}${S.pane.treeError ? '<div class="empty">读取失败</div>' : '<div class="empty">读取中…</div>'}`;
