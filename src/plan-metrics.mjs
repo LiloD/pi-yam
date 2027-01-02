@@ -12,6 +12,8 @@
 // - 「全部计划时间线」= 按出现顺序把每个计划归组（同 plan_id 恒为同一计划；旧格式无 id 靠 newPlanBoundary 切分）；
 //   空 steps 的清空快照归到上一份非空计划上标 cleared（同 id 之后再有非空快照则取消 cleared 继续同一条目）；
 //   status：complete / cleared / superseded（没做完就出现新计划）/ active。
+// - 「快照事件流 plans.events」= 当前分支上每次成功 plan_upsert 快照（含清空）一条事件：时间、请求序号、planId、goal、
+//   cleared、当次 steps 明细与 notice 变更文案；Web「计划」tab 的计划时间线按它从新到旧渲染。
 // - 「计划变更」= 同一 plan_id 相邻非空快照之间（跨清空也按上一份非空快照比较）diffPlans 的 notice 级变更：
 //   notice = 改目标 / 改步骤内容 / 删步骤 / 重开已完成步骤（done→非 done）/ 验证结论降级；
 //   hasNewUserMessage = 两次快照之间当前分支是否有 role=user 消息；没有的算「静默改计划」（silent）。
@@ -52,6 +54,26 @@ export function branchEntries(entries) {
 }
 
 const stepsOf = (plan) => (Array.isArray(plan?.steps) ? plan.steps : []);
+
+function eventSteps(plan) {
+  return stepsOf(plan).map((step) => {
+    const out = {
+      id: String(step?.id ?? ''),
+      content: String(step?.content ?? ''),
+      status: String(step?.status ?? 'pending'),
+    };
+    const v = step?.verification;
+    if (v && typeof v === 'object') {
+      out.verification = {
+        state: String(v.state ?? ''),
+        ...(v.command ? { command: String(v.command) } : {}),
+        ...(v.summary ? { summary: String(v.summary) } : {}),
+      };
+    }
+    if (step?.note) out.note = String(step.note);
+    return out;
+  });
+}
 
 const entryTime = (e) => {
   const m = e?.message;
@@ -212,11 +234,24 @@ export function planMetrics(entries) {
 
   // 全部计划的时间线：把当前分支上的快照按出现顺序归到各自计划（plan_id；旧格式无 id 时靠 newPlanBoundary 切分）。
   const timeline = [];
+  const events = [];
   const checkpointEntry = new Map();
+  const checkpointEvent = new Map();
   let currentEntry = null;
   for (const cp of checkpoints) {
     const steps = stepsOf(cp.plan);
     const request = requestsBefore[cp.index] ?? 0;
+    const event = {
+      timestamp: cp.timestamp,
+      request,
+      planId: String(cp.plan?.plan_id ?? '') || String(currentEntry?.planId ?? ''),
+      goal: String(cp.plan?.goal ?? ''),
+      cleared: !steps.length,
+      steps: eventSteps(cp.plan),
+      changes: [],
+    };
+    events.push(event);
+    checkpointEvent.set(cp, event);
     if (!steps.length) {
       if (currentEntry) {
         currentEntry.cleared = true;
@@ -322,6 +357,8 @@ export function planMetrics(entries) {
     }
     const entry = checkpointEntry.get(curr);
     const texts = notices.map((c) => planChangeText(c));
+    const event = checkpointEvent.get(curr);
+    if (event) event.changes.push({ hasNewUserMessage, texts });
     if (entry) {
       entry.notices += notices.length;
       if (hasNewUserMessage) entry.userNotices += notices.length;
@@ -414,6 +451,7 @@ export function planMetrics(entries) {
       firstPlanAfterRequests,
       cleared,
       timeline: planTimeline,
+      events,
       latestPlan: latest
         ? {
             planId: String(latest.plan?.plan_id ?? ''),

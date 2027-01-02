@@ -890,7 +890,7 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
 
 ## 16. 过程指标（「计划」tab 仪表盘与基线）
 
-不改 `plan_upsert` 契约和会话文件格式：`src/plan-metrics.mjs` 提供纯函数 `planMetrics(entries)`，从 Pi 会话 JSONL（当前分支）算会话级过程指标（口径表见 `docs/plan-metrics.md` 文件头与其中文文档）。`GET /api/ws/:id/plan-metrics?session=|subagent=` 暴露给 Web（按 `ino/size/mtime` 缓存整文件重算结果），Web 主区域固定新增「计划」tab（`#tab-plan` / `#pane-plan`，`planMetricsHtml` 渲染），打开时加载并随 SSE 事件与 2 秒轮询刷新；`scripts/plan-metrics.mjs` 可对真实会话目录出基线表（`--json` / `--all`）。指标覆盖：请求/用户轮/工具调用/tokens/时长/settle 条数，计划与快照数、失败调用、首次建计划请求序号，最新计划进度与 done 验证分布（含未验证、阻塞无 note），提示级变更/静默改计划/重开已完成步骤/删步骤/改目标/改内容/验证降级，最近 8 次变更，以及全部计划时间线（每个计划的创建/最后更新请求序号、状态 complete/cleared/superseded/active、每次快照的完成度轨迹、该计划自己的变更）。测试：`test/plan-metrics.mjs`（口径用例）、`test/web.mjs`（接口 + 追加文件后版本刷新）、`test/render.mjs`（HTML 渲染与转义）、`test/browser.mjs`（真浏览器打开 tab、文件追加后自动刷新）。
+不改 `plan_upsert` 契约和会话文件格式：`src/plan-metrics.mjs` 提供纯函数 `planMetrics(entries)`，从 Pi 会话 JSONL（当前分支）算会话级过程指标（口径表见 `docs/plan-metrics.md` 文件头与其中文文档）。`GET /api/ws/:id/plan-metrics?session=|subagent=` 暴露给 Web（按 `ino/size/mtime` 缓存整文件重算结果），Web 主区域固定新增「计划」tab（`#tab-plan` / `#pane-plan`，`planMetricsHtml` 渲染），打开时加载并随 SSE 事件与 2 秒轮询刷新；`scripts/plan-metrics.mjs` 可对真实会话目录出基线表（`--json` / `--all`）。指标覆盖：请求/用户轮/工具调用/tokens/时长/settle 条数，计划与快照数、失败调用、首次建计划请求序号，最新计划进度与 done 验证分布（含未验证、阻塞无 note），提示级变更/静默改计划/重开已完成步骤/删步骤/改目标/改内容/验证降级，最近 8 次变更，全部计划时间线（每个计划的创建/最后更新请求序号、状态 complete/cleared/superseded/active、每次快照的完成度轨迹、该计划自己的变更），以及每次快照的事件流 `plans.events`（Web「计划」tab 的时间线按它渲染）。测试：`test/plan-metrics.mjs`（口径用例）、`test/web.mjs`（接口 + 追加文件后版本刷新）、`test/render.mjs`（HTML 渲染与转义）、`test/browser.mjs`（真浏览器打开 tab、文件追加后自动刷新）。
 
 
 ## 17. Step 契约调整：数字 id、content、blocked note 必填与 new hint
@@ -926,8 +926,8 @@ plan_upsert 是整表替换：更新时请提交完整列表（含 plan_id、所
   - 更早的快照或清空后的旧快照（`is-history`，可叠加 `is-done`）默认收起，摘要计数显示 `当时 x/y 完成`。
   - 最新快照全部 `done` 且之后出现新的用户消息时为归档态（`is-archived`，绿色完成态）并按收起展示，可点开看完整步骤。
 - **卡片内容**（`render.js` 的 `planCardHtml` + `buildPlanView` / `planCardStateFor` / `planCardFromState` / `planCardStatesForTurns` 接管；`app.js` 的 `timelinePlanOpts` 让主渲染、加载更早和编辑态重建共享同一套 `{ plan, history, subagents, waiting }` 参数；`paintWaitingStrip` 只在无当前计划且等待时显示原最小等待条）：
-  - 摘要：`plan_id` 标签、目标、完成/进行中/阻塞计数（完成时改为 `验证 p/t 通过` + `未验证/验证失败/跳过` 计数）、等待态（仅当前未完成）、`计划变更 N`、更新时间。
-  - 展开体：分段进度条（done/进行中/blocked）、带状态圆点的紧凑步骤列表（`✓ / ◐ / ! / ○`，done 置灰、进行中高亮加粗、pending 弱化；`data-status`/`aria-label` 保留状态语义）、验证标签与 command/summary、备注；步骤列表自身表达态不再重复 `正在执行` 行、无左侧竖线；`最近变更` 为卡片内嵌套折叠 `<details class="fold plan-changes-fold">`（不再使用旧 tab 切换）；root 子任务聚合区挂在最新快照卡内。
+  - 摘要（`<summary>`）直接复用共享节点 header（`planEventHeadHtml`）：状态标题 + `plan_id` + 目标同一行（如「进行中 <goal>」）、中文完整日期、等待态（仅当前未完成）、`计划变更 N`；完成/进行中/阻塞计数只在收起时显示（`details[open] .plan-counts-wrap` 隐藏），展开后不再有重复摘要行。
+  - 展开体与「计划」tab 时间线共用同一套渲染（`planEventHeadHtml` / `planStepsRailHtml`）：折叠箭头 + 共享 header 下方直接是步骤卡（`.plan-rail.plan-steps-card`，带状态圆点和验证标签/备注，done 置灰、进行中高亮、pending 弱化，`data-status`/`aria-label` 保留状态语义；不再重复请求序号与完成计数，也没有单独的分段进度条），以及 `最近变更` 嵌套折叠 `<details class="fold plan-changes-fold">` 和 root 子任务聚合区。
   - `planHeadline` / 折叠动作组摘要与等待态 fallback 保持不变；`waitingStripHtml` 保持不变并只用于无计划等待条。
 - **刷新与时间线效率**：`buildPlanView` 为每轮计算计划卡状态；`turnHtml` 的缓存键从整轮消息扩展到该轮的 `cardState.sig`（历史快照只依赖自身快照和是否已替换/清空，不被后续变更/子任务/等待态连累；只有最新卡跟随 `latest` 签名变化），卡片写 `data-plan-sig`。`paintTimeline` 不再因计划/子任务/等待变化重建整条时间线：最后一段/原最后一段仍走原有 `patchTurn` 局部替换；更早轮次的计划卡由 `syncOlderPlanCards` 只替换对应的 `<details class="plan-card">` 节点（手动展开状态仍走 `S.openDetails` / `S.closedDetails` / `restoreOpen`），其他动作组的懒加载 body 与展开状态不受影响。`refreshRuntimeDisplay` 继续调用 `paintTimeline()` 让等待/子任务更新落到时间线卡。
 - **测试**：`test/render.mjs` 重写/新增 `planCardHtml` 与 `buildTurns` 时间线快照用例（每轮一张、动作组后正文前、当前展开历史折叠、归档、清空、同轮多次更新、多进行中、验证/备注/转义、嵌套变更、子任务/等待、旧会话格式）；`test/browser.mjs` 更新所有原 Plan strip 用例为时间线卡并覆盖默认展开、手动收起跨更新保持、历史/归档折叠、嵌套最近变更、实时 SSE 更新、子任务/等待刷新以及旧轮次计划卡只局部替换不重建时间线；`npm test` 通过。

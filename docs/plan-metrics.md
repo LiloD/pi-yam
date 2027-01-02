@@ -39,6 +39,8 @@
 | | `recentChanges` | 最近 8 次 notice 变更（时间、planId、有无新用户消息、`planChangeText` 文本） |
 | 全部计划时间线 | `plans.timeline` | 按出现顺序把当前分支上的每个计划归组：`planId / goal / createdRequest / lastUpdatedRequest / snapshots`，最终步骤与验证统计（同 `latestPlan.*` 字段），`progress`（每次快照的 `{ request, timestamp, done, total, inProgress, blocked }` 轨迹），`changes`（该计划自己的 notice 变更），`cleared`（被清空，空 steps 快照归到它之前最后一份非空计划上）与 `status` |
 
+`plans.events`：当前分支上每次成功 `plan_upsert` 快照一条事件（含清空快照），按出现顺序：`{ timestamp, request, planId, goal, cleared, steps, changes }`；`steps` 是该快照的步骤明细（id/content/status/verification/note），`changes` 是这次快照触发的 notice 变更文案与 `hasNewUserMessage`。Web 的「计划」tab 用它在「计划时间线」区按快照事件从新到旧画垂直时间线（状态点、状态标题 + 目标同行的 header、中文日期、变更、步骤卡片；不显示请求序号与完成计数），原来的「全部计划时间线」卡片视图已移除；chat 时间线里的计划卡摘要复用 `planEventHeadHtml`、展开体步骤卡复用 `planStepsRailHtml`（与计划 tab 时间线同一套节点内容与样式）。
+
 `plans.timeline[].status` 取值：`complete`（最后快照全部 done）、`cleared`（没做完就被清空）、`superseded`（没做完就出现新计划）、`active`（最后一份非空计划且还没全 done）。清空后同一 `plan_id` 又出现非空快照时按同一计划继续（同一条时间线，取消 `cleared` 标记），notice 变更跨清空按「上一份非空快照 → 这次非空快照」比较。旧会话没有 `plan_id` 时 `planId` 为空串，靠 `isNewPlanBoundary` 用「旧计划全部完成 + 出现新/改内容步骤」切分。
 
 ## 真实会话基线（2026-12-28，本机 `~/.pi/agent/sessions`）

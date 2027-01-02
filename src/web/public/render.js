@@ -1029,6 +1029,79 @@ function planVerifyHtml(step) {
   return `<span class="plan-vtag ${cls}">${esc(label)}</span>${detail ? `<span class="plan-vsum">${esc(detail)}</span>` : ''}`;
 }
 
+function planTimelineTime(timestamp) {
+  const n = Number(timestamp);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n);
+  const week = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日星期${week} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function planEventState(steps, cleared) {
+  if (cleared) return { state: 'cleared', title: '计划已清空' };
+  const counts = { done: 0, inProgress: 0, blocked: 0 };
+  for (const s of steps) {
+    if (s?.status === 'done') counts.done++;
+    else if (s?.status === 'in_progress') counts.inProgress++;
+    else if (s?.status === 'blocked') counts.blocked++;
+  }
+  if (steps.length && counts.done === steps.length) return { state: 'complete', title: '已完成' };
+  if (counts.blocked) return { state: 'blocked', title: '有步骤阻塞' };
+  if (counts.inProgress) return { state: 'active', title: '进行中' };
+  return { state: 'pending', title: '待办中' };
+}
+
+function planStepsRailHtml(steps) {
+  const rows = (Array.isArray(steps) ? steps : [])
+    .map((step) => {
+      const status = String(step?.status || 'pending');
+      const label = PLAN_STATUS_TEXT[status] || status;
+      const dot = status === 'done' ? '✓' : status === 'in_progress' ? '◐' : status === 'blocked' ? '!' : '';
+      const note = step?.note ? `<span class="plan-note">${esc(step.note)}</span>` : '';
+      const verify = planVerifyHtml(step);
+      return `<li class="plan-step status-${esc(status)}" data-status="${esc(status)}" aria-label="${esc(label)}"><span class="plan-step-dot" aria-hidden="true">${dot}</span><span class="plan-step-id">${esc(String(step?.id ?? ''))}</span><span class="plan-step-content">${esc(String(step?.content ?? ''))}</span>${verify}${note}</li>`;
+    })
+    .join('');
+  return rows ? `<ol class="plan-rail plan-steps-card">${rows}</ol>` : '';
+}
+
+function planEventHeadHtml(ev, opts = {}) {
+  const steps = Array.isArray(ev?.steps) ? ev.steps : [];
+  const { state, title } = planEventState(steps, ev?.cleared);
+  const planId = String(ev?.planId || '');
+  const when = planTimelineTime(ev?.timestamp);
+  const extra = [
+    opts.waiting ? `<span class="plan-waiting">${esc(opts.waiting)}</span>` : '',
+    opts.changeWarn ? `<span class="plan-change-warn">计划变更 ${Number(opts.changeWarn) || 0}</span>` : '',
+  ].join('');
+  const goal = state === 'cleared' ? '' : `<span class="pm-ev-goal">${esc(goalText(ev?.goal))}</span>`;
+  const html = `<div class="pm-ev-head state-${state}"><span class="pm-ev-title">${esc(title)}</span>${planId ? `<span class="plan-tag">${esc(planId)}</span>` : ''}${goal}${extra}</div>${
+    when ? `<div class="pm-ev-time">${esc(when)}</div>` : ''
+  }`;
+  return { state, html };
+}
+
+function planEventNodeHtml(ev, opts = {}) {
+  const steps = Array.isArray(ev?.steps) ? ev.steps : [];
+  const { state, html: headHtml } = planEventHeadHtml(ev, opts);
+  const tag = opts.tag || 'div';
+  const lines = (Array.isArray(opts.changeLines) ? opts.changeLines : []).filter(Boolean);
+  const changesHtml = lines.length
+    ? `<ul class="pm-ev-changes">${lines
+        .map((c) => `<li class="pm-ev-change${c.silent ? ' warn' : ''}">${esc(c.text)}${c.silent ? '（无新用户消息）' : ''}</li>`)
+        .join('')}</ul>`
+    : '';
+  return `<${tag} class="pm-ev state-${esc(state)}">
+    <span class="pm-ev-dot" aria-hidden="true"></span>
+    <div class="pm-ev-body">
+      ${headHtml}
+      ${changesHtml}
+      ${planStepsRailHtml(steps)}
+      ${opts.extraHtml || ''}
+    </div>
+  </${tag}>`;
+}
+
 const SUBAGENT_PLAN_STATUS = {
   starting: '启动中',
   running: '运行中',
@@ -1128,26 +1201,10 @@ export function planCardHtml(plan, updatedAt = 0, opts = {}) {
   }
   if (stats.blocked > 0) counts.push(`阻塞 ${stats.blocked}`);
   const waiting = current && !done ? waitingText(opts.waiting) : '';
-  const when = planUpdateTime(updatedAt);
   const history = (Array.isArray(opts.history) ? opts.history : []).filter(Boolean);
   const latestNoticeCount = history
     .filter((entry) => entry.latest)
     .reduce((count, entry) => count + (Array.isArray(entry.changes) ? entry.changes.length : 0), 0);
-  const pct = (n) => Math.round((n / Math.max(1, stats.total)) * 100);
-  const progressSegs = [];
-  if (stats.done > 0) progressSegs.push(`<span class="plan-progress-done" style="width:${pct(stats.done)}%"></span>`);
-  if (stats.inProgress > 0) progressSegs.push(`<span class="plan-progress-active" style="width:${pct(stats.inProgress)}%"></span>`);
-  if (stats.blocked > 0) progressSegs.push(`<span class="plan-progress-blocked" style="width:${pct(stats.blocked)}%"></span>`);
-  const rows = steps
-    .map((step) => {
-      const status = step.status;
-      const label = PLAN_STATUS_TEXT[status] || status;
-      const dot = status === 'done' ? '✓' : status === 'in_progress' ? '◐' : status === 'blocked' ? '!' : '';
-      const note = step.note ? `<span class="plan-note">${esc(step.note)}</span>` : '';
-      const verify = planVerifyHtml(step);
-      return `<li class="plan-step status-${esc(status)}" data-status="${esc(status)}" aria-label="${esc(label)}"><span class="plan-step-dot" aria-hidden="true">${dot}</span><span class="plan-step-id">${esc(step.id)}</span><span class="plan-step-content">${esc(step.content)}</span>${verify}${note}</li>`;
-    })
-    .join('');
   const changeRows = [...history].reverse().map(planChangeRowHtml).filter(Boolean).join('');
   const changesHtml = changeRows
     ? `<details class="fold plan-changes-fold" data-k="${esc(`${key}:changes`)}"><summary class="plan-changes-title">最近变更 ${history.length}</summary><div class="plan-changes"><ul class="plan-change-list">${changeRows}</ul></div></details>`
@@ -1157,6 +1214,11 @@ export function planCardHtml(plan, updatedAt = 0, opts = {}) {
   const subagentsHtml = subagentRows
     ? `<div class="plan-subagents"><div class="plan-subagents-title">子任务</div><ul class="plan-subagent-list">${subagentRows}</ul></div>`
     : '';
+  const head = planEventHeadHtml(
+    { planId, goal: plan.goal, timestamp: updatedAt, steps, cleared: false },
+    { waiting, changeWarn: latestNoticeCount },
+  );
+  const countsHtml = `<div class="plan-counts-wrap"><span class="plan-counts">${esc(counts.join(' · '))}</span></div>`;
   const cls = ['fold', 'plan-card'];
   if (current) cls.push('is-current');
   if (done) cls.push('is-done');
@@ -1166,19 +1228,9 @@ export function planCardHtml(plan, updatedAt = 0, opts = {}) {
   const sigAttr = opts.sig ? ` data-plan-sig="${esc(opts.sig)}"` : '';
   return `<details class="${cls.join(' ')}" data-k="${esc(key)}" data-plan-card="1"${openAttr}${sigAttr}>
     <summary class="plan-head">
-      ${planId ? `<span class="plan-tag">${esc(planId)}</span>` : ''}
-      <span class="plan-goal">目标：${esc(goalText(plan.goal))}</span>
-      <span class="plan-counts">${esc(counts.join(' · '))}</span>
-      ${waiting ? `<span class="plan-waiting">${esc(waiting)}</span>` : ''}
-      ${latestNoticeCount ? `<span class="plan-change-warn">计划变更 ${latestNoticeCount}</span>` : ''}
-      ${when ? `<span class="plan-when">更新于 ${esc(when)}</span>` : ''}
+      <div class="plan-head-main">${head.html}${countsHtml}</div>
     </summary>
-    <div class="plan-body">
-      ${progressSegs.length ? `<div class="plan-progress" aria-hidden="true">${progressSegs.join('')}</div>` : ''}
-      <ol class="plan-rail">${rows}</ol>
-      ${changesHtml}
-      ${subagentsHtml}
-    </div>
+    <div class="plan-body">${planStepsRailHtml(steps)}${changesHtml}${subagentsHtml}</div>
   </details>`;
 }
 
@@ -1310,6 +1362,22 @@ function pmRow(label, value, opts = {}) {
   return `<div class="pm-row${cls}"><span class="pm-row-k">${esc(label)}</span><span class="pm-row-v">${esc(value)}</span></div>`;
 }
 
+function planEventsHtml(plans) {
+  const events = Array.isArray(plans?.events) ? plans.events : [];
+  if (!events.length) return '';
+  const nodes = [...events]
+    .reverse()
+    .map((ev) => {
+      const changes = Array.isArray(ev.changes) ? ev.changes : [];
+      const changeLines = changes.flatMap((c) =>
+        Array.isArray(c?.texts) ? c.texts.map((t) => ({ text: t, silent: !c.hasNewUserMessage })) : [],
+      );
+      return planEventNodeHtml(ev, { tag: 'li', changeLines });
+    })
+    .join('');
+  return `<div class="pm-section"><div class="pm-title">计划时间线（${events.length} 次快照）</div><ol class="pm-events">${nodes}</ol></div>`;
+}
+
 // 「计划」仪表盘 tab 的 HTML：单个会话的 plan 过程指标（口径见 src/plan-metrics.mjs）。
 export function planMetricsHtml(metrics) {
   if (!metrics || typeof metrics !== 'object') return '';
@@ -1389,78 +1457,7 @@ export function planMetricsHtml(metrics) {
     pmRow('验证结论降级', `${c.verificationDowngraded ?? 0}`, { warn: Number(c.verificationDowngraded) > 0 }),
   ].join('');
 
-  const TL_STATUS = { complete: '已完成', active: '进行中', superseded: '被新计划替换', cleared: '已清空' };
-  const timeline = Array.isArray(p.timeline) ? p.timeline : [];
-  const timelineHtml = timeline
-    .map((pl) => {
-      const total = Number(pl.totalSteps) || 0;
-      const done = Number(pl.done) || 0;
-      const ratio = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-      const statusLabel = TL_STATUS[pl.status] || pl.status || '';
-      const when = planUpdateTime(pl.lastUpdatedAt);
-      const meta = [
-        `第 ${pl.createdRequest} 个请求创建`,
-        `${pl.snapshots} 次快照`,
-        pl.lastUpdatedRequest && pl.lastUpdatedRequest !== pl.createdRequest ? `最后更新第 ${pl.lastUpdatedRequest} 个请求` : '',
-        pl.cleared && pl.status !== 'cleared' ? '之后被清空' : '',
-      ].filter(Boolean);
-      const counts = [
-        `${done}/${total} 完成`,
-        Number(pl.inProgress) ? `进行中 ${pl.inProgress}` : '',
-        Number(pl.blocked) ? `阻塞 ${pl.blocked}` : '',
-        Number(pl.pending) ? `待办 ${pl.pending}` : '',
-      ].filter(Boolean);
-      const doneBits = done
-        ? [
-            `通过 ${pl.donePassed ?? 0}`,
-            Number(pl.doneFailed) ? `失败 ${pl.doneFailed}` : '',
-            Number(pl.doneSkipped) ? `跳过 ${pl.doneSkipped}` : '',
-            Number(pl.doneUnverified) ? `未验证 ${pl.doneUnverified}` : '',
-          ].filter(Boolean)
-        : [];
-      const snaps = (Array.isArray(pl.progress) ? pl.progress : [])
-        .map((pt) => {
-          const t = planUpdateTime(pt.timestamp);
-          const tip = `第 ${pt.request} 个请求${t ? ` · ${t}` : ''} · ${pt.done}/${pt.total} 完成`;
-          return `<span class="pm-snap${pt.total && pt.done === pt.total ? ' done' : ''}" title="${esc(tip)}"><span class="pm-snap-dot"></span>${esc(`${pt.done}/${pt.total}`)}</span>`;
-        })
-        .join('<span class="pm-snap-arrow">→</span>');
-      const chg = Array.isArray(pl.changes) ? pl.changes : [];
-      const chgLines = chg
-        .slice(-5)
-        .reverse()
-        .map(
-          (c) => `<li class="pm-change${c.hasNewUserMessage ? '' : ' warn'}">
-            <div class="pm-change-meta"><span>${esc(planUpdateTime(c.timestamp))}</span><span>第 ${c.request} 个请求</span><span>${
-              c.hasNewUserMessage ? '有新用户消息' : '无新用户消息'
-            }</span></div>
-            <ul class="pm-change-lines">${(Array.isArray(c.texts) ? c.texts : []).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
-          </li>`,
-        )
-        .join('');
-      const chgBlock = chg.length
-        ? `<details class="pm-tl-changes" data-k="${esc(`pm-tl-changes:${pl.planId || 'legacy'}:${pl.createdRequest}`)}"><summary>计划变更 ${pl.notices}${pl.silentNotices ? `（无新用户消息 ${pl.silentNotices}）` : ''}</summary><ul class="pm-change-list">${chgLines}</ul></details>`
-        : '';
-      return `<li class="pm-tl-item status-${esc(pl.status || '')}">
-        <span class="pm-tl-dot" aria-hidden="true"></span>
-        <div class="pm-tl-body">
-          <div class="pm-tl-head">
-            <span class="plan-tag">${esc(pl.planId || '旧格式')}</span>
-            <span class="pm-tl-status">${esc(statusLabel)}</span>
-            <span class="pm-tl-meta">${esc(meta.join(' · '))}</span>
-          </div>
-          <div class="pm-plan-goal">目标：${esc(String(pl.goal ?? '').trim() || '（未填写）')}</div>
-          <div class="pm-progress"><div class="pm-progress-bar" style="width:${ratio}%"></div></div>
-          <div class="pm-line">${esc(counts.join(' · '))}${when ? ` · 更新于 ${esc(when)}` : ''}</div>
-          ${doneBits.length ? `<div class="pm-chips">${doneBits
-            .map((t) => `<span class="pm-chip${/未验证 [1-9]/.test(t) ? ' warn' : ''}">${esc(t)}</span>`)
-            .join('')}</div>` : ''}
-          ${snaps ? `<div class="pm-tl-progress" title="每次快照的完成度">${snaps}</div>` : ''}
-          ${chgBlock}
-        </div>
-      </li>`;
-    })
-    .join('');
+  const eventsHtml = planEventsHtml(p);
 
   const recent = Array.isArray(metrics.recentChanges) ? metrics.recentChanges : [];
   const recentHtml = recent.length
@@ -1482,13 +1479,9 @@ export function planMetricsHtml(metrics) {
 
   return `<div class="pm">
     ${overview}
+    ${eventsHtml}
     <div class="pm-section"><div class="pm-title">计划概况</div>${planFacts}</div>
     ${latest}
-    ${
-      timeline.length
-        ? `<div class="pm-section"><div class="pm-title">全部计划时间线（${timeline.length}）</div><ol class="pm-timeline">${timelineHtml}</ol></div>`
-        : ''
-    }
     <div class="pm-section"><div class="pm-title">计划变更与漂移</div>${changeFacts}</div>
     <div class="pm-section"><div class="pm-title">最近变更</div><ul class="pm-change-list">${recentHtml}</ul></div>
   </div>`;

@@ -346,6 +346,27 @@ test('plan-metrics：全部计划时间线按出现顺序归组，带快照轨�
   assert.equal(tl[2].status, 'complete');
   assert.equal(tl[2].createdRequest, 4);
   assert.equal(m.plans.latestPlan.planId, 'p3');
+  const events = m.plans.events;
+  assert.equal(events.length, 4, '每次快照一条事件');
+  assert.deepEqual(
+    events.map((e) => [e.planId, e.request, e.cleared, e.steps.length]),
+    [
+      ['p1', 1, false, 2],
+      ['p1', 2, false, 2],
+      ['p2', 3, false, 1],
+      ['p3', 4, false, 1],
+    ],
+  );
+  assert.deepEqual(
+    events[0].steps.map((s) => [s.id, s.content, s.status]),
+    [
+      ['1', 'A', 'in_progress'],
+      ['2', 'B', 'pending'],
+    ],
+  );
+  assert.deepEqual(events[1].steps[0].verification, { state: 'passed', summary: 'ok' });
+  assert.equal(events[0].changes.length, 0);
+  assert.equal(events[1].changes.length, 0, '普通推进不算 notice 变更');
 });
 
 test('plan-metrics：计划时间线把清空记到上一份非空计划上，无 id 旧格式靠边界切分', () => {
@@ -450,6 +471,14 @@ test('plan-metrics：清空后同一 plan_id 再继续，时间线不保留 clea
   assert.equal(m.changes.goalChanged, 1);
   assert.equal(m.changes.removed, 1);
   assert.equal(entry.notices, 2);
+  const clearEvent = m.plans.events.find((e) => e.cleared);
+  assert.ok(clearEvent, '清空快照也有事件');
+  assert.deepEqual(clearEvent.steps, []);
+  assert.equal(clearEvent.request, 2);
+  assert.equal(clearEvent.planId, 'p1');
+  const changed = m.plans.events.find((e) => e.changes.length);
+  assert.ok(changed, '该快照上的 notice 变更挂在对应事件上');
+  assert.equal(changed.changes[0].hasNewUserMessage, false);
   assert.equal(entry.changes.length, 1);
   assert.equal(entry.changes[0].hasNewUserMessage, false);
 
