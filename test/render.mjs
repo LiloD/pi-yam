@@ -2050,7 +2050,7 @@ test('render：codemode 嵌套 plan_upsert 快照也用于折叠摘要与时间�
   assert.equal(points.latest.plan.goal, plan.goal);
   assert.equal(points.latest.timestamp, 3000);
   const card = turns[0].children.find((c) => c.includes('class="fold plan-card'));
-  assert.match(card, /目标：给 yam 加进度清单/);
+  assert.match(card, /pm-ev-goal">给 yam 加进度清单</);
 });
 
 test('render：运行中摘要显示派生等待态，历史轮次不受等待态影响', () => {
@@ -2340,9 +2340,13 @@ test('render：planCardHtml 展示等待态与子任务进度并转义 HTML', ()
   assert.match(html, /class="plan-waiting"/);
   assert.match(html, /等待子 agent（review-core、&lt;b&gt;worker&lt;\/b&gt; 等 3 个）/);
   assert.match(html, /等待外部（pr-81、ci-2）/);
-  assert.match(html, /更新于 01-01 12:34/);
-  assert.match(html, /class="plan-progress"/);
-  assert.doesNotMatch(html, /plan-now|正在执行/, '不在进度条下面重复列出正在执行的步骤');
+  assert.match(html, /2024年1月1日星期一 12:34/);
+  assert.match(html, /class="pm-ev-head state-active"/);
+  assert.match(html, /class="plan-body"><ol class="plan-rail plan-steps-card"/);
+  assert.match(html, /<span class="pm-ev-title">进行中<\/span>/);
+  assert.match(html, /class="plan-rail plan-steps-card"/, '步骤列表用共享时间线卡片');
+  assert.match(html, /2024年1月1日星期一 12:34/, '聊天计划卡也显示完整日期');
+  assert.doesNotMatch(html, /plan-now|正在执行/, '不重复列出正在执行的步骤');
 
   const completed = planOf([
     { id: '1', content: '做 A', status: 'done', verification: { state: 'passed', summary: 'ok' } },
@@ -2396,9 +2400,9 @@ test('render：planCardHtml 展示步骤状态/验证/备注并转义 HTML', () 
   );
   const html = planCardHtml(plan, ts, { current: true, open: true });
   assert.match(html, /class="fold plan-card is-current"/);
-  assert.match(html, /目标：目标 &lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(html, /pm-ev-goal">目标 &lt;script&gt;x&lt;\/script&gt;</);
   assert.match(html, /2\/5 完成 · 进行中 1 · 阻塞 1/);
-  assert.match(html, /更新于 01-01 12:34/);
+  assert.match(html, /2024年1月1日星期一 12:34/);
   assert.equal((html.match(/class="plan-step /g) || []).length, 5);
   assert.match(html, /data-status="done" aria-label="已完成"[\s\S]*?<span class="plan-step-dot"[^>]*>✓<\/span>[\s\S]*?做 &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; 事[\s\S]*?验证通过[\s\S]*?node &quot;a&amp;b&quot;\.mjs · 通过 &lt;b&gt;ok&lt;\/b&gt;[\s\S]*?备注 &lt;i&gt;x&lt;\/i&gt;/);
   assert.match(html, /data-status="in_progress" aria-label="进行中"[\s\S]*?正在做[\s\S]*?验证失败[\s\S]*?失败/);
@@ -2412,7 +2416,7 @@ test('render：planCardHtml 展示步骤状态/验证/备注并转义 HTML', () 
   assert.ok(!html.includes('<tags>'));
 
   const noTime = planCardHtml(plan, 0, { current: true });
-  assert.ok(!noTime.includes('更新于'));
+  assert.ok(!noTime.includes('pm-ev-time'));
 });
 
 test('render：planCardHtml 展示计划变更标记与最近变更（嵌套折叠）并转义 HTML', () => {
@@ -2533,7 +2537,7 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
     '',
   );
   const active = planCardHtml(multi, ts, { current: true, open: true });
-  assert.match(active, /目标：（未填写）/);
+  assert.match(active, /pm-ev-goal">（未填写）</);
   assert.match(active, /1\/5 完成 · 进行中 3/);
   assert.equal((active.match(/data-status="in_progress"/g) || []).length, 3);
   assert.match(active, /data-status="done"[\s\S]*?做了但没验证[\s\S]*?未验证/);
@@ -2549,7 +2553,7 @@ test('render：多进行中列表、未验证计数与空目标占位', () => {
     ],
   };
   const archived = planCardHtml(archivedMixed, ts, { archived: true });
-  assert.match(archived, /目标：（未填写）/);
+  assert.match(archived, /pm-ev-goal">（未填写）</);
   assert.match(archived, /4\/4 完成 · 验证 1\/4 通过 · 未验证 1 · 验证失败 1 · 跳过 1/);
 
   const subagentHtml = planCardHtml(planOf([{ id: '1', content: '占位', status: 'in_progress' }]), ts, {
@@ -2624,7 +2628,7 @@ test('render：时间线里每轮最终快照一张计划卡，最新展开、�
   assert.ok(secondCard);
   assert.match(secondCard, /is-current is-done/);
   assert.match(secondCard, /data-default-open="1" open/);
-  assert.match(secondCard, /目标：第二轮目标/);
+  assert.match(secondCard, /pm-ev-goal">第二轮目标</);
   assert.match(secondCard, /2\/2 完成 · 验证 1\/2 通过 · 跳过 1/);
   assert.equal((turns[1].html.match(/data-plan-card="/g) || []).length, 1);
 
@@ -2640,7 +2644,7 @@ test('render：时间线里每轮最终快照一张计划卡，最新展开、�
   const one = buildTurns(sameTurn, null, false, md).filter((t) => t.children)[0];
   assert.equal((one.html.match(/data-plan-card="/g) || []).length, 1);
   const oneCard = one.children.find((c) => c.includes('class="fold plan-card'));
-  assert.match(oneCard, /目标：第二轮目标/);
+  assert.match(oneCard, /pm-ev-goal">第二轮目标</);
 
   // 下一轮没有 plan_upsert 时不出新卡；上一轮的当前计划仍是当前卡
   const openPlan = planOf([{ id: '1', content: '做 A', status: 'in_progress' }]);
@@ -2700,7 +2704,7 @@ test('render：旧会话格式（progress_write + items + details.progress）仍
   const points = planPoints(msgs);
   assert.equal(points.latest.plan.goal, '旧会话计划');
   const card = turns[0].children.find((c) => c.includes('class="fold plan-card'));
-  assert.match(card, /目标：旧会话计划/);
+  assert.match(card, /pm-ev-goal">旧会话计划</);
   assert.match(card, /data-status="in_progress"/);
   assert.match(card, /is-current/);
 });
@@ -2823,7 +2827,7 @@ test('render：planMetricsHtml 展示概览、计划进度、验证分布与最�
   assert.equal(planMetricsHtml(null), '');
 });
 
-test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨迹、每计划变更）', () => {
+test('render：planMetricsHtml 渲染计划时间线（按快照事件从新到旧）', () => {
   const t0 = 1_800_000_000_000;
   const metrics = {
     version: 1,
@@ -2841,86 +2845,64 @@ test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨�
       hasPlan: true,
       planCount: 2,
       planIds: ['p1', 'p2'],
-      snapshots: 4,
-      nonEmptySnapshots: 4,
-      deletes: 0,
+      snapshots: 3,
+      nonEmptySnapshots: 2,
+      deletes: 1,
       failedCalls: 0,
       firstPlanAfterRequests: 1,
       cleared: false,
-      timeline: [
+      events: [
         {
+          timestamp: t0,
+          request: 1,
           planId: 'p1',
           goal: '旧目标 <b>',
-          status: 'superseded',
-          complete: false,
-          createdRequest: 1,
-          lastUpdatedRequest: 2,
-          snapshots: 2,
           cleared: false,
-          totalSteps: 2,
-          done: 1,
-          inProgress: 1,
-          blocked: 0,
-          pending: 0,
-          donePassed: 1,
-          doneFailed: 0,
-          doneSkipped: 0,
-          doneUnverified: 0,
-          notices: 2,
-          silentNotices: 1,
-          userNotices: 1,
-          progress: [
-            { request: 1, timestamp: t0, done: 0, total: 2 },
-            { request: 2, timestamp: t0 + 1000, done: 1, total: 2 },
-          ],
-          changes: [{ request: 2, timestamp: t0 + 1000, hasNewUserMessage: false, texts: ['目标从「旧目标」改为「新目标」'] }],
-          lastUpdatedAt: t0 + 1000,
-        },
-        {
-          planId: 'p2',
-          goal: '新目标',
-          status: 'complete',
-          complete: true,
-          createdRequest: 3,
-          lastUpdatedRequest: 4,
-          snapshots: 2,
-          cleared: true,
-          totalSteps: 1,
-          done: 1,
-          inProgress: 0,
-          blocked: 0,
-          pending: 0,
-          donePassed: 1,
-          doneFailed: 0,
-          doneSkipped: 0,
-          doneUnverified: 0,
-          notices: 0,
-          silentNotices: 0,
-          userNotices: 0,
-          progress: [
-            { request: 3, timestamp: t0 + 2000, done: 0, total: 1 },
-            { request: 4, timestamp: t0 + 3000, done: 1, total: 1 },
+          steps: [
+            { id: '1', content: '做 <A>', status: 'in_progress' },
+            { id: '2', content: '做 B', status: 'pending' },
           ],
           changes: [],
-          lastUpdatedAt: t0 + 3000,
+        },
+        {
+          timestamp: t0 + 1000,
+          request: 2,
+          planId: 'p1',
+          goal: '旧目标 <b>',
+          cleared: false,
+          steps: [
+            { id: '1', content: '做 <A>', status: 'done', verification: { state: 'passed', summary: 'ok' } },
+            { id: '2', content: '做 B', status: 'done', verification: { state: 'failed', summary: '没好' }, note: '等外部依赖' },
+          ],
+          changes: [{ hasNewUserMessage: false, texts: ['目标从「旧目标」改为「新目标」'] }],
+        },
+        {
+          timestamp: t0 + 2000,
+          request: 3,
+          planId: 'p1',
+          goal: '',
+          cleared: true,
+          steps: [],
+          changes: [],
         },
       ],
+      timeline: [],
       latestPlan: {
-        planId: 'p2',
-        goal: '新目标',
-        updatedAt: t0 + 3000,
-        totalSteps: 1,
+        planId: 'p1',
+        goal: '旧目标 <b>',
+        updatedAt: t0 + 1000,
+        totalSteps: 2,
         done: 1,
         donePassed: 1,
       },
     },
     changes: {
       events: 1,
-      notices: 2,
+      notices: 1,
       silentEvents: 1,
       silentNotices: 1,
       userEvents: 0,
-      userNotices: 1,
+      userNotices: 0,
       reopened: 0,
       removed: 0,
       goalChanged: 1,
@@ -2930,19 +2912,24 @@ test('render：planMetricsHtml 渲染全部计划时间线（状态、进度轨�
     recentChanges: [],
   };
   const html = planMetricsHtml(metrics);
-  assert.match(html, /全部计划时间线（2）/);
-  assert.match(html, /目标：旧目标 &lt;b&gt;/);
-  assert.match(html, /被新计划替换/);
-  assert.match(html, /已完成/);
-  assert.match(html, /第 1 个请求创建/);
-  assert.match(html, /最后更新第 2 个请求/);
-  assert.match(html, /之后被清空/);
-  assert.match(html, /pm-snap done/);
-  assert.match(html, /第 2 个请求 · /);
-  assert.match(html, /data-k="pm-tl-changes:p1:1"/, 'details 带 data-k 供展开态恢复');
-  assert.match(html, /计划变更 2（无新用户消息 1）/);
-  assert.match(html, /无新用户消息/);
-  assert.match(html, /目标从「旧目标」改为「新目标」/);
+  assert.match(html, /计划时间线（3 次快照）/);
+  assert.match(html, /class="pm-ev state-cleared"/, '清空事件');
+  assert.match(html, /计划已清空/);
+  assert.doesNotMatch(html.slice(html.indexOf('class="pm-ev state-cleared"'), html.indexOf('class="pm-ev state-complete"')), /pm-ev-goal|（未填写）/, '清空快照没有 goal，不渲染未填写占位');
+  assert.match(html, /class="pm-ev state-complete"/, '全部完成的事件');
+  assert.match(html, /class="pm-ev state-active"/, '最早的进行中事件');
+  assert.match(html, /旧目标 &lt;b&gt;/);
+  assert.match(html, /做 &lt;A&gt;/);
+  assert.match(html, /进行中/);
+  assert.match(html, /待办/);
+  assert.match(html, /class="plan-vtag err">验证失败<\/span>/);
+  assert.match(html, /等外部依赖/);
+  assert.match(html, /目标从「旧目标」改为「新目标」（无新用户消息）/);
+  assert.match(html, /\d{4}年\d{1,2}月\d{1,2}日星期[日一二三四五六] \d{2}:\d{2}/, '日期用中文长格式');
+  const clearedAt = html.indexOf('计划已清空');
+  const completeAt = html.indexOf('class="pm-ev state-complete"');
+  const activeAt = html.indexOf('class="pm-ev state-active"');
+  assert.ok(clearedAt > 0 && completeAt > clearedAt && activeAt > completeAt, '事件从新到旧排列');
 });
 
 test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标出分支', () => {

@@ -4600,13 +4600,25 @@ body,
 }
 .plan-card > summary.plan-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
-  padding: 5px 10px;
+  padding: 6px 10px 4px;
   color: var(--dim);
   font-size: 12px;
   --fold-mark: var(--accent);
+}
+.plan-card > summary.plan-head::before {
+  margin-top: 4px;
+}
+.plan-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.plan-card[open] .plan-counts-wrap {
+  display: none;
 }
 .plan-card.is-done > summary.plan-head {
   --fold-mark: var(--ok);
@@ -4614,38 +4626,8 @@ body,
 .plan-card.is-history > summary.plan-head {
   --fold-mark: var(--dim);
 }
-.plan-card .plan-when {
-  margin-left: auto;
-  color: var(--dim);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  white-space: nowrap;
-}
 .plan-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 0 10px 6px;
-}
-.plan-progress {
-  display: flex;
-  height: 3px;
-  border-radius: 999px;
-  background: var(--bg-3);
-  overflow: hidden;
-}
-.plan-progress > span {
-  display: block;
-  height: 100%;
-}
-.plan-progress-done {
-  background: var(--ok);
-}
-.plan-progress-active {
-  background: var(--wait);
-}
-.plan-progress-blocked {
-  background: var(--warn);
+  padding: 4px 10px 10px;
 }
 .plan-rail {
   display: flex;
@@ -4653,6 +4635,13 @@ body,
   margin: 0;
   padding: 0;
   list-style: none;
+}
+.plan-steps-card {
+  margin: 10px 0 0;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
 }
 .plan-step {
   position: relative;
@@ -5366,124 +5355,102 @@ body,
   color: var(--warn);
 }
 
-/* 「计划」仪表盘：全部计划时间线 */
-.pm-timeline {
+/* 「计划」仪表盘：计划时间线（按快照事件从新到旧） */
+.pm-events {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
-.pm-tl-item {
-  display: flex;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+.pm-ev {
+  position: relative;
+  padding: 0 0 22px 26px;
 }
-.pm-tl-dot {
-  flex: none;
+.pm-ev::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 14px;
+  bottom: -4px;
+  width: 1px;
+  background: var(--line);
+}
+.pm-ev:last-child {
+  padding-bottom: 0;
+}
+.pm-ev:last-child::before {
+  display: none;
+}
+.pm-ev-dot {
+  position: absolute;
+  left: 0;
+  top: 6px;
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  margin-top: 5px;
   background: var(--dim);
 }
-.pm-tl-item.status-active .pm-tl-dot {
-  background: var(--wait);
-}
-.pm-tl-item.status-complete .pm-tl-dot {
+.pm-ev.state-complete .pm-ev-dot {
   background: var(--ok);
 }
-.pm-tl-item.status-superseded .pm-tl-dot {
-  background: var(--warn);
+.pm-ev.state-active .pm-ev-dot {
+  background: var(--wait);
 }
-.pm-tl-item.status-cleared .pm-tl-dot {
+.pm-ev.state-blocked .pm-ev-dot,
+.pm-ev.state-cleared .pm-ev-dot {
   background: var(--err);
 }
-.pm-tl-body {
-  flex: 1;
+.pm-ev-body {
   min-width: 0;
 }
-.pm-tl-head {
+.pm-ev-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  margin-bottom: 4px;
 }
-.pm-tl-status {
-  font-size: 12px;
+.pm-ev-goal {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.pm-ev-title {
+  font-size: 15px;
   font-weight: 600;
   color: var(--text);
 }
-.pm-tl-item.status-active .pm-tl-status {
-  color: var(--wait);
-}
-.pm-tl-item.status-complete .pm-tl-status {
+.pm-ev-head.state-complete .pm-ev-title {
   color: var(--ok);
 }
-.pm-tl-item.status-superseded .pm-tl-status {
-  color: var(--warn);
+.pm-ev-head.state-active .pm-ev-title {
+  color: var(--wait);
 }
-.pm-tl-item.status-cleared .pm-tl-status {
+.pm-ev-head.state-blocked .pm-ev-title,
+.pm-ev-head.state-cleared .pm-ev-title {
   color: var(--err);
 }
-.pm-tl-meta {
-  font-size: 11px;
+.pm-ev-time {
+  font-size: 13px;
   color: var(--dim);
-  font-family: var(--mono);
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
 }
-.pm-tl-progress {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  margin-top: 8px;
-  font-size: 11px;
-  font-family: var(--mono);
-  color: var(--dim);
-}
-.pm-snap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 1px 6px;
-  background: var(--bg-2);
+.pm-ev-changes {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  font-size: 12px;
   color: var(--text);
 }
-.pm-snap.done {
-  border-color: rgba(108, 195, 138, 0.55);
+.pm-ev-change {
+  padding: 2px 0;
+  overflow-wrap: anywhere;
 }
-.pm-snap-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--wait);
+.pm-ev-change.warn {
+  color: var(--warn);
 }
-.pm-snap.done .pm-snap-dot {
-  background: var(--ok);
-}
-.pm-snap-arrow {
-  color: var(--dim);
-  font-size: 10px;
-}
-.pm-tl-changes {
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--dim);
-}
-.pm-tl-changes summary {
-  cursor: pointer;
-}
-.pm-tl-changes .pm-change-list {
-  margin-top: 6px;
-}
-
 /* 「Tree」会话树 tab（口径见 src/web/session-tree.mjs） */
 .st {
   display: flex;

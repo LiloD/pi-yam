@@ -6003,9 +6003,9 @@ test('web：进度清单在时间线计划卡 / 折叠摘要 / 子 agent 视图�
     );
     assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '时间线有计划卡时不再显示顶部条');
     const headText = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
-    assert.match(headText, /目标：目标 <b>& "引号"/);
-    assert.match(headText, /2\/3 完成/);
-    assert.match(headText, /更新于 \d{2}-\d{2} \d{2}:\d{2}/);
+    assert.match(headText, /目标 <b>& "引号"/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.textContent || ''`), '2/3 完成');
+    assert.match(headText, /\d{4}年\d{1,2}月\d{1,2}日星期[日一二三四五六] \d{2}:\d{2}/);
     assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '最新的当前计划卡默认展开');
     assert.equal(
       await page.evaluate(`document.querySelectorAll('#timeline .plan-card script, #timeline .plan-card b, #timeline .plan-card i, #timeline .plan-card u').length`),
@@ -6055,8 +6055,11 @@ test('web：进度清单在时间线计划卡 / 折叠摘要 / 子 agent 视图�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('子 agent 的回答') || false`), '子 agent 会话渲染出来');
     assert.ok(await page.waitFor(`!!document.querySelector('#timeline .plan-card')`), '子 agent 视图显示它自己的计划卡');
     const subHead = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
-    assert.match(subHead, /目标：子任务目标/);
-    assert.match(subHead, /1\/2 完成 · 阻塞 1/);
+    assert.match(subHead, /子任务目标/);
+    assert.equal(
+      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.textContent || ''`),
+      '1/2 完成 · 阻塞 1',
+    );
     assert.equal(subHead.includes('引号'), false, '不显示主会话的进度');
     assert.equal(
       await page.evaluate(`!!document.querySelector('#timeline .plan-subagents')`),
@@ -6146,8 +6149,8 @@ test('web：codemode 嵌套 plan_upsert 也展示时间线计划卡与折叠摘�
     );
     assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true);
     const headText = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
-    assert.match(headText, /目标：用 codemode 记进度/);
-    assert.match(headText, /1\/2 完成 · 进行中 1/);
+    assert.match(headText, /用 codemode 记进度/);
+    assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.textContent || ''`), '1/2 完成 · 进行中 1');
     const sumText = await page.evaluate(
       `[...document.querySelectorAll('#timeline details.actions > summary')].map((x) => x.innerText).join('\\n')`,
     );
@@ -6239,7 +6242,10 @@ test('web：已完成的计划在后续用户消息后归档为折叠历史卡�
     const activeHead = await page.evaluate(`document.querySelector('#timeline .plan-card > summary').innerText`);
     assert.match(activeHead, /p8/);
     assert.doesNotMatch(activeHead, /上次计划/);
-    assert.match(activeHead, /1\/1 完成 · 验证 1\/1 通过/);
+    assert.equal(
+      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.textContent || ''`),
+      '1/1 完成 · 验证 1/1 通过',
+    );
     assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').classList.contains('is-archived')`), false);
     assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card').open`), true, '刚完成的当前计划卡默认展开');
   } finally {
@@ -6334,13 +6340,13 @@ test('web：时间线计划卡展示计划变更标记与最近变更（真浏�
       '时间线计划卡头部出现计划变更标记',
     );
     const head = await page.evaluate(`document.querySelector('#timeline .plan-card.is-current > summary').innerText`);
-    assert.match(head, /目标：新目标/);
+    assert.match(head, /新目标/);
     assert.match(head, /计划变更 3/);
     assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card.is-current').open`), true, '当前计划卡默认展开');
     assert.equal(await page.evaluate(`!!document.querySelector('[data-plan-tab]')`), false, '不再有旧 tab 切换');
     assert.equal(await page.evaluate(`document.querySelectorAll('#timeline .plan-card').length`), 2, '两轮各一张计划快照卡');
     const historicalHead = await page.evaluate(`document.querySelector('#timeline .plan-card.is-history > summary').innerText`);
-    assert.match(historicalHead, /目标：旧目标/);
+    assert.match(historicalHead, /旧目标/);
     assert.match(historicalHead, /当时 1\/2 完成/);
     assert.equal(await page.evaluate(`document.querySelector('#timeline .plan-card.is-history').open`), false, '历史快照默认收起');
     assert.match(
@@ -6434,12 +6440,12 @@ test('web：运行中进度清单通过 SSE 实时更新时间线计划卡与折
     await page.evaluate(`document.getElementById('btn-send').click(), true`);
 
     assert.ok(
-      await page.waitFor(`document.querySelector('#timeline .plan-card')?.innerText.includes('1/3 完成') || false`),
+      await page.waitFor(`!!document.querySelector('#timeline .plan-card .plan-step[data-status="in_progress"]')`),
       '第一版进度出现',
     );
     assert.equal(await page.evaluate(`document.getElementById('plan-strip-host').hidden`), true, '有时间线计划卡时不再显示顶部等待条');
     assert.equal(
-      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.innerText || ''`),
+      await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts')?.textContent || ''`),
       '1/3 完成 · 进行中 1',
       '运行中计划卡显示进度计数',
     );
@@ -6468,7 +6474,7 @@ test('web：运行中进度清单通过 SSE 实时更新时间线计划卡与折
       '任务最终完成',
     );
     assert.ok(
-      await page.waitFor(`!document.getElementById('live-summary') && document.querySelector('#timeline .plan-card')?.innerText.includes('3/3 完成') || false`),
+      await page.waitFor(`!document.getElementById('live-summary') && document.querySelector('#timeline .plan-card .plan-counts')?.textContent.includes('3/3 完成') || false`),
       '完成后计划卡更新到最终状态',
     );
     const finalHead = await page.evaluate(`document.querySelector('#timeline .plan-card .plan-counts').innerText`);
@@ -6889,7 +6895,7 @@ test('web：时间线计划卡显示派生等待态和子任务进度，并随�
     assert.ok(await page.waitFor(`document.getElementById('timeline')?.innerText.includes('已完成汇报') || false`), '切到已完成计划的会话');
     assert.ok(
       await page.waitFor(
-        `document.querySelector('#timeline .plan-card')?.innerText.includes('1/1 完成') || false`,
+        `document.querySelector('#timeline .plan-card .plan-counts')?.textContent.includes('1/1 完成') || false`,
         { tries: 150 },
       ),
       '已完成计划显示完成计数',
@@ -10355,8 +10361,15 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
     assert.match(before, /其中 plan_upsert 1/);
     assert.match(before, /0\/1 完成/);
     assert.match(before, /首次建计划\s*第 1 个请求/);
-    assert.match(before, /全部计划时间线（1）/);
-    assert.match(before, /第 1 个请求创建/);
+    assert.match(before, /计划时间线（1 次快照）/);
+    assert.match(before, /做 A/);
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-plan .pm-ev .pm-ev-goal')?.innerText.trim()`),
+      '仪表盘目标',
+      '目标放在 header 行',
+    );
+    assert.equal(await page.evaluate(`!!document.querySelector('#pane-plan .pm-ev .pm-ev-meta')`), false, '不显示请求序号与完成计数');
+    assert.match(before, /\d{4}年\d{1,2}月\d{1,2}日星期[日一二三四五六]/);
     assert.equal(await page.evaluate(`!!document.querySelector('#pane-plan #plan-metrics-refresh')`), true, '有刷新按钮');
     assert.equal(
       await page.evaluate(`(() => { const el = document.querySelector('.composer'); return !!el && el.offsetParent !== null; })()`),
@@ -10409,19 +10422,13 @@ test('web：「计划」仪表盘 tab 实时展示当前会话的 plan 过程指
     assert.match(after, /验证通过 1 \(100%\)/);
     assert.match(after, /其中 plan_upsert 2/);
     assert.match(after, /仪表盘目标 v2/);
-    assert.match(after, /计划变更 1/);
-
-    // 「计划变更」details 展开态跟着 data-k 跨 tab 切换 / 重绘保留
-    assert.ok(
-      await page.evaluate(`(() => { const d = document.querySelector('#pane-plan details.pm-tl-changes'); if (!d) return false; d.querySelector('summary').click(); return true; })()`),
-      '计划时间线要有可展开的「计划变更」details',
-    );
-    assert.ok(await page.waitFor(`document.querySelector('#pane-plan details.pm-tl-changes')?.open === true`), 'details 展开');
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="chat"]').click(), true`);
-    await page.evaluate(`document.querySelector('#tabs-nav [data-pane="plan"]').click(), true`);
-    assert.ok(
-      await page.waitFor(`document.querySelector('#pane-plan details.pm-tl-changes')?.open === true`),
-      '切走再切回「计划」tab，展开态要保留',
+    assert.match(after, /计划时间线（2 次快照）/);
+    assert.equal(await page.evaluate(`document.querySelector('#pane-plan .pm-ev .pm-ev-goal')?.innerText.trim()`), '仪表盘目标 v2');
+    assert.equal(await page.evaluate(`document.querySelectorAll('#pane-plan .pm-ev').length`), 2, '每次快照一个时间线节点');
+    assert.equal(
+      await page.evaluate(`document.querySelector('#pane-plan .pm-ev .pm-ev-title')?.innerText.trim()`),
+      '已完成',
+      '最新快照节点标题显示完成态',
     );
 
     // 离开计划 tab 后不再轮询 /plan-metrics
