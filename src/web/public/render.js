@@ -2326,32 +2326,22 @@ export function sessionTreeLabelCount(tree) {
 }
 
 function flatNodesToRoots(nodes, { labelsOnly = false } = {}) {
-  let list = (Array.isArray(nodes) ? nodes : []).filter((node) => node?.id != null);
-  if (labelsOnly) {
-    const byId = new Map(list.map((node) => [node.id, node]));
-    const keep = new Set();
-    const stack = [];
-    for (const node of list) {
-      if (!node.label) continue;
-      keep.add(node.id);
-      stack.push(node.id);
-    }
-    while (stack.length) {
-      const node = byId.get(stack.pop());
-      const parent = node?.parentId != null ? byId.get(node.parentId) : null;
-      if (parent && !keep.has(parent.id)) {
-        keep.add(parent.id);
-        stack.push(parent.id);
-      }
-    }
-    list = list.filter((node) => keep.has(node.id));
-  }
+  const all = (Array.isArray(nodes) ? nodes : []).filter((node) => node?.id != null);
+  const byId = new Map(all.map((node) => [node.id, node]));
+  const list = labelsOnly ? all.filter((node) => Boolean(node.label)) : all;
   const copies = new Map();
   const roots = [];
   for (const node of list) copies.set(node.id, { ...node, active: Boolean(node.active), children: [] });
   for (const node of list) {
     const copy = copies.get(node.id);
-    const parent = node.parentId != null ? copies.get(node.parentId) : null;
+    let parent = node.parentId != null ? copies.get(node.parentId) : null;
+    if (!parent && labelsOnly && node.parentId != null) {
+      let parentId = node.parentId;
+      while (parentId != null && !copies.has(parentId)) {
+        parentId = byId.get(parentId)?.parentId ?? null;
+      }
+      parent = parentId != null ? copies.get(parentId) : null;
+    }
     if (parent) parent.children.push(copy);
     else roots.push(copy);
   }
@@ -2359,13 +2349,19 @@ function flatNodesToRoots(nodes, { labelsOnly = false } = {}) {
 }
 
 function labeledOnlyTree(roots) {
-  const keep = (node) => {
-    if (!node) return null;
-    const children = (Array.isArray(node.children) ? node.children : []).map(keep).filter(Boolean);
-    if (!node.label && !children.length) return null;
-    return { ...node, children };
+  const filtered = [];
+  const visit = (node, target) => {
+    if (!node) return;
+    let childrenTarget = target;
+    if (node.label) {
+      const copy = { ...node, children: [] };
+      target.push(copy);
+      childrenTarget = copy.children;
+    }
+    for (const child of Array.isArray(node.children) ? node.children : []) visit(child, childrenTarget);
   };
-  return roots.map(keep).filter(Boolean);
+  for (const root of roots) visit(root, filtered);
+  return filtered;
 }
 
 function sessionTreeRoots(tree, { labelsOnly = false } = {}) {

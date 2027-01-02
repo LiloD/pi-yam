@@ -3081,9 +3081,9 @@ test('render：sessionTreeHtml 线性链不缩进，只在分叉处缩进并标�
     },
     { labelsOnly: true },
   );
-  assert.match(filtered, /data-node="a"/, '保留标签节点的祖先路径');
-  assert.match(filtered, /data-node="c"/);
-  assert.match(filtered, /data-node="d"/);
+  assert.equal(filtered.includes('data-node="a"'), false, '只显示带标签节点，不保留未标签祖先');
+  assert.equal(filtered.includes('data-node="c"'), false);
+  assert.match(filtered, /data-node="d"[^>]*data-depth="0"/, '标签节点没有标签祖先时提为顶层');
   assert.equal(filtered.includes('data-node="b"'), false, '不带标签的旁支隐藏');
   assert.match(sessionTreeHtml({ roots: [{ id: 'a', type: 'user', preview: '根', ts: 0, active: true, children: [] }] }, { labelsOnly: true }), /还没有节点带标签/);
 
@@ -3124,9 +3124,10 @@ test('render：sessionTreeHtml 支持扁平 nodes 并重建分支/只看标签',
   assert.match(html, /data-node="d"[^>]*data-depth="2"/);
   assert.equal(sessionTreeLabelCount(tree), 2);
   const filtered = sessionTreeHtml(tree, { labelsOnly: true });
-  assert.match(filtered, /data-node="u1"/, '保留标签节点的祖先路径');
-  assert.match(filtered, /data-node="a1"/);
+  assert.match(filtered, /data-node="u1"/, '只显示带标签节点');
   assert.match(filtered, /data-node="b2"/);
+  assert.match(filtered, /data-tree-fold="u1"/, '标签节点挂到最近的标签祖先下');
+  assert.equal(filtered.includes('data-node="a1"'), false, '未标签祖先不显示');
   assert.equal(filtered.includes('data-node="b1"'), false);
   assert.equal(filtered.includes('data-node="d"'), false);
 });
